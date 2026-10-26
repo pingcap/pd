@@ -574,7 +574,7 @@ func (c *client) GetTS(ctx context.Context) (physical int64, logical int64, err 
 			return physical, logical, err
 		}
 
-		if !errs.IsLeaderChange(err) {
+		if !isRetryableGetTSError(err) {
 			break
 		}
 
@@ -606,6 +606,12 @@ func (c *client) GetTS(ctx context.Context) (physical int64, logical int64, err 
 	})
 	metrics.TSORetryCount.Observe(float64(retryCount))
 	return physical, logical, err
+}
+
+func isRetryableGetTSError(err error) bool {
+	// A closed TSO stream, such as one evicted when the client switches to a new leader, does
+	// not mean that the TSO service fails, so retry on another stream.
+	return errs.IsLeaderChange(err) || errs.ErrClientTSOStreamClosed.Equal(err)
 }
 
 // GetLocalTS implements the TSOClient interface.
