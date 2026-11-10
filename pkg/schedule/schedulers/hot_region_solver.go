@@ -309,6 +309,10 @@ func (bs *balanceSolver) solve() []*operator.Operator {
 							revertFit != nil && !bs.isRevertRegionValid(revertRegion, revertFit) {
 							continue
 						}
+						if !affinityFilter.Select(revertRegion).IsOK() {
+							hotSchedulerIgnoredAffinity.Inc()
+							continue
+						}
 						if useRevertPlacementScope {
 							bs.revertScope = nil
 							bs.revertScope = bs.prepareForRegion(revertRegion, revertFit, dstStore)
