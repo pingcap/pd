@@ -90,8 +90,7 @@ type GroupManager struct {
 
 	syncutil.RWMutex
 	// membershipMutationLock lets enableKeyspaceAndAssignGroup and batched keyspace
-	// removals coexist under RLock. Group relocations in UpdateKeyspaceConfig,
-	// group splits, and group merges take Lock.
+	// removals coexist under RLock. Group deletion, splits, and merges take Lock.
 	membershipMutationLock syncutil.RWMutex
 	// groups is the cache of keyspace group related information.
 	// user kind -> keyspace group
@@ -784,10 +783,16 @@ func (m *GroupManager) removeKeyspaceGroupFromCacheLocked(groupID uint32) {
 	}
 }
 
-// CreateKeyspaceGroups creates keyspace groups.
+// CreateKeyspaceGroups creates empty keyspace groups.
 func (m *GroupManager) CreateKeyspaceGroups(keyspaceGroups []*endpoint.KeyspaceGroup) error {
-	m.membershipMutationLock.Lock()
-	defer m.membershipMutationLock.Unlock()
+	for _, group := range keyspaceGroups {
+		// The default group can serve keyspaces without explicit membership.
+		// Assigning any such keyspace here would bypass the TSO handoff.
+		if len(group.Keyspaces) != 0 {
+			return errs.ErrCreateNonEmptyKeyspaceGroup
+		}
+	}
+
 	m.Lock()
 	defer m.Unlock()
 	if err := m.saveKeyspaceGroups(keyspaceGroups); err != nil {
@@ -1506,90 +1511,6 @@ func (m *GroupManager) updateKeyspaceForGroupTxn(txn kv.Txn, userKind endpoint.U
 		return kg, nil
 	}
 	return kg, m.store.SaveKeyspaceGroup(txn, kg)
-}
-
-// UpdateKeyspaceGroup updates the keyspace group.
-func (m *GroupManager) UpdateKeyspaceGroup(oldGroupID, newGroupID string, oldUserKind, newUserKind endpoint.UserKind, keyspaceID uint32) error {
-	if m == nil {
-		return nil
-	}
-	m.membershipMutationLock.Lock()
-	defer m.membershipMutationLock.Unlock()
-	return m.updateKeyspaceGroupWithMembershipLockHeld(oldGroupID, newGroupID, oldUserKind, newUserKind, keyspaceID)
-}
-
-// updateKeyspaceGroupWithMembershipLockHeld updates the keyspace group while
-// the caller holds membershipMutationLock for writing.
-func (m *GroupManager) updateKeyspaceGroupWithMembershipLockHeld(
-	oldGroupID, newGroupID string,
-	oldUserKind, newUserKind endpoint.UserKind,
-	keyspaceID uint32,
-) error {
-	oldID, err := strconv.ParseUint(oldGroupID, 10, 64)
-	if err != nil {
-		return err
-	}
-	newID, err := strconv.ParseUint(newGroupID, 10, 64)
-	if err != nil {
-		return err
-	}
-	if uint32(oldID) == uint32(newID) && oldUserKind == newUserKind {
-		// Canonicalizing the ID must not restore membership removed by a split.
-		return nil
-	}
-
-	m.Lock()
-	defer m.Unlock()
-	var (
-		oldKG *endpoint.KeyspaceGroup
-		newKG *endpoint.KeyspaceGroup
-	)
-	if err := m.store.RunInTxn(m.ctx, func(txn kv.Txn) error {
-		var err error
-		oldKG, err = m.store.LoadKeyspaceGroup(txn, uint32(oldID))
-		if err != nil {
-			return err
-		}
-		if oldKG == nil || endpoint.StringUserKind(oldKG.UserKind) != oldUserKind {
-			return errors.Errorf("keyspace group %s not found in %s group", oldGroupID, oldUserKind)
-		}
-		if uint32(oldID) == uint32(newID) {
-			return errors.Errorf("keyspace group %s not found in %s group", newGroupID, newUserKind)
-		}
-		newKG, err = m.store.LoadKeyspaceGroup(txn, uint32(newID))
-		if err != nil {
-			return err
-		}
-		if newKG == nil || endpoint.StringUserKind(newKG.UserKind) != newUserKind {
-			return errors.Errorf("keyspace group %s not found in %s group", newGroupID, newUserKind)
-		}
-		if oldKG.IsSplitting() {
-			return errs.ErrKeyspaceGroupInSplit.FastGenByArgs(uint32(oldID))
-		} else if newKG.IsSplitting() {
-			return errs.ErrKeyspaceGroupInSplit.FastGenByArgs(uint32(newID))
-		} else if oldKG.IsMerging() {
-			return errs.ErrKeyspaceGroupInMerging.FastGenByArgs(uint32(oldID))
-		} else if newKG.IsMerging() {
-			return errs.ErrKeyspaceGroupInMerging.FastGenByArgs(uint32(newID))
-		}
-
-		if !slices.Contains(newKG.Keyspaces, keyspaceID) {
-			newKG.Keyspaces = append(newKG.Keyspaces, keyspaceID)
-			slices.Sort(newKG.Keyspaces)
-		}
-		oldKG.Keyspaces = slice.Remove(oldKG.Keyspaces, keyspaceID)
-		if err = m.store.SaveKeyspaceGroup(txn, oldKG); err != nil {
-			return err
-		}
-		return m.store.SaveKeyspaceGroup(txn, newKG)
-	}); err != nil {
-		return err
-	}
-
-	m.putKeyspaceGroupToCacheLocked(oldKG)
-	m.putKeyspaceGroupToCacheLocked(newKG)
-
-	return nil
 }
 
 // SplitKeyspaceGroupByID splits the keyspace group by ID into a new keyspace group with the given new ID.

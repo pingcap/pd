@@ -436,7 +436,7 @@ func (suite *keyspaceTestSuite) TestUpdateKeyspaceConfig() {
 		Config: map[string]*string{keyspace.TSOKeyspaceGroupIDKey: new("4294967296")},
 	})
 	re.Equal(http.StatusBadRequest, status, body)
-	re.Contains(body, "the keyspace group id is invalid")
+	re.Contains(body, "keyspace config tso_keyspace_group_id is read-only")
 	for _, created := range keyspaces {
 		config1val := "300"
 		updateRequest := &handlers.UpdateConfigParams{
