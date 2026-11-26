@@ -52,6 +52,15 @@ func TestEtcd(t *testing.T) {
 	testRevisionLoadConflict(re, kv)
 	testRunInTxnWithConditions(re, kv)
 	testRawTxn(re, kv)
+	t.Run("load-mod-revision", func(t *testing.T) {
+		testTxnLoadModRevision(t, kv)
+	})
+	t.Run("load-large-json", func(t *testing.T) {
+		testTxnLoadLargeJSON(t, kv)
+	})
+	t.Run("load-range-mod-revision", func(t *testing.T) {
+		testTxnLoadRangeModRevision(t, kv)
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -153,16 +162,32 @@ func TestPrefetch(t *testing.T) {
 		}
 	}
 
-	// A later revision read strengthens the original comparison without rereading.
-	re.NoError(base.Save("revision-upgrade", "same"))
-	re.ErrorIs(base.RunInTxn(t.Context(), func(txn Txn) error {
-		re.NoError(Prefetch(txn, []string{"revision-upgrade"}))
-		re.NoError(base.Save("revision-upgrade", "same"))
-		_, _, err := txn.(RevisionTxn).LoadWithRevision("revision-upgrade")
-		re.NoError(err)
-		re.Len(txn.(*etcdTxn).conditions, 1)
-		return txn.Save("copy", "must-not-commit")
-	}), errs.ErrEtcdTxnConflict)
+	for _, read := range []string{"prefetch-only", "load", "load-with-revision"} {
+		t.Run(read+"-same-value-rewrite", func(t *testing.T) {
+			re := require.New(t)
+			key := "prefetched-revision/" + read
+			re.NoError(base.Save(key, "same"))
+			pointReads.Store(0)
+			re.ErrorIs(base.RunInTxn(t.Context(), func(txn Txn) error {
+				re.NoError(Prefetch(txn, []string{key}))
+				re.NoError(base.Save(key, "same"))
+				switch read {
+				case "load":
+					value, err := txn.Load(key)
+					re.NoError(err)
+					re.Equal("same", value)
+				case "load-with-revision":
+					value, revision, err := txn.(RevisionTxn).LoadWithRevision(key)
+					re.NoError(err)
+					re.Equal("same", value)
+					re.Positive(revision)
+				}
+				re.Len(txn.(*etcdTxn).conditions, 1)
+				return txn.Save("copy", "must-not-commit")
+			}), errs.ErrEtcdTxnConflict)
+			re.Zero(pointReads.Load(), "prefetched loads must not issue individual RPCs")
+		})
+	}
 
 	batchReads.Store(0)
 	rpcs.Store(0)
@@ -380,6 +405,150 @@ func testRevisionLoadConflict(re *require.Assertions, kv *etcdKVBase) {
 	value, err := kv.Load(resultKey)
 	re.NoError(err)
 	re.Empty(value)
+}
+
+func testTxnLoadModRevision(t *testing.T, kv *etcdKVBase) {
+	for _, tc := range []struct {
+		name    string
+		initial string
+		rewrite func(*require.Assertions, string)
+	}{
+		{"same-value", "A", func(re *require.Assertions, key string) {
+			re.NoError(kv.Save(key, "A"))
+		}},
+		{"A-B-A", "A", func(re *require.Assertions, key string) {
+			re.NoError(kv.Save(key, "B"))
+			re.NoError(kv.Save(key, "A"))
+		}},
+		{"delete-recreate", "A", func(re *require.Assertions, key string) {
+			re.NoError(kv.Remove(key))
+			re.NoError(kv.Save(key, "A"))
+		}},
+		{"missing-then-insert", "", func(re *require.Assertions, key string) {
+			re.NoError(kv.Save(key, "A"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			key := "load-mod-revision/" + tc.name
+			if tc.initial != "" {
+				re.NoError(kv.Save(key, tc.initial))
+			}
+			err := kv.RunInTxn(t.Context(), func(txn Txn) error {
+				value, err := txn.Load(key)
+				re.NoError(err)
+				re.Equal(tc.initial, value)
+				tc.rewrite(re, key)
+				return txn.Save(key, "must-not-commit")
+			})
+			re.ErrorIs(err, errs.ErrEtcdTxnConflict)
+			value, err := kv.Load(key)
+			re.NoError(err)
+			re.Equal("A", value)
+		})
+	}
+}
+
+func testTxnLoadLargeJSON(t *testing.T, kv *etcdKVBase) {
+	re := require.New(t)
+	const key = "load-large-json"
+	// Either value fits within the default 1.5 MiB etcd request limit alone,
+	// but the old value comparison and the new put would exceed it together.
+	initial := `{"payload":"` + strings.Repeat("x", 1<<20) + `"}`
+	expected := strings.TrimSuffix(initial, "}") + `,"updated":true}`
+	re.NoError(kv.Save(key, initial))
+	re.NoError(kv.RunInTxn(t.Context(), func(txn Txn) error {
+		value, err := txn.Load(key)
+		if err != nil {
+			return err
+		}
+		return txn.Save(key, strings.TrimSuffix(value, "}")+`,"updated":true}`)
+	}))
+	value, err := kv.Load(key)
+	re.NoError(err)
+	re.Equal(expected, value)
+}
+
+func testTxnLoadRangeModRevision(t *testing.T, kv *etcdKVBase) {
+	re := require.New(t)
+	const prefix = "range-mod-revision/"
+	re.NoError(kv.Save(prefix+"b", "A"))
+	re.NoError(kv.Save(prefix+"a", "A"))
+	re.NoError(kv.Save("range-mod-revision0", "outside prefix"))
+
+	for _, tc := range []struct {
+		name         string
+		limit        int
+		wantKeys     []string
+		rewriteKey   string
+		intermediate string
+	}{
+		{
+			name:       "same-value",
+			limit:      1,
+			wantKeys:   []string{prefix + "a"},
+			rewriteKey: prefix + "a",
+		},
+		{
+			name:         "A-B-A",
+			wantKeys:     []string{prefix + "a", prefix + "b"},
+			rewriteKey:   prefix + "b",
+			intermediate: "B",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			err := kv.RunInTxn(t.Context(), func(txn Txn) error {
+				keys, values, err := txn.LoadRange(prefix, "\x00", tc.limit)
+				re.NoError(err)
+				re.Equal(tc.wantKeys, keys)
+				re.Len(values, len(keys))
+				for _, value := range values {
+					re.Equal("A", value)
+				}
+				if tc.intermediate != "" {
+					re.NoError(kv.Save(tc.rewriteKey, tc.intermediate))
+				}
+				re.NoError(kv.Save(tc.rewriteKey, "A"))
+				return txn.Remove(tc.rewriteKey)
+			})
+			re.ErrorIs(err, errs.ErrEtcdTxnConflict)
+			value, err := kv.Load(tc.rewriteKey)
+			re.NoError(err)
+			re.Equal("A", value)
+		})
+	}
+}
+
+func TestTxnLoadRangeCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, &etcdutil.TestEtcdClusterOptions{
+		ClientCfgModifier: func(config *clientv3.Config) {
+			config.DialOptions = append(config.DialOptions, grpc.WithChainUnaryInterceptor(
+				func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn,
+					invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+					if method == "/etcdserverpb.KV/Range" {
+						cancel()
+					}
+					return invoker(ctx, method, req, reply, cc, opts...)
+				},
+			))
+		},
+	})
+	defer clean()
+	re := require.New(t)
+	kv := NewEtcdKVBase(client)
+	re.NoError(kv.Save("cancel-range", "value"))
+	err := kv.RunInTxn(ctx, func(txn Txn) error {
+		re.NoError(ctx.Err())
+		keys, values, err := txn.LoadRange("cancel-range", "\x00", 1)
+		re.ErrorIs(err, context.Canceled)
+		re.Nil(keys)
+		re.Nil(values)
+		return err
+	})
+	re.ErrorIs(err, context.Canceled)
 }
 
 // nolint:unparam
