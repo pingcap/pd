@@ -23,22 +23,31 @@ import (
 	"net/http"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/tsopb"
 
+	bs "github.com/tikv/pd/pkg/basicserver"
+	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	tso "github.com/tikv/pd/pkg/mcs/tso/server"
 	apis "github.com/tikv/pd/pkg/mcs/tso/server/apis/v1"
 	"github.com/tikv/pd/pkg/member"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/apiutil"
+	"github.com/tikv/pd/pkg/utils/grpcutil"
+	"github.com/tikv/pd/pkg/utils/tempurl"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/versioninfo"
+	"github.com/tikv/pd/server/apiv2/handlers"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
+	handlersutil "github.com/tikv/pd/tests/server/apiv2/handlers"
 )
 
 const (
@@ -132,6 +141,64 @@ func mustGetKeyspaceGroupMembers(re *require.Assertions, server *tso.Server) map
 	return resp
 }
 
+func TestDefaultGroupFallback(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cluster, err := tests.NewTestClusterWithKeyspaceGroup(ctx, 1, func(conf *config.Config, _ string) {
+		conf.Keyspace.WaitRegionSplit = false
+	})
+	re.NoError(err)
+	defer cluster.Destroy()
+	re.NoError(cluster.RunInitialServers())
+	re.NotEmpty(cluster.WaitLeader())
+	pdServer := cluster.GetLeaderServer()
+	re.NoError(pdServer.BootstrapCluster())
+	tsoServer, cleanup := tests.StartSingleTSOTestServer(ctx, re, pdServer.GetAddr(), tempurl.Alloc())
+	defer cleanup()
+	tests.WaitForPrimaryServing(re, map[string]bs.Server{tsoServer.GetAddr(): tsoServer})
+
+	const watch = "github.com/tikv/pd/pkg/tso/SkipKeyspaceWatch"
+	re.NoError(failpoint.Enable(watch, fmt.Sprintf("return(%q)", tsoServer.GetAddr())))
+	defer func() { re.NoError(failpoint.Disable(watch)) }()
+	const groupID = uint32(7)
+	handlersutil.MustCreateKeyspaceGroup(re, pdServer, &handlers.CreateKeyspaceGroupParams{
+		KeyspaceGroups: []*endpoint.KeyspaceGroup{{
+			ID:       groupID,
+			UserKind: endpoint.Standard.String(),
+		}},
+	})
+	id := uint32(100)
+	handlersutil.MustCreateKeyspaceByID(re, pdServer, &handlers.CreateKeyspaceByIDParams{
+		ID:   &id,
+		Name: "custom-group",
+		Config: map[string]string{
+			keyspace.UserKindKey: endpoint.Standard.String(),
+		},
+	})
+
+	conn, err := grpcutil.GetClientConn(ctx, tsoServer.GetAddr(), nil)
+	re.NoError(err)
+	defer conn.Close()
+	client := tsopb.NewTSOClient(conn)
+	findGroup := func(id uint32) *tsopb.FindGroupByKeyspaceIDResponse {
+		resp, err := client.FindGroupByKeyspaceID(ctx, &tsopb.FindGroupByKeyspaceIDRequest{
+			Header:   &tsopb.RequestHeader{ClusterId: pdServer.GetClusterID()},
+			Keyspace: &tsopb.FindGroupByKeyspaceIDRequest_KeyspaceId{KeyspaceId: id},
+		})
+		re.NoError(err)
+		return resp
+	}
+	resp := findGroup(id)
+	re.Contains(resp.GetHeader().GetError().GetMessage(), errs.ErrKeyspaceNotAssigned.FastGenByArgs(id).Error())
+	re.Nil(resp.GetKeyspaceGroup())
+
+	resp = findGroup(id + 1)
+	re.Nil(resp.GetHeader().GetError())
+	re.NotNil(resp.GetKeyspaceGroup())
+	re.Equal(constant.DefaultKeyspaceGroupID, resp.GetKeyspaceGroup().GetId())
+}
+
 func TestTSOServerStartFirst(t *testing.T) {
 	re := require.New(t)
 	re.NoError(failpoint.Enable("github.com/tikv/pd/server/delayStartServerLoop", `return(true)`))
@@ -173,7 +240,7 @@ func TestTSOServerStartFirst(t *testing.T) {
 		if err != nil || group == nil || len(group.Members) != 2 || !slices.Contains(group.Keyspaces, uint32(2)) {
 			return false
 		}
-		_, group, _, _, err = primary.GetKeyspaceGroupManager().FindGroupByKeyspaceID(2)
+		_, group, _, _, err = primary.GetKeyspaceGroupManager().FindGroupByKeyspaceID(ctx, 2)
 		return err == nil && group != nil && slices.Contains(group.Keyspaces, uint32(2))
 	})
 	input := make(map[string]any)
