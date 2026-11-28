@@ -241,7 +241,7 @@ func (manager *Manager) initReserveKeyspace(id uint32, name string) error {
 	if err != nil && err != errs.ErrKeyspaceExists {
 		return err
 	}
-	return manager.kgm.UpdateKeyspaceForGroup(endpoint.Basic, config[TSOKeyspaceGroupIDKey], meta.GetId(), opAdd)
+	return manager.kgm.UpdateKeyspaceForGroup(endpoint.Basic, config[TSOKeyspaceGroupIDKey], meta.GetId())
 }
 
 // UpdateConfig update keyspace manager's config.
@@ -519,7 +519,7 @@ func (manager *Manager) enableKeyspaceAndAssignGroup(keyspace *keyspacepb.Keyspa
 				return errs.ErrKeyspaceGroupIDInvalid.FastGenByArgs(groupID)
 			}
 			userKind := endpoint.StringUserKind(config[UserKindKey])
-			group, err = manager.kgm.updateKeyspaceForGroupTxn(txn, userKind, uint32(parsedGroupID), id, opAdd)
+			group, err = manager.kgm.updateKeyspaceForGroupTxn(txn, userKind, uint32(parsedGroupID), id)
 			if err != nil {
 				return err
 			}
@@ -1777,7 +1777,7 @@ func (manager *Manager) repairOrphanKeyspaces(ctx context.Context, orphans []*ke
 				meta.GetConfig()[TSOKeyspaceGroupIDKey] != rawGroupID {
 				return err
 			}
-			group, err = kgm.updateKeyspaceForGroupTxn(txn, endpoint.StringUserKind(meta.Config[UserKindKey]), uint32(groupID), id, opAdd)
+			group, err = kgm.updateKeyspaceForGroupTxn(txn, endpoint.StringUserKind(meta.Config[UserKindKey]), uint32(groupID), id)
 			if goerrors.Is(err, errs.ErrKeyspaceGroupNotExists) {
 				return nil
 			}

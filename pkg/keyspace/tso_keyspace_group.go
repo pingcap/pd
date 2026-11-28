@@ -45,7 +45,6 @@ import (
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/mcs/discovery"
 	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
-	"github.com/tikv/pd/pkg/slice"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
@@ -74,11 +73,6 @@ const (
 	defaultKeyspaceCountSplitThreshold = 40000
 	// autoSplitKeyspaceGroupPatrolInterval is the interval for patrolling keyspace group size for auto-split.
 	autoSplitKeyspaceGroupPatrolInterval = 15 * time.Minute
-)
-
-const (
-	opAdd int = iota
-	opDelete
 )
 
 // GroupManager is the manager of keyspace group related data.
@@ -1448,8 +1442,8 @@ func (m *GroupManager) removeKeyspacesFromGroupBatch(
 	return kg, processedIDs, hasMore, nil
 }
 
-// UpdateKeyspaceForGroup updates the keyspace field for the keyspace group.
-func (m *GroupManager) UpdateKeyspaceForGroup(userKind endpoint.UserKind, groupID string, keyspaceID uint32, mutation int) error {
+// UpdateKeyspaceForGroup adds a keyspace to the keyspace group.
+func (m *GroupManager) UpdateKeyspaceForGroup(userKind endpoint.UserKind, groupID string, keyspaceID uint32) error {
 	if m == nil {
 		return nil
 	}
@@ -1457,17 +1451,13 @@ func (m *GroupManager) UpdateKeyspaceForGroup(userKind endpoint.UserKind, groupI
 	if err != nil {
 		return err
 	}
-	if mutation == opDelete {
-		m.membershipMutationLock.Lock()
-		defer m.membershipMutationLock.Unlock()
-	}
 
 	m.injectExternalAllocNode()
 	m.Lock()
 	defer m.Unlock()
 	var kg *endpoint.KeyspaceGroup
 	if err := m.store.RunInTxn(m.ctx, func(txn kv.Txn) (err error) {
-		kg, err = m.updateKeyspaceForGroupTxn(txn, userKind, uint32(id), keyspaceID, mutation)
+		kg, err = m.updateKeyspaceForGroupTxn(txn, userKind, uint32(id), keyspaceID)
 		return err
 	}); err != nil {
 		return err
@@ -1483,7 +1473,7 @@ func (m *GroupManager) injectExternalAllocNode() {
 	})
 }
 
-func (m *GroupManager) updateKeyspaceForGroupTxn(txn kv.Txn, userKind endpoint.UserKind, groupID, keyspaceID uint32, mutation int) (*endpoint.KeyspaceGroup, error) {
+func (m *GroupManager) updateKeyspaceForGroupTxn(txn kv.Txn, userKind endpoint.UserKind, groupID, keyspaceID uint32) (*endpoint.KeyspaceGroup, error) {
 	kg, err := m.store.LoadKeyspaceGroup(txn, groupID)
 	if err != nil {
 		return nil, err
@@ -1498,18 +1488,10 @@ func (m *GroupManager) updateKeyspaceForGroupTxn(txn kv.Txn, userKind endpoint.U
 		return nil, errs.ErrKeyspaceGroupInMerging.FastGenByArgs(groupID)
 	}
 
-	previousSize := len(kg.Keyspaces)
-	switch mutation {
-	case opAdd:
-		if !slices.Contains(kg.Keyspaces, keyspaceID) {
-			kg.Keyspaces = append(kg.Keyspaces, keyspaceID)
-		}
-	case opDelete:
-		kg.Keyspaces = slice.Remove(kg.Keyspaces, keyspaceID)
-	}
-	if len(kg.Keyspaces) == previousSize {
+	if slices.Contains(kg.Keyspaces, keyspaceID) {
 		return kg, nil
 	}
+	kg.Keyspaces = append(kg.Keyspaces, keyspaceID)
 	return kg, m.store.SaveKeyspaceGroup(txn, kg)
 }
 
