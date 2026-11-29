@@ -88,7 +88,7 @@ func TestKeyspaceGroupPrimaryElectionPurposeIncludesGroupID(t *testing.T) {
 	re.Equal("keyspace group primary election 12345", keyspaceGroupPrimaryElectionPurpose(12345))
 }
 
-func TestDeletedGroupCleanerPreservesTimestamp(t *testing.T) {
+func TestDeletedKeyspaceGroupCleanerPreservesTimestamp(t *testing.T) {
 	re := require.New(t)
 	const cleaner = "github.com/tikv/pd/pkg/tso/fastDeletedGroupCleaner"
 	re.NoError(failpoint.Enable(cleaner, "return(true)"))
@@ -101,11 +101,15 @@ func TestDeletedGroupCleanerPreservesTimestamp(t *testing.T) {
 		manager.wg.Wait()
 	}()
 	manager.initialize()
-	const groupID uint32 = 1
+	const groupID, targetID uint32 = 1, 2
 	window := time.Now().Add(time.Hour)
 	re.NoError(manager.storage.Save(keypath.TimestampPath(groupID), string(typeutil.Uint64ToBytes(uint64(window.UnixNano())))))
 	manager.deletedGroups[groupID] = struct{}{}
 	manager.requestedGroups[groupID] = struct{}{}
+	manager.kgs[targetID] = &endpoint.KeyspaceGroup{
+		ID:         targetID,
+		MergeState: &endpoint.MergeState{MergeList: []uint32{groupID}},
+	}
 
 	manager.wg.Add(1)
 	go manager.deletedGroupCleaner()
@@ -1213,6 +1217,15 @@ func (suite *keyspaceGroupManagerTestSuite) TestUpdateKeyspaceGroupMembership() 
 			}
 		}
 	}
+}
+
+func TestGroupDeletionPreservesCurrentKeyspaceOwners(t *testing.T) {
+	manager := &KeyspaceGroupManager{}
+	manager.initialize()
+	manager.updateKeyspaceGroupMembership(nil, &endpoint.KeyspaceGroup{ID: 7, Keyspaces: []uint32{7, 42, 43}}, true)
+	manager.updateKeyspaceGroupMembership(nil, &endpoint.KeyspaceGroup{ID: 9, Keyspaces: []uint32{7, 42}}, true)
+	manager.deleteKeyspaceGroup(7)
+	require.Equal(t, map[uint32]uint32{7: 9, 42: 9}, manager.keyspaceLookupTable)
 }
 
 func verifyLocalKeyspaceLookupTable(
