@@ -2232,8 +2232,8 @@ func TestMakeInstallStepBound(t *testing.T) {
 	require.Len(t, goDirs, 2)
 
 	type fixture struct {
-		makefileDir, tiupHome, modeFile, pidFile, installLog string
-		env                                                  []string
+		makefileDir, tiupHome, modeFile, pidFile, holdFIFO, installLog string
+		env                                                            []string
 	}
 	// The selected step reads its behavior from modeFile and appends to installLog
 	// only if it succeeds.
@@ -2250,9 +2250,15 @@ func TestMakeInstallStepBound(t *testing.T) {
 			tiupHome:    filepath.Join(t.TempDir(), "tiup-home"),
 			modeFile:    filepath.Join(stateDir, "mode"),
 			pidFile:     filepath.Join(stateDir, "pids"),
+			holdFIFO:    filepath.Join(stateDir, "hold"),
 			installLog:  filepath.Join(stateDir, "install.log"),
 		}
-		tools := []string{"make", "bash", "sh", "pwd", "go", "mkdir", "dirname", "basename", "rm", "cp", "chmod", "env", "which", "sleep"}
+		re.NoError(syscall.Mkfifo(f.holdFIFO, 0600))
+		// Opening for read and write does not wait for the installer to open the FIFO.
+		hold, err := os.OpenFile(f.holdFIFO, os.O_RDWR, 0)
+		re.NoError(err)
+		t.Cleanup(func() { _ = hold.Close() })
+		tools := []string{"make", "bash", "sh", "pwd", "go", "mkdir", "dirname", "basename", "rm", "cp", "mv", "chmod", "env", "which", "sleep", "cat"}
 		if _, err := exec.LookPath("setsid"); err == nil {
 			tools = append(tools, "setsid")
 		}
@@ -2279,10 +2285,11 @@ func TestMakeInstallStepBound(t *testing.T) {
     child=$!
     detached=
     if command -v setsid >/dev/null; then
-      setsid sleep 30 >/dev/null 2>&1 &
+      exec 8< %q
+      setsid cat <&8 >/dev/null 2>&1 &
       detached=$!
     fi
-    echo "$$ $child $detached" > %q.tmp && cp %q.tmp %q
+    echo "$$ $child $detached" > %q.tmp && mv %q.tmp %q
     wait
     ;;
   fail) exit 42 ;;
@@ -2290,7 +2297,7 @@ func TestMakeInstallStepBound(t *testing.T) {
   esac
 fi
 echo %s >> %q
-`, name, step, f.modeFile, f.pidFile, f.pidFile, f.pidFile, name, f.installLog)
+`, name, step, f.modeFile, f.holdFIFO, f.pidFile, f.pidFile, f.pidFile, name, f.installLog)
 		}
 		pgBin := filepath.Join(f.tiupHome, "components", "playground", "v1.16.4", "tiup-playground")
 		srcDir := t.TempDir()
@@ -2309,11 +2316,12 @@ esac
 `, pgBin, pgBin, installer("playground"), filepath.Dir(pgBin), pgBin, pgBin))
 		bootstrap := filepath.Join(srcDir, "install.sh")
 		writeExecutable(bootstrap, installer("bootstrap")+fmt.Sprintf("mkdir -p \"$TIUP_HOME/bin\"\ncp %q \"$TIUP_HOME/bin/tiup\"\necho {} > \"$TIUP_HOME/bin/root.json\"\n", tiupSrc))
-		writeExecutable(filepath.Join(toolDir, "curl"), fmt.Sprintf("#!/bin/sh\necho '. %s'\n", bootstrap))
+		writeExecutable(filepath.Join(toolDir, "curl"), fmt.Sprintf("#!/bin/sh\nread -r mode < %q\n[ \"$mode\" != download-fail ] || exit 22\necho '. %s'\n", f.modeFile, bootstrap))
+		// An existing tiup without root.json still needs the bootstrap step.
+		tiupBytes, err := os.ReadFile(tiupSrc) //nolint:gosec
+		re.NoError(err)
+		writeExecutable(filepath.Join(f.tiupHome, "bin", "tiup"), string(tiupBytes))
 		if step == "playground" {
-			tiupBytes, err := os.ReadFile(tiupSrc) //nolint:gosec
-			re.NoError(err)
-			writeExecutable(filepath.Join(f.tiupHome, "bin", "tiup"), string(tiupBytes))
 			re.NoError(os.WriteFile(filepath.Join(f.tiupHome, "bin", "root.json"), []byte("{}\n"), 0600))
 		}
 		return f
@@ -2348,11 +2356,9 @@ esac
 		}
 		re.GreaterOrEqual(len(group), 2)
 		if len(group) > 2 {
-			// A process that left the installer's group outlives it, but must not
-			// hold the install lock.
-			detached := group[2]
-			re.True(isProcessRunning(detached))
-			t.Cleanup(func() { _ = syscall.Kill(detached, syscall.SIGKILL) })
+			// A process that left the installer's group outlives it until the test
+			// closes holdFIFO, but must not hold the install lock.
+			re.True(isProcessRunning(group[2]))
 		}
 		return group[:2]
 	}
@@ -2430,6 +2436,17 @@ esac
 				assertNextInstallSucceeds(re, f, step)
 			})
 		}
+	}
+
+	for _, lockTool := range []string{"flock", "perl"} {
+		t.Run("bootstrap/"+lockTool+"/download failure", func(t *testing.T) {
+			re := require.New(t)
+			f := setup(t, "bootstrap", lockTool)
+			out, err := runMake(re, f, "download-fail", "15")
+			re.Error(err, "expected make tiup to fail, output:\n%s", out)
+			re.Contains(out, "Error 22")
+			assertNextInstallSucceeds(re, f, "bootstrap")
+		})
 	}
 
 	t.Run("invalid timeout", func(t *testing.T) {

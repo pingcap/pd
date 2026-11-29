@@ -26,6 +26,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -252,19 +253,49 @@ func TestCheckSeparatesInspectionErrors(t *testing.T) {
 	}
 }
 
+func TestCheckInspectionRaces(t *testing.T) {
+	re := require.New(t)
+	origOpen, origLookPath := openFile, lookPath
+	t.Cleanup(func() { openFile, lookPath = origOpen, origLookPath })
+	path := filepath.Join(t.TempDir(), "bin")
+	re.NoError(os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0700)) //nolint:gosec
+
+	errIO := &exec.Error{Name: path, Err: syscall.EIO}
+	lookPath = func(string) (string, error) { return "", errIO }
+	_, err := Check(context.Background(), path, nil)
+	re.ErrorIs(err, syscall.EIO)
+
+	lookPath = origLookPath
+	openFile = func(name string) (*os.File, error) {
+		re.NoError(os.Remove(name))
+		return origOpen(name)
+	}
+	usable, err := Check(context.Background(), path, nil)
+	re.NoError(err)
+	re.False(usable)
+}
+
 func TestWaitGroupGone(t *testing.T) {
 	re := require.New(t)
-	childFile := filepath.Join(t.TempDir(), "child")
-	cmd := exec.Command("sh", "-c", `sleep 30 & echo $! > "$1"`, "sh", childFile) //nolint:gosec
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	re.NoError(cmd.Run())
-	b, err := os.ReadFile(childFile)
-	re.NoError(err)
-	child, err := strconv.Atoi(strings.TrimSpace(string(b)))
-	re.NoError(err)
-	t.Cleanup(func() { _ = syscall.Kill(child, syscall.SIGKILL) })
+	// Both processes exit once their stdin is closed and are reaped by this test.
+	start := func(pgid int) (pid int, stop func()) {
+		cmd := exec.Command("cat")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: pgid}
+		stdin, err := cmd.StdinPipe()
+		re.NoError(err)
+		re.NoError(cmd.Start())
+		stop = sync.OnceFunc(func() {
+			_ = stdin.Close()
+			_ = cmd.Wait()
+		})
+		t.Cleanup(stop)
+		return cmd.Process.Pid, stop
+	}
+	pgid, stopLeader := start(0)
+	_, stopMember := start(pgid)
 
-	re.False(WaitGroupGone(cmd.Process.Pid, 50*time.Millisecond))
-	re.NoError(syscall.Kill(child, syscall.SIGKILL))
-	re.True(WaitGroupGone(cmd.Process.Pid, 5*time.Second))
+	stopLeader()
+	re.False(WaitGroupGone(pgid, 50*time.Millisecond))
+	stopMember()
+	re.True(WaitGroupGone(pgid, 0))
 }

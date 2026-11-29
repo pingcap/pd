@@ -40,33 +40,47 @@ func Check(ctx context.Context, binPath string, env []string) (bool, error) {
 	if binPath == "" {
 		return false, nil
 	}
-	info, err := os.Stat(binPath) //nolint:gosec
+	complete, err := inspect(binPath)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		// Also reached if a concurrent installer removes the file during the inspection.
 		return false, nil
 	}
-	if err != nil {
-		return false, fmt.Errorf("cannot inspect playground binary: %w", err)
-	}
-	if !info.Mode().IsRegular() || info.Size() == 0 || !IsExecutable(binPath) {
-		return false, nil
-	}
-	complete, err := HasCompleteBinaryLayout(binPath, info.Size())
 	if err != nil {
 		return false, fmt.Errorf("cannot inspect playground binary: %w", err)
 	}
 	return complete && RunVersionCheck(ctx, binPath, env) == nil, nil
 }
 
-// IsExecutable reports whether path points to a file executable by the current user.
-func IsExecutable(path string) bool {
-	if path == "" {
-		return false
+func inspect(binPath string) (bool, error) {
+	info, err := os.Stat(binPath) //nolint:gosec
+	if err != nil {
+		return false, err
 	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return false, nil
+	}
+	if executable, err := isExecutable(binPath); err != nil || !executable {
+		return false, err
+	}
+	return HasCompleteBinaryLayout(binPath, info.Size())
+}
+
+// openFile and lookPath are overridable in tests.
+var (
+	openFile = os.Open
+	lookPath = exec.LookPath
+)
+
+// isExecutable reports whether path points to a file executable by the current user.
+func isExecutable(path string) (bool, error) {
 	if !filepath.IsAbs(path) && !strings.ContainsRune(path, os.PathSeparator) {
 		path = "." + string(os.PathSeparator) + path
 	}
-	_, err := exec.LookPath(path)
-	return err == nil
+	_, err := lookPath(path)
+	if errors.Is(err, os.ErrPermission) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // RunVersionCheck executes `binPath --version` in its own process group and
@@ -280,7 +294,7 @@ func ParseTimeout(raw string, defaultTimeout time.Duration) (time.Duration, erro
 // Content that ends early or cannot be parsed is an incomplete layout; failing to
 // open or read the file is an error.
 func HasCompleteBinaryLayout(path string, fileSize int64) (bool, error) {
-	f, err := os.Open(path) //nolint:gosec
+	f, err := openFile(path)
 	if err != nil {
 		return false, err
 	}

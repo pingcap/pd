@@ -114,7 +114,7 @@ tiup:
 			TIUP_BIN="$$(resolve_tiup_bin)"; \
 			if [ ! -x "$$TIUP_BIN" ] || [ ! -f "$$TIUP_DIR/bin/root.json" ]; then \
 				echo "Installing tiup..."; \
-				run_install_step tiup "curl --proto '=https' --tlsv1.2 -sSf https://tiup-mirrors.pingcap.com/install.sh | sh"; \
+				run_install_step tiup "set -o pipefail; curl --proto '=https' --tlsv1.2 -sSf https://tiup-mirrors.pingcap.com/install.sh | sh"; \
 				TIUP_BIN="$$(resolve_tiup_bin)"; \
 			else \
 				echo "tiup already installed"; \
