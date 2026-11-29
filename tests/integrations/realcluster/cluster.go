@@ -221,10 +221,15 @@ func (c *cluster) restart() {
 	log.Info("restart success")
 }
 
+// stop retries an unconfirmed shutdown once and fails the owning test if the cluster
+// still cannot be confirmed stopped.
 func (c *cluster) stop() {
-	if err := c.stopWithErr(); err != nil {
-		log.Warn("cluster stop did not complete cleanly", zap.String("tag", c.tag), zap.Error(err))
+	err := c.stopWithErr()
+	if err != nil {
+		log.Warn("cluster stop did not complete cleanly, will retry", zap.String("tag", c.tag), zap.Error(err))
+		err = c.stopWithErr()
 	}
+	c.re.NoError(err)
 }
 
 func (c *cluster) stopWithErr() error {
@@ -312,31 +317,29 @@ func (c *cluster) stopWithErr() error {
 	for _, p := range survivors {
 		_ = killProcess(p.pid, syscall.SIGKILL)
 	}
-	pendingUnconfirmed := filterLiveMatchingProcs(procs, exitTargets)
-	procsExited := err == nil && len(survivors) == 0 && len(pendingUnconfirmed) == 0 && (pgid <= 0 || !hasGroupMembers)
-	var remainingProcs []procInfo
-	var remainingGroup bool
+	// Confirm exit only from scans taken after the final signals. The scan above may also have
+	// listed PIDs before the launcher forked a child and read the launcher state after it exited.
+	var remainingProcs, pendingUnconfirmed []procInfo
+	var procsExited, remainingGroup bool
 	var lastPostErr error
-	if !procsExited {
-		killDeadline := time.Now().Add(clusterStopKillTimeout)
-		for {
-			postProcs, postErr := listProcessesFn()
-			lastPostErr = postErr
-			if postErr == nil {
-				remainingProcs = mergeOwnedProcs(tracked, postProcs, selectOwnedProcs(postProcs, c.datadir, pgid, launcherStartTime, selfPID))
-				remainingGroup = hasLivePGIDMembers(postProcs, pgid, launcherStartTime, selfPID)
-				exitTargets = append(exitTargets, remainingProcs...)
-				pendingUnconfirmed = filterLiveMatchingProcs(postProcs, exitTargets)
-				if len(remainingProcs) == 0 && !remainingGroup && len(pendingUnconfirmed) == 0 {
-					procsExited = true
-					break
-				}
-			}
-			if !time.Now().Before(killDeadline) {
+	killDeadline := time.Now().Add(clusterStopKillTimeout)
+	for {
+		postProcs, postErr := listProcessesFn()
+		lastPostErr = postErr
+		if postErr == nil {
+			remainingProcs = mergeOwnedProcs(tracked, postProcs, selectOwnedProcs(postProcs, c.datadir, pgid, launcherStartTime, selfPID))
+			remainingGroup = hasLivePGIDMembers(postProcs, pgid, launcherStartTime, selfPID)
+			exitTargets = append(exitTargets, remainingProcs...)
+			pendingUnconfirmed = filterLiveMatchingProcs(postProcs, exitTargets)
+			if len(remainingProcs) == 0 && !remainingGroup && len(pendingUnconfirmed) == 0 {
+				procsExited = true
 				break
 			}
-			time.Sleep(20 * time.Millisecond)
 		}
+		if !time.Now().Before(killDeadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	if !procsExited {
 		// Keep pgid, launcherStartTime, cmd, and live process records intact so a subsequent

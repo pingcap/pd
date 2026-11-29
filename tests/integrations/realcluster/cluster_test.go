@@ -2408,7 +2408,7 @@ exit 1
 			pgid:              launcherPID,
 			launcherStartTime: 1000,
 		}
-		c.stop()
+		re.NoError(c.stopWithErr())
 
 		mu.Lock()
 		recorded := append([]signalCall(nil), calls...)
@@ -2469,7 +2469,7 @@ exit 1
 			pgid:              42001,
 			launcherStartTime: 1000,
 		}
-		c.stop()
+		re.NoError(c.stopWithErr())
 
 		mu.Lock()
 		recorded := append([]signalCall(nil), calls...)
@@ -2544,7 +2544,7 @@ exit 1
 			pgid:              42001,
 			launcherStartTime: 1000,
 		}
-		c.stop()
+		re.NoError(c.stopWithErr())
 
 		mu.Lock()
 		recorded := append([]signalCall(nil), calls...)
@@ -2643,7 +2643,7 @@ exit 1
 			pgid:              launcherPID,
 			launcherStartTime: 0,
 		}
-		c.stop()
+		re.NoError(c.stopWithErr())
 
 		mu.Lock()
 		recorded := append([]signalCall(nil), calls...)
@@ -2760,6 +2760,131 @@ exit 1
 		re.Nil(c.cmd)
 		re.Nil(c.cmdDone)
 		re.Empty(c.trackedProcs)
+	})
+
+	t.Run("stop retries once and fails the test if shutdown stays unconfirmed", func(t *testing.T) {
+		const (
+			launcherPID = 43001
+			helperPID   = 43002
+		)
+		for _, tc := range []struct {
+			name        string
+			killsToExit int
+			wantFail    bool
+		}{
+			{name: "exits on first attempt", killsToExit: 1},
+			{name: "exits on retry", killsToExit: 2},
+			{name: "never exits", killsToExit: 3, wantFail: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				re := require.New(t)
+				origKill := killProcess
+				origList := listProcessesFn
+				origGrace := clusterStopGraceTimeout
+				origKillTimeout := clusterStopKillTimeout
+				t.Cleanup(func() {
+					killProcess = origKill
+					listProcessesFn = origList
+					clusterStopGraceTimeout = origGrace
+					clusterStopKillTimeout = origKillTimeout
+				})
+				clusterStopGraceTimeout = 0
+				clusterStopKillTimeout = 0
+
+				var kills int
+				killProcess = func(pid int, sig syscall.Signal) error {
+					if pid == helperPID && sig == syscall.SIGKILL {
+						kills++
+					}
+					return nil
+				}
+				listProcessesFn = func() ([]procInfo, error) {
+					procs := []procInfo{{pid: launcherPID, ppid: os.Getpid(), pgid: launcherPID, startTime: 1000, state: 'Z'}}
+					if kills < tc.killsToExit {
+						procs = append(procs, procInfo{
+							pid: helperPID, ppid: launcherPID, pgid: helperPID, startTime: 1050, state: 'S',
+							args: []string{"/usr/bin/stubborn-helper"},
+						})
+					}
+					return procs, nil
+				}
+
+				fakeT := &failNowSpyT{}
+				c := &cluster{
+					re:                require.New(fakeT),
+					tag:               "stop_retry_test",
+					pgid:              launcherPID,
+					launcherStartTime: 1000,
+				}
+				if tc.wantFail {
+					re.PanicsWithValue(errFailNowSpy, c.stop)
+					re.Contains(fakeT.lastMsg, "after SIGKILL timeout")
+					re.Equal(launcherPID, c.pgid)
+				} else {
+					c.stop()
+					re.Zero(c.pgid)
+				}
+				re.Equal(tc.wantFail, fakeT.failed)
+				re.Equal(min(tc.killsToExit, 2), kills)
+			})
+		}
+	})
+
+	t.Run("does not confirm exit from a scan that raced with the launcher forking a child", func(t *testing.T) {
+		re := require.New(t)
+		origKill := killProcess
+		origList := listProcessesFn
+		origGrace := clusterStopGraceTimeout
+		origKillTimeout := clusterStopKillTimeout
+		t.Cleanup(func() {
+			killProcess = origKill
+			listProcessesFn = origList
+			clusterStopGraceTimeout = origGrace
+			clusterStopKillTimeout = origKillTimeout
+		})
+		clusterStopGraceTimeout = 0
+		clusterStopKillTimeout = 0
+
+		const (
+			launcherPID = 45001
+			childPID    = 45002
+		)
+		var scanCount int
+		var childKilled bool
+		killProcess = func(pid int, sig syscall.Signal) error {
+			if pid == childPID && sig == syscall.SIGKILL {
+				childKilled = true
+			}
+			return nil
+		}
+		listProcessesFn = func() ([]procInfo, error) {
+			scanCount++
+			launcher := procInfo{
+				pid: launcherPID, ppid: os.Getpid(), pgid: launcherPID, startTime: 1000, state: 'S',
+				args: []string{"/bin/tiup", "playground", "nightly"},
+			}
+			if scanCount == 1 {
+				return []procInfo{launcher}, nil
+			}
+			// Scan 2, the scan before SIGKILL, lists PIDs before the launcher forks the child
+			// and reads the launcher state after it exits, so only later scans see the child.
+			launcher.state = 'Z'
+			procs := []procInfo{launcher}
+			if scanCount > 2 && !childKilled {
+				procs = append(procs, procInfo{
+					pid: childPID, ppid: 1, pgid: launcherPID, startTime: 1050, state: 'S',
+					args: []string{"/usr/bin/late-child"},
+				})
+			}
+			return procs, nil
+		}
+
+		c := &cluster{tag: "fork_race_test", pgid: launcherPID, launcherStartTime: 1000}
+		re.Error(c.stopWithErr())
+		re.Equal(launcherPID, c.pgid)
+		re.NoError(c.stopWithErr())
+		re.True(childKilled)
+		re.Zero(c.pgid)
 	})
 
 	t.Run("preserves launcher cmd on wait timeout and reaps without signals or double Wait on retry", func(t *testing.T) {
@@ -3004,18 +3129,21 @@ exit 1
 			_ = holdR.Close()
 			launcherPID := launcher.Process.Pid
 
-			var childPID int
+			var c *cluster
 			t.Cleanup(func() {
+				// The child exits on EOF once both pipes are closed. Signal the launcher
+				// group only while the launcher has not been reaped.
 				closeTrigger()
 				closeHold()
-				if childPID > 0 && isProcessRunning(childPID) {
-					_ = syscall.Kill(childPID, syscall.SIGKILL)
-				}
-				if launcherPID > 0 && isProcessRunning(launcherPID) {
+				if c != nil && c.cmdDone != nil {
+					<-c.cmdDone
+				} else if c == nil || c.cmd != nil {
 					_ = syscall.Kill(-launcherPID, syscall.SIGKILL)
+					_ = launcher.Wait()
 				}
 			})
 
+			var childPID int
 			re.Eventually(func() bool {
 				b, readErr := os.ReadFile(pidFile) //nolint:gosec
 				if readErr != nil {
@@ -3123,7 +3251,7 @@ exit 1
 			}
 
 			fakeT := &failNowSpyT{}
-			c := &cluster{
+			c = &cluster{
 				re:                require.New(fakeT),
 				tag:               "exec_argv_change_test",
 				datadir:           filepath.Join(t.TempDir(), "exec_argv_change_test"),
@@ -3131,15 +3259,6 @@ exit 1
 				launcherStartTime: launcherStart,
 				cmd:               launcher,
 			}
-			t.Cleanup(func() {
-				closeHold()
-				if c.cmdDone != nil {
-					<-c.cmdDone
-				} else if c.cmd != nil {
-					_ = syscall.Kill(-launcherPID, syscall.SIGKILL)
-					_ = c.cmd.Wait()
-				}
-			})
 
 			if usePSFallback {
 				// On ps fallback (startTime == 0), the exec'd helper changed argv from sh to cat
