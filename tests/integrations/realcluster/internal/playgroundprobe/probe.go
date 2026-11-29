@@ -25,7 +25,6 @@ import (
 	"math"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -39,6 +38,11 @@ import (
 func Check(ctx context.Context, binPath string, env []string) (bool, error) {
 	if binPath == "" {
 		return false, nil
+	}
+	// Keep a bare name from being executed from PATH instead of the inspected file.
+	// Pass other paths unchanged: cleaning them could make an invalid path valid.
+	if !strings.ContainsRune(binPath, os.PathSeparator) {
+		binPath = "." + string(os.PathSeparator) + binPath
 	}
 	complete, err := inspect(binPath)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
@@ -73,11 +77,9 @@ var (
 	lookPath = exec.LookPath
 )
 
-// isExecutable reports whether path points to a file executable by the current user.
+// isExecutable reports whether path, which must contain a separator, points to
+// a file executable by the current user.
 func isExecutable(path string) (bool, error) {
-	if !filepath.IsAbs(path) && !strings.ContainsRune(path, os.PathSeparator) {
-		path = "." + string(os.PathSeparator) + path
-	}
 	_, err := lookPath(path)
 	if errors.Is(err, os.ErrPermission) {
 		return false, nil

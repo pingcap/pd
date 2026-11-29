@@ -253,6 +253,36 @@ func TestCheckSeparatesInspectionErrors(t *testing.T) {
 	}
 }
 
+func TestCheckExecutesInspectedFile(t *testing.T) {
+	for _, usable := range []bool{true, false} {
+		t.Run(fmt.Sprintf("usable=%t", usable), func(t *testing.T) {
+			re := require.New(t)
+			const name = "bare-playground"
+			local, inPath := t.TempDir(), t.TempDir()
+			write := func(dir string, ok bool) {
+				script := "#!/bin/sh\nexit 1\n"
+				if ok {
+					script = "#!/bin/sh\nexit 0\n"
+				}
+				re.NoError(os.WriteFile(filepath.Join(dir, name), []byte(script), 0700)) //nolint:gosec
+			}
+			write(local, usable)
+			write(inPath, !usable)
+			t.Chdir(local)
+			t.Setenv("PATH", inPath+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			got, err := Check(context.Background(), name, nil)
+			re.NoError(err)
+			re.Equal(usable, got)
+			for _, invalid := range []string{name + "/", "missing/../" + name} {
+				got, err = Check(context.Background(), invalid, nil)
+				re.NoError(err)
+				re.False(got, "%s must not be usable", invalid)
+			}
+		})
+	}
+}
+
 func TestCheckInspectionRaces(t *testing.T) {
 	re := require.New(t)
 	origOpen, origLookPath := openFile, lookPath
