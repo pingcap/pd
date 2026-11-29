@@ -15,8 +15,11 @@
 package playgroundprobe
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -168,4 +171,100 @@ func TestLookupBinaryTimeoutDoesNotKillReusedPGID(t *testing.T) {
 		state, ok := procState(victim.Process.Pid)
 		return !ok || state == 'Z'
 	}, 200*time.Millisecond, 10*time.Millisecond, "timed-out lookup killed unrelated process group %d", victim.Process.Pid)
+}
+
+// failingReaderAt fails every read that reaches past data.
+type failingReaderAt struct {
+	data []byte
+	err  error
+}
+
+func (r failingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off+int64(len(p)) > int64(len(r.data)) {
+		return 0, r.err
+	}
+	return copy(p, r.data[off:]), nil
+}
+
+func TestHasCompleteLayoutSeparatesReadErrors(t *testing.T) {
+	// The headers are complete enough to select a parser, which then needs more data.
+	for name, header := range map[string][]byte{
+		"elf":          []byte("\x7fELF"),
+		"elf_ident":    []byte("\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"),
+		"macho64":      {0xcf, 0xfa, 0xed, 0xfe},
+		"macho_fat":    {0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00, 0x00, 0x02},
+		"before_magic": {0x7f},
+	} {
+		t.Run(name, func(t *testing.T) {
+			re := require.New(t)
+			const fileSize = 1 << 20
+			errIO := errors.New("injected I/O error")
+			_, err := hasCompleteLayout(failingReaderAt{data: header, err: errIO}, fileSize)
+			re.ErrorIs(err, errIO)
+
+			// The same content cut short is an incomplete layout, not a read error.
+			// Fewer bytes than a magic number are left to execution validation.
+			wantComplete := len(header) < 4
+			for _, r := range []io.ReaderAt{bytes.NewReader(header), failingReaderAt{data: header, err: io.EOF}} {
+				complete, err := hasCompleteLayout(r, int64(len(header)))
+				re.NoError(err)
+				re.Equal(wantComplete && len(header) > 0, complete)
+			}
+		})
+	}
+}
+
+func TestCheckSeparatesInspectionErrors(t *testing.T) {
+	re := require.New(t)
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	write := func(name, content string, mode os.FileMode) string {
+		path := filepath.Join(dir, name)
+		re.NoError(os.WriteFile(path, []byte(content), mode))
+		return path
+	}
+	for path, want := range map[string]bool{
+		"":                                        false,
+		filepath.Join(dir, "missing"):             false,
+		filepath.Join(dir, "ok", "no"):            false, // ENOTDIR
+		dir:                                       false,
+		write("empty", "", 0700):                  false,
+		write("noexec", "#!/bin/sh\n", 0600):      false,
+		write("truncated", "\x7fELF\x02", 0700):   false,
+		write("ok", "#!/bin/sh\nexit 0\n", 0700):  true,
+		write("bad", "#!/bin/sh\nexit 1\n", 0700): false,
+	} {
+		usable, err := Check(ctx, path, nil)
+		re.NoError(err, path)
+		re.Equal(want, usable, path)
+	}
+
+	if os.Geteuid() == 0 {
+		t.Skip("root can read execute-only files")
+	}
+	for _, path := range []string{write("unreadable", "#!/bin/sh\nexit 0\n", 0100), filepath.Join(dir, "closed", "bin")} {
+		if filepath.Dir(path) != dir {
+			re.NoError(os.Mkdir(filepath.Dir(path), 0000))
+		}
+		_, err := Check(ctx, path, nil)
+		re.ErrorIs(err, os.ErrPermission, path)
+	}
+}
+
+func TestWaitGroupGone(t *testing.T) {
+	re := require.New(t)
+	childFile := filepath.Join(t.TempDir(), "child")
+	cmd := exec.Command("sh", "-c", `sleep 30 & echo $! > "$1"`, "sh", childFile) //nolint:gosec
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	re.NoError(cmd.Run())
+	b, err := os.ReadFile(childFile)
+	re.NoError(err)
+	child, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	re.NoError(err)
+	t.Cleanup(func() { _ = syscall.Kill(child, syscall.SIGKILL) })
+
+	re.False(WaitGroupGone(cmd.Process.Pid, 50*time.Millisecond))
+	re.NoError(syscall.Kill(child, syscall.SIGKILL))
+	re.True(WaitGroupGone(cmd.Process.Pid, 5*time.Second))
 }

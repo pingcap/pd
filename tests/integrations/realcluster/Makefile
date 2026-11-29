@@ -83,6 +83,22 @@ tiup:
 			*) echo "unexpected tiup playground probe result '$$probe_result' for $$pg_bin" >&2; exit 1 ;; \
 		esac; \
 	}; \
+	run_install_step() { \
+		local step="$$1" script="$$2"; \
+		local runner="$$TIUP_DIR/.realcluster-playground-install-runner"; \
+		local rc=0; \
+		if ! command -v go >/dev/null 2>&1; then \
+			echo "go is required to install $$step" >&2; \
+			return 1; \
+		fi; \
+		GOWORK=off CGO_ENABLED=0 go build -o "$$runner" ./internal/playgroundprobe/cmd 9>&- || return 1; \
+		"$$runner" --run "$${TIUP_INSTALL_TIMEOUT:-180}" bash -c "exec 9>&-; $$script" bash "$$TIUP_BIN" || rc=$$?; \
+		rm -f "$$runner"; \
+		if [ "$$rc" -ne 0 ]; then \
+			echo "failed to install $$step" >&2; \
+		fi; \
+		return "$$rc"; \
+	}; \
 	TIUP_BIN="$$(resolve_tiup_bin)"; \
 	PG_BIN=""; \
 	if [ -x "$$TIUP_BIN" ]; then \
@@ -98,7 +114,7 @@ tiup:
 			TIUP_BIN="$$(resolve_tiup_bin)"; \
 			if [ ! -x "$$TIUP_BIN" ] || [ ! -f "$$TIUP_DIR/bin/root.json" ]; then \
 				echo "Installing tiup..."; \
-				curl --proto '=https' --tlsv1.2 -sSf https://tiup-mirrors.pingcap.com/install.sh | sh; \
+				run_install_step tiup "curl --proto '=https' --tlsv1.2 -sSf https://tiup-mirrors.pingcap.com/install.sh | sh"; \
 				TIUP_BIN="$$(resolve_tiup_bin)"; \
 			else \
 				echo "tiup already installed"; \
@@ -116,7 +132,7 @@ tiup:
 					fi; \
 				fi; \
 				echo "Installing tiup playground..."; \
-				"$$TIUP_BIN" install playground; \
+				run_install_step "tiup playground" 'exec "$$1" install playground'; \
 				PG_BIN="$$(lookup_playground_bin "$$TIUP_BIN")" || exit 1; \
 				if ! is_playground_usable "$$PG_BIN"; then \
 					echo "tiup playground binary is missing or not runnable after install: $$PG_BIN" >&2; \
@@ -127,9 +143,9 @@ tiup:
 		if command -v flock >/dev/null 2>&1; then \
 			(set -eu; exec 9>>"$$LOCK_FILE" && flock -x 9 && run_install); \
 		elif command -v perl >/dev/null 2>&1; then \
-			export -f resolve_tiup_bin lookup_playground_bin is_playground_usable run_install; \
+			export -f resolve_tiup_bin lookup_playground_bin is_playground_usable run_install_step run_install; \
 			export TIUP_DIR; \
-			perl -MFcntl=:flock -e 'open my $$fh, ">>", shift @ARGV or die $$!; flock($$fh, LOCK_EX) or die $$!; my $$rc = system(@ARGV); exit($$rc == -1 ? 127 : ($$rc & 127 ? 128 + ($$rc & 127) : $$rc >> 8))' "$$LOCK_FILE" bash -c 'run_install'; \
+			perl -MFcntl=:flock -e '$$^F = 9; open my $$fh, ">>&=9" or die $$!; flock($$fh, LOCK_EX) or die $$!; my $$rc = system(@ARGV); exit($$rc == -1 ? 127 : ($$rc & 127 ? 128 + ($$rc & 127) : $$rc >> 8))' bash -c 'run_install' 9>>"$$LOCK_FILE"; \
 		else \
 			echo "Neither flock nor perl is available to lock $$LOCK_FILE" >&2; \
 			exit 1; \

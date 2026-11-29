@@ -1846,6 +1846,50 @@ wait
 			re.Equal(int64(len(actualBinary)), info.Size())
 		})
 
+		t.Run("unreadable executable is preserved", func(t *testing.T) {
+			if os.Geteuid() == 0 {
+				t.Skip("root can read execute-only files")
+			}
+			setup := func(re *require.Assertions) (tiupHome, fakeTiUP, partialBin, installLog string) {
+				tiupHome, fakeTiUP, partialBin, installLog, _ = setupWithPayload(t, actualBinary)
+				re.NoError(os.Chmod(partialBin, 0100))
+				re.NoError(exec.Command(partialBin, "--version").Run()) //nolint:gosec
+				return
+			}
+			assertPreserved := func(re *require.Assertions, partialBin, installLog string) {
+				re.False(fileExists(installLog), "unreadable binary must not trigger reinstall")
+				info, err := os.Stat(partialBin)
+				re.NoError(err, "unreadable binary must be preserved")
+				re.Equal(int64(len(actualBinary)), info.Size())
+			}
+
+			t.Run("go", func(t *testing.T) {
+				re := require.New(t)
+				tiupHome, fakeTiUP, partialBin, installLog := setup(re)
+				rec := &recordingTestingT{}
+				re.PanicsWithValue(rec, func() {
+					ensurePlaygroundInstalledWithTiUPHome(require.New(rec), fakeTiUP, tiupHome)
+				})
+				re.Contains(rec.err, "cannot inspect playground binary: open "+partialBin+": permission denied")
+				assertPreserved(re, partialBin, installLog)
+			})
+
+			t.Run("make", func(t *testing.T) {
+				re := require.New(t)
+				if _, err := exec.LookPath("make"); err != nil {
+					t.Skip("make not found in PATH")
+				}
+				tiupHome, _, partialBin, installLog := setup(re)
+				cmd := exec.Command("make", "-C", writeRealClusterMakefileDir(t), "tiup") //nolint:gosec
+				cmd.Env = append(os.Environ(), "TIUP_HOME="+tiupHome)
+				out, err := cmd.CombinedOutput()
+				re.Error(err, "expected make tiup to fail on unreadable binary, output:\n%s", string(out))
+				re.Contains(string(out), "cannot inspect playground binary: open "+partialBin+": permission denied")
+				re.Contains(string(out), "failed to verify tiup playground binary: "+partialBin)
+				assertPreserved(re, partialBin, installLog)
+			})
+		})
+
 		t.Run("make preserves healthy cache on invalid probe timeout or missing go", func(t *testing.T) {
 			re := require.New(t)
 			if _, err := exec.LookPath("make"); err != nil {
@@ -1885,6 +1929,11 @@ wait
 
 		t.Run("valid and truncated macOS universal Mach-O binary layout", func(t *testing.T) {
 			re := require.New(t)
+			assertLayout := func(path string, size int, want bool) {
+				complete, err := playgroundprobe.HasCompleteBinaryLayout(path, int64(size))
+				re.NoError(err)
+				re.Equal(want, complete, "unexpected layout result for %s", path)
+			}
 			archBins := make([][]byte, 0, 2)
 			for _, arch := range []string{"amd64", "arm64"} {
 				outBin := filepath.Join(buildDir, "tiup-playground-darwin-"+arch)
@@ -1894,23 +1943,23 @@ wait
 				re.NoError(err, "cross-build darwin/%s failed:\n%s", arch, string(out))
 				data, err := os.ReadFile(outBin) //nolint:gosec
 				re.NoError(err)
-				re.True(playgroundprobe.HasCompleteBinaryLayout(outBin, int64(len(data))), "complete darwin/%s binary should pass", arch)
+				assertLayout(outBin, len(data), true)
 				singleTruncPath := outBin + "-truncated"
 				singleTrunc := data[:len(data)-4096]
 				re.NoError(os.WriteFile(singleTruncPath, singleTrunc, 0700)) //nolint:gosec
-				re.False(playgroundprobe.HasCompleteBinaryLayout(singleTruncPath, int64(len(singleTrunc))), "truncated darwin/%s binary should fail", arch)
+				assertLayout(singleTruncPath, len(singleTrunc), false)
 				archBins = append(archBins, data)
 			}
 
 			universal := buildFatMachOBinary(t, archBins)
 			universalPath := filepath.Join(buildDir, "tiup-playground-universal")
 			re.NoError(os.WriteFile(universalPath, universal, 0700)) //nolint:gosec
-			re.True(playgroundprobe.HasCompleteBinaryLayout(universalPath, int64(len(universal))))
+			assertLayout(universalPath, len(universal), true)
 
 			truncPath := filepath.Join(buildDir, "tiup-playground-universal-truncated")
 			truncBytes := universal[:len(universal)-4096]
 			re.NoError(os.WriteFile(truncPath, truncBytes, 0700)) //nolint:gosec
-			re.False(playgroundprobe.HasCompleteBinaryLayout(truncPath, int64(len(truncBytes))))
+			assertLayout(truncPath, len(truncBytes), false)
 		})
 	})
 }
@@ -2169,6 +2218,228 @@ exit 1
 			}
 		})
 	}
+}
+
+// TestMakeInstallStepBound runs `make tiup` with fake installers for both steps that
+// run under the install lock, and for both lock implementations.
+func TestMakeInstallStepBound(t *testing.T) {
+	if _, err := exec.LookPath("make"); err != nil {
+		t.Skip("make not found in PATH")
+	}
+	goEnv, err := exec.Command("go", "env", "GOCACHE", "GOPATH").Output()
+	require.NoError(t, err)
+	goDirs := strings.Split(strings.TrimSpace(string(goEnv)), "\n")
+	require.Len(t, goDirs, 2)
+
+	type fixture struct {
+		makefileDir, tiupHome, modeFile, pidFile, installLog string
+		env                                                  []string
+	}
+	// The selected step reads its behavior from modeFile and appends to installLog
+	// only if it succeeds.
+	setup := func(t *testing.T, step, lockTool string) *fixture {
+		t.Helper()
+		re := require.New(t)
+		lockPath, err := exec.LookPath(lockTool)
+		if err != nil {
+			t.Skipf("%s not found in PATH", lockTool)
+		}
+		stateDir := t.TempDir()
+		f := &fixture{
+			makefileDir: writeRealClusterMakefileDir(t),
+			tiupHome:    filepath.Join(t.TempDir(), "tiup-home"),
+			modeFile:    filepath.Join(stateDir, "mode"),
+			pidFile:     filepath.Join(stateDir, "pids"),
+			installLog:  filepath.Join(stateDir, "install.log"),
+		}
+		tools := []string{"make", "bash", "sh", "pwd", "go", "mkdir", "dirname", "basename", "rm", "cp", "chmod", "env", "which", "sleep"}
+		if _, err := exec.LookPath("setsid"); err == nil {
+			tools = append(tools, "setsid")
+		}
+		toolDir := buildMinimalToolPath(t, tools...)
+		re.NoError(os.Symlink(lockPath, filepath.Join(toolDir, lockTool)))
+		f.env = append(os.Environ(),
+			"PATH="+toolDir,
+			"HOME="+t.TempDir(),
+			"GOCACHE="+goDirs[0],
+			"GOPATH="+goDirs[1],
+			"TIUP_HOME="+f.tiupHome,
+		)
+		writeExecutable := func(path, content string) {
+			re.NoError(os.MkdirAll(filepath.Dir(path), 0750))
+			re.NoError(os.WriteFile(path, []byte(content), 0700)) //nolint:gosec
+		}
+
+		installer := func(name string) string {
+			return fmt.Sprintf(`if [ %q = %q ]; then
+  read -r mode < %q
+  case "$mode" in
+  hang)
+    sleep 30 &
+    child=$!
+    detached=
+    if command -v setsid >/dev/null; then
+      setsid sleep 30 >/dev/null 2>&1 &
+      detached=$!
+    fi
+    echo "$$ $child $detached" > %q.tmp && cp %q.tmp %q
+    wait
+    ;;
+  fail) exit 42 ;;
+  kill) kill -KILL $$ ;;
+  esac
+fi
+echo %s >> %q
+`, name, step, f.modeFile, f.pidFile, f.pidFile, f.pidFile, name, f.installLog)
+		}
+		pgBin := filepath.Join(f.tiupHome, "components", "playground", "v1.16.4", "tiup-playground")
+		srcDir := t.TempDir()
+		tiupSrc := filepath.Join(srcDir, "tiup")
+		writeExecutable(tiupSrc, fmt.Sprintf(`#!/bin/sh
+case "$1" in
+--version) echo "1.16.4 tiup" ;;
+--binary) [ -x %q ] && echo %q ;;
+install)
+%s
+mkdir -p %q
+printf '#!/bin/sh\nexit 0\n' > %q
+chmod 0700 %q
+;;
+esac
+`, pgBin, pgBin, installer("playground"), filepath.Dir(pgBin), pgBin, pgBin))
+		bootstrap := filepath.Join(srcDir, "install.sh")
+		writeExecutable(bootstrap, installer("bootstrap")+fmt.Sprintf("mkdir -p \"$TIUP_HOME/bin\"\ncp %q \"$TIUP_HOME/bin/tiup\"\necho {} > \"$TIUP_HOME/bin/root.json\"\n", tiupSrc))
+		writeExecutable(filepath.Join(toolDir, "curl"), fmt.Sprintf("#!/bin/sh\necho '. %s'\n", bootstrap))
+		if step == "playground" {
+			tiupBytes, err := os.ReadFile(tiupSrc) //nolint:gosec
+			re.NoError(err)
+			writeExecutable(filepath.Join(f.tiupHome, "bin", "tiup"), string(tiupBytes))
+			re.NoError(os.WriteFile(filepath.Join(f.tiupHome, "bin", "root.json"), []byte("{}\n"), 0600))
+		}
+		return f
+	}
+	start := func(re *require.Assertions, f *fixture, mode, timeout string) (cmd *exec.Cmd, out *bytes.Buffer) {
+		re.NoError(os.WriteFile(f.modeFile, []byte(mode+"\n"), 0600))
+		out = &bytes.Buffer{}
+		cmd = exec.Command("make", "-C", f.makefileDir, "tiup") //nolint:gosec
+		cmd.Env = append(slices.Clone(f.env), "TIUP_INSTALL_TIMEOUT="+timeout)
+		cmd.Stdout = out
+		cmd.Stderr = out
+		return cmd, out
+	}
+	runMake := func(re *require.Assertions, f *fixture, mode, timeout string) (string, error) {
+		// Stay below the fake installer's 30s sleep so that an unbounded step
+		// fails this test instead of stalling it.
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		cmd, out := start(re, f, mode, timeout)
+		err := playgroundprobe.RunGroup(ctx, cmd)
+		re.NoError(ctx.Err(), "make tiup was still running, output:\n%s", out)
+		return out.String(), err
+	}
+	readPIDs := func(t *testing.T, f *fixture) (group []int) {
+		re := require.New(t)
+		b, err := os.ReadFile(f.pidFile)
+		re.NoError(err)
+		for field := range strings.FieldsSeq(string(b)) {
+			pid, err := strconv.Atoi(field)
+			re.NoError(err)
+			group = append(group, pid)
+		}
+		re.GreaterOrEqual(len(group), 2)
+		if len(group) > 2 {
+			// A process that left the installer's group outlives it, but must not
+			// hold the install lock.
+			detached := group[2]
+			re.True(isProcessRunning(detached))
+			t.Cleanup(func() { _ = syscall.Kill(detached, syscall.SIGKILL) })
+		}
+		return group[:2]
+	}
+	tryLock := func(re *require.Assertions, f *fixture) error {
+		lockFile, err := os.OpenFile(filepath.Join(canonicalPathForLock(f.tiupHome), playgroundInstallLockFileName), os.O_CREATE|os.O_RDWR, 0600) //nolint:gosec
+		re.NoError(err)
+		defer func() { _ = lockFile.Close() }()
+		return syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	}
+	assertNextInstallSucceeds := func(re *require.Assertions, f *fixture, step string) {
+		re.False(fileExists(f.installLog), "an unfinished install must not be recorded")
+		out, err := runMake(re, f, "ok", "15")
+		re.NoError(err, "next make tiup failed:\n%s", out)
+		b, err := os.ReadFile(f.installLog)
+		re.NoError(err)
+		want := []string{"playground"}
+		if step == "bootstrap" {
+			want = []string{"bootstrap", "playground"}
+		}
+		re.Equal(want, strings.Fields(string(b)))
+		re.False(fileExists(filepath.Join(f.tiupHome, ".realcluster-playground-install-runner")))
+	}
+
+	for _, step := range []string{"bootstrap", "playground"} {
+		for _, lockTool := range []string{"flock", "perl"} {
+			name := step + "/" + lockTool
+			t.Run(name+"/timeout", func(t *testing.T) {
+				re := require.New(t)
+				f := setup(t, step, lockTool)
+				out, err := runMake(re, f, "hang", "2")
+				group := readPIDs(t, f)
+				re.False(slices.ContainsFunc(group, isProcessRunning), "installer group %v outlived make", group)
+				re.NoError(tryLock(re, f), "install lock remained held after install timeout")
+				re.Error(err, "expected make tiup to fail, output:\n%s", out)
+				re.Contains(out, "timed out after 2s and killed")
+				re.Contains(out, "failed to install tiup")
+				assertNextInstallSucceeds(re, f, step)
+			})
+
+			t.Run(name+"/SIGTERM", func(t *testing.T) {
+				re := require.New(t)
+				f := setup(t, step, lockTool)
+				cmd, out := start(re, f, "hang", "20")
+				cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+				re.NoError(cmd.Start())
+				waitStarted := false
+				t.Cleanup(func() {
+					if !waitStarted {
+						_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+						_ = cmd.Wait()
+					}
+				})
+				re.Eventually(func() bool { return fileExists(f.pidFile) }, 15*time.Second, 10*time.Millisecond)
+				re.ErrorIs(tryLock(re, f), syscall.EWOULDBLOCK, "install lock must be held while the installer runs")
+				group := readPIDs(t, f)
+				re.NoError(syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM))
+				for deadline := time.Now().Add(10 * time.Second); tryLock(re, f) != nil; {
+					re.True(time.Now().Before(deadline), "install lock remained held after SIGTERM")
+				}
+				re.False(slices.ContainsFunc(group, isProcessRunning), "installer group %v outlived the install lock", group)
+				waitStarted = true
+				re.Error(cmd.Wait(), "expected make tiup to fail, output:\n%s", out)
+				assertNextInstallSucceeds(re, f, step)
+			})
+
+			t.Run(name+"/installer failure", func(t *testing.T) {
+				re := require.New(t)
+				f := setup(t, step, lockTool)
+				for mode, code := range map[string]string{"fail": "Error 42", "kill": "Error 137"} {
+					out, err := runMake(re, f, mode, "15")
+					re.Error(err)
+					re.Contains(out, code)
+					re.NotContains(out, "timed out")
+				}
+				assertNextInstallSucceeds(re, f, step)
+			})
+		}
+	}
+
+	t.Run("invalid timeout", func(t *testing.T) {
+		re := require.New(t)
+		f := setup(t, "playground", "flock")
+		out, err := runMake(re, f, "ok", "invalid")
+		re.Error(err)
+		re.Contains(out, "invalid TIUP_INSTALL_TIMEOUT")
+		assertNextInstallSucceeds(re, f, "playground")
+	})
 }
 
 func TestClusterStopPGIDSignalGuard(t *testing.T) {
@@ -3645,7 +3916,9 @@ exit 1
 			re.NoError(goErr, "makeFirst=%v go helper output:\n%s", makeFirst, goOut.String())
 			re.NoError(makeErr, "makeFirst=%v make tiup output:\n%s", makeFirst, makeOut.String())
 
-			re.True(isPlaygroundBinaryUsable(playgroundBin, tiupHome))
+			usable, err := isPlaygroundBinaryUsable(playgroundBin, tiupHome)
+			re.NoError(err)
+			re.True(usable)
 			logBytes, err := os.ReadFile(installLog) //nolint:gosec
 			re.NoError(err)
 			lines := strings.Split(strings.TrimSpace(string(logBytes)), "\n")
@@ -3719,7 +3992,9 @@ exit 1
 
 		re.Empty(rec1.err)
 		re.Empty(rec2.err)
-		re.True(isPlaygroundBinaryUsable(playgroundBin, tiupHome))
+		usable, err := isPlaygroundBinaryUsable(playgroundBin, tiupHome)
+		re.NoError(err)
+		re.True(usable)
 		logBytes, err := os.ReadFile(installLog) //nolint:gosec
 		re.NoError(err)
 		lines := strings.Split(strings.TrimSpace(string(logBytes)), "\n")

@@ -471,7 +471,9 @@ func ensurePlaygroundInstalled(re *require.Assertions, bin string) {
 func ensurePlaygroundInstalledWithTiUPHome(re *require.Assertions, bin, absTiUPHome string) {
 	binPath, err := probePlaygroundBinaryWithTiUPHome(bin, absTiUPHome)
 	re.NoError(err)
-	if isPlaygroundBinaryUsable(binPath, absTiUPHome) {
+	usable, err := isPlaygroundBinaryUsable(binPath, absTiUPHome)
+	re.NoError(err)
+	if usable {
 		return
 	}
 	unlock := lockPlaygroundInstall(re, absTiUPHome)
@@ -479,7 +481,9 @@ func ensurePlaygroundInstalledWithTiUPHome(re *require.Assertions, bin, absTiUPH
 
 	binPath, err = probePlaygroundBinaryWithTiUPHome(bin, absTiUPHome)
 	re.NoError(err)
-	if isPlaygroundBinaryUsable(binPath, absTiUPHome) {
+	usable, err = isPlaygroundBinaryUsable(binPath, absTiUPHome)
+	re.NoError(err)
+	if usable {
 		return
 	}
 	if binPath != "" {
@@ -495,7 +499,9 @@ func ensurePlaygroundInstalledWithTiUPHome(re *require.Assertions, bin, absTiUPH
 	re.NoError(err)
 	installedPath, err := probePlaygroundBinaryWithTiUPHome(bin, absTiUPHome)
 	re.NoError(err)
-	re.Truef(isPlaygroundBinaryUsable(installedPath, absTiUPHome), "tiup playground binary %q is not runnable after install", installedPath)
+	usable, err = isPlaygroundBinaryUsable(installedPath, absTiUPHome)
+	re.NoError(err)
+	re.Truef(usable, "tiup playground binary %q is not runnable after install", installedPath)
 }
 
 const playgroundInstallLockFileName = ".realcluster-playground-install.lock"
@@ -569,10 +575,14 @@ func isPlaygroundInstalled(bin string) bool {
 
 func isPlaygroundInstalledWithTiUPHome(bin, absTiUPHome string) bool {
 	binPath, err := probePlaygroundBinaryWithTiUPHome(bin, absTiUPHome)
-	return err == nil && isPlaygroundBinaryUsable(binPath, absTiUPHome)
+	if err != nil {
+		return false
+	}
+	usable, err := isPlaygroundBinaryUsable(binPath, absTiUPHome)
+	return err == nil && usable
 }
 
-func isPlaygroundBinaryUsable(binPath, absTiUPHome string) bool {
+func isPlaygroundBinaryUsable(binPath, absTiUPHome string) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), tiupProbeTimeout)
 	defer cancel()
 	return playgroundprobe.Check(ctx, binPath, envWithTiUPHome(absTiUPHome))

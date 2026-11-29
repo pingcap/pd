@@ -32,21 +32,29 @@ import (
 	"time"
 )
 
-// Check verifies that binPath is a non-empty regular executable file with an
-// intact ELF or Mach-O binary layout (when applicable) and responds cleanly to
-// `--version` before ctx expires.
-func Check(ctx context.Context, binPath string, env []string) bool {
-	if !IsExecutable(binPath) {
-		return false
+// Check reports whether binPath is a non-empty regular executable file with an
+// intact ELF or Mach-O binary layout (when applicable) that responds cleanly to
+// `--version` before ctx expires. It returns an error if the file exists but
+// cannot be inspected, in which case nothing is known about its content.
+func Check(ctx context.Context, binPath string, env []string) (bool, error) {
+	if binPath == "" {
+		return false, nil
 	}
 	info, err := os.Stat(binPath) //nolint:gosec
-	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-		return false
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return false, nil
 	}
-	if !HasCompleteBinaryLayout(binPath, info.Size()) {
-		return false
+	if err != nil {
+		return false, fmt.Errorf("cannot inspect playground binary: %w", err)
 	}
-	return RunVersionCheck(ctx, binPath, env) == nil
+	if !info.Mode().IsRegular() || info.Size() == 0 || !IsExecutable(binPath) {
+		return false, nil
+	}
+	complete, err := HasCompleteBinaryLayout(binPath, info.Size())
+	if err != nil {
+		return false, fmt.Errorf("cannot inspect playground binary: %w", err)
+	}
+	return complete && RunVersionCheck(ctx, binPath, env) == nil, nil
 }
 
 // IsExecutable reports whether path points to a file executable by the current user.
@@ -94,6 +102,20 @@ func RunGroup(ctx context.Context, cmd *exec.Cmd) error {
 		}
 		return ctx.Err()
 	}
+}
+
+// WaitGroupGone waits until no process remains in the process group pgid, whose
+// leader has been reaped, and reports whether that happened within timeout. An
+// unreaped zombie, for example under a PID 1 that does not reap, counts as remaining.
+func WaitGroupGone(pgid int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for syscall.Kill(-pgid, 0) == nil {
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return true
 }
 
 // processGroup is a process group led by a started command. Where waitExited
@@ -255,42 +277,64 @@ func ParseTimeout(raw string, defaultTimeout time.Duration) (time.Duration, erro
 // HasCompleteBinaryLayout verifies that an ELF, Mach-O, or Fat Mach-O binary's
 // headers, loadable segments, and on-disk sections fit within fileSize. Non-binary
 // executables (such as shell scripts) return true so execution validation decides.
-func HasCompleteBinaryLayout(path string, fileSize int64) bool {
-	if fileSize <= 0 {
-		return false
-	}
+// Content that ends early or cannot be parsed is an incomplete layout; failing to
+// open or read the file is an error.
+func HasCompleteBinaryLayout(path string, fileSize int64) (bool, error) {
 	f, err := os.Open(path) //nolint:gosec
 	if err != nil {
-		return false
+		return false, err
 	}
 	defer func() { _ = f.Close() }()
+	return hasCompleteLayout(f, fileSize)
+}
 
-	var magic [4]byte
-	if _, err := io.ReadFull(f, magic[:]); err != nil {
-		return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+// readErrRecorder keeps the first read failure other than io.EOF, because
+// debug/elf and debug/macho do not always wrap it in the errors they return.
+type readErrRecorder struct {
+	r   io.ReaderAt
+	err error
+}
+
+// ReadAt implements io.ReaderAt.
+func (r *readErrRecorder) ReadAt(p []byte, off int64) (int, error) {
+	n, err := r.r.ReadAt(p, off)
+	if err != nil && !errors.Is(err, io.EOF) && r.err == nil {
+		r.err = err
 	}
-	uSize := uint64(fileSize)
+	return n, err
+}
+
+func hasCompleteLayout(r io.ReaderAt, fileSize int64) (bool, error) {
+	rec := &readErrRecorder{r: r}
+	// Offsets in a corrupt header may lie beyond fileSize; the section reader
+	// turns those reads into io.EOF without reaching the file.
+	complete := parseLayout(io.NewSectionReader(rec, 0, fileSize), uint64(fileSize))
+	if rec.err != nil {
+		return false, rec.err
+	}
+	return complete, nil
+}
+
+func parseLayout(r io.ReaderAt, fileSize uint64) bool {
+	var magic [4]byte
+	if n, _ := r.ReadAt(magic[:], 0); n < len(magic) {
+		return n > 0
+	}
 
 	switch {
 	case magic == [4]byte{0x7f, 'E', 'L', 'F'}:
-		ef, err := elf.NewFile(f)
-		if err != nil {
-			return false
-		}
-		return hasCompleteELFLayout(ef, uSize)
+		ef, err := elf.NewFile(r)
+		return err == nil && hasCompleteELFLayout(ef, fileSize)
 	case isMachOMagic(magic):
-		mf, err := macho.NewFile(f)
-		if err != nil {
-			return false
-		}
-		return hasCompleteMachOLayout(mf, uSize)
+		mf, err := macho.NewFile(r)
+		return err == nil && hasCompleteMachOLayout(mf, fileSize)
 	case isMachOFatMagic(magic):
-		ff, err := macho.NewFatFile(f)
+		ff, err := macho.NewFatFile(r)
 		if err != nil {
 			return false
 		}
 		for _, arch := range ff.Arches {
-			if !fitsInSize(uint64(arch.Offset), uint64(arch.Size), uSize) || !hasCompleteMachOLayout(arch.File, uint64(arch.Size)) {
+			if !fitsInSize(uint64(arch.Offset), uint64(arch.Size), fileSize) || !hasCompleteMachOLayout(arch.File, uint64(arch.Size)) {
 				return false
 			}
 		}
