@@ -33,15 +33,18 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/opt"
 	bs "github.com/tikv/pd/pkg/basicserver"
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/tempurl"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/tsoutil"
@@ -68,7 +71,7 @@ type keyspaceGroupTestSuite struct {
 	backendEndpoints string
 }
 
-func TestKeyspaceGroupTestSuite(t *testing.T) {
+func TestTSOKeyspaceGroup(t *testing.T) {
 	suite.Run(t, new(keyspaceGroupTestSuite))
 }
 
@@ -369,6 +372,57 @@ func (suite *keyspaceGroupTestSuite) TestSetNodes() {
 	}
 	_, code = suite.trySetNodesForKeyspaceGroup(re, id, params)
 	re.Equal(http.StatusBadRequest, code)
+}
+
+func (suite *keyspaceGroupTestSuite) TestCreateKeyspaceAssignmentAndRollback() {
+	re := suite.Require()
+	const (
+		groupID     = uint32(7)
+		name        = "atomic-assignment"
+		assignGroup = "github.com/tikv/pd/pkg/keyspace/assignToSpecificKeyspaceGroup"
+	)
+	id := uint32(100)
+	request := &handlers.CreateKeyspaceByIDParams{
+		ID:   &id,
+		Name: name,
+		Config: map[string]string{
+			keyspace.UserKindKey: endpoint.Standard.String(),
+		},
+	}
+	srv := suite.server.GetServer()
+	suite.Run("missing group", func() {
+		re := suite.Require()
+		re.NoError(failpoint.Enable(assignGroup, fmt.Sprintf("return(%d)", groupID)))
+		defer func() { re.NoError(failpoint.Disable(assignGroup)) }()
+		_, err := srv.GetKeyspaceManager().CreateKeyspaceByID(&keyspace.CreateKeyspaceByIDRequest{
+			ID: &id, Name: name, Config: request.Config,
+		})
+		re.True(errs.ErrKeyspaceGroupNotExists.Equal(err), "%v", err)
+		_, err = srv.GetKeyspaceManager().LoadKeyspace(name)
+		re.ErrorIs(err, errs.ErrKeyspaceNotFound)
+	})
+	etcd := suite.server.GetEtcdClient()
+	metaPath := keypath.KeyspaceMetaPath(id)
+	resp, err := etcd.Get(suite.ctx, metaPath)
+	re.NoError(err)
+	re.Empty(resp.Kvs)
+
+	re.NoError(srv.GetKeyspaceGroupManager().CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{
+		{ID: groupID, UserKind: endpoint.Standard.String()},
+	}))
+	meta := handlersutil.MustCreateKeyspaceByID(re, suite.server, request)
+	re.Equal(keyspacepb.KeyspaceState_ENABLED, meta.GetState())
+	group, err := srv.GetKeyspaceGroupManager().GetKeyspaceGroupByID(groupID)
+	re.NoError(err)
+	re.Equal([]uint32{id}, group.Keyspaces)
+
+	metaResp, err := etcd.Get(suite.ctx, metaPath)
+	re.NoError(err)
+	re.Len(metaResp.Kvs, 1)
+	groupResp, err := etcd.Get(suite.ctx, keypath.KeyspaceGroupIDPath(groupID))
+	re.NoError(err)
+	re.Len(groupResp.Kvs, 1)
+	re.Equal(metaResp.Kvs[0].ModRevision, groupResp.Kvs[0].ModRevision)
 }
 
 func (suite *keyspaceGroupTestSuite) TestDefaultKeyspaceGroup() {

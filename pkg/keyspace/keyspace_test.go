@@ -307,6 +307,178 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceByID() {
 	re.Error(err)
 }
 
+func (suite *keyspaceTestSuite) saveKeyspaceGroup(group *endpoint.KeyspaceGroup) {
+	kgm := suite.manager.kgm
+	kgm.Lock()
+	defer kgm.Unlock()
+	suite.Require().NoError(kgm.store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
+		return kgm.store.SaveKeyspaceGroup(txn, group)
+	}))
+	kgm.putKeyspaceGroupToCacheLocked(group)
+}
+
+func (suite *keyspaceTestSuite) TestCreateKeyspaceWithTransitioningGroup() {
+	manager := suite.manager
+	store := manager.store.(endpoint.MetaServiceGroupStorage)
+	const metaGroupID = "meta-group"
+	manager.mgm = NewMetaServiceGroupManager(store, map[string]string{metaGroupID: "addr1"}, nil)
+	enabled := true
+	suite.Require().NoError(manager.mgm.PatchStatus(suite.ctx, metaGroupID, &MetaServiceGroupStatusPatch{Enabled: &enabled}))
+
+	for i, tc := range []struct {
+		name       string
+		group      *endpoint.KeyspaceGroup
+		isExpected func(error) bool
+	}{
+		{"split", &endpoint.KeyspaceGroup{ID: 10, UserKind: endpoint.Standard.String(), SplitState: &endpoint.SplitState{SplitSource: 10}}, errs.ErrKeyspaceGroupInSplit.Equal},
+		{"merge", &endpoint.KeyspaceGroup{ID: 20, UserKind: endpoint.Enterprise.String(), MergeState: &endpoint.MergeState{MergeList: []uint32{21}}}, errs.ErrKeyspaceGroupInMerging.Equal},
+	} {
+		suite.Run(tc.name, func() {
+			re := suite.Require()
+			suite.saveKeyspaceGroup(tc.group)
+			before, err := manager.mgm.GetStatus(suite.ctx)
+			re.NoError(err)
+			request := &CreateKeyspaceRequest{
+				Name:       "auto-" + tc.name,
+				Config:     map[string]string{UserKindKey: tc.group.UserKind},
+				CreateTime: 123,
+			}
+			explicitID := uint32(100 + i)
+			byIDRequest := &CreateKeyspaceByIDRequest{
+				ID:         &explicitID,
+				Name:       "explicit-" + tc.name,
+				Config:     map[string]string{UserKindKey: tc.group.UserKind},
+				CreateTime: 123,
+			}
+			checkRollback := func(name string, id uint32) {
+				re.NoError(manager.store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
+					found, _, err := manager.store.LoadKeyspaceID(txn, name)
+					re.NoError(err)
+					re.False(found)
+					meta, err := manager.store.LoadKeyspaceMeta(txn, id)
+					re.NoError(err)
+					re.Nil(meta)
+					return nil
+				}))
+				_, found := manager.cache.getKeyspaceByID(id)
+				re.False(found)
+				status, err := manager.mgm.GetStatus(suite.ctx)
+				re.NoError(err)
+				re.Equal(before[metaGroupID].AssignmentCount, status[metaGroupID].AssignmentCount)
+			}
+			_, err = manager.CreateKeyspace(request)
+			re.True(tc.isExpected(err), err)
+			// Each case uses one auto-allocated ID on failure and one on retry.
+			checkRollback(request.Name, uint32(2*i+1))
+			_, err = manager.CreateKeyspaceByID(byIDRequest)
+			re.True(tc.isExpected(err), err)
+			checkRollback(byIDRequest.Name, explicitID)
+
+			// Persist the completed transition and update the group selection cache.
+			suite.saveKeyspaceGroup(&endpoint.KeyspaceGroup{ID: tc.group.ID, UserKind: tc.group.UserKind})
+
+			created, err := manager.CreateKeyspace(request)
+			re.NoError(err)
+			checkCreateRequest(re, request, created)
+			manager.rollbackKeyspaceCreation(created, true)
+			_, err = manager.LoadKeyspace(created.GetName())
+			re.NoError(err)
+			createdByID, err := manager.CreateKeyspaceByID(byIDRequest)
+			re.NoError(err)
+			checkCreateByIDRequest(re, byIDRequest, createdByID)
+			group, err := manager.kgm.GetKeyspaceGroupByID(tc.group.ID)
+			re.NoError(err)
+			re.ElementsMatch([]uint32{created.GetId(), explicitID}, group.Keyspaces)
+			status, err := manager.mgm.GetStatus(suite.ctx)
+			re.NoError(err)
+			re.Equal(before[metaGroupID].AssignmentCount+2, status[metaGroupID].AssignmentCount)
+			re.Equal("addr1", created.GetConfig()[MetaServiceGroupAddressesKey])
+			re.Equal("addr1", createdByID.GetConfig()[MetaServiceGroupAddressesKey])
+		})
+	}
+}
+
+func (suite *keyspaceTestSuite) TestCreateKeyspacePrefersHealthyGroup() {
+	manager := suite.manager
+	for _, tc := range []struct {
+		name  string
+		group *endpoint.KeyspaceGroup
+	}{
+		{"split", &endpoint.KeyspaceGroup{ID: 10, UserKind: endpoint.Standard.String(), SplitState: &endpoint.SplitState{SplitSource: 10}}},
+		{"merge", &endpoint.KeyspaceGroup{ID: 20, UserKind: endpoint.Enterprise.String(), MergeState: &endpoint.MergeState{MergeList: []uint32{21}}}},
+	} {
+		suite.Run(tc.name, func() {
+			re := suite.Require()
+			id, kind := tc.group.ID, tc.group.UserKind
+			suite.saveKeyspaceGroup(tc.group)
+			re.NoError(manager.kgm.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{
+				{ID: id + 3, UserKind: kind, Keyspaces: []uint32{101}},
+				{ID: id + 1, UserKind: kind, Keyspaces: []uint32{102, 103}},
+				{ID: id + 2, UserKind: kind, Keyspaces: []uint32{104}},
+			}))
+			created, err := manager.CreateKeyspace(&CreateKeyspaceRequest{
+				Name:       "healthy-" + tc.name,
+				Config:     map[string]string{UserKindKey: kind},
+				CreateTime: 123,
+			})
+			re.NoError(err)
+			re.Equal(keyspacepb.KeyspaceState_ENABLED, created.GetState())
+			re.Equal(strconv.FormatUint(uint64(id+2), 10), created.GetConfig()[TSOKeyspaceGroupIDKey])
+			groupID, err := manager.kgm.GetGroupByKeyspaceID(created.GetId())
+			re.NoError(err)
+			re.Equal(id+2, groupID)
+		})
+	}
+}
+
+func (suite *keyspaceTestSuite) TestCreateKeyspaceConcurrentWithGroupConfigUpdates() {
+	re := suite.Require()
+	manager := suite.manager
+	const targetGroupID uint32 = 10
+	suite.saveKeyspaceGroup(&endpoint.KeyspaceGroup{ID: targetGroupID, UserKind: endpoint.Basic.String()})
+	moving, err := manager.CreateKeyspace(&CreateKeyspaceRequest{Name: "moving"})
+	re.NoError(err)
+	initialGroup := moving.GetConfig()[TSOKeyspaceGroupIDKey]
+	otherGroup := strconv.FormatUint(uint64(targetGroupID), 10)
+	if initialGroup == otherGroup {
+		otherGroup = strconv.FormatUint(uint64(constant.DefaultKeyspaceGroupID), 10)
+	}
+
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	go func() {
+		<-start
+		for _, req := range makeCreateKeyspaceRequests(100) {
+			if _, err := manager.CreateKeyspace(req); err != nil {
+				results <- err
+				return
+			}
+		}
+		results <- nil
+	}()
+	go func() {
+		<-start
+		for range 100 {
+			for _, groupID := range []string{otherGroup, initialGroup} {
+				if _, err := manager.UpdateKeyspaceConfig(moving.GetName(), []*Mutation{{
+					Op: OpPut, Key: TSOKeyspaceGroupIDKey, Value: groupID,
+				}}); err != nil {
+					results <- err
+					return
+				}
+			}
+		}
+		results <- nil
+	}()
+	close(start)
+	first, second := <-results, <-results
+	re.NoError(first)
+	re.NoError(second)
+	groupID, err := manager.kgm.GetGroupByKeyspaceID(moving.GetId())
+	re.NoError(err)
+	re.Equal(initialGroup, strconv.FormatUint(uint64(groupID), 10))
+}
+
 // TestCreateKeyspaceNoIDLeak tests that repeated failed creation attempts
 // do not waste IDs for both CreateKeyspace and CreateKeyspaceByID.
 func (suite *keyspaceTestSuite) TestCreateKeyspaceNoIDLeak() {
