@@ -1986,6 +1986,51 @@ func (suite *keyspaceGroupTestSuite) TestMergingSourceIDReuse() {
 	re.NoError(suite.kgm.SplitKeyspaceGroupByID(splitSource.ID, 2, []uint32{222}))
 }
 
+func TestFinishMergeKeyspaceGroupRejectsStaleRevision(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	store := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
+	manager := NewKeyspaceGroupManager(ctx, store, nil)
+	defer manager.Close()
+
+	const targetID uint32 = 1
+	re.NoError(manager.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{
+		{
+			ID:       targetID,
+			UserKind: endpoint.Basic.String(),
+			Members:  []endpoint.KeyspaceGroupMember{{Address: "http://127.0.0.1:2379"}},
+		},
+		{ID: 2, UserKind: endpoint.Basic.String()},
+		{ID: 3, UserKind: endpoint.Basic.String()},
+	}))
+	re.ErrorIs(manager.MergeKeyspaceGroups(targetID, []uint32{targetID}), errs.ErrInvalidKeyspaceGroupMergeList)
+	re.ErrorIs(manager.MergeKeyspaceGroups(targetID, []uint32{2, 2}), errs.ErrInvalidKeyspaceGroupMergeList)
+
+	re.NoError(manager.MergeKeyspaceGroups(targetID, []uint32{2}))
+	first, err := manager.GetKeyspaceGroupByID(targetID)
+	re.NoError(err)
+	re.Positive(first.ModRevision)
+	re.NoError(manager.FinishMergeKeyspaceByID(targetID))
+
+	re.NoError(manager.MergeKeyspaceGroups(targetID, []uint32{3}))
+	second, err := manager.GetKeyspaceGroupByID(targetID)
+	re.NoError(err)
+	re.Greater(second.ModRevision, first.ModRevision)
+	_, err = manager.AllocNodesForKeyspaceGroup(targetID, nil, mcs.DefaultKeyspaceGroupReplicaCount)
+	re.ErrorIs(err, errs.ErrKeyspaceGroupInMerging)
+	re.ErrorIs(manager.FinishMergeKeyspaceByIDWithRevision(targetID, first.ModRevision), errs.ErrKeyspaceGroupModRevisionStale)
+	current, err := manager.GetKeyspaceGroupByID(targetID)
+	re.NoError(err)
+	re.Equal(second.ModRevision, current.ModRevision)
+	re.Equal([]uint32{3}, current.MergeState.MergeList)
+	re.NoError(manager.FinishMergeKeyspaceByIDWithRevision(targetID, second.ModRevision))
+	current, err = manager.GetKeyspaceGroupByID(targetID)
+	re.NoError(err)
+	re.Nil(current.MergeState)
+}
+
 func TestBuildSplitKeyspaces(t *testing.T) {
 	re := require.New(t)
 	testCases := []struct {

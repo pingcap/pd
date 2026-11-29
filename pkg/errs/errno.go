@@ -274,9 +274,10 @@ var (
 	ErrKeyspaceGroupNotEmpty = errors.Normalize("keyspace group %v still contains keyspaces", errors.RFCCodeText("PD:keyspace:ErrKeyspaceGroupNotEmpty"))
 	// ErrKeyspaceGroupNotInMerging is used to indicate target keyspace group is not in merging state.
 	ErrKeyspaceGroupNotInMerging = errors.Normalize("keyspace group %v is not in merging state", errors.RFCCodeText("PD:keyspace:ErrKeyspaceGroupNotInMerging"))
-	// errKeyspaceGroupNotInMerging is used to indicate target keyspace group is not in merging state.
-	ErrKeyspaceGroupModRevisionStale = errors.Normalize("keyspace group mod revision is stale", errors.RFCCodeText("PD:keyspace:ErrKeyspaceGroupModRevisionStale"))
 	// ErrKeyspaceGroupModRevisionStale is used to indicate target keyspace group mod revision is stale.
+	ErrKeyspaceGroupModRevisionStale = errors.Normalize("keyspace group mod revision is stale", errors.RFCCodeText("PD:keyspace:ErrKeyspaceGroupModRevisionStale"))
+	// ErrInvalidKeyspaceGroupMergeList indicates that the merge list repeats a source or includes the target.
+	ErrInvalidKeyspaceGroupMergeList = errors.Normalize("invalid keyspace group merge list: %s", errors.RFCCodeText("PD:keyspace:ErrInvalidKeyspaceGroupMergeList"))
 	// ErrUnknownMetaServiceGroup indicates that the specified meta-service group does not exist.
 	ErrUnknownMetaServiceGroup = errors.Normalize("unknown meta-service group", errors.RFCCodeText("PD:keyspace:ErrUnknownMetaServiceGroup"))
 	// ErrInvalidAssignmentCount indicates that an assignment count is negative.

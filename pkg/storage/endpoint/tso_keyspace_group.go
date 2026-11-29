@@ -122,6 +122,8 @@ type KeyspaceGroup struct {
 	// KeyspaceLookupTable is for fast lookup if a given keyspace belongs to this keyspace group.
 	// It's not persisted and will be built when loading from storage.
 	KeyspaceLookupTable map[uint32]struct{} `json:"-"`
+	// ModRevision is the etcd key's modification revision.
+	ModRevision uint64 `json:"-"`
 }
 
 // IsSplitting checks if the keyspace group is in split state.
@@ -177,7 +179,7 @@ var _ KeyspaceGroupStorage = (*StorageEndpoint)(nil)
 
 // LoadKeyspaceGroup loads the keyspace group by ID.
 func (*StorageEndpoint) LoadKeyspaceGroup(txn kv.Txn, id uint32) (*KeyspaceGroup, error) {
-	value, _, err := kv.LoadWithRevision(txn, keypath.KeyspaceGroupIDPath(id))
+	value, rev, err := kv.LoadWithRevision(txn, keypath.KeyspaceGroupIDPath(id))
 	if err != nil || value == "" {
 		return nil, err
 	}
@@ -185,6 +187,7 @@ func (*StorageEndpoint) LoadKeyspaceGroup(txn kv.Txn, id uint32) (*KeyspaceGroup
 	if err := json.Unmarshal([]byte(value), kg); err != nil {
 		return nil, err
 	}
+	kg.ModRevision = uint64(rev)
 	return kg, nil
 }
 
