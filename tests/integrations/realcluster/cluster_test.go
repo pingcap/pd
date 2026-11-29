@@ -1751,9 +1751,9 @@ wait
 						re.NoError(cmd.Start())
 						// Signal the group only before Wait may reap make, whose PID
 						// could otherwise be reused by an unrelated process group.
-						waitStarted := false
+						waited := false
 						t.Cleanup(func() {
-							if !waitStarted {
+							if !waited {
 								_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 								_ = cmd.Wait()
 							}
@@ -1785,17 +1785,17 @@ wait
 						}, 5*time.Second, 20*time.Millisecond, "timed out waiting for probe script and sleep PIDs")
 
 						re.NoError(syscall.Kill(-cmd.Process.Pid, tc.sig))
-						waitStarted = true
-						done := make(chan error, 1)
-						go func() {
-							done <- cmd.Wait()
-						}()
-						select {
-						case err := <-done:
-							re.Error(err, "expected make tiup to fail after %s", tc.sig)
-						case <-time.After(5 * time.Second):
-							t.Fatalf("make tiup did not exit promptly after %s", tc.sig)
-						}
+						// Detect the exit without reaping make, so that the cleanup can
+						// still signal its group if it does not exit.
+						re.Eventually(func() bool {
+							procs, err := listProcesses()
+							// A scan may omit a live process, so a missing entry does not mean exit.
+							return err == nil && slices.ContainsFunc(procs, func(p procInfo) bool {
+								return p.pid == cmd.Process.Pid && (p.state == 'Z' || p.state == 'X')
+							})
+						}, 5*time.Second, 20*time.Millisecond, "make tiup did not exit promptly after %s", tc.sig)
+						waited = true
+						re.Error(cmd.Wait(), "expected make tiup to fail after %s", tc.sig)
 
 						re.Eventually(func() bool {
 							return !slices.ContainsFunc(childPIDs, isProcessRunning)
@@ -1846,14 +1846,13 @@ wait
 			re.Equal(int64(len(actualBinary)), info.Size())
 		})
 
-		t.Run("unreadable executable is preserved", func(t *testing.T) {
+		t.Run("unreadable binary is preserved", func(t *testing.T) {
 			if os.Geteuid() == 0 {
-				t.Skip("root can read execute-only files")
+				t.Skip("root can read files regardless of their mode")
 			}
-			setup := func(re *require.Assertions) (tiupHome, fakeTiUP, partialBin, installLog string) {
+			setup := func(re *require.Assertions, mode os.FileMode) (tiupHome, fakeTiUP, partialBin, installLog string) {
 				tiupHome, fakeTiUP, partialBin, installLog, _ = setupWithPayload(t, actualBinary)
-				re.NoError(os.Chmod(partialBin, 0100))
-				re.NoError(exec.Command(partialBin, "--version").Run()) //nolint:gosec
+				re.NoError(os.Chmod(partialBin, mode))
 				return
 			}
 			assertPreserved := func(re *require.Assertions, partialBin, installLog string) {
@@ -1863,31 +1862,33 @@ wait
 				re.Equal(int64(len(actualBinary)), info.Size())
 			}
 
-			t.Run("go", func(t *testing.T) {
-				re := require.New(t)
-				tiupHome, fakeTiUP, partialBin, installLog := setup(re)
-				rec := &recordingTestingT{}
-				re.PanicsWithValue(rec, func() {
-					ensurePlaygroundInstalledWithTiUPHome(require.New(rec), fakeTiUP, tiupHome)
+			for _, mode := range []os.FileMode{0100, 0000} {
+				t.Run(fmt.Sprintf("go_%04o", mode), func(t *testing.T) {
+					re := require.New(t)
+					tiupHome, fakeTiUP, partialBin, installLog := setup(re, mode)
+					rec := &recordingTestingT{}
+					re.PanicsWithValue(rec, func() {
+						ensurePlaygroundInstalledWithTiUPHome(require.New(rec), fakeTiUP, tiupHome)
+					})
+					re.Contains(rec.err, "cannot inspect playground binary: open "+partialBin+": permission denied")
+					assertPreserved(re, partialBin, installLog)
 				})
-				re.Contains(rec.err, "cannot inspect playground binary: open "+partialBin+": permission denied")
-				assertPreserved(re, partialBin, installLog)
-			})
 
-			t.Run("make", func(t *testing.T) {
-				re := require.New(t)
-				if _, err := exec.LookPath("make"); err != nil {
-					t.Skip("make not found in PATH")
-				}
-				tiupHome, _, partialBin, installLog := setup(re)
-				cmd := exec.Command("make", "-C", writeRealClusterMakefileDir(t), "tiup") //nolint:gosec
-				cmd.Env = append(os.Environ(), "TIUP_HOME="+tiupHome)
-				out, err := cmd.CombinedOutput()
-				re.Error(err, "expected make tiup to fail on unreadable binary, output:\n%s", string(out))
-				re.Contains(string(out), "cannot inspect playground binary: open "+partialBin+": permission denied")
-				re.Contains(string(out), "failed to verify tiup playground binary: "+partialBin)
-				assertPreserved(re, partialBin, installLog)
-			})
+				t.Run(fmt.Sprintf("make_%04o", mode), func(t *testing.T) {
+					re := require.New(t)
+					if _, err := exec.LookPath("make"); err != nil {
+						t.Skip("make not found in PATH")
+					}
+					tiupHome, _, partialBin, installLog := setup(re, mode)
+					cmd := exec.Command("make", "-C", writeRealClusterMakefileDir(t), "tiup") //nolint:gosec
+					cmd.Env = append(os.Environ(), "TIUP_HOME="+tiupHome)
+					out, err := cmd.CombinedOutput()
+					re.Error(err, "expected make tiup to fail on unreadable binary, output:\n%s", string(out))
+					re.Contains(string(out), "cannot inspect playground binary: open "+partialBin+": permission denied")
+					re.Contains(string(out), "failed to verify tiup playground binary: "+partialBin)
+					assertPreserved(re, partialBin, installLog)
+				})
+			}
 		})
 
 		t.Run("make preserves healthy cache on invalid probe timeout or missing go", func(t *testing.T) {
@@ -2302,9 +2303,20 @@ echo %s >> %q
 		pgBin := filepath.Join(f.tiupHome, "components", "playground", "v1.16.4", "tiup-playground")
 		srcDir := t.TempDir()
 		tiupSrc := filepath.Join(srcDir, "tiup")
+		tryLockCmd := fmt.Sprintf("flock -n %q sh -c :", filepath.Join(f.tiupHome, playgroundInstallLockFileName))
+		if lockTool == "perl" {
+			tryLockCmd = fmt.Sprintf(`perl -MFcntl=:flock -e 'open my $fh, ">>", $ARGV[0] or die $!; exit(flock($fh, LOCK_EX | LOCK_NB) ? 0 : 1)' %q`,
+				filepath.Join(f.tiupHome, playgroundInstallLockFileName))
+		}
 		writeExecutable(tiupSrc, fmt.Sprintf(`#!/bin/sh
 case "$1" in
---version) echo "1.16.4 tiup" ;;
+--version)
+  if %s; then
+    echo "1.16.4 tiup"
+  else
+    echo "1.16.4 tiup, install lock held"
+  fi
+  ;;
 --binary) [ -x %q ] && echo %q ;;
 install)
 %s
@@ -2313,7 +2325,7 @@ printf '#!/bin/sh\nexit 0\n' > %q
 chmod 0700 %q
 ;;
 esac
-`, pgBin, pgBin, installer("playground"), filepath.Dir(pgBin), pgBin, pgBin))
+`, tryLockCmd, pgBin, pgBin, installer("playground"), filepath.Dir(pgBin), pgBin, pgBin))
 		bootstrap := filepath.Join(srcDir, "install.sh")
 		writeExecutable(bootstrap, installer("bootstrap")+fmt.Sprintf("mkdir -p \"$TIUP_HOME/bin\"\ncp %q \"$TIUP_HOME/bin/tiup\"\necho {} > \"$TIUP_HOME/bin/root.json\"\n", tiupSrc))
 		writeExecutable(filepath.Join(toolDir, "curl"), fmt.Sprintf("#!/bin/sh\nread -r mode < %q\n[ \"$mode\" != download-fail ] || exit 22\necho '. %s'\n", f.modeFile, bootstrap))
@@ -2372,6 +2384,8 @@ esac
 		re.False(fileExists(f.installLog), "an unfinished install must not be recorded")
 		out, err := runMake(re, f, "ok", "15")
 		re.NoError(err, "next make tiup failed:\n%s", out)
+		// The version command has no deadline, so it must not run under the install lock.
+		re.Contains(out, "tiup version: 1.16.4 tiup\n")
 		b, err := os.ReadFile(f.installLog)
 		re.NoError(err)
 		want := []string{"playground"}
@@ -2503,7 +2517,7 @@ func TestClusterStopPGIDSignalGuard(t *testing.T) {
 		return &mu, &calls
 	}
 
-	t.Run("skips final group SIGKILL after clean launcher exit", func(t *testing.T) {
+	t.Run("sends final group SIGKILL only before reaping a cleanly exited launcher", func(t *testing.T) {
 		re := require.New(t)
 		script := `#!/bin/sh
 if [ "$1" = "--version" ]; then
@@ -2535,6 +2549,15 @@ exit 1
 		pgid := c.pgid
 		re.Positive(pgid)
 
+		recordKill := killProcess
+		var killedAfterReap bool
+		killProcess = func(pid int, sig syscall.Signal) error {
+			if c.cmd == nil || c.cmd.ProcessState != nil {
+				killedAfterReap = true
+			}
+			return recordKill(pid, sig)
+		}
+		c.stop()
 		c.stop()
 
 		mu.Lock()
@@ -2550,7 +2573,45 @@ exit 1
 			}
 		}
 		re.True(sawGroupTerm, "expected initial group SIGTERM")
-		re.False(sawGroupKill, "must not send final group SIGKILL after launcher exits cleanly with no live PGID members")
+		re.True(sawGroupKill, "expected final group SIGKILL in case the scans missed a group member")
+		re.False(killedAfterReap, "must not signal after the launcher was reaped")
+	})
+
+	t.Run("kills group member missed by every scan", func(t *testing.T) {
+		re := require.New(t)
+		origList := listProcessesFn
+		t.Cleanup(func() { listProcessesFn = origList })
+
+		pidFile := filepath.Join(t.TempDir(), "child.pid")
+		script := fmt.Sprintf(`trap "" TERM; sleep 30 & echo $! > %q.tmp && mv %q.tmp %q`, pidFile, pidFile, pidFile)
+		launcher := exec.Command("sh", "-c", script) //nolint:gosec
+		launcher.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		re.NoError(launcher.Start())
+		launcherPID := launcher.Process.Pid
+		c := &cluster{tag: "missed_member_test", pgid: launcherPID, launcherStartTime: 1000, cmd: launcher}
+		t.Cleanup(func() {
+			if c.cmd != nil && c.cmdDone == nil {
+				_ = syscall.Kill(-launcherPID, syscall.SIGKILL)
+				_ = launcher.Wait()
+			}
+		})
+		var childPID int
+		re.Eventually(func() bool {
+			b, err := os.ReadFile(pidFile) //nolint:gosec
+			if err != nil {
+				return false
+			}
+			childPID, err = strconv.Atoi(strings.TrimSpace(string(b)))
+			return err == nil
+		}, 5*time.Second, 20*time.Millisecond)
+		re.True(isProcessRunning(childPID))
+
+		listProcessesFn = func() ([]procInfo, error) {
+			return []procInfo{{pid: launcherPID, ppid: os.Getpid(), pgid: launcherPID, startTime: 1000, state: 'Z'}}, nil
+		}
+		re.NoError(c.stopWithErr())
+		re.Eventually(func() bool { return !isProcessRunning(childPID) }, 2*time.Second, 20*time.Millisecond,
+			"group member must not survive a successful stop")
 	})
 
 	t.Run("sends final group SIGKILL when group member survives exited launcher", func(t *testing.T) {

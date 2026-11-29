@@ -119,7 +119,6 @@ tiup:
 			else \
 				echo "tiup already installed"; \
 			fi; \
-			echo "tiup version: $$("$$TIUP_BIN" --version)"; \
 			PG_BIN="$$(lookup_playground_bin "$$TIUP_BIN")" || exit 1; \
 			if ! is_playground_usable "$$PG_BIN"; then \
 				if [ -n "$$PG_BIN" ]; then \
@@ -150,6 +149,8 @@ tiup:
 			echo "Neither flock nor perl is available to lock $$LOCK_FILE" >&2; \
 			exit 1; \
 		fi; \
+		TIUP_BIN="$$(resolve_tiup_bin)"; \
+		echo "tiup version: $$("$$TIUP_BIN" --version)"; \
 	fi
 
 deploy: kill_cluster deploy_only

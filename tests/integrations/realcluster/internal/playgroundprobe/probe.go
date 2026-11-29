@@ -59,10 +59,12 @@ func inspect(binPath string) (bool, error) {
 	if !info.Mode().IsRegular() || info.Size() == 0 {
 		return false, nil
 	}
-	if executable, err := isExecutable(binPath); err != nil || !executable {
+	// Read the file before checking its mode, so that an unreadable file is an
+	// error even if it is not executable either.
+	if complete, err := HasCompleteBinaryLayout(binPath, info.Size()); err != nil || !complete {
 		return false, err
 	}
-	return HasCompleteBinaryLayout(binPath, info.Size())
+	return isExecutable(binPath)
 }
 
 // openFile and lookPath are overridable in tests.

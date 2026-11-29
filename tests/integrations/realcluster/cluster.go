@@ -309,9 +309,10 @@ func (c *cluster) stopWithErr() error {
 	hasGroupMembers = hasLivePGIDMembers(procs, pgid, launcherStartTime, selfPID)
 	exitTargets = append(exitTargets, survivors...)
 
-	if pgid > 0 && (hasGroupMembers || (err != nil && cmd != nil)) {
-		// While cmd remains un-reaped, POSIX guarantees pgid cannot be reused.
-		// Even without cmd, hasLivePGIDMembers requires launcherStartTime verification.
+	if pgid > 0 && (hasGroupMembers || cmd != nil) {
+		// While cmd remains un-reaped, POSIX guarantees pgid cannot be reused, so kill the group
+		// even if the scans found no live member: they can miss one that forks and exits meanwhile.
+		// Without cmd, hasLivePGIDMembers requires launcherStartTime verification.
 		_ = killProcess(-pgid, syscall.SIGKILL)
 	}
 	for _, p := range survivors {
