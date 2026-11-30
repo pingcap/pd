@@ -707,14 +707,13 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 				log.Error("watcher is canceled in watch loop", errs.ZapError(errs.ErrEtcdWatcherCancel, err),
 					zap.Int64("revision", revision), zap.String("name", lw.name), zap.String("key", lw.key))
 				return revision, err
-			} else if wresp.IsProgressNotify() {
-				revision = max(revision, wresp.Header.Revision+1)
-				log.Debug("watcher receives progress notify in watch loop",
-					zap.Int64("revision", revision), zap.String("name", lw.name), zap.String("key", lw.key))
-				goto watchChanLoop
 			}
 			if len(wresp.Events) == 0 {
 				revision = max(revision, wresp.Header.Revision+1)
+				if wresp.IsProgressNotify() {
+					log.Debug("watcher receives progress notify in watch loop",
+						zap.Int64("revision", revision), zap.String("name", lw.name), zap.String("key", lw.key))
+				}
 				goto watchChanLoop
 			}
 			if err := lw.preEventsFn(wresp.Events); err != nil {
