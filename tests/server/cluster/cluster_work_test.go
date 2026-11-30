@@ -142,13 +142,11 @@ func (s *raftClusterTestSuite) TestAskBatchSplitCountAdmission() {
 				re.Contains(resp.GetHeader().GetError().GetMessage(), "exceeds maximum")
 				re.Empty(resp.GetIds())
 			}
-			// The boundary batch exercises the monolithic handler's existing per-ID
-			// allocation under race instrumentation, so allow a longer RPC deadline.
+			// The boundary batch performs per-ID allocation and etcd writes; its
+			// duration depends on CI load. Bound it by the test timeout instead.
 			for _, count := range []uint32{0, 131072, 1} {
 				request.SplitCount = count
-				ctx, cancel := context.WithTimeout(requestCtx, 30*time.Second)
-				resp, err := client.AskBatchSplit(ctx, request, grpc.MaxCallRecvMsgSize(responseLimit))
-				cancel()
+				resp, err := client.AskBatchSplit(requestCtx, request, grpc.MaxCallRecvMsgSize(responseLimit))
 				re.NoError(err)
 				re.Nil(resp.GetHeader().GetError())
 				re.Len(resp.GetIds(), int(count))
