@@ -352,6 +352,15 @@ func TestLoadLabelRuleFromJSON(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, loaded)
 
+	for _, data := range []string{
+		`{"id":"rule","labels":[],"rule_type":"key-range","data":[{"start_key":"01","end_key":"02"}]}`,
+		`{"id":"rule","rule_type":"key-range","data":[{"start_key":"01","end_key":"02"}]}`,
+	} {
+		loaded, err := LoadLabelRuleFromJSON([]byte(data))
+		require.True(t, errs.ErrRegionRuleContent.Equal(err), "rule %s returned error %v", data, err)
+		require.Nil(t, loaded)
+	}
+
 	persistent := RegionLabel{Key: "zone", Value: "test"}
 	mixed := rule
 	mixed.Labels = []RegionLabel{expired, persistent}
