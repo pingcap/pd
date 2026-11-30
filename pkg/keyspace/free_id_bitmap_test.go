@@ -355,6 +355,36 @@ func TestFreeIDBitmap(t *testing.T) {
 		require.False(t, found)
 	})
 
+	t.Run("claim rechecks predecessor after candidate lookup", func(t *testing.T) {
+		b, store := newBitmap(t)
+		require.NoError(t, b.update(ctx, 101, true, noMetadata))
+		id, found := b.candidates().Next()
+		require.True(t, found)
+		require.Equal(t, uint32(101), id)
+
+		// Reclamation makes the earlier candidate ineligible before its claim.
+		require.NoError(t, b.update(ctx, 100, true, noMetadata))
+		cached := b.buckets[0]
+		reads := store.reads
+		called := false
+		err := b.update(ctx, id, false, func(kv.Txn) error {
+			called = true
+			return nil
+		})
+		require.ErrorIs(t, err, errs.ErrEtcdTxnConflict)
+		require.False(t, called, "rejected claims must not modify metadata")
+		require.Equal(t, cached, b.buckets[0])
+		require.Empty(t, b.invalid)
+		value, err := backend.Load(b.bucketKey(0))
+		require.NoError(t, err)
+		require.Equal(t, cached.Value, value)
+
+		// Claiming the predecessor makes the original candidate eligible again.
+		require.NoError(t, b.update(ctx, 100, false, noMetadata))
+		require.NoError(t, b.update(ctx, id, false, noMetadata))
+		require.Equal(t, reads, store.reads, "predecessor checks use the cached bucket")
+	})
+
 	t.Run("metadata and bitmap commit together", func(t *testing.T) {
 		b, store := newBitmap(t)
 		owner := b.prefix + "owner"

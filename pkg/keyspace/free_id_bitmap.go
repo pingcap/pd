@@ -340,9 +340,16 @@ func (b *freeIDBitmap) updateLocked(ctx context.Context, id uint32, free bool, m
 	if err != nil {
 		return err
 	}
-	updated, err := b.updatedBucketValue(cached.Value, id%idsPerBucket, free)
+	bit := id % idsPerBucket
+	updated, err := b.updatedBucketValue(cached.Value, bit, free)
 	if err != nil {
 		return err
+	}
+	// Candidate lookup releases the lock, so recheck the predecessor on claim.
+	// The same bucket CAS protects this check. Bucket starts have a reserved
+	// predecessor and need no neighboring-bucket lookup.
+	if !free && bit > 0 && cached.Value[(bit-1)/8]&(1<<((bit-1)%8)) != 0 {
+		return errs.ErrEtcdTxnConflict.FastGenByArgs()
 	}
 
 	// Commit the bit and metadata together, provided the cached bucket is current.
