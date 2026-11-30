@@ -16,7 +16,6 @@ package statistics
 
 import (
 	"context"
-	"runtime"
 	"sync/atomic"
 	"time"
 
@@ -333,11 +332,6 @@ func (f *HotPeerCache) refreshReadMetadata() {
 	}
 	for i, region := range f.cluster.GetRegionsByIDs(regionIDs) {
 		f.refreshReadRegion(regionIDs[i], region)
-		if len(updates.regions) != 0 || updates.dirty.Load() {
-			// Let heartbeat publishers run before continuing background work.
-			// Neither the root lock nor a TopN lock is held here.
-			runtime.Gosched()
-		}
 	}
 }
 
