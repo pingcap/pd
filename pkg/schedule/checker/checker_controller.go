@@ -188,6 +188,7 @@ func (c *Controller) PatrolRegions() {
 			measure(c.metrics.patrolPhaseHistograms[phaseDispatchSplitScatter], func() {
 				c.dispatchSplitScatterRegions()
 			})
+			failpoint.InjectCall("afterSplitScatterDispatch")
 
 			measure(c.metrics.patrolPhaseHistograms[phaseScanRegions], func() {
 				key, regions = c.checkRegions(key)

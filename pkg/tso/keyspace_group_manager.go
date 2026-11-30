@@ -23,7 +23,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -201,10 +201,9 @@ func (s *state) getDeletedGroupNum() int {
 	return len(s.deletedGroups)
 }
 
-// cleanKeyspaceGroup cleans the given keyspace group from the state.
-// NOTICE: currently the only legal way to delete a keyspace group is
-// to merge it into another one. This function is used to clean up the
-// remaining info after the merge has been finished.
+// cleanKeyspaceGroup removes local tracking state for a deleted keyspace group
+// once its allocator has been closed on this node. A merge target may still be
+// reading the group's persisted TSO window in storage.
 func (s *state) cleanKeyspaceGroup(groupID uint32) {
 	s.Lock()
 	defer s.Unlock()
@@ -388,6 +387,8 @@ type KeyspaceGroupManager struct {
 
 	// mergeCheckerCancelMap is the cancel function map for the merge checker of each keyspace group.
 	mergeCheckerCancelMap sync.Map // GroupID -> context.CancelFunc
+	// finishSplitMu serializes split finish requests without blocking state readers.
+	finishSplitMu sync.Mutex
 
 	primaryPriorityCheckInterval time.Duration
 
@@ -521,6 +522,7 @@ func (kgm *KeyspaceGroupManager) InitializeTSOServerWatchLoop() error {
 		func([]*clientv3.Event) error { return nil },
 		true, /* withPrefix */
 	)
+	kgm.tsoNodesWatcher.SetReconcileDeletedKeys()
 	kgm.tsoNodesWatcher.StartWatchLoop()
 	if err := kgm.tsoNodesWatcher.WaitLoad(); err != nil {
 		log.Error("failed to load the registered tso servers", errs.ZapError(err))
@@ -536,6 +538,7 @@ func (kgm *KeyspaceGroupManager) InitializeTSOServerWatchLoop() error {
 // Value: endpoint.KeyspaceGroup
 func (kgm *KeyspaceGroupManager) InitializeGroupWatchLoop() error {
 	defaultKGConfigured := false
+	maxLoadedModRevision := uint64(0)
 	putFn := func(kv *mvccpb.KeyValue) error {
 		group := &endpoint.KeyspaceGroup{}
 		if err := json.Unmarshal(kv.Value, group); err != nil {
@@ -547,6 +550,7 @@ func (kgm *KeyspaceGroupManager) InitializeGroupWatchLoop() error {
 				failpoint.Return(nil)
 			}
 		})
+		maxLoadedModRevision = max(maxLoadedModRevision, uint64(kv.ModRevision))
 		kgm.updateKeyspaceGroup(group)
 		if group.ID == constant.DefaultKeyspaceGroupID {
 			defaultKGConfigured = true
@@ -591,12 +595,21 @@ func (kgm *KeyspaceGroupManager) InitializeGroupWatchLoop() error {
 		"keyspace-watcher",
 		// To keep the consistency with the previous code, we should trim the suffix `/`.
 		strings.TrimSuffix(keypath.KeyspaceGroupIDPrefix(), "/"),
-		func([]*clientv3.Event) error { return nil },
+		func([]*clientv3.Event) error {
+			maxLoadedModRevision = 0
+			return nil
+		},
 		putFn,
 		deleteFn,
 		postEventsFn,
 		true, /* withPrefix */
 	)
+	kgm.groupWatcher.SetConsistentLoad()
+	kgm.groupWatcher.SetInitialLoadSuccessFn(func() {
+		if maxLoadedModRevision > 0 {
+			kgm.SetModRevision(maxLoadedModRevision)
+		}
+	})
 	if kgm.loadFromEtcdMaxRetryTimes > 0 {
 		kgm.groupWatcher.SetLoadRetryTimes(kgm.loadFromEtcdMaxRetryTimes)
 	}
@@ -871,9 +884,7 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroupMembership(
 	if oldGroup != nil {
 		oldKeyspaces = oldGroup.Keyspaces
 		// Keep the existing keyspaces sorted to simplify diff calculation
-		sort.Slice(oldKeyspaces, func(i, j int) bool {
-			return oldKeyspaces[i] < oldKeyspaces[j]
-		})
+		slices.Sort(oldKeyspaces)
 		oldKeyspaceLookupTable = oldGroup.KeyspaceLookupTable
 	}
 
@@ -882,9 +893,7 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroupMembership(
 	oldLen, newLen := len(oldKeyspaces), len(newKeyspaces)
 
 	// Sort the keyspaces in ascending order
-	sort.Slice(newKeyspaces, func(i, j int) bool {
-		return newKeyspaces[i] < newKeyspaces[j]
-	})
+	slices.Sort(newKeyspaces)
 
 	// Mostly, the membership has no change, so optimize for this case.
 	sameMembership := true
@@ -1289,7 +1298,7 @@ func (kgm *KeyspaceGroupManager) sendDeleteRequestToKeyspaceGroupsAPI(suffix str
 	var lastErr error
 	var lastResp *http.Response
 	var lastParseErr error
-	for _, endpoint := range strings.Split(kgm.cfg.GetBackendEndpoints(), ",") {
+	for endpoint := range strings.SplitSeq(kgm.cfg.GetBackendEndpoints(), ",") {
 		endpoint = strings.TrimSpace(endpoint)
 		if endpoint == "" {
 			continue
@@ -1358,20 +1367,19 @@ func (kgm *KeyspaceGroupManager) sendDeleteRequestToKeyspaceGroupsAPI(suffix str
 	return nil, errs.ErrURLParse.FastGenByArgs("no valid backend endpoint configured")
 }
 
-// Put the code below into the critical section to prevent from sending too many HTTP requests.
 func (kgm *KeyspaceGroupManager) finishSplitKeyspaceGroup(id uint32) error {
 	start := time.Now()
-	kgm.Lock()
-	defer kgm.Unlock()
-	// Check if the keyspace group is in split state.
+	kgm.finishSplitMu.Lock()
+	defer kgm.finishSplitMu.Unlock()
+
+	kgm.RLock()
 	splitGroup := kgm.kgs[id]
-	if !splitGroup.IsSplitTarget() {
+	canFinish := splitGroup.IsSplitTarget() && kgm.httpClient != nil
+	kgm.RUnlock()
+	if !canFinish {
 		return nil
 	}
-	// Check if the HTTP client is initialized.
-	if kgm.httpClient == nil {
-		return nil
-	}
+
 	startRequest := time.Now()
 	resp, err := kgm.sendDeleteRequestToKeyspaceGroupsAPI(fmt.Sprintf("/%d/split", id))
 	if err != nil {
@@ -1389,9 +1397,15 @@ func (kgm *KeyspaceGroupManager) finishSplitKeyspaceGroup(id uint32) error {
 	// Note: to avoid data race with state read APIs, we always replace the group in memory as a whole.
 	// For now, we only have scenarios to update split state/merge state, and the other fields are always
 	// loaded from etcd without any modification, so we can simply copy the group and replace the state.
-	newSplitGroup := *splitGroup
-	newSplitGroup.SplitState = nil
-	kgm.kgs[id] = &newSplitGroup
+	kgm.Lock()
+	// A watcher update can replace the group while the HTTP request is in flight. Only
+	// complete the split state observed before the request, never a newer transition.
+	if currentGroup := kgm.kgs[id]; currentGroup == splitGroup && currentGroup.IsSplitTarget() {
+		newSplitGroup := *currentGroup
+		newSplitGroup.SplitState = nil
+		kgm.kgs[id] = &newSplitGroup
+	}
+	kgm.Unlock()
 	kgm.metrics.finishSplitDuration.Observe(time.Since(start).Seconds())
 	return nil
 }
@@ -1653,8 +1667,7 @@ func (kgm *KeyspaceGroupManager) keyspaceGroupMetricsSyncer() {
 	}
 }
 
-// deletedGroupCleaner is used to clean the deleted keyspace groups related data.
-// For example, the TSO keys of the merged keyspace groups remain in the storage.
+// deletedGroupCleaner clears local state for deleted keyspace groups.
 func (kgm *KeyspaceGroupManager) deletedGroupCleaner() {
 	defer logutil.LogPanic()
 	defer kgm.wg.Done()
@@ -1691,17 +1704,7 @@ func (kgm *KeyspaceGroupManager) deletedGroupCleaner() {
 					zap.Uint32("keyspace-group-id", groupID))
 				continue
 			}
-			log.Info("delete the keyspace group tso key",
-				zap.Uint32("keyspace-group-id", groupID))
-			// Clean up the remaining TSO keys.
-
-			err := kgm.storage.DeleteTimestamp(kgm.ctx, groupID)
-			if err != nil {
-				log.Warn("failed to delete the keyspace group tso key",
-					zap.Uint32("keyspace-group-id", groupID),
-					zap.Error(err))
-				continue
-			}
+			// A merge target can still need the persisted window after the source allocator closes.
 			kgm.cleanKeyspaceGroup(groupID)
 			lastDeletedGroupID = groupID
 			lastDeletedGroupNum += 1

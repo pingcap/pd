@@ -16,6 +16,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -35,7 +36,6 @@ import (
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mcs/registry"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/meta"
-	"github.com/tikv/pd/pkg/schedule/hbstream"
 	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/logutil"
@@ -75,12 +75,12 @@ func NewService(svr bs.Server) registry.RegistrableService {
 // occurs on Send() or Recv(), both endpoints will be closed.
 type heartbeatServer struct {
 	stream schedulingpb.Scheduling_RegionHeartbeatServer
-	closed int32
+	closed atomic.Int32
 }
 
 // Send implements the HeartbeatStream interface.
 func (s *heartbeatServer) Send(m core.RegionHeartbeatResponse) error {
-	if atomic.LoadInt32(&s.closed) == 1 {
+	if s.closed.Load() == 1 {
 		return io.EOF
 	}
 	done := make(chan error, 1)
@@ -93,22 +93,22 @@ func (s *heartbeatServer) Send(m core.RegionHeartbeatResponse) error {
 	select {
 	case err := <-done:
 		if err != nil {
-			atomic.StoreInt32(&s.closed, 1)
+			s.closed.Store(1)
 		}
 		return errors.WithStack(err)
 	case <-timer.C:
-		atomic.StoreInt32(&s.closed, 1)
+		s.closed.Store(1)
 		return errs.ErrSendHeartbeatTimeout
 	}
 }
 
 func (s *heartbeatServer) recv() (*schedulingpb.RegionHeartbeatRequest, error) {
-	if atomic.LoadInt32(&s.closed) == 1 {
+	if s.closed.Load() == 1 {
 		return nil, io.EOF
 	}
 	req, err := s.stream.Recv()
 	if err != nil {
-		atomic.StoreInt32(&s.closed, 1)
+		s.closed.Store(1)
 		return nil, errors.WithStack(err)
 	}
 	return req, nil
@@ -116,9 +116,8 @@ func (s *heartbeatServer) recv() (*schedulingpb.RegionHeartbeatRequest, error) {
 
 // RegionHeartbeat implements gRPC SchedulingServer.
 func (s *Service) RegionHeartbeat(stream schedulingpb.Scheduling_RegionHeartbeatServer) error {
-	wrappedStream := newRegionHeartbeatMetricsStream(stream)
 	var (
-		server   = &heartbeatServer{stream: wrappedStream}
+		server   = &heartbeatServer{stream: stream}
 		cancel   context.CancelFunc
 		lastBind time.Time
 	)
@@ -149,6 +148,10 @@ func (s *Service) RegionHeartbeat(stream schedulingpb.Scheduling_RegionHeartbeat
 		store := c.GetStore(storeID)
 		if store == nil {
 			return errors.Errorf("invalid store ID %d, not found", storeID)
+		}
+		if store.IsRemoved() {
+			log.Debug("skip region heartbeat from tombstone store", zap.Uint64("store-id", storeID))
+			continue
 		}
 
 		storeAddress := store.GetAddress()
@@ -183,7 +186,6 @@ func (s *Service) RegionHeartbeat(stream schedulingpb.Scheduling_RegionHeartbeat
 
 // RegionBuckets implements gRPC SchedulingServer.
 func (s *Service) RegionBuckets(stream schedulingpb.Scheduling_RegionBucketsServer) error {
-	stream = newRegionBucketsMetricsStream(stream)
 	var cancel context.CancelFunc
 	defer func() {
 		// cancel the forward stream
@@ -222,6 +224,8 @@ func (s *Service) RegionBuckets(stream schedulingpb.Scheduling_RegionBucketsServ
 			// As TiKV report buckets just after the region heartbeat, for new created region, PD may receive buckets report before the first region heartbeat is handled.
 			// So we should not return error here.
 			log.Debug("the store of the bucket in region is not found", zap.Uint64("region-id", buckets.GetRegionId()))
+		} else if store.IsRemoved() {
+			continue
 		} else {
 			storeLabel = strconv.FormatUint(store.GetID(), 10)
 			storeAddress = store.GetAddress()
@@ -259,17 +263,25 @@ func (s *Service) StoreHeartbeat(_ context.Context, request *schedulingpb.StoreH
 		return &schedulingpb.StoreHeartbeatResponse{Header: notBootstrappedHeader()}, nil
 	}
 
-	start := time.Now()
-	if c.GetStore(request.GetStats().GetStoreId()) == nil {
+	storeID := request.GetStats().GetStoreId()
+	if c.GetStore(storeID) == nil {
 		metaWatcher.GetStoreWatcher().ForceLoad()
 	}
 
-	storeID := request.GetStats().GetStoreId()
 	store := c.GetStore(storeID)
-	storeAddress := ""
-	if store != nil {
-		storeAddress = store.GetAddress()
+	if store == nil {
+		return &schedulingpb.StoreHeartbeatResponse{
+			Header: wrapErrorToHeader(schedulingpb.ErrorType_UNKNOWN, fmt.Sprintf("store %v not found", storeID)),
+		}, nil
 	}
+	if store.IsRemoved() {
+		return &schedulingpb.StoreHeartbeatResponse{
+			Header: wrapErrorToHeader(schedulingpb.ErrorType_UNKNOWN, fmt.Sprintf("store %v is tombstone", storeID)),
+		}, nil
+	}
+
+	start := time.Now()
+	storeAddress := store.GetAddress()
 	storeLabel := strconv.FormatUint(storeID, 10)
 	if err := c.HandleStoreHeartbeat(request); err != nil {
 		storeHeartbeatCounter.WithLabelValues(storeAddress, storeLabel, "error").Inc()
@@ -361,7 +373,7 @@ func (s *Service) GetOperator(_ context.Context, request *schedulingpb.GetOperat
 }
 
 // AskBatchSplit implements gRPC SchedulingServer.
-func (s *Service) AskBatchSplit(_ context.Context, request *schedulingpb.AskBatchSplitRequest) (*schedulingpb.AskBatchSplitResponse, error) {
+func (s *Service) AskBatchSplit(ctx context.Context, request *schedulingpb.AskBatchSplitRequest) (*schedulingpb.AskBatchSplitResponse, error) {
 	c := s.GetCluster()
 	if c == nil {
 		return &schedulingpb.AskBatchSplitResponse{Header: notBootstrappedHeader()}, nil
@@ -389,34 +401,42 @@ func (s *Service) AskBatchSplit(_ context.Context, request *schedulingpb.AskBatc
 		}, nil
 	}
 	region := c.GetRegion(reqRegion.GetId())
-	if affinityManager := c.GetAffinityManager(); affinityManager != nil && !affinityManager.AllowSplit(region, request.GetReason()) {
-		c.GetCoordinator().GetHeartbeatStreams().SendMsg(region, &hbstream.Operation{ChangeSplit: &pdpb.ChangeSplit{AutoSplitEnabled: false}})
+	// Unlike c.GetHeartbeatStreams, the coordinator's streams stay set after the cluster stops.
+	if affinityManager := c.GetAffinityManager(); affinityManager != nil && !affinityManager.CheckSplit(region, request.GetReason(), c.GetCoordinator().GetHeartbeatStreams()) {
 		return &schedulingpb.AskBatchSplitResponse{
 			Header: wrapErrorToHeader(schedulingpb.ErrorType_UNKNOWN, "cannot split affinity region"),
+		}, nil
+	}
+	if err := core.ValidateBatchSplitRequest(splitCount, reqRegion); err != nil {
+		return &schedulingpb.AskBatchSplitResponse{
+			Header: wrapErrorToHeader(schedulingpb.ErrorType_UNKNOWN, err.Error()),
 		}, nil
 	}
 	splitIDs := make([]*pdpb.SplitID, 0, splitCount)
 	recordRegions := make([]uint64, 0, splitCount+1)
 
-	requestIDCount := splitCount * (1 + uint32(len(request.Region.Peers)))
-	id, count, err := c.AllocID(requestIDCount)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(c.ctx, cancel)
+	defer stop()
+	// The validated response budget bounds the ID count well below uint32 capacity.
+	requestIDCount := uint32(uint64(splitCount) * (1 + uint64(len(reqRegion.GetPeers()))))
+	id, count, err := c.allocIDWithContext(ctx, requestIDCount)
 	if err != nil {
 		return nil, err
 	}
 
-	// If the count is not equal to the requestIDCount, it means that the
-	// PD doesn't support allocating IDs in batch. We need to allocate IDs
-	// for each region.
+	// If the PD leader does not support batch ID allocation, allocate IDs individually.
 	if requestIDCount != count {
 		// use non batch way to split region
 		for range splitCount {
-			newRegionID, _, err := c.AllocID(1)
+			newRegionID, _, err := c.allocIDWithContext(ctx, 1)
 			if err != nil {
 				return nil, err
 			}
 			peerIDs := make([]uint64, len(request.Region.Peers))
-			for i := 0; i < len(peerIDs); i++ {
-				peerIDs[i], _, err = c.AllocID(1)
+			for i := range peerIDs {
+				peerIDs[i], _, err = c.allocIDWithContext(ctx, 1)
 				if err != nil {
 					return nil, err
 				}
@@ -432,11 +452,14 @@ func (s *Service) AskBatchSplit(_ context.Context, request *schedulingpb.AskBatc
 		// use batch way to split region
 		curID := id - uint64(requestIDCount) + 1
 		for range splitCount {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			newRegionID := curID
 			curID++
 
 			peerIDs := make([]uint64, len(request.Region.Peers))
-			for j := 0; j < len(peerIDs); j++ {
+			for j := range peerIDs {
 				peerIDs[j] = curID
 				curID++
 			}
@@ -451,6 +474,9 @@ func (s *Service) AskBatchSplit(_ context.Context, request *schedulingpb.AskBatc
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	recordRegions = append(recordRegions, reqRegion.GetId())
 	if versioninfo.IsFeatureSupported(c.persistConfig.GetClusterVersion(), versioninfo.RegionMerge) {
 		// Disable merge the regions in a period of time.
@@ -465,8 +491,8 @@ func (s *Service) AskBatchSplit(_ context.Context, request *schedulingpb.AskBatc
 		newRegionIDs := recordRegions[:len(recordRegions)-1]
 		c.GetCoordinator().GetCheckerController().RecordSplitScatterBatch(
 			reqRegion.GetId(),
-			// Wait until PD observes the source region version advanced by the split.
-			reqRegion.GetRegionEpoch().GetVersion()+1,
+			// TiKV assigns every result region oldVersion+len(split requests).
+			reqRegion.GetRegionEpoch().GetVersion()+uint64(len(newRegionIDs)),
 			newRegionIDs,
 		)
 	}

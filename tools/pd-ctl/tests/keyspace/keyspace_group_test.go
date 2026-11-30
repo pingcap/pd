@@ -23,6 +23,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/pingcap/failpoint"
@@ -57,9 +58,65 @@ func TestKeyspaceGroupTestsuite(t *testing.T) {
 	suite.Run(t, new(keyspaceGroupTestSuite))
 }
 
+func TestKeyspaceGroupTearDownAfterPartialSetup(t *testing.T) {
+	for _, hasPDCluster := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pd-cluster-%t", hasPDCluster), func(t *testing.T) {
+			re := require.New(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			s := &keyspaceGroupTestSuite{ctx: ctx, cancel: cancel}
+			s.SetT(t)
+			if hasPDCluster {
+				s.cluster = &pdTests.TestCluster{}
+			}
+			for _, name := range []string{
+				"github.com/tikv/pd/pkg/keyspace/acceleratedAllocNodes",
+				"github.com/tikv/pd/server/delayStartServerLoop",
+			} {
+				re.NoError(failpoint.Enable(name, `return(true)`))
+				t.Cleanup(func() { re.NoError(failpoint.Disable(name)) })
+			}
+			re.NotPanics(s.TearDownTest)
+			re.ErrorIs(ctx.Err(), context.Canceled)
+		})
+	}
+}
+
+func (suite *keyspaceGroupTestSuite) TestShowKeyspaceGroupShowsKeyspacesByDefault() {
+	re := suite.Require()
+	cmd := ctl.GetRootCmd()
+	defaultKeyspaceGroupID := strconv.FormatUint(uint64(constant.DefaultKeyspaceGroupID), 10)
+	args := []string{"-u", suite.pdAddr, "keyspace-group"}
+
+	testutil.Eventually(re, func() bool {
+		output, err := tests.ExecuteCommand(cmd, append(args, defaultKeyspaceGroupID)...)
+		if err != nil {
+			return false
+		}
+		var keyspaceGroup endpoint.KeyspaceGroup
+		if err := json.Unmarshal(output, &keyspaceGroup); err != nil {
+			return false
+		}
+		if keyspaceGroup.ID != constant.DefaultKeyspaceGroupID {
+			return false
+		}
+		return slices.Contains(keyspaceGroup.Keyspaces, constant.DefaultKeyspaceID)
+	})
+
+	output, err := tests.ExecuteCommand(cmd, "-u", suite.pdAddr, "keyspace-group", "--hide-keyspaces", defaultKeyspaceGroupID)
+	re.NoError(err)
+	re.NotContains(string(output), "\"keyspaces\"")
+	var raw map[string]any
+	re.NoError(json.Unmarshal(output, &raw))
+	_, ok := raw["keyspaces"]
+	re.False(ok)
+}
+
 func (suite *keyspaceGroupTestSuite) SetupTest() {
 	re := suite.Require()
 	suite.ctx, suite.cancel = context.WithCancel(context.Background())
+	suite.cluster = nil
+	suite.tsoCluster = nil
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/keyspace/acceleratedAllocNodes", `return(true)`))
 	re.NoError(failpoint.Enable("github.com/tikv/pd/server/delayStartServerLoop", `return(true)`))
 
@@ -75,25 +132,30 @@ func (suite *keyspaceGroupTestSuite) SetupTest() {
 		conf.Keyspace.WaitRegionSplit = false
 	})
 	re.NoError(err)
+	suite.cluster = tc
 	re.NoError(tc.RunInitialServers())
 	tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
 	re.NoError(leaderServer.BootstrapCluster())
-	suite.cluster = tc
 	suite.pdAddr = tc.GetConfig().GetClientURL()
 
 	suite.tsoCluster, err = pdTests.NewTestTSOCluster(suite.ctx, 2, suite.pdAddr)
 	re.NoError(err)
 	suite.tsoAddrs = suite.tsoCluster.GetAddrs()
 
-	suite.idAllocator.Alloc(1) // keyspace group 0 is reserved
+	_, _, err = suite.idAllocator.Alloc(1) // keyspace group 0 is reserved
+	re.NoError(err)
 }
 
 func (suite *keyspaceGroupTestSuite) TearDownTest() {
 	re := suite.Require()
-	suite.cancel()
-	suite.tsoCluster.Destroy()
-	suite.cluster.Destroy()
+	defer suite.cancel()
+	if suite.tsoCluster != nil {
+		suite.tsoCluster.Destroy()
+	}
+	if suite.cluster != nil {
+		suite.cluster.Destroy()
+	}
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/keyspace/acceleratedAllocNodes"))
 	re.NoError(failpoint.Disable("github.com/tikv/pd/server/delayStartServerLoop"))
 }
@@ -130,24 +192,57 @@ func (suite *keyspaceGroupTestSuite) TestSplitKeyspaceGroup() {
 	suite.checkKeyspaceContains(uint32(newKeyspaceGroupID), 222, 333)
 }
 
-func (suite *keyspaceGroupTestSuite) TestExternalAllocNodeWhenStart() {
-	re := suite.Require()
-	// external alloc node for keyspace group, when keyspace manager update keyspace info to keyspace group
-	// we hope the keyspace group can be updated correctly.
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/keyspace/externalAllocNode", `return("127.0.0.1:2379,127.0.0.1:2380")`))
-	cmd := ctl.GetRootCmd()
-	// check keyspace group information.
-	defaultKeyspaceGroupID := strconv.FormatUint(uint64(constant.DefaultKeyspaceGroupID), 10)
-	args := []string{"-u", suite.pdAddr, "keyspace-group"}
-	testutil.Eventually(re, func() bool {
-		output, err := tests.ExecuteCommand(cmd, append(args, defaultKeyspaceGroupID)...)
-		re.NoError(err)
-		var keyspaceGroup endpoint.KeyspaceGroup
-		err = json.Unmarshal(output, &keyspaceGroup)
-		re.NoError(err)
-		return len(keyspaceGroup.Keyspaces) == suite.keyspaceCount+1 && len(keyspaceGroup.Members) == 2
+func TestExternalAllocNodeWhenStart(t *testing.T) {
+	re := require.New(t)
+	// Inject the external allocation before startup so preallocation exercises
+	// UpdateKeyspaceForGroup with members already stored in etcd.
+	const externalAllocNode = "github.com/tikv/pd/pkg/keyspace/externalAllocNode"
+	re.NoError(failpoint.Enable(externalAllocNode, `1*return("127.0.0.1:2379,127.0.0.1:2380")`))
+	t.Cleanup(func() {
+		re.NoError(failpoint.Disable(externalAllocNode))
 	})
-	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/keyspace/externalAllocNode"))
+
+	ctx := t.Context()
+	keyspaces := make([]string, 0, 10)
+	for i := range 10 {
+		keyspaces = append(keyspaces, fmt.Sprintf("keyspace_%d", i))
+	}
+	cluster, err := pdTests.NewTestClusterWithKeyspaceGroup(ctx, 1, func(conf *config.Config, _ string) {
+		conf.Keyspace.PreAlloc = keyspaces
+		conf.Keyspace.WaitRegionSplit = false
+	})
+	re.NoError(err)
+	defer cluster.Destroy()
+	re.NoError(cluster.RunInitialServers())
+	cluster.WaitLeader()
+	leaderServer := cluster.GetLeaderServer()
+	re.NoError(leaderServer.BootstrapCluster())
+
+	cmd := ctl.GetRootCmd()
+	defaultKeyspaceGroupID := strconv.FormatUint(uint64(constant.DefaultKeyspaceGroupID), 10)
+	args := []string{"-u", leaderServer.GetAddr(), "keyspace-group", defaultKeyspaceGroupID}
+	var output []byte
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("last pd-ctl output: %s", output)
+		}
+	})
+	testutil.Eventually(re, func() bool {
+		output, err = tests.ExecuteCommand(cmd, args...)
+		if err != nil {
+			return false
+		}
+		var keyspaceGroup endpoint.KeyspaceGroup
+		if err = json.Unmarshal(output, &keyspaceGroup); err != nil {
+			return false
+		}
+		return len(keyspaceGroup.Keyspaces) == len(keyspaces)+1 &&
+			slices.Contains(keyspaceGroup.Keyspaces, constant.DefaultKeyspaceID) &&
+			slices.Equal(keyspaceGroup.Members, []endpoint.KeyspaceGroupMember{
+				{Address: "127.0.0.1:2379", Priority: mcs.DefaultKeyspaceGroupReplicaPriority},
+				{Address: "127.0.0.1:2380", Priority: mcs.DefaultKeyspaceGroupReplicaPriority},
+			})
+	})
 }
 
 func (suite *keyspaceGroupTestSuite) TestSetNodeAndPriorityKeyspaceGroup() {
@@ -205,6 +300,19 @@ func (suite *keyspaceGroupTestSuite) TestSetNodeAndPriorityKeyspaceGroup() {
 	output, err := tests.ExecuteCommand(cmd, args...)
 	re.NoError(err)
 	re.Contains(string(output), "Success!")
+	// Wait for automatic replica repair after setting a single node so its
+	// membership write cannot conflict with the following validation reads.
+	testutil.Eventually(re, func() bool {
+		output, err := tests.ExecuteCommand(cmd, "-u", suite.pdAddr, "keyspace-group", defaultKeyspaceGroupID)
+		if err != nil {
+			return false
+		}
+		var keyspaceGroup endpoint.KeyspaceGroup
+		if err := json.Unmarshal(output, &keyspaceGroup); err != nil {
+			return false
+		}
+		return len(keyspaceGroup.Members) == mcs.DefaultKeyspaceGroupReplicaCount
+	})
 	args = []string{"-u", suite.pdAddr, "keyspace-group", "set-node", defaultKeyspaceGroupID, "", ""}
 	output, err = tests.ExecuteCommand(cmd, args...)
 	re.NoError(err)
@@ -414,22 +522,33 @@ func (suite *keyspaceGroupTestSuite) TestKeyspaceGroupState() {
 func (suite *keyspaceGroupTestSuite) TestShowKeyspaceGroupPrimary() {
 	re := suite.Require()
 	cmd := ctl.GetRootCmd()
+	waitKeyspaceGroup := func(id uint32) endpoint.KeyspaceGroup {
+		var keyspaceGroup endpoint.KeyspaceGroup
+		testutil.Eventually(re, func() bool {
+			args := []string{"-u", suite.pdAddr, "keyspace-group", strconv.FormatUint(uint64(id), 10)}
+			output, err := tests.ExecuteCommand(cmd, args...)
+			if err != nil {
+				return false
+			}
+			var current endpoint.KeyspaceGroup
+			if err := json.Unmarshal(output, &current); err != nil {
+				return false
+			}
+			if current.ID != id || len(current.Members) != 2 {
+				return false
+			}
+			keyspaceGroup = current
+			return true
+		})
+		return keyspaceGroup
+	}
 
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/tso/fastGroupSplitPatroller", `return(true)`))
 
 	defaultKeyspaceGroupID := strconv.FormatUint(uint64(constant.DefaultKeyspaceGroupID), 10)
 
 	// check keyspace group 0 information.
-	var keyspaceGroup endpoint.KeyspaceGroup
-	testutil.Eventually(re, func() bool {
-		args := []string{"-u", suite.pdAddr, "keyspace-group"}
-		output, err := tests.ExecuteCommand(cmd, append(args, defaultKeyspaceGroupID)...)
-		re.NoError(err)
-		err = json.Unmarshal(output, &keyspaceGroup)
-		re.NoError(err)
-		re.Equal(constant.DefaultKeyspaceGroupID, keyspaceGroup.ID)
-		return len(keyspaceGroup.Members) == 2
-	})
+	keyspaceGroup := waitKeyspaceGroup(constant.DefaultKeyspaceGroupID)
 	for _, member := range keyspaceGroup.Members {
 		re.Contains(suite.tsoAddrs, member.Address)
 	}
@@ -440,7 +559,9 @@ func (suite *keyspaceGroupTestSuite) TestShowKeyspaceGroupPrimary() {
 		output, err := tests.ExecuteCommand(cmd, args...)
 		re.NoError(err)
 		var resp handlers.GetKeyspaceGroupPrimaryResponse
-		json.Unmarshal(output, &resp)
+		if err := json.Unmarshal(output, &resp); err != nil {
+			return false
+		}
 		return suite.tsoAddrs[0] == resp.Primary || suite.tsoAddrs[1] == resp.Primary
 	})
 
@@ -453,19 +574,7 @@ func (suite *keyspaceGroupTestSuite) TestShowKeyspaceGroupPrimary() {
 	})
 
 	// check keyspace group 1 information.
-	testutil.Eventually(re, func() bool {
-		args := []string{"-u", suite.pdAddr, "keyspace-group"}
-		output, err := tests.ExecuteCommand(cmd, append(args, "1")...)
-		re.NoError(err)
-		if strings.Contains(string(output), "Failed") {
-			// If the error is ErrEtcdTxnConflict, it means there is a temporary failure.
-			re.Contains(string(output), "ErrEtcdTxnConflict", "output: %s", string(output))
-			return false
-		}
-		err = json.Unmarshal(output, &keyspaceGroup)
-		re.NoError(err)
-		return len(keyspaceGroup.Members) == 2
-	})
+	keyspaceGroup = waitKeyspaceGroup(1)
 	for _, member := range keyspaceGroup.Members {
 		re.Contains(suite.tsoAddrs, member.Address)
 	}
@@ -476,7 +585,9 @@ func (suite *keyspaceGroupTestSuite) TestShowKeyspaceGroupPrimary() {
 		output, err := tests.ExecuteCommand(cmd, args...)
 		re.NoError(err)
 		var resp handlers.GetKeyspaceGroupPrimaryResponse
-		json.Unmarshal(output, &resp)
+		if err := json.Unmarshal(output, &resp); err != nil {
+			return false
+		}
 		return suite.tsoAddrs[0] == resp.Primary || suite.tsoAddrs[1] == resp.Primary
 	})
 

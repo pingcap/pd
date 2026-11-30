@@ -19,9 +19,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/sasha-s/go-deadlock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
@@ -40,7 +43,9 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m, testutil.LeakOptions...)
+	// Deadlock detection stays enabled; its timers must not cross synctest bubbles.
+	deadlock.Opts.TimerPool = deadlock.TimerPoolDisabled
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
 }
 
 type resetTrackingCluster struct {
@@ -154,8 +159,7 @@ func TestFindOverlapPeerWithEmptyRegionsFastPath(t *testing.T) {
 
 func TestRemoveFailedStoresWithOptions(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -182,8 +186,7 @@ func TestRemoveFailedStoresWithOptions(t *testing.T) {
 
 func TestCreateEmptyRegionDisableParanoidCheck(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -214,8 +217,7 @@ func TestCreateEmptyRegionDisableParanoidCheck(t *testing.T) {
 
 func TestCreateEmptyRegionTailParanoidCheck(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -240,8 +242,7 @@ func TestCreateEmptyRegionTailParanoidCheck(t *testing.T) {
 
 func TestCreateEmptyRegionFullRangeParanoidCheck(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -262,8 +263,7 @@ func TestCreateEmptyRegionFullRangeParanoidCheck(t *testing.T) {
 
 func TestCreateEmptyRegionTailUsesTiKVStore(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -295,13 +295,7 @@ func hasQuorum(region *metapb.Region, failedStores []uint64) bool {
 		numLiveVoters := 0
 
 		for _, voter := range voters {
-			found := false
-			for _, store := range failedStores {
-				if store == voter.GetStoreId() {
-					found = true
-					break
-				}
-			}
+			found := slices.Contains(failedStores, voter.GetStoreId())
 			if found {
 				numFailedVoters += 1
 			} else {
@@ -365,7 +359,7 @@ func applyRecoveryPlan(re *require.Assertions, storeID uint64, storeReports map[
 	for _, tombstone := range plan.GetTombstones() {
 		for i, report := range reports.PeerReports {
 			if report.GetRegionState().GetRegion().GetId() == tombstone {
-				reports.PeerReports = append(reports.PeerReports[:i], reports.PeerReports[i+1:]...)
+				reports.PeerReports = slices.Delete(reports.PeerReports, i, i+1)
 				break
 			}
 		}
@@ -395,7 +389,7 @@ func applyRecoveryPlan(re *require.Assertions, storeID uint64, storeReports map[
 							if failedVoter.GetId() == peer.GetId() {
 								if peer.Role == metapb.PeerRole_Learner {
 									// Remove learner peers
-									region.Peers = append(region.Peers[:i], region.Peers[i+1:]...)
+									region.Peers = slices.Delete(region.Peers, i, i+1)
 								} else {
 									peer.Role = metapb.PeerRole_Learner
 								}
@@ -442,8 +436,7 @@ func advanceUntilFinished(re *require.Assertions, recoveryController *Controller
 
 func TestFinished(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -522,8 +515,7 @@ func TestFinished(t *testing.T) {
 
 func TestFailed(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -615,8 +607,7 @@ func TestFailed(t *testing.T) {
 
 func TestForceLeaderFail(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -695,8 +686,7 @@ func TestForceLeaderFail(t *testing.T) {
 
 func TestAffectedTableID(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -736,8 +726,7 @@ func TestAffectedTableID(t *testing.T) {
 
 func TestForceLeaderForCommitMerge(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -812,8 +801,7 @@ func TestForceLeaderForCommitMerge(t *testing.T) {
 
 func TestAutoDetectMode(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -865,8 +853,7 @@ func TestAutoDetectMode(t *testing.T) {
 // Failed learner replica store should be considered by auto-detect mode.
 func TestAutoDetectWithOneLearner(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -894,20 +881,13 @@ func TestAutoDetectWithOneLearner(t *testing.T) {
 	req.StoreReport.Step = recoveryController.step
 	resp := &pdpb.StoreHeartbeatResponse{}
 	recoveryController.HandleStoreHeartbeat(req, resp)
-	hasStore3AsFailedStore := false
-	for _, failedStore := range resp.RecoveryPlan.ForceLeader.FailedStores {
-		if failedStore == 3 {
-			hasStore3AsFailedStore = true
-			break
-		}
-	}
+	hasStore3AsFailedStore := slices.Contains(resp.RecoveryPlan.ForceLeader.FailedStores, 3)
 	re.True(hasStore3AsFailedStore)
 }
 
 func TestOneLearner(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -961,8 +941,7 @@ func TestOneLearner(t *testing.T) {
 
 func TestTiflashLearnerPeer(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -1121,7 +1100,7 @@ func TestTiflashLearnerPeer(t *testing.T) {
 						},
 					},
 				}, p)
-				report.PeerReports = append(report.PeerReports[:i], report.PeerReports[i+1:]...)
+				report.PeerReports = slices.Delete(report.PeerReports, i, i+1)
 				break
 			}
 		}
@@ -1135,8 +1114,7 @@ func TestTiflashLearnerPeer(t *testing.T) {
 
 func TestUninitializedPeer(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -1191,8 +1169,7 @@ func TestUninitializedPeer(t *testing.T) {
 
 func TestJointState(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -1383,64 +1360,65 @@ func TestJointState(t *testing.T) {
 }
 
 func TestExecutionTimeout(t *testing.T) {
-	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
 
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(3, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
-	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
-		2: {},
-		3: {},
-	}, 1, false))
+		opts := mockconfig.NewTestOptions()
+		cluster := mockcluster.NewCluster(ctx, opts)
+		coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
+		coordinator.Run()
+		for _, store := range newTestStores(3, "6.0.0") {
+			cluster.PutStore(store)
+		}
+		recoveryController := NewController(cluster)
+		re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
+			2: {},
+			3: {},
+		}, 1, false))
 
-	time.Sleep(time.Second)
-	req := newStoreHeartbeat(1, nil)
-	resp := &pdpb.StoreHeartbeatResponse{}
-	recoveryController.HandleStoreHeartbeat(req, resp)
-	re.Equal(ExitForceLeader, recoveryController.GetStage())
-	req.StoreReport = &pdpb.StoreReport{Step: recoveryController.step}
-	recoveryController.HandleStoreHeartbeat(req, resp)
-	re.Equal(Failed, recoveryController.GetStage())
+		synctest.Sleep(time.Second + time.Nanosecond)
+		req := newStoreHeartbeat(1, nil)
+		resp := &pdpb.StoreHeartbeatResponse{}
+		recoveryController.HandleStoreHeartbeat(req, resp)
+		re.Equal(ExitForceLeader, recoveryController.GetStage())
+		req.StoreReport = &pdpb.StoreReport{Step: recoveryController.step}
+		recoveryController.HandleStoreHeartbeat(req, resp)
+		re.Equal(Failed, recoveryController.GetStage())
 
-	output := recoveryController.Show()
-	re.Len(output, 3)
-	re.Contains(output[1].Details[0], "triggered by error: Exceeds timeout")
+		output := recoveryController.Show()
+		re.Len(output, 3)
+		re.Contains(output[1].Details[0], "triggered by error: Exceeds timeout")
+	})
 }
 
 func TestNoHeartbeatTimeout(t *testing.T) {
-	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
 
-	opts := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, opts)
-	coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
-	coordinator.Run()
-	for _, store := range newTestStores(3, "6.0.0") {
-		cluster.PutStore(store)
-	}
-	recoveryController := NewController(cluster)
-	re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
-		2: {},
-		3: {},
-	}, 1, false))
+		opts := mockconfig.NewTestOptions()
+		cluster := mockcluster.NewCluster(ctx, opts)
+		coordinator := schedule.NewCoordinator(ctx, cluster, hbstream.NewTestHeartbeatStreams(ctx, cluster, true))
+		coordinator.Run()
+		for _, store := range newTestStores(3, "6.0.0") {
+			cluster.PutStore(store)
+		}
+		recoveryController := NewController(cluster)
+		re.NoError(recoveryController.RemoveFailedStores(map[uint64]struct{}{
+			2: {},
+			3: {},
+		}, 1, false))
 
-	time.Sleep(time.Second)
-	recoveryController.Show()
-	re.Equal(ExitForceLeader, recoveryController.GetStage())
+		synctest.Sleep(time.Second + time.Nanosecond)
+		recoveryController.Show()
+		re.Equal(ExitForceLeader, recoveryController.GetStage())
+	})
 }
 
 func TestExitForceLeader(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -1517,8 +1495,7 @@ func TestExitForceLeader(t *testing.T) {
 
 func TestStep(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -1572,8 +1549,7 @@ func TestStep(t *testing.T) {
 
 func TestOnHealthyRegions(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -1648,8 +1624,7 @@ func TestOnHealthyRegions(t *testing.T) {
 
 func TestCreateEmptyRegion(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -1757,8 +1732,7 @@ func TestCreateEmptyRegion(t *testing.T) {
 
 func TestRangeOverlap1(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -1852,8 +1826,7 @@ func TestRangeOverlap1(t *testing.T) {
 
 func TestRangeOverlap2(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -1946,8 +1919,7 @@ func TestRangeOverlap2(t *testing.T) {
 
 func TestRemoveFailedStores(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -1987,8 +1959,7 @@ func TestRemoveFailedStores(t *testing.T) {
 
 func TestAbortFailedStoresRemoval(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -2024,8 +1995,7 @@ func TestAbortFailedStoresRemoval(t *testing.T) {
 
 func TestUnsafeRecoveryStepIsUniqueAcrossRuns(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -2056,8 +2026,7 @@ func TestUnsafeRecoveryStepIsUniqueAcrossRuns(t *testing.T) {
 
 func TestFinishRetriesCacheResetBeforeLeavingRunningStage(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	cluster := &resetTrackingCluster{
 		Cluster:  mockcluster.NewCluster(ctx, mockconfig.NewTestOptions()),
@@ -2099,8 +2068,7 @@ func TestFinishRetriesCacheResetBeforeLeavingRunningStage(t *testing.T) {
 
 func TestFinishDoesNotHoldControllerLockDuringCacheReset(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	resetStarted := make(chan struct{})
 	finishReset := make(chan struct{})
@@ -2152,8 +2120,7 @@ func TestFinishDoesNotHoldControllerLockDuringCacheReset(t *testing.T) {
 
 func TestRunning(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -2174,8 +2141,7 @@ func TestRunning(t *testing.T) {
 
 func TestEpochComparison(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -2276,8 +2242,7 @@ func getTestDeployPath(storeID uint64) string {
 
 func TestTiFlashOrphanedPeerDemote(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)
@@ -2402,8 +2367,7 @@ func TestTiFlashOrphanedPeerDemote(t *testing.T) {
 
 func TestSelectLeader(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)

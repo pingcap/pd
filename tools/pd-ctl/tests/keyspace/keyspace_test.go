@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -37,6 +38,7 @@ import (
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 	api "github.com/tikv/pd/server/apiv2/handlers"
 	"github.com/tikv/pd/server/config"
 	pdTests "github.com/tikv/pd/tests"
@@ -48,8 +50,7 @@ import (
 // So we need another cluster to run this test.
 func TestKeyspace(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/keyspace/acceleratedAllocNodes", `return(true)`))
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/tso/fastGroupSplitPatroller", `return(true)`))
 	re.NoError(failpoint.Enable("github.com/tikv/pd/server/delayStartServerLoop", `return(true)`))
@@ -586,8 +587,8 @@ func (suite *keyspaceTestSuite) TestSetPlacementWithTiFlash() {
 	meta := suite.mustCreateKeyspace(api.CreateKeyspaceParams{Name: "tiflash_test"})
 	keyspaceID := meta.GetId()
 	bound := keyspace.MakeRegionBound(keyspaceID)
-	regionStartKey := append([]byte(nil), bound.TxnLeftBound...)
-	regionEndKey := append([]byte(nil), bound.TxnRightBound...)
+	regionStartKey := slices.Clone(bound.TxnLeftBound)
+	regionEndKey := slices.Clone(bound.TxnRightBound)
 	regionStartKeyHex := hex.EncodeToString(regionStartKey)
 	regionEndKeyHex := hex.EncodeToString(regionEndKey)
 
@@ -660,13 +661,13 @@ func (suite *keyspaceTestSuite) TestSetPlacementWithTiFlash() {
 	region := core.NewRegionInfo(
 		&metapb.Region{
 			Id:       uint64(1000),
-			StartKey: append([]byte(nil), regionStartKey...),
-			EndKey:   append([]byte(nil), regionEndKey...),
+			StartKey: slices.Clone(regionStartKey),
+			EndKey:   slices.Clone(regionEndKey),
 			Peers:    peers,
 		},
 		peers[0],
 	)
-	leaderServer.GetRaftCluster().HandleRegionHeartbeat(region)
+	re.NoError(leaderServer.GetRaftCluster().HandleRegionHeartbeat(region))
 
 	// Wait for bundles to apply and ensure both rules match the region
 	testutil.Eventually(re, func() bool {
@@ -892,4 +893,40 @@ func (suite *keyspaceTestSuite) TestShowKeyspaceRange() {
 	output, err = tests.ExecuteCommand(ctl.GetRootCmd(), args...)
 	re.NoError(err)
 	re.Contains(string(output), "Fail")
+}
+
+func (suite *keyspaceTestSuite) TestGCModePolicy() {
+	re := suite.Require()
+	mode, opposite := "unified", "keyspace_level"
+	if kerneltype.IsNextGen() {
+		mode, opposite = opposite, mode
+	}
+	meta := suite.mustCreateKeyspace(api.CreateKeyspaceParams{Name: "gc_policy"})
+	re.Equal(mode, meta.Config[keyspace.GCManagementType])
+	output, err := tests.ExecuteCommand(ctl.GetRootCmd(), "-u", suite.pdAddr, "keyspace", "update-config", meta.Name, "--update", "gc_management_type="+mode)
+	re.NoError(err)
+	re.NoError(json.Unmarshal(output, &meta))
+	re.Equal(mode, meta.Config[keyspace.GCManagementType])
+	for _, flags := range [][]string{{"--update", "gc_management_type=" + opposite}, {"--update", "gc_management_type=invalid"}, {"--update", "safe_point_version=v2"}, {"--remove", "safe_point_version"}} {
+		args := append([]string{"-u", suite.pdAddr, "keyspace", "update-config", meta.Name}, flags...)
+		output, err = tests.ExecuteCommand(ctl.GetRootCmd(), args...)
+		re.NoError(err)
+		re.Contains(string(output), "400")
+	}
+	// Repeat a grandfathered mode and reject the reverse conversion as well.
+	historical, err := pdTests.CreateKeyspaceWithHistoricalGCMode(suite.ctx, suite.cluster.GetLeaderServer().GetServer(), &keyspace.CreateKeyspaceRequest{Name: "gc_history", Config: map[string]string{keyspace.GCManagementType: opposite}})
+	re.NoError(err)
+	output, err = tests.ExecuteCommand(ctl.GetRootCmd(), "-u", suite.pdAddr, "keyspace", "update-config", historical.Name, "--update", "gc_management_type="+opposite)
+	re.NoError(err)
+	re.NoError(json.Unmarshal(output, &meta))
+	re.Equal(opposite, meta.Config[keyspace.GCManagementType])
+	output, err = tests.ExecuteCommand(ctl.GetRootCmd(), "-u", suite.pdAddr, "keyspace", "update-config", historical.Name, "--update", "gc_management_type="+mode)
+	re.NoError(err)
+	re.Contains(string(output), "400")
+
+	for index, config := range []string{"gc_management_type=" + opposite, "gc_management_type=invalid", "safe_point_version=v2"} {
+		output, err = tests.ExecuteCommand(ctl.GetRootCmd(), "-u", suite.pdAddr, "keyspace", "create", fmt.Sprintf("gc_rejected_%d", index), "--config", config)
+		re.NoError(err)
+		re.Contains(string(output), "400")
+	}
 }

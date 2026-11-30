@@ -357,17 +357,34 @@ func getConfig(c *gin.Context) {
 		c.String(resp.StatusCode, fmt.Sprintf("primary returned non-200 status: %s", string(body)))
 		return
 	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		c.String(http.StatusInternalServerError, "failed to read primary's config: "+err.Error())
+		return
+	}
 	var primaryCfg config.Config
-	if err := json.NewDecoder(resp.Body).Decode(&primaryCfg); err != nil {
+	if err := json.Unmarshal(body, &primaryCfg); err != nil {
 		c.String(http.StatusInternalServerError, "failed to decode primary's config: "+err.Error())
 		return
 	}
+	var fields struct {
+		Schedule json.RawMessage `json:"schedule"`
+	}
+	if err := json.Unmarshal(body, &fields); err != nil {
+		c.String(http.StatusInternalServerError, "failed to decode primary's config: "+err.Error())
+		return
+	}
+	if len(fields.Schedule) != 0 {
+		if err := primaryCfg.Schedule.MigrateDeprecatedFlagsFromJSON(fields.Schedule); err != nil {
+			c.String(http.StatusInternalServerError, "failed to migrate primary's config: "+err.Error())
+			return
+		}
+	}
 
 	// Schedule and Replication are dynamic configs managed by primary, so we need to merge them.
-	mergedCfg := localCfg
-	mergedCfg.Schedule = primaryCfg.Schedule
-	mergedCfg.Replication = primaryCfg.Replication
-	c.IndentedJSON(http.StatusOK, &mergedCfg)
+	localCfg.Schedule = primaryCfg.Schedule
+	localCfg.Replication = primaryCfg.Replication
+	c.IndentedJSON(http.StatusOK, localCfg)
 }
 
 // @Tags     admin
@@ -1360,7 +1377,7 @@ func accelerateRegionsScheduleInRanges(c *gin.Context) {
 		}
 		startKeys = append(startKeys, startKey)
 		endKeys = append(endKeys, endKey)
-		msgBuilder.WriteString(fmt.Sprintf("[%s,%s), ", startKeyHex, endKeyHex))
+		fmt.Fprintf(&msgBuilder, "[%s,%s), ", startKeyHex, endKeyHex)
 	}
 	err = handler.AccelerateRegionsScheduleInRanges(startKeys, endKeys, limit)
 	if err != nil {
@@ -1685,6 +1702,7 @@ func getBasicCluster(c *gin.Context, svr *scheserver.Server) (*pdcore.BasicClust
 // @Tags     affinity-groups
 // @Summary  List all affinity groups.
 // @Param    ids  query  []string  false  "Optional affinity group IDs. Repeat as ids=a&ids=b."
+// @Param    prefix  query  string  false  "Optional prefix that the IDs of the listed groups start with."
 // @Produce  json
 // @Success  200  {object}  AffinityGroupsResponse
 // @Failure  400  {string}  string  "The input is invalid."
@@ -1696,19 +1714,10 @@ func getAllAffinityGroups(c *gin.Context) {
 		return
 	}
 
-	rawIDs := c.QueryArray("ids")
-	var (
-		groupStates map[string]*affinity.GroupState
-		err         error
-	)
-	if len(rawIDs) == 0 {
-		groupStates = affinity.CollectAllGroupStates(manager)
-	} else {
-		groupStates, err = affinity.CollectGroupStates(manager, rawIDs)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
-			return
-		}
+	groupStates, err := affinity.CollectGroupStatesByQuery(manager, c.QueryArray("ids"), c.Query("prefix"))
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
+		return
 	}
 
 	resp := AffinityGroupsResponse{
@@ -1722,6 +1731,7 @@ func getAllAffinityGroups(c *gin.Context) {
 // @Param    group_id  path  string  true  "The group id of the affinity group"
 // @Produce  json
 // @Success  200  {object}  *affinity.GroupState
+// @Failure  400  {string}  string  "The input is invalid."
 // @Failure  404  {string}  string  "Affinity group not found."
 // @Failure  500  {string}  string  "PD server failed to proceed the request."
 // @Router   /affinity-groups/{group_id} [get]
@@ -1734,7 +1744,7 @@ func getAffinityGroup(c *gin.Context) {
 	groupState, err := manager.CheckAndGetAffinityGroupState(groupID)
 	if err != nil {
 		switch {
-		case errs.ErrInvalidGroupID.Equal(err):
+		case errs.ErrInvalidGroupID.Equal(err), errs.ErrAffinityGroupContent.Equal(err):
 			c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
 		case errs.ErrAffinityGroupNotFound.Equal(err):
 			c.AbortWithStatusJSON(http.StatusNotFound, err.Error())

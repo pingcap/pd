@@ -17,7 +17,6 @@ package api
 import (
 	"context"
 	"net/http"
-	"time"
 
 	"github.com/unrolled/render"
 	"github.com/urfave/negroni/v3"
@@ -30,6 +29,7 @@ import (
 	"github.com/tikv/pd/pkg/utils/requestutil"
 	"github.com/tikv/pd/server"
 	"github.com/tikv/pd/server/cluster"
+	"github.com/tikv/pd/server/config"
 )
 
 // serviceMiddlewareBuilder is used to build service middleware for HTTP api
@@ -59,12 +59,13 @@ func newRequestInfoMiddleware(s *server.Server) negroni.Handler {
 }
 
 func (rm *requestInfoMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
-	if !rm.svr.GetServiceMiddlewarePersistOptions().IsAuditEnabled() && !rm.svr.GetServiceMiddlewarePersistOptions().IsRateLimitEnabled() {
+	if !rm.svr.GetServiceMiddlewarePersistOptions().IsAuditEnabled() &&
+		!rm.svr.GetServiceMiddlewarePersistOptions().IsRateLimitEnabled() {
 		next(w, r)
 		return
 	}
 
-	requestInfo := requestutil.GetRequestInfo(r)
+	requestInfo := requestutil.GetRequestInfoWithoutBody(r)
 	r = r.WithContext(requestutil.WithRequestInfo(r.Context(), requestInfo))
 
 	failpoint.Inject("addRequestInfoMiddleware", func() {
@@ -168,8 +169,14 @@ func isFollowerSyncedClusterRequest(r *http.Request) bool {
 	return v
 }
 
+type auditServer interface {
+	GetAuditBackend() []audit.Backend
+	GetServiceMiddlewarePersistOptions() *config.ServiceMiddlewarePersistOptions
+	GetServiceAuditBackendLabels(string) *audit.BackendLabels
+}
+
 type auditMiddleware struct {
-	svr *server.Server
+	svr auditServer
 }
 
 func newAuditMiddleware(s *server.Server) negroni.Handler {
@@ -185,37 +192,17 @@ func (s *auditMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next
 
 	requestInfo, ok := requestutil.RequestInfoFrom(r.Context())
 	if !ok {
-		requestInfo = requestutil.GetRequestInfo(r)
+		requestInfo = requestutil.GetRequestInfoWithoutBody(r)
 	}
-
 	labels := s.svr.GetServiceAuditBackendLabels(requestInfo.ServiceLabel)
 	if labels == nil {
 		next(w, r)
 		return
 	}
-
-	beforeNextBackends := make([]audit.Backend, 0)
-	afterNextBackends := make([]audit.Backend, 0)
-	for _, backend := range s.svr.GetAuditBackend() {
-		if backend.Match(labels) {
-			if backend.ProcessBeforeHandler() {
-				beforeNextBackends = append(beforeNextBackends, backend)
-			} else {
-				afterNextBackends = append(afterNextBackends, backend)
-			}
-		}
+	if !ok {
+		r = r.WithContext(requestutil.WithRequestInfo(r.Context(), requestInfo))
 	}
-	for _, backend := range beforeNextBackends {
-		backend.ProcessHTTPRequest(r)
-	}
-
-	next(w, r)
-
-	endTime := time.Now().Unix()
-	r = r.WithContext(requestutil.WithEndTime(r.Context(), endTime))
-	for _, backend := range afterNextBackends {
-		backend.ProcessHTTPRequest(r)
-	}
+	audit.ProcessHTTPRequest(w, r, labels, s.svr.GetAuditBackend(), next)
 }
 
 type rateLimitMiddleware struct {
@@ -234,7 +221,7 @@ func (s *rateLimitMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request, 
 	}
 	requestInfo, ok := requestutil.RequestInfoFrom(r.Context())
 	if !ok {
-		requestInfo = requestutil.GetRequestInfo(r)
+		requestInfo = requestutil.GetRequestInfoWithoutBody(r)
 	}
 
 	// There is no need to check whether rateLimiter is nil. CreateServer ensures that it is created

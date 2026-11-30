@@ -22,9 +22,11 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
@@ -81,6 +83,9 @@ func (suite *tsoKeyspaceGroupManagerTestSuite) allocID() uint32 {
 }
 
 func TestTSOKeyspaceGroupManagerSuite(t *testing.T) {
+	const cleaner = "github.com/tikv/pd/pkg/tso/fastDeletedGroupCleaner"
+	require.NoError(t, failpoint.Enable(cleaner, "return(true)"))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(cleaner)) })
 	suite.Run(t, &tsoKeyspaceGroupManagerTestSuite{})
 }
 
@@ -163,10 +168,10 @@ func (suite *tsoKeyspaceGroupManagerTestSuite) TestMultiNodes() {
 		req := tsopb.FindGroupByKeyspaceIDRequest{
 			Header: &tsopb.RequestHeader{
 				ClusterId:       clusterID,
-				KeyspaceId:      keyspaceID,
+				Keyspace:        &tsopb.RequestHeader_KeyspaceId{KeyspaceId: keyspaceID},
 				KeyspaceGroupId: groupID,
 			},
-			KeyspaceId:  keyspaceID,
+			Keyspace:    &tsopb.FindGroupByKeyspaceIDRequest_KeyspaceId{KeyspaceId: keyspaceID},
 			ModRevision: 0,
 		}
 		for i, server := range serverList {
@@ -250,10 +255,10 @@ func (suite *tsoKeyspaceGroupManagerTestSuite) TestWatchFailed() {
 		req := tsopb.FindGroupByKeyspaceIDRequest{
 			Header: &tsopb.RequestHeader{
 				ClusterId:       clusterID,
-				KeyspaceId:      keyspaceID,
+				Keyspace:        &tsopb.RequestHeader_KeyspaceId{KeyspaceId: keyspaceID},
 				KeyspaceGroupId: groupID,
 			},
-			KeyspaceId:  keyspaceID,
+			Keyspace:    &tsopb.FindGroupByKeyspaceIDRequest_KeyspaceId{KeyspaceId: keyspaceID},
 			ModRevision: requestModRevision,
 		}
 		return tsopb.NewTSOClient(conn).FindGroupByKeyspaceID(ctx, &req)
@@ -404,6 +409,7 @@ func (suite *tsoKeyspaceGroupManagerTestSuite) TestClientDoesNotFallbackToDefaul
 func (suite *tsoKeyspaceGroupManagerTestSuite) TestKeyspacesServedByDefaultKeyspaceGroup() {
 	// There is only default keyspace group. Any keyspace, which hasn't been assigned to
 	// a keyspace group before, will be served by the default keyspace group.
+	as := assert.New(suite.T())
 	re := suite.Require()
 	testutil.Eventually(re, func() bool {
 		for _, keyspaceID := range []uint32{0, 1, 2} {
@@ -452,7 +458,7 @@ func (suite *tsoKeyspaceGroupManagerTestSuite) TestKeyspacesServedByDefaultKeysp
 	clients := utils.WaitForMultiKeyspacesTSOAvailable(
 		suite.ctx, re, keyspaceIDs, []string{suite.pdLeaderServer.GetAddr()})
 	re.Len(keyspaceIDs, len(clients))
-	utils.CheckMultiKeyspacesTSO(suite.ctx, re, clients, func() {
+	utils.CheckMultiKeyspacesTSO(suite.ctx, as, clients, func() {
 		time.Sleep(3 * time.Second)
 	})
 	for _, client := range clients {
@@ -497,6 +503,7 @@ func (suite *tsoKeyspaceGroupManagerTestSuite) waitKeyspaceReady(groupIDs []uint
 func (suite *tsoKeyspaceGroupManagerTestSuite) TestKeyspacesServedByNonDefaultKeyspaceGroups() {
 	// Create multiple keyspace groups, and every keyspace should be served by one of them
 	// on a tso server.
+	as := assert.New(suite.T())
 	re := suite.Require()
 
 	// Create 3 keyspace groups with 2 keyspaces each.
@@ -560,7 +567,7 @@ func (suite *tsoKeyspaceGroupManagerTestSuite) TestKeyspacesServedByNonDefaultKe
 	clients := utils.WaitForMultiKeyspacesTSOAvailable(
 		suite.ctx, re, keyspaceIDs, []string{suite.pdLeaderServer.GetAddr()})
 	re.Len(keyspaceIDs, len(clients))
-	utils.CheckMultiKeyspacesTSO(suite.ctx, re, clients, func() {
+	utils.CheckMultiKeyspacesTSO(suite.ctx, as, clients, func() {
 		time.Sleep(3 * time.Second)
 	})
 	for _, client := range clients {
@@ -767,6 +774,7 @@ func (suite *tsoKeyspaceGroupManagerTestSuite) TestTSOKeyspaceGroupSplitClient()
 func (suite *tsoKeyspaceGroupManagerTestSuite) dispatchClient(
 	re *require.Assertions, keyspaceID, keyspaceGroupID uint32,
 ) context.CancelFunc {
+	as := assert.New(suite.T())
 	// Make sure the primary of the keyspace group is elected.
 	primary, err := suite.tsoCluster.
 		WaitForPrimaryServing(re, keyspaceID, keyspaceGroupID).
@@ -782,10 +790,9 @@ func (suite *tsoKeyspaceGroupManagerTestSuite) dispatchClient(
 		wg                        sync.WaitGroup
 		ctx, cancel               = context.WithCancel(suite.ctx)
 		lastPhysical, lastLogical int64
+		successfulRequests        atomic.Uint64
 	)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		defer tsoClient.Close()
 		for {
 			select {
@@ -805,23 +812,35 @@ func (suite *tsoKeyspaceGroupManagerTestSuite) dispatchClient(
 					errors.Is(err, clierrs.ErrClientTSOStreamClosed) {
 					continue
 				}
-				re.FailNow(fmt.Sprintf("%+v", err))
+				as.Fail(fmt.Sprintf("%+v", err))
+				return
 			}
 			if physical == lastPhysical {
-				re.Greater(logical, lastLogical)
+				if !as.Greater(logical, lastLogical) {
+					return
+				}
 			} else {
-				re.Greater(physical, lastPhysical)
+				if !as.Greater(physical, lastPhysical) {
+					return
+				}
 			}
 			lastPhysical, lastLogical = physical, logical
+			successfulRequests.Add(1)
 		}
-	}()
-	return func() {
-		// Wait for a while to make sure the client has sent more TSO requests.
-		time.Sleep(time.Second)
-		// Cancel the context to stop the client.
+	})
+	stop := sync.OnceFunc(func() {
 		cancel()
-		// Wait for the client to stop.
 		wg.Wait()
+	})
+	suite.T().Cleanup(stop)
+	const requestCount = 10
+	// Establish monotonic requests before the caller changes group membership.
+	testutil.Eventually(re, func() bool { return successfulRequests.Load() >= requestCount })
+	return func() {
+		defer stop()
+		completed := successfulRequests.Load()
+		// Keep the same client running until it has also served requests after the transition.
+		testutil.Eventually(re, func() bool { return successfulRequests.Load() >= completed+requestCount })
 	}
 }
 
@@ -855,8 +874,7 @@ func waitFinishAllocNodes(re *require.Assertions, server *tests.TestServer, grou
 
 func TestTwiceSplitKeyspaceGroup(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/keyspace/acceleratedAllocNodes", `return(true)`))
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/tso/fastGroupSplitPatroller", `return(true)`))
 
@@ -950,6 +968,14 @@ func (suite *tsoKeyspaceGroupManagerTestSuite) TestTSOKeyspaceGroupMerge() {
 	// Set the TSO of the keyspace group `firstID` to a large value.
 	err = suite.tsoCluster.GetPrimaryServer(2222, firstID).ResetTS(tsoutil.GenerateTS(&ts), false, true, firstID)
 	re.NoError(err)
+	readKeyspaceTS := func() pdpb.Timestamp {
+		client := utils.SetupClientWithKeyspaceID(suite.ctx, re, 2222, []string{suite.pdLeaderServer.GetAddr()})
+		defer client.Close()
+		physical, logical, err := client.GetTS(suite.ctx)
+		re.NoError(err)
+		return pdpb.Timestamp{Physical: physical, Logical: logical}
+	}
+	before := readKeyspaceTS()
 	// Merge the keyspace group `firstID` and `secondID` to the default keyspace group.
 	handlersutil.MustMergeKeyspaceGroup(re, suite.pdLeaderServer, constant.DefaultKeyspaceGroupID, &handlers.MergeKeyspaceGroupsParams{
 		MergeList: []uint32{firstID, secondID},
@@ -970,6 +996,8 @@ func (suite *tsoKeyspaceGroupManagerTestSuite) TestTSOKeyspaceGroupMerge() {
 		}
 		return err == nil && tsoutil.CompareTimestamp(&mergedTS, &pdpb.Timestamp{}) > 0
 	}, testutil.WithTickInterval(5*time.Second), testutil.WithWaitFor(time.Minute))
+	after := readKeyspaceTS()
+	re.Positive(tsoutil.CompareTimestamp(&after, &before), "before merge: %v, after merge: %v", &before, &after)
 	re.Positive(tsoutil.CompareTimestamp(&mergedTS, &ts))
 }
 
@@ -1053,8 +1081,7 @@ func (suite *tsoKeyspaceGroupManagerTestSuite) TestTSOKeyspaceGroupMergeBeforeIn
 // See https://github.com/tikv/pd/issues/6748
 func TestGetTSOImmediately(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/tso/fastPrimaryPriorityCheck", `return(true)`))
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/keyspace/acceleratedAllocNodes", `return(true)`))
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/tso/fastGroupSplitPatroller", `return(true)`))

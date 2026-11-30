@@ -26,7 +26,6 @@ import (
 
 	"github.com/unrolled/render"
 
-	"github.com/pingcap/errcode"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
@@ -80,7 +79,7 @@ func (h *confHandler) GetConfig(w http.ResponseWriter, r *http.Request) {
 		mergedCfg := localCfg
 		mergedCfg.Replication = leaderCfg.Replication
 		mergedCfg.Schedule = leaderCfg.Schedule
-		h.rd.JSON(w, http.StatusOK, mergedCfg)
+		h.rd.JSON(w, http.StatusOK, server.RedactedConfig(mergedCfg))
 		return
 	}
 	cfg := h.svr.GetConfig()
@@ -96,7 +95,7 @@ func (h *confHandler) GetConfig(w http.ResponseWriter, r *http.Request) {
 	} else {
 		cfg.Schedule.MaxMergeRegionKeys = cfg.Schedule.GetMaxMergeRegionKeys()
 	}
-	h.rd.JSON(w, http.StatusOK, cfg)
+	h.rd.JSON(w, http.StatusOK, server.RedactedConfig(cfg))
 }
 
 // GetDefaultConfig gets the default config.
@@ -165,20 +164,45 @@ func (h *confHandler) SetConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	schedulePatch := make(map[string]any)
 	for k, v := range conf {
-		if s := strings.Split(k, "."); len(s) > 1 {
-			if err := h.updateConfig(cfg, k, v); err != nil {
-				h.rd.JSON(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			continue
+		key := k
+		if !strings.Contains(k, ".") {
+			key = reflectutil.FindJSONFullTagByChildTag(reflect.TypeFor[config.Config](), k)
 		}
-		key := reflectutil.FindJSONFullTagByChildTag(reflect.TypeOf(config.Config{}), k)
 		if key == "" {
 			h.rd.JSON(w, http.StatusBadRequest, fmt.Sprintf("config item %s not found", k))
 			return
 		}
+		if strings.HasPrefix(key, "schedule.") {
+			if h.svr.IsTTLConfigExist(key) {
+				h.rd.JSON(w, http.StatusBadRequest, fmt.Sprintf("need to clean up TTL first for %s", key))
+				return
+			}
+			name := key[strings.LastIndex(key, ".")+1:]
+			if !reflectutil.FindSameFieldByJSON(&cfg.Schedule, map[string]any{name: v}) {
+				h.rd.JSON(w, http.StatusBadRequest, fmt.Sprintf("config item %s not found", name))
+				return
+			}
+			if _, exists := schedulePatch[name]; exists {
+				h.rd.JSON(w, http.StatusBadRequest, fmt.Sprintf("config item %s specified more than once", name))
+				return
+			}
+			schedulePatch[name] = v
+			continue
+		}
 		if err := h.updateConfig(cfg, key, v); err != nil {
+			h.rd.JSON(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if len(schedulePatch) > 0 {
+		// Apply related schedule fields together, so new stores see the new defaults.
+		data, err := json.Marshal(schedulePatch)
+		if err == nil {
+			err = h.svr.PatchScheduleConfig(data)
+		}
+		if err != nil {
 			h.rd.JSON(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -253,9 +277,8 @@ func (h *confHandler) updateMetaServiceGroups(oldCfg, newCfg *config.KeyspaceCon
 		return errors.New("meta-service groups manager is not initialized")
 	}
 	// Use newCfg.MetaServiceGroups directly (not a GetMetaServiceGroups copy) so
-	// the map persisted via newCfg and the map applied to the manager are the
-	// same reference. newCfg is a locally owned clone, so there is no aliasing
-	// with the live config.
+	// the map persisted via newCfg and the map passed to the manager have the
+	// same normalized contents. The manager takes ownership of its own copy.
 	newGroups := newCfg.MetaServiceGroups
 	// Normalize (trim/dedup) before computing deletedGroups. Otherwise a
 	// whitespace-padded ID (e.g. " g ") for an existing group g would not match
@@ -296,20 +319,8 @@ func (h *confHandler) updateMicroserviceConfig(config *config.Config, key string
 	return err
 }
 
-func (h *confHandler) updateSchedule(config *config.Config, key string, value any) error {
-	updated, found, err := jsonutil.AddKeyValue(&config.Schedule, key, value)
-	if err != nil {
-		return err
-	}
-
-	if !found {
-		return errors.Errorf("config item %s not found", key)
-	}
-
-	if updated {
-		err = h.svr.SetScheduleConfig(config.Schedule)
-	}
-	return err
+func (h *confHandler) updateSchedule(_ *config.Config, key string, value any) error {
+	return h.svr.SetScheduleConfigItem(key, value)
 }
 
 func (h *confHandler) updateReplication(config *config.Config, key string, value any) error {
@@ -459,21 +470,12 @@ func (h *confHandler) SetScheduleConfig(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	config := h.svr.GetScheduleConfig()
-	err = json.Unmarshal(data, &config)
-	if err != nil {
-		var errCode errcode.ErrorCode
-		err = apiutil.TagJSONError(err)
-		if jsonErr, ok := errors.Cause(err).(apiutil.JSONError); ok {
-			errCode = errcode.NewInvalidInputErr(jsonErr.Err)
-		} else {
-			errCode = errcode.NewInternalErr(err)
+	if err := h.svr.PatchScheduleConfig(data); err != nil {
+		taggedErr := apiutil.TagJSONError(err)
+		if jsonErr, ok := errors.Cause(taggedErr).(apiutil.JSONError); ok {
+			apiutil.ErrorResp(h.rd, w, errs.NewInvalidInputErr(jsonErr.Err))
+			return
 		}
-		apiutil.ErrorResp(h.rd, w, errCode)
-		return
-	}
-
-	if err := h.svr.SetScheduleConfig(*config); err != nil {
 		h.rd.JSON(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -603,13 +605,13 @@ func (h *confHandler) SetClusterVersion(w http.ResponseWriter, r *http.Request) 
 	}
 	version, ok := input["cluster-version"]
 	if !ok {
-		apiutil.ErrorResp(h.rd, w, errcode.NewInvalidInputErr(errors.New("not set cluster-version")))
+		apiutil.ErrorResp(h.rd, w, errs.NewInvalidInputErr(errors.New("not set cluster-version")))
 		return
 	}
 
 	err := h.svr.SetClusterVersion(version)
 	if err != nil {
-		apiutil.ErrorResp(h.rd, w, errcode.NewInternalErr(err))
+		apiutil.ErrorResp(h.rd, w, errs.NewInternalErr(err))
 		return
 	}
 	h.rd.JSON(w, http.StatusOK, "The cluster version is updated.")
@@ -679,9 +681,7 @@ func (h *confHandler) getLeaderConfig() (*config.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	var leaderConfig config.Config
-	err = json.Unmarshal(b, &leaderConfig)
-	return &leaderConfig, err
+	return unmarshalRemoteConfig(b)
 }
 
 func (h *confHandler) getSchedulingServerConfig() (*config.Config, error) {
@@ -702,16 +702,30 @@ func (h *confHandler) getSchedulingServerConfig() (*config.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	var schedulingServerConfig config.Config
-	err = json.Unmarshal(b, &schedulingServerConfig)
-	if err != nil {
+	return unmarshalRemoteConfig(b)
+}
+
+func unmarshalRemoteConfig(data []byte) (*config.Config, error) {
+	var cfg config.Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, err
 	}
-	return &schedulingServerConfig, nil
+	var fields struct {
+		Schedule json.RawMessage `json:"schedule"`
+	}
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	if len(fields.Schedule) != 0 {
+		if err := cfg.Schedule.MigrateDeprecatedFlagsFromJSON(fields.Schedule); err != nil {
+			return nil, err
+		}
+	}
+	return &cfg, nil
 }
 
 func (h *confHandler) updateControllerConfig(key string, value any) error {
-	k := reflectutil.FindJSONFullTagByChildTag(reflect.TypeOf(rm.ControllerConfig{}), key)
+	k := reflectutil.FindJSONFullTagByChildTag(reflect.TypeFor[rm.ControllerConfig](), key)
 	if k == "" {
 		return errors.Errorf("controller config item %s not found", key)
 	}

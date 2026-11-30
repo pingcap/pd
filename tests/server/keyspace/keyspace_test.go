@@ -39,7 +39,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m, testutil.LeakOptions...)
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
 }
 
 type keyspaceTestSuite struct {
@@ -164,7 +164,7 @@ func TestProtectedKeyspace(t *testing.T) {
 			nextGenFlag:           classic,
 			protectedKeyspaceID:   constant.DefaultKeyspaceID,
 			protectedKeyspaceName: constant.DefaultKeyspaceName,
-			gcConfig:              "",
+			gcConfig:              keyspace.UnifiedGC,
 		},
 		{
 			name:                  "nextgen_system_keyspace",

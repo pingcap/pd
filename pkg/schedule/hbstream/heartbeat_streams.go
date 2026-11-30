@@ -45,7 +45,7 @@ type Operation struct {
 	SplitRegion     *pdpb.SplitRegion
 	ChangePeerV2    *pdpb.ChangePeerV2
 	SwitchWitnesses *pdpb.BatchSwitchWitness
-	// PD requires preventing the auto-splitting of this region.
+	// PD enables or disables automatic splitting for this region.
 	ChangeSplit *pdpb.ChangeSplit
 }
 
@@ -148,9 +148,23 @@ func (s *HeartbeatStreams) run() {
 				delete(s.streams, storeID)
 				continue
 			}
+			if store.IsRemoved() {
+				delete(s.streams, storeID)
+				continue
+			}
 			storeAddress := store.GetAddress()
 			if stream, ok := s.streams[storeID]; ok {
-				if err := stream.Send(msg); err != nil {
+				err := stream.Send(msg)
+				// Send can block; re-fetch the store so bury/removal that
+				// happened while it was blocked doesn't recreate a series
+				// DeleteStoreMetrics already deleted for this store.
+				if store = s.storeInformer.GetStore(storeID); store == nil || store.IsRemoved() {
+					if err != nil {
+						delete(s.streams, storeID)
+					}
+					continue
+				}
+				if err != nil {
 					log.Warn("send heartbeat message fail",
 						zap.Uint64("region-id", msg.GetRegionId()), errs.ZapError(errs.ErrGRPCSend, err))
 					delete(s.streams, storeID)
@@ -172,9 +186,21 @@ func (s *HeartbeatStreams) run() {
 					delete(s.streams, storeID)
 					continue
 				}
+				if store.IsRemoved() {
+					delete(s.streams, storeID)
+					continue
+				}
 				storeAddress := store.GetAddress()
 				storeLabel := strconv.FormatUint(storeID, 10)
-				if err := stream.Send(keepAlive); err != nil {
+				err := stream.Send(keepAlive)
+				// Same re-fetch as the msg case above: Send can block across a bury.
+				if store = s.storeInformer.GetStore(storeID); store == nil || store.IsRemoved() {
+					if err != nil {
+						delete(s.streams, storeID)
+					}
+					continue
+				}
+				if err != nil {
 					log.Warn("send keepalive message fail, store maybe disconnected",
 						zap.Uint64("target-store-id", storeID),
 						errs.ZapError(err))
@@ -209,7 +235,8 @@ func (s *HeartbeatStreams) BindStream(storeID uint64, stream HeartbeatStream) {
 	}
 }
 
-// SendMsg sends a message to related store.
+// SendMsg sends a message to related store. ChangeSplit is best effort and may
+// be dropped when the queue is full.
 func (s *HeartbeatStreams) SendMsg(region *core.RegionInfo, op *Operation) {
 	if region.GetLeader() == nil {
 		return
@@ -248,6 +275,16 @@ func (s *HeartbeatStreams) SendMsg(region *core.RegionInfo, op *Operation) {
 		}
 	}
 
+	if op.ChangeSplit != nil {
+		select {
+		case s.msgCh <- resp:
+		default:
+			if store := s.storeInformer.GetStore(region.GetLeader().GetStoreId()); store != nil && !store.IsRemoved() {
+				heartbeatStreamCounter.WithLabelValues(store.GetAddress(), strconv.FormatUint(store.GetID(), 10), "push", "queue-full").Inc()
+			}
+		}
+		return
+	}
 	select {
 	case s.msgCh <- resp:
 	case <-s.hbStreamCtx.Done():
@@ -277,6 +314,17 @@ func (s *HeartbeatStreams) SendErr(errType pdpb.ErrorType, errMsg string, target
 // For test only.
 func (s *HeartbeatStreams) MsgLength() int {
 	return len(s.msgCh)
+}
+
+// PopMsg returns one queued message, or nil if the queue is empty.
+// For test only.
+func (s *HeartbeatStreams) PopMsg() core.RegionHeartbeatResponse {
+	select {
+	case msg := <-s.msgCh:
+		return msg
+	default:
+		return nil
+	}
 }
 
 // Drain consumes message from msgCh when disable background running.
