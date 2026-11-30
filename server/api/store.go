@@ -18,23 +18,21 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/unrolled/render"
 
-	"github.com/pingcap/errcode"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/metapb"
-	"github.com/pingcap/log"
 
+	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/response"
 	sc "github.com/tikv/pd/pkg/schedule/config"
-	"github.com/tikv/pd/pkg/slice"
 	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/server"
 )
@@ -51,21 +49,23 @@ func newStoreHandler(handler *server.Handler, rd *render.Render) *storeHandler {
 	}
 }
 
-// @Tags        store
-// @Summary  Get a store's information.
-// @Param    id  path  integer  true  "Store Id"
-// @Produce     json
-// @Success  200  {object}  response.StoreInfo
-// @Failure  400  {string}  string  "The input is invalid."
-// @Failure  404  {string}  string  "The store does not exist."
-// @Failure     500  {string}  string  "PD server failed to proceed the request."
-// @Router   /store/{id} [get]
+// GetStore gets the store's information.
+//
+//	@Tags		store
+//	@Summary	Get a store's information.
+//	@Param		id	path	integer	true	"Store Id"
+//	@Produce	json
+//	@Success	200	{object}	response.StoreInfo
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Failure	404	{string}	string	"The store does not exist."
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/store/{id} [get]
 func (h *storeHandler) GetStore(w http.ResponseWriter, r *http.Request) {
 	rc := getCluster(r)
 	vars := mux.Vars(r)
 	storeID, errParse := apiutil.ParseUint64VarsField(vars, "id")
 	if errParse != nil {
-		apiutil.ErrorResp(h.rd, w, errcode.NewInvalidInputErr(errParse))
+		apiutil.ErrorResp(h.rd, w, errs.NewInvalidInputErr(errParse))
 		return
 	}
 
@@ -79,23 +79,25 @@ func (h *storeHandler) GetStore(w http.ResponseWriter, r *http.Request) {
 	h.rd.JSON(w, http.StatusOK, storeInfo)
 }
 
-// @Tags     store
-// @Summary  Take down a store from the cluster.
-// @Param    id     path   integer  true  "Store Id"
-// @Param    force  query  string   true  "force"  Enums(true, false)
-// @Produce  json
-// @Success  200  {string}  string  "The store is set as Offline."
-// @Failure  400  {string}  string  "The input is invalid."
-// @Failure  404  {string}  string  "The store does not exist."
-// @Failure  410  {string}  string  "The store has already been removed."
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /store/{id} [delete]
+// DeleteStore offline a store.
+//
+//	@Tags		store
+//	@Summary	Take down a store from the cluster.
+//	@Param		id		path	integer	true	"Store Id"
+//	@Param		force	query	string	true	"force"	Enums(true, false)
+//	@Produce	json
+//	@Success	200	{string}	string	"The store is set as Offline."
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Failure	404	{string}	string	"The store does not exist."
+//	@Failure	410	{string}	string	"The store has already been removed."
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/store/{id} [delete]
 func (h *storeHandler) DeleteStore(w http.ResponseWriter, r *http.Request) {
 	rc := getCluster(r)
 	vars := mux.Vars(r)
 	storeID, errParse := apiutil.ParseUint64VarsField(vars, "id")
 	if errParse != nil {
-		apiutil.ErrorResp(h.rd, w, errcode.NewInvalidInputErr(errParse))
+		apiutil.ErrorResp(h.rd, w, errs.NewInvalidInputErr(errParse))
 		return
 	}
 
@@ -110,22 +112,24 @@ func (h *storeHandler) DeleteStore(w http.ResponseWriter, r *http.Request) {
 	h.rd.JSON(w, http.StatusOK, "The store is set as Offline.")
 }
 
-// @Tags     store
-// @Summary  Set the store's state.
-// @Param    id     path   integer  true  "Store Id"
-// @Param    state  query  string   true  "state"  Enums(Up, Offline)
-// @Produce  json
-// @Success  200  {string}  string  "The store's state is updated."
-// @Failure  400  {string}  string  "The input is invalid."
-// @Failure  404  {string}  string  "The store does not exist."
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /store/{id}/state [post]
+// SetStoreState sets the store's state.
+//
+//	@Tags		store
+//	@Summary	Set the store's state.
+//	@Param		id		path	integer	true	"Store Id"
+//	@Param		state	query	string	true	"state"	Enums(Up, Offline)
+//	@Produce	json
+//	@Success	200	{string}	string	"The store's state is updated."
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Failure	404	{string}	string	"The store does not exist."
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/store/{id}/state [post]
 func (h *storeHandler) SetStoreState(w http.ResponseWriter, r *http.Request) {
 	rc := getCluster(r)
 	vars := mux.Vars(r)
 	storeID, errParse := apiutil.ParseUint64VarsField(vars, "id")
 	if errParse != nil {
-		apiutil.ErrorResp(h.rd, w, errcode.NewInvalidInputErr(errParse))
+		apiutil.ErrorResp(h.rd, w, errs.NewInvalidInputErr(errParse))
 		return
 	}
 	stateStr := r.URL.Query().Get("state")
@@ -162,27 +166,35 @@ func (h *storeHandler) responseStoreErr(w http.ResponseWriter, err error, storeI
 	}
 }
 
+// SetStoreLabel sets the store's label.
 // FIXME: details of input json body params
-// @Tags     store
-// @Summary  Set the store's label.
-// @Param    id    path  integer  true  "Store Id"
-// @Param    body  body  object   true  "Labels in json format"
-// @Produce  json
-// @Success  200  {string}  string  "The store's label is updated."
-// @Failure  400  {string}  string  "The input is invalid."
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /store/{id}/label [post]
+//
+//	@Tags		store
+//	@Summary	Set the store's label.
+//	@Param		id		path	integer	true	"Store Id"
+//	@Param		body	body	object	true	"Labels in json format"
+//	@Produce	json
+//	@Success	200	{string}	string	"The store's label is updated."
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/store/{id}/label [post]
 func (h *storeHandler) SetStoreLabel(w http.ResponseWriter, r *http.Request) {
 	rc := getCluster(r)
 	vars := mux.Vars(r)
 	storeID, errParse := apiutil.ParseUint64VarsField(vars, "id")
 	if errParse != nil {
-		apiutil.ErrorResp(h.rd, w, errcode.NewInvalidInputErr(errParse))
+		apiutil.ErrorResp(h.rd, w, errs.NewInvalidInputErr(errParse))
 		return
 	}
 
 	var input map[string]string
 	if err := apiutil.ReadJSONRespondError(h.rd, w, r.Body, &input); err != nil {
+		return
+	}
+
+	// EngineKey is set by TiKV/TiFlash and should not be modified by user
+	if _, ok := input[core.EngineKey]; ok {
+		apiutil.ErrorResp(h.rd, w, errs.NewInvalidInputErr(errors.Errorf("label key %q is reserved", core.EngineKey)))
 		return
 	}
 
@@ -195,7 +207,7 @@ func (h *storeHandler) SetStoreLabel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := sc.ValidateLabels(labels); err != nil {
-		apiutil.ErrorResp(h.rd, w, errcode.NewInvalidInputErr(err))
+		apiutil.ErrorResp(h.rd, w, errs.NewInvalidInputErr(err))
 		return
 	}
 
@@ -208,21 +220,23 @@ func (h *storeHandler) SetStoreLabel(w http.ResponseWriter, r *http.Request) {
 	h.rd.JSON(w, http.StatusOK, "The store's label is updated.")
 }
 
-// @Tags     store
-// @Summary  delete the store's label.
-// @Param    id    path  integer  true  "Store Id"
-// @Param    body  body  object   true  "Labels in json format"
-// @Produce  json
-// @Success  200  {string}  string  "The label is deleted for store."
-// @Failure  400  {string}  string  "The input is invalid."
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /store/{id}/label [delete]
+// DeleteStoreLabel deletes the store's label.
+//
+//	@Tags		store
+//	@Summary	delete the store's label.
+//	@Param		id		path	integer	true	"Store Id"
+//	@Param		body	body	object	true	"Labels in json format"
+//	@Produce	json
+//	@Success	200	{string}	string	"The label is deleted for store."
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/store/{id}/label [delete]
 func (h *storeHandler) DeleteStoreLabel(w http.ResponseWriter, r *http.Request) {
 	rc := getCluster(r)
 	vars := mux.Vars(r)
 	storeID, errParse := apiutil.ParseUint64VarsField(vars, "id")
 	if errParse != nil {
-		apiutil.ErrorResp(h.rd, w, errcode.NewInvalidInputErr(errParse))
+		apiutil.ErrorResp(h.rd, w, errs.NewInvalidInputErr(errParse))
 		return
 	}
 
@@ -231,7 +245,12 @@ func (h *storeHandler) DeleteStoreLabel(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err := sc.ValidateLabelKey(labelKey); err != nil {
-		apiutil.ErrorResp(h.rd, w, errcode.NewInvalidInputErr(err))
+		apiutil.ErrorResp(h.rd, w, errs.NewInvalidInputErr(err))
+		return
+	}
+	// EngineKey is set by TiKV/TiFlash and should not be modified by user
+	if labelKey == core.EngineKey {
+		apiutil.ErrorResp(h.rd, w, errs.NewInvalidInputErr(errors.Errorf("can't modify label key %q", core.EngineKey)))
 		return
 	}
 	if err := rc.DeleteStoreLabel(storeID, labelKey); err != nil {
@@ -242,22 +261,24 @@ func (h *storeHandler) DeleteStoreLabel(w http.ResponseWriter, r *http.Request) 
 	h.rd.JSON(w, http.StatusOK, fmt.Sprintf("The label %s is deleted for store %d.", labelKey, storeID))
 }
 
+// SetStoreWeight sets the store's leader/region weight.
 // FIXME: details of input json body params
-// @Tags     store
-// @Summary  Set the store's leader/region weight.
-// @Param    id    path  integer  true  "Store Id"
-// @Param    body  body  object   true  "json params"
-// @Produce  json
-// @Success  200  {string}  string  "The store's weight is updated."
-// @Failure  400  {string}  string  "The input is invalid."
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /store/{id}/weight [post]
+//
+//	@Tags		store
+//	@Summary	Set the store's leader/region weight.
+//	@Param		id		path	integer	true	"Store Id"
+//	@Param		body	body	object	true	"json params"
+//	@Produce	json
+//	@Success	200	{string}	string	"The store's weight is updated."
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/store/{id}/weight [post]
 func (h *storeHandler) SetStoreWeight(w http.ResponseWriter, r *http.Request) {
 	rc := getCluster(r)
 	vars := mux.Vars(r)
 	storeID, errParse := apiutil.ParseUint64VarsField(vars, "id")
 	if errParse != nil {
-		apiutil.ErrorResp(h.rd, w, errcode.NewInvalidInputErr(errParse))
+		apiutil.ErrorResp(h.rd, w, errs.NewInvalidInputErr(errParse))
 		return
 	}
 
@@ -295,18 +316,25 @@ func (h *storeHandler) SetStoreWeight(w http.ResponseWriter, r *http.Request) {
 	h.rd.JSON(w, http.StatusOK, "The store's weight is updated.")
 }
 
+// SetStoreLimit sets the store's limit.
 // FIXME: details of input json body params
-// @Tags     store
-// @Summary  Set the store's limit.
-// @Param    ttlSecond  query  integer  false  "ttl param is only for BR and lightning now. Don't use it."
-// @Param    id         path   integer  true   "Store Id"
-// @Param    body       body   object   true   "json params"
-// @Produce  json
-// @Success  200  {string}  string  "The store's limit is updated."
-// @Failure  400  {string}  string  "The input is invalid."
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /store/{id}/limit [post]
+//
+//	@Tags		store
+//	@Summary	Set the store's limit.
+//	@Param		id			path	integer	true	"Store Id"
+//	@Param		ttlSecond	query	integer	false	"Deprecated"
+//	@Param		body		body	object	true	"json params"
+//	@Produce	json
+//	@Success	200	{string}	string	"The store's limit is updated."
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/store/{id}/limit [post]
 func (h *storeHandler) SetStoreLimit(w http.ResponseWriter, r *http.Request) {
+	if ttlSec := r.URL.Query().Get("ttlSecond"); ttlSec != "" {
+		h.rd.JSON(w, http.StatusBadRequest, "ttlSecond is deprecated")
+		return
+	}
+
 	rc := getCluster(r)
 	if version := rc.GetScheduleConfig().StoreLimitVersion; version != storelimit.VersionV1 {
 		h.rd.JSON(w, http.StatusBadRequest, fmt.Sprintf("current store limit version:%s not support set limit", version))
@@ -315,7 +343,7 @@ func (h *storeHandler) SetStoreLimit(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	storeID, errParse := apiutil.ParseUint64VarsField(vars, "id")
 	if errParse != nil {
-		apiutil.ErrorResp(h.rd, w, errcode.NewInvalidInputErr(errParse))
+		apiutil.ErrorResp(h.rd, w, errs.NewInvalidInputErr(errParse))
 		return
 	}
 
@@ -346,26 +374,7 @@ func (h *storeHandler) SetStoreLimit(w http.ResponseWriter, r *http.Request) {
 		h.rd.JSON(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	var ttl int
-	if ttlSec := r.URL.Query().Get("ttlSecond"); ttlSec != "" {
-		var err error
-		ttl, err = strconv.Atoi(ttlSec)
-		if err != nil {
-			h.rd.JSON(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
 	for _, typ := range typeValues {
-		if ttl > 0 {
-			key := fmt.Sprintf("add-peer-%v", storeID)
-			if typ == storelimit.RemovePeer {
-				key = fmt.Sprintf("remove-peer-%v", storeID)
-			}
-			if err := h.handler.SetStoreLimitTTL(key, ratePerMin, time.Duration(ttl)*time.Second); err != nil {
-				log.Warn("failed to set store limit", errs.ZapError(err))
-			}
-			continue
-		}
 		if err := h.handler.SetStoreLimit(storeID, ratePerMin, typ); err != nil {
 			h.rd.JSON(w, http.StatusInternalServerError, err.Error())
 			return
@@ -386,12 +395,14 @@ func newStoresHandler(handler *server.Handler, rd *render.Render) *storesHandler
 	}
 }
 
-// @Tags     store
-// @Summary  Remove tombstone records in the cluster.
-// @Produce  json
-// @Success  200  {string}  string  "Remove tombstone successfully."
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /stores/remove-tombstone [delete]
+// RemoveTombStone removes tombstone records in the cluster.
+//
+//	@Tags		store
+//	@Summary	Remove tombstone records in the cluster.
+//	@Produce	json
+//	@Success	200	{string}	string	"Remove tombstone successfully."
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/stores/remove-tombstone [delete]
 func (h *storesHandler) RemoveTombStone(w http.ResponseWriter, r *http.Request) {
 	err := getCluster(r).RemoveTombStoneRecords()
 	if err != nil {
@@ -402,18 +413,25 @@ func (h *storesHandler) RemoveTombStone(w http.ResponseWriter, r *http.Request) 
 	h.rd.JSON(w, http.StatusOK, "Remove tombstone successfully.")
 }
 
+// SetAllStoresLimit sets the limit of all stores in the cluster.
 // FIXME: details of input json body params
-// @Tags     store
-// @Summary  Set limit of all stores in the cluster.
-// @Accept   json
-// @Param    ttlSecond  query  integer  false  "ttl param is only for BR and lightning now. Don't use it."
-// @Param    body       body   object   true   "json params"
-// @Produce  json
-// @Success  200  {string}  string  "Set store limit successfully."
-// @Failure  400  {string}  string  "The input is invalid."
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /stores/limit [post]
+//
+//	@Tags		store
+//	@Summary	Set limit of all stores in the cluster.
+//	@Accept		json
+//	@Param		ttlSecond	query	integer	false	"Deprecated"
+//	@Param		body		body	object	true	"json params"
+//	@Produce	json
+//	@Success	200	{string}	string	"Set store limit successfully."
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/stores/limit [post]
 func (h *storesHandler) SetAllStoresLimit(w http.ResponseWriter, r *http.Request) {
+	if ttlSec := r.URL.Query().Get("ttlSecond"); ttlSec != "" {
+		h.rd.JSON(w, http.StatusBadRequest, "ttlSecond is deprecated")
+		return
+	}
+
 	cfg := h.GetScheduleConfig()
 	if version := cfg.StoreLimitVersion; version != storelimit.VersionV1 {
 		h.rd.JSON(w, http.StatusBadRequest, fmt.Sprintf("current store limit version:%s not support get limit", version))
@@ -441,42 +459,34 @@ func (h *storesHandler) SetAllStoresLimit(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	var ttl int
-	if ttlSec := r.URL.Query().Get("ttlSecond"); ttlSec != "" {
-		var err error
-		ttl, err = strconv.Atoi(ttlSec)
-		if err != nil {
-			h.rd.JSON(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-
 	if _, ok := input["labels"]; !ok {
 		for _, typ := range typeValues {
-			if ttl > 0 {
-				if err := h.SetAllStoresLimitTTL(ratePerMin, typ, time.Duration(ttl)*time.Second); err != nil {
-					h.rd.JSON(w, http.StatusInternalServerError, err.Error())
-					return
-				}
-			} else {
-				if err := h.Handler.SetAllStoresLimit(ratePerMin, typ); err != nil {
-					h.rd.JSON(w, http.StatusInternalServerError, err.Error())
-					return
-				}
+			if err := h.Handler.SetAllStoresLimit(ratePerMin, typ); err != nil {
+				h.rd.JSON(w, http.StatusInternalServerError, err.Error())
+				return
 			}
 		}
 	} else {
-		labelMap := input["labels"].(map[string]any)
+		labelMap, ok := input["labels"].(map[string]any)
+		if !ok {
+			h.rd.JSON(w, http.StatusBadRequest, "invalid labels which should be an object")
+			return
+		}
 		labels := make([]*metapb.StoreLabel, 0, len(input))
 		for k, v := range labelMap {
+			value, ok := v.(string)
+			if !ok {
+				h.rd.JSON(w, http.StatusBadRequest, "invalid label value which should be a string")
+				return
+			}
 			labels = append(labels, &metapb.StoreLabel{
 				Key:   k,
-				Value: v.(string),
+				Value: value,
 			})
 		}
 
 		if err := sc.ValidateLabels(labels); err != nil {
-			apiutil.ErrorResp(h.rd, w, errcode.NewInvalidInputErr(err))
+			apiutil.ErrorResp(h.rd, w, errs.NewInvalidInputErr(err))
 			return
 		}
 		for _, typ := range typeValues {
@@ -490,14 +500,16 @@ func (h *storesHandler) SetAllStoresLimit(w http.ResponseWriter, r *http.Request
 	h.rd.JSON(w, http.StatusOK, "Set store limit successfully.")
 }
 
+// GetAllStoresLimit gets the limit of all stores in the cluster.
 // FIXME: details of output json body
-// @Tags     store
-// @Summary  Get limit of all stores in the cluster.
-// @Param    include_tombstone  query  bool  false  "include Tombstone"  default(false)
-// @Produce  json
-// @Success  200  {object}  string
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /stores/limit [get]
+//
+//	@Tags		store
+//	@Summary	Get limit of all stores in the cluster.
+//	@Param		include_tombstone	query	bool	false	"include Tombstone"	default(false)
+//	@Produce	json
+//	@Success	200	{object}	string
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/stores/limit [get]
 func (h *storesHandler) GetAllStoresLimit(w http.ResponseWriter, r *http.Request) {
 	cfg := h.GetScheduleConfig()
 	if version := cfg.StoreLimitVersion; version != storelimit.VersionV1 {
@@ -539,48 +551,50 @@ type Progress struct {
 	LeftSeconds  float64 `json:"left_seconds"`
 }
 
-// @Tags     stores
-// @Summary  Get store progress in the cluster.
-// @Produce  json
-// @Success  200  {object}  Progress
-// @Failure  400  {string}  string  "The input is invalid."
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /stores/progress [get]
+// GetStoresProgress gets the progress of stores in the cluster.
+//
+//	@Tags		stores
+//	@Summary	Get store progress in the cluster.
+//	@Produce	json
+//	@Success	200	{object}	Progress
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/stores/progress [get]
 func (h *storesHandler) GetStoresProgress(w http.ResponseWriter, r *http.Request) {
 	if v := r.URL.Query().Get("id"); v != "" {
 		storeID, err := strconv.ParseUint(v, 10, 64)
 		if err != nil {
-			apiutil.ErrorResp(h.rd, w, errcode.NewInvalidInputErr(err))
+			apiutil.ErrorResp(h.rd, w, errs.NewInvalidInputErr(err))
 			return
 		}
 
-		action, progress, leftSeconds, currentSpeed, err := h.Handler.GetProgressByID(v)
+		p, err := h.GetProgressByID(storeID)
 		if err != nil {
 			h.rd.JSON(w, http.StatusNotFound, err.Error())
 			return
 		}
 		sp := &Progress{
 			StoreID:      storeID,
-			Action:       action,
-			Progress:     progress,
-			CurrentSpeed: currentSpeed,
-			LeftSeconds:  leftSeconds,
+			Action:       string(p.Action),
+			Progress:     p.ProgressPercent,
+			CurrentSpeed: p.CurrentSpeed,
+			LeftSeconds:  p.LeftSecond,
 		}
 
 		h.rd.JSON(w, http.StatusOK, sp)
 		return
 	}
 	if v := r.URL.Query().Get("action"); v != "" {
-		progress, leftSeconds, currentSpeed, err := h.Handler.GetProgressByAction(v)
+		p, err := h.GetProgressByAction(v)
 		if err != nil {
 			h.rd.JSON(w, http.StatusNotFound, err.Error())
 			return
 		}
 		sp := &Progress{
 			Action:       v,
-			Progress:     progress,
-			CurrentSpeed: currentSpeed,
-			LeftSeconds:  leftSeconds,
+			Progress:     p.ProgressPercent,
+			CurrentSpeed: p.CurrentSpeed,
+			LeftSeconds:  p.LeftSecond,
 		}
 
 		h.rd.JSON(w, http.StatusOK, sp)
@@ -589,14 +603,16 @@ func (h *storesHandler) GetStoresProgress(w http.ResponseWriter, r *http.Request
 	h.rd.JSON(w, http.StatusBadRequest, "need query parameters")
 }
 
-// @Tags     store
-// @Summary     Get all stores in the cluster.
-// @Param       state  query  array  true  "Specify accepted store states."
-// @Produce  json
-// @Success     200  {object}  response.StoresInfo
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router      /stores [get]
-// @Deprecated  Better to use /stores/check instead.
+// GetAllStores gets all stores in the cluster.
+//
+//	@Tags		store
+//	@Summary	Get all stores in the cluster.
+//	@Param		state	query	array	true	"Specify accepted store states."
+//	@Produce	json
+//	@Success	200	{object}	response.StoresInfo
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/stores [get]
+//	@Deprecated	Better to use /stores/check instead.
 func (h *storesHandler) GetAllStores(w http.ResponseWriter, r *http.Request) {
 	rc := getCluster(r)
 	stores := rc.GetMetaStores()
@@ -604,13 +620,18 @@ func (h *storesHandler) GetAllStores(w http.ResponseWriter, r *http.Request) {
 		Stores: make([]*response.StoreInfo, 0, len(stores)),
 	}
 
-	urlFilter, err := newStoreStateFilter(r.URL)
+	urlFilter, err := NewStoreStateFilter(r.URL)
 	if err != nil {
 		h.rd.JSON(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	stores = urlFilter.filter(stores)
+	stores = urlFilter.Filter(stores)
+	// GetScheduleConfig deep-clones the schedule config (the StoreLimit map and
+	// Schedulers slice, see #3603), so hoist it out of the per-store loop:
+	// BuildStoreInfo only reads scalar fields and never mutates the config, and a
+	// single snapshot keeps all stores consistent within one response.
+	cfg := h.GetScheduleConfig()
 	for _, s := range stores {
 		storeID := s.GetId()
 		store := rc.GetStore(storeID)
@@ -619,7 +640,7 @@ func (h *storesHandler) GetAllStores(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		storeInfo := response.BuildStoreInfo(h.GetScheduleConfig(), store)
+		storeInfo := response.BuildStoreInfo(cfg, store)
 		StoresInfo.Stores = append(StoresInfo.Stores, storeInfo)
 	}
 	StoresInfo.Count = len(StoresInfo.Stores)
@@ -627,13 +648,15 @@ func (h *storesHandler) GetAllStores(w http.ResponseWriter, r *http.Request) {
 	h.rd.JSON(w, http.StatusOK, StoresInfo)
 }
 
-// @Tags     store
-// @Summary  Get all stores by states in the cluster.
-// @Param    state  query  array  true  "Specify accepted store states."
-// @Produce  json
-// @Success  200  {object}  response.StoresInfo
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /stores/check [get]
+// GetStoresByState gets stores by states in the cluster.
+//
+//	@Tags		store
+//	@Summary	Get all stores by states in the cluster.
+//	@Param		state	query	array	true	"Specify accepted store states."
+//	@Produce	json
+//	@Success	200	{object}	response.StoresInfo
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/stores/check [get]
 func (h *storesHandler) GetStoresByState(w http.ResponseWriter, r *http.Request) {
 	rc := getCluster(r)
 	stores := rc.GetMetaStores()
@@ -650,7 +673,7 @@ func (h *storesHandler) GetStoresByState(w http.ResponseWriter, r *http.Request)
 	if v, ok := r.URL.Query()["state"]; ok {
 		for _, s := range v {
 			stateName := strings.ToLower(s)
-			if stateName != "" && !slice.Contains(lowerStateName, stateName) {
+			if stateName != "" && !slices.Contains(lowerStateName, stateName) {
 				h.rd.JSON(w, http.StatusBadRequest, "unknown StoreState: "+s)
 				return
 			} else if stateName != "" {
@@ -659,6 +682,7 @@ func (h *storesHandler) GetStoresByState(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	cfg := h.GetScheduleConfig()
 	for _, s := range stores {
 		storeID := s.GetId()
 		store := rc.GetStore(storeID)
@@ -667,8 +691,8 @@ func (h *storesHandler) GetStoresByState(w http.ResponseWriter, r *http.Request)
 			return
 		}
 
-		storeInfo := response.BuildStoreInfo(h.GetScheduleConfig(), store)
-		if queryStates != nil && !slice.Contains(queryStates, strings.ToLower(storeInfo.Store.StateName)) {
+		storeInfo := response.BuildStoreInfo(cfg, store)
+		if queryStates != nil && !slices.Contains(queryStates, strings.ToLower(storeInfo.Store.StateName)) {
 			continue
 		}
 		StoresInfo.Stores = append(StoresInfo.Stores, storeInfo)
@@ -682,7 +706,8 @@ type storeStateFilter struct {
 	accepts []metapb.StoreState
 }
 
-func newStoreStateFilter(u *url.URL) (*storeStateFilter, error) {
+// NewStoreStateFilter creates a new store state filter.
+func NewStoreStateFilter(u *url.URL) (*storeStateFilter, error) {
 	var acceptStates []metapb.StoreState
 	if v, ok := u.Query()["state"]; ok {
 		for _, s := range v {
@@ -709,15 +734,13 @@ func newStoreStateFilter(u *url.URL) (*storeStateFilter, error) {
 	}, nil
 }
 
-func (filter *storeStateFilter) filter(stores []*metapb.Store) []*metapb.Store {
+// Filter filters the stores by state.
+func (filter *storeStateFilter) Filter(stores []*metapb.Store) []*metapb.Store {
 	ret := make([]*metapb.Store, 0, len(stores))
 	for _, s := range stores {
 		state := s.GetState()
-		for _, accept := range filter.accepts {
-			if state == accept {
-				ret = append(ret, s)
-				break
-			}
+		if slices.Contains(filter.accepts, state) {
+			ret = append(ret, s)
 		}
 	}
 	return ret

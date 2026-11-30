@@ -15,7 +15,7 @@
 package http
 
 import (
-	"fmt"
+	"strings"
 
 	"go.uber.org/zap"
 
@@ -34,6 +34,7 @@ const (
 	getRegionsByStoreIDName                 = "GetRegionsByStoreID"
 	getEmptyRegionsName                     = "GetEmptyRegions"
 	getRegionsReplicatedStateByKeyRangeName = "GetRegionsReplicatedStateByKeyRange"
+	getRegionSiblingsByID                   = "GetRegionSiblingsByID"
 	getHotReadRegionsName                   = "GetHotReadRegions"
 	getHotWriteRegionsName                  = "GetHotWriteRegions"
 	getHistoryHotRegionsName                = "GetHistoryHotRegions"
@@ -58,6 +59,7 @@ const (
 	getSchedulerConfig                      = "GetSchedulerConfig"
 	createSchedulerName                     = "CreateScheduler"
 	createSchedulerNameWithInput            = "CreateSchedulerWithInput"
+	cancelSchedulerJobName                  = "CancelSchedulerJob"
 	deleteSchedulerName                     = "DeleteScheduler"
 	setSchedulerDelayName                   = "SetSchedulerDelay"
 	getAllPlacementRuleBundlesName          = "GetAllPlacementRuleBundles"
@@ -68,6 +70,7 @@ const (
 	setPlacementRuleInBatchName             = "SetPlacementRuleInBatch"
 	setPlacementRuleBundlesName             = "SetPlacementRuleBundles"
 	deletePlacementRuleName                 = "DeletePlacementRule"
+	deletePlacementRuleBundleByGroupName    = "DeletePlacementRuleBundleByGroup"
 	getAllPlacementRuleGroupsName           = "GetAllPlacementRuleGroups"
 	getPlacementRuleGroupByIDName           = "GetPlacementRuleGroupByID"
 	setPlacementRuleGroupName               = "SetPlacementRuleGroup"
@@ -86,9 +89,14 @@ const (
 	resetBaseAllocIDName                    = "ResetBaseAllocID"
 	setSnapshotRecoveringMarkName           = "SetSnapshotRecoveringMark"
 	deleteSnapshotRecoveringMarkName        = "DeleteSnapshotRecoveringMark"
+	setPitrRestoreModeMarkName              = "SetPitrRestoreModeMark"
+	deletePitrRestoreModeMarkName           = "DeletePitrRestoreModeMark"
+	createOperators                         = "CreateOperators"
 	deleteOperators                         = "DeleteOperators"
+	UpdateKeyspaceConfigName                = "UpdateKeyspaceConfig"
 	UpdateKeyspaceGCManagementTypeName      = "UpdateKeyspaceGCManagementType"
 	GetKeyspaceMetaByNameName               = "GetKeyspaceMetaByName"
+	GetKeyspaceMetaByIDName                 = "GetKeyspaceMetaByID"
 	GetGCSafePointName                      = "GetGCSafePoint"
 	DeleteGCSafePointName                   = "DeleteGCSafePoint"
 )
@@ -165,7 +173,7 @@ func (ri *requestInfo) WithTargetURL(targetURL string) *requestInfo {
 }
 
 func (ri *requestInfo) getURL(addr string) string {
-	return fmt.Sprintf("%s%s", addr, ri.uri)
+	return strings.TrimRight(addr, "/") + ri.uri
 }
 
 func (ri *requestInfo) logFields() []zap.Field {

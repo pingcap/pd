@@ -35,11 +35,10 @@ import (
 	"github.com/tikv/pd/pkg/versioninfo"
 )
 
-// BootstrapServer provides the lifecycle and display name needed by RunCommand.
+// BootstrapServer provides the lifecycle needed by RunCommand.
 type BootstrapServer interface {
 	Run() error
 	Close()
-	ServiceDisplayName() string
 }
 
 // BootstrapConfig provides configuration parsing and initialization for RunCommand.
@@ -55,16 +54,15 @@ type BootstrapConfig interface {
 func RunCommand[S BootstrapServer, C BootstrapConfig](
 	cmd *cobra.Command,
 	args []string,
+	serviceName string,
 	createServer func(context.Context, C) S,
 	createConfig func() C,
 ) {
-	// Parse command line flags
 	if err := cmd.Flags().Parse(args); err != nil {
 		cmd.Println(err)
 		return
 	}
 
-	// Create and parse config
 	cfg := createConfig()
 	if err := cfg.Parse(cmd.Flags()); err != nil {
 		cmd.Println(err)
@@ -72,7 +70,6 @@ func RunCommand[S BootstrapServer, C BootstrapConfig](
 	}
 	defer logutil.LogPanic()
 
-	// Check version flag
 	if printVersion, err := cmd.Flags().GetBool("version"); err != nil {
 		cmd.Println(err)
 		return
@@ -87,22 +84,16 @@ func RunCommand[S BootstrapServer, C BootstrapConfig](
 	// Flushing any buffered log entries
 	log.Sync()
 
-	// Create context with cancellation
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Create server instance
 	svr := createServer(ctx, cfg)
-	versioninfo.Log(svr.ServiceDisplayName())
-	log.Info(fmt.Sprintf("%s config", svr.ServiceDisplayName()), zap.Reflect("config", cfg))
+	versioninfo.Log(serviceName)
+	log.Info(fmt.Sprintf("%s config", serviceName), zap.Reflect("config", cfg))
 
-	// Setup metrics
 	grpcprometheus.EnableHandlingTimeHistogram()
-	if mc := cfg.GetMetricConfig(); mc != nil {
-		metricutil.Push(mc)
-	}
+	metricutil.Push(ctx, cfg.GetMetricConfig())
 
-	// Setup signal handling
 	sc := make(chan os.Signal, 1)
 	signal.Notify(sc,
 		syscall.SIGHUP,
@@ -116,19 +107,15 @@ func RunCommand[S BootstrapServer, C BootstrapConfig](
 		cancel()
 	}()
 
-	// Run server
 	if err := svr.Run(); err != nil {
 		log.Fatal("run server failed", errs.ZapError(err))
 	}
 
-	// Wait for shutdown signal
 	<-ctx.Done()
 	log.Info("got signal to exit", zap.String("signal", sig.String()))
 
-	// Graceful shutdown
 	svr.Close()
 
-	// Exit
 	if sig == syscall.SIGTERM {
 		utils.Exit(0)
 	}

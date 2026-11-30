@@ -30,6 +30,9 @@ import (
 
 	"github.com/tikv/pd/pkg/dashboard"
 	"github.com/tikv/pd/pkg/errs"
+	rm_redirector "github.com/tikv/pd/pkg/mcs/resourcemanager/redirector"
+	resource_manager "github.com/tikv/pd/pkg/mcs/resourcemanager/server"
+	router "github.com/tikv/pd/pkg/mcs/router/server"
 	scheduling "github.com/tikv/pd/pkg/mcs/scheduling/server"
 	tso "github.com/tikv/pd/pkg/mcs/tso/server"
 	"github.com/tikv/pd/pkg/memory"
@@ -44,16 +47,12 @@ import (
 	"github.com/tikv/pd/server/apiv2"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/server/join"
-
-	// register microservice API
-	_ "github.com/tikv/pd/pkg/mcs/resourcemanager/server/install"
-	_ "github.com/tikv/pd/pkg/mcs/scheduling/server/install"
-	_ "github.com/tikv/pd/pkg/mcs/tso/server/install"
 )
 
 const (
 	apiMode        = "api"
 	tsoMode        = "tso"
+	rmMode         = "resource-manager"
 	serviceModeEnv = "PD_SERVICE_MODE"
 )
 
@@ -67,7 +66,8 @@ func main() {
 	addFlags(rootCmd)
 	rootCmd.AddCommand(NewServiceCommand())
 
-	rootCmd.SetOutput(os.Stdout)
+	rootCmd.SetOut(os.Stdout)
+	rootCmd.SetErr(os.Stdout)
 	if err := rootCmd.Execute(); err != nil {
 		rootCmd.Println(err)
 		exit(1)
@@ -78,10 +78,12 @@ func main() {
 func NewServiceCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "services <mode>",
-		Short: "Run services, for example, tso, scheduling",
+		Short: "Run services, for example, tso, scheduling, router, resource-manager",
 	}
 	cmd.AddCommand(NewTSOServiceCommand())
+	cmd.AddCommand(NewResourceManagerServiceCommand())
 	cmd.AddCommand(NewSchedulingServiceCommand())
+	cmd.AddCommand(NewRouterServiceCommand())
 	cmd.AddCommand(NewPDServiceCommand())
 	return cmd
 }
@@ -120,6 +122,28 @@ func addServiceFlags(flags *pflag.FlagSet, nameUsage, listenUsage string) {
 	flags.StringP("key", "", "", "path of file that contains X509 key in PEM format")
 	flags.StringP("log-level", "L", "", "log level: debug, info, warn, error, fatal (default 'info')")
 	flags.StringP("log-file", "", "", "log file path")
+}
+
+// NewResourceManagerServiceCommand returns the resource manager service command.
+func NewResourceManagerServiceCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   rmMode,
+		Short: "Run the resource manager service",
+		Run:   resource_manager.CreateServerWrapper,
+	}
+	addServiceFlags(cmd.Flags(), "human-readable name for this resource manager member", "listen address for resource management service")
+	return cmd
+}
+
+// NewRouterServiceCommand returns the router service command.
+func NewRouterServiceCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "router",
+		Short: "Run the router service",
+		Run:   router.CreateServerWrapper,
+	}
+	addServiceFlags(cmd.Flags(), "human-readable name for this router member", "listen address for tso service")
+	return cmd
 }
 
 // NewPDServiceCommand returns the PD service command.
@@ -219,7 +243,8 @@ func start(cmd *cobra.Command, args []string, services ...string) {
 	}
 	grpcprometheus.EnableHandlingTimeHistogram()
 
-	metricutil.Push(&cfg.Metric)
+	ctx, cancel := context.WithCancel(context.Background())
+	metricutil.Push(ctx, &cfg.Metric)
 	metricutil.EnablePyroscope()
 
 	err = join.PrepareJoinCluster(cfg)
@@ -228,12 +253,15 @@ func start(cmd *cobra.Command, args []string, services ...string) {
 	}
 
 	// Creates server.
-	ctx, cancel := context.WithCancel(context.Background())
 	serviceBuilders := []server.HandlerBuilder{api.NewHandler, apiv2.NewV2Handler}
 	if swaggerserver.Enabled() {
 		serviceBuilders = append(serviceBuilders, swaggerserver.NewHandler)
 	}
 	serviceBuilders = append(serviceBuilders, dashboard.GetServiceBuilders()...)
+	if len(services) > 0 && !cfg.Microservice.IsResourceManagerFallbackEnabled() {
+		// redirect http requests for resource manager in API mode
+		serviceBuilders = append(serviceBuilders, rm_redirector.NewHandler)
+	}
 	svr, err := server.CreateServer(ctx, cfg, services, serviceBuilders...)
 	if err != nil {
 		log.Fatal("create server failed", errs.ZapError(err))

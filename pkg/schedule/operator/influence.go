@@ -18,10 +18,12 @@ import (
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/core/storelimit"
+	"github.com/tikv/pd/pkg/utils/syncutil"
 )
 
 // OpInfluence records the influence of the cluster.
 type OpInfluence struct {
+	mu              syncutil.RWMutex
 	StoresInfluence map[uint64]*StoreInfluence
 }
 
@@ -34,19 +36,45 @@ func NewOpInfluence() *OpInfluence {
 
 // Add adds another influence.
 func (m *OpInfluence) Add(other *OpInfluence) {
-	for id, v := range other.StoresInfluence {
-		m.GetStoreInfluence(id).add(v)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	otherCopy := other.getAllInfluenceCopy()
+	for id, v := range otherCopy {
+		m.getOrCreateStoreInfluenceLocked(id).add(v)
 	}
 }
 
-// GetStoreInfluence get storeInfluence of specific store.
-func (m *OpInfluence) GetStoreInfluence(id uint64) *StoreInfluence {
+func (m *OpInfluence) getAllInfluenceCopy() map[uint64]*StoreInfluence {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	ret := make(map[uint64]*StoreInfluence, len(m.StoresInfluence))
+	for id, v := range m.StoresInfluence {
+		ret[id] = &StoreInfluence{
+			RegionSize:   v.RegionSize,
+			RegionCount:  v.RegionCount,
+			LeaderSize:   v.LeaderSize,
+			LeaderCount:  v.LeaderCount,
+			WitnessCount: v.WitnessCount,
+			StepCost:     v.StepCost,
+		}
+	}
+	return ret
+}
+
+func (m *OpInfluence) getOrCreateStoreInfluenceLocked(id uint64) *StoreInfluence {
 	storeInfluence, ok := m.StoresInfluence[id]
 	if !ok {
 		storeInfluence = &StoreInfluence{}
 		m.StoresInfluence[id] = storeInfluence
 	}
 	return storeInfluence
+}
+
+// GetStoreInfluence get storeInfluence of specific store.
+func (m *OpInfluence) GetStoreInfluence(id uint64) *StoreInfluence {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.getOrCreateStoreInfluenceLocked(id)
 }
 
 // StoreInfluence records influences that pending operators will make.
@@ -57,20 +85,6 @@ type StoreInfluence struct {
 	LeaderCount  int64
 	WitnessCount int64
 	StepCost     map[storelimit.Type]int64
-}
-
-// GetStoreInfluenceByRole returns the influence of the store according to the role.
-func (s *StoreInfluence) GetStoreInfluenceByRole(r core.Role) int64 {
-	switch r {
-	case core.Leader:
-		return s.LeaderCount
-	case core.Follower:
-		return s.RegionCount
-	case core.Learner:
-		return s.RegionCount
-	default:
-		return 0
-	}
 }
 
 func (s *StoreInfluence) add(other *StoreInfluence) {
@@ -97,7 +111,13 @@ func (s *StoreInfluence) ResourceProperty(kind constant.ScheduleKind) int64 {
 			return 0
 		}
 	case constant.RegionKind:
-		return s.RegionSize
+		switch kind.Policy {
+		case constant.ByCount:
+			return s.RegionCount
+		default:
+			return s.RegionSize
+		}
+
 	case constant.WitnessKind:
 		return s.WitnessCount
 	default:
@@ -121,11 +141,11 @@ func (s *StoreInfluence) AddStepCost(limitType storelimit.Type, cost int64) {
 	s.StepCost[limitType] += cost
 }
 
-// AdjustStepCost adjusts the step cost of specific type store limit according to region size
-func (s *StoreInfluence) AdjustStepCost(limitType storelimit.Type, regionSize int64) {
+// AdjustStepCost adjusts the step cost of specific type store limit according to region size and keys.
+func (s *StoreInfluence) AdjustStepCost(limitType storelimit.Type, regionSize, regionKeys int64) {
 	if regionSize > storelimit.SmallRegionThreshold {
 		s.AddStepCost(limitType, storelimit.RegionInfluence[limitType])
-	} else if regionSize > core.EmptyRegionApproximateSize {
+	} else if !core.IsEmptyRegion(regionSize, regionKeys) {
 		s.AddStepCost(limitType, storelimit.SmallRegionInfluence[limitType])
 	}
 }

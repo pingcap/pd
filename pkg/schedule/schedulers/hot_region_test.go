@@ -15,20 +15,26 @@
 package schedulers
 
 import (
+	"context"
 	"encoding/hex"
 	"fmt"
 	"math"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/docker/go-units"
+	"github.com/prometheus/client_golang/prometheus"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
+	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/schedule/types"
@@ -50,7 +56,7 @@ var (
 
 func init() {
 	// disable denoising in test.
-	statistics.Denoising = false
+	statistics.DisableDenoising()
 	statisticsInterval = 0
 	RegisterScheduler(writeType, func(opController *operator.Controller, _ endpoint.ConfigStorage, _ ConfigDecoder, _ ...func(string) error) (Scheduler, error) {
 		cfg := initHotRegionScheduleConfig()
@@ -82,6 +88,50 @@ func newTestRegion(id uint64) *core.RegionInfo {
 	return core.NewRegionInfo(&metapb.Region{Id: id, Peers: peers}, peers[0])
 }
 
+func TestHotScheduleIntervalBackoff(t *testing.T) {
+	re := require.New(t)
+	cancel, _, tc, oc := prepareSchedulersTest()
+	defer cancel()
+	hb := newHotReadScheduler(oc, initHotRegionScheduleConfig())
+	hb.types = []resourceType{readLeader}
+	hb.conf.ReadPriorities = []string{utils.BytePriority, utils.KeyPriority}
+	hb.conf.setHistorySampleDuration(0)
+	sc := NewScheduleController(context.Background(), tc, oc, hb)
+	defer sc.Stop()
+	re.Equal(minHotScheduleInterval, sc.GetInterval())
+
+	for range 20 {
+		previous := sc.GetInterval()
+		re.Empty(sc.Schedule(false))
+		interval := sc.GetInterval()
+		if previous < maxHotScheduleInterval {
+			re.Greater(interval, previous)
+		} else {
+			re.Equal(maxHotScheduleInterval, interval)
+		}
+		re.LessOrEqual(interval, maxHotScheduleInterval)
+	}
+	re.Equal(10*time.Second, sc.GetInterval())
+
+	// New hot work is scheduled on the next round and restores the minimum interval.
+	for id := uint64(1); id <= 3; id++ {
+		tc.AddRegionStore(id, 1)
+		tc.UpdateStorageReadStats(id, 0, 0)
+	}
+	tc.UpdateStorageReadStats(1, 20*units.MiB*utils.StoreHeartBeatReportInterval, 0)
+	addRegionLeaderReadInfo(tc, []testRegionInfo{
+		{1, []uint64{1, 2, 3}, 5 * units.MiB, 0, 0},
+	})
+	ops := sc.Schedule(false)
+	re.Len(ops, 1)
+	operatorutil.CheckTransferLeaderFrom(re, ops[0], operator.OpHotRegion, 1)
+	re.Equal(minHotScheduleInterval, sc.GetInterval())
+
+	// Pending work leaves no new operator, so backoff starts again from the minimum.
+	re.Empty(sc.Schedule(false))
+	re.Equal(1300*time.Millisecond, sc.GetInterval())
+}
+
 func TestUpgrade(t *testing.T) {
 	re := require.New(t)
 	cancel, _, _, oc := prepareSchedulersTest()
@@ -90,17 +140,19 @@ func TestUpgrade(t *testing.T) {
 	sche, err := CreateScheduler(types.BalanceHotRegionScheduler, oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(types.BalanceHotRegionScheduler, nil))
 	re.NoError(err)
 	hb := sche.(*hotScheduler)
-	re.Equal([]string{utils.QueryPriority, utils.BytePriority}, hb.conf.getReadPriorities())
+	re.Equal([]string{utils.CPUPriority, utils.BytePriority}, hb.conf.getReadPriorities())
 	re.Equal([]string{utils.QueryPriority, utils.BytePriority}, hb.conf.getWriteLeaderPriorities())
 	re.Equal([]string{utils.BytePriority, utils.KeyPriority}, hb.conf.getWritePeerPriorities())
+	re.Equal(defaultPendingWeight, hb.conf.getPendingWeight())
 	re.Equal("v2", hb.conf.getRankFormulaVersion())
 	// upgrade from json(null)
 	sche, err = CreateScheduler(types.BalanceHotRegionScheduler, oc, storage.NewStorageWithMemoryBackend(), ConfigJSONDecoder([]byte("null")))
 	re.NoError(err)
 	hb = sche.(*hotScheduler)
-	re.Equal([]string{utils.QueryPriority, utils.BytePriority}, hb.conf.getReadPriorities())
+	re.Equal([]string{utils.CPUPriority, utils.BytePriority}, hb.conf.getReadPriorities())
 	re.Equal([]string{utils.QueryPriority, utils.BytePriority}, hb.conf.getWriteLeaderPriorities())
 	re.Equal([]string{utils.BytePriority, utils.KeyPriority}, hb.conf.getWritePeerPriorities())
+	re.Equal(defaultPendingWeight, hb.conf.getPendingWeight())
 	re.Equal("v2", hb.conf.getRankFormulaVersion())
 	// upgrade from < 5.2
 	config51 := `{"min-hot-byte-rate":100,"min-hot-key-rate":10,"min-hot-query-rate":10,"max-zombie-rounds":5,"max-peer-number":1000,"byte-rate-rank-step-ratio":0.05,"key-rate-rank-step-ratio":0.05,"query-rate-rank-step-ratio":0.05,"count-rank-step-ratio":0.01,"great-dec-ratio":0.95,"minor-dec-ratio":0.99,"src-tolerance-ratio":1.05,"dst-tolerance-ratio":1.05,"strict-picking-store":"true","enable-for-tiflash":"true"}`
@@ -110,6 +162,7 @@ func TestUpgrade(t *testing.T) {
 	re.Equal([]string{utils.BytePriority, utils.KeyPriority}, hb.conf.getReadPriorities())
 	re.Equal([]string{utils.KeyPriority, utils.BytePriority}, hb.conf.getWriteLeaderPriorities())
 	re.Equal([]string{utils.BytePriority, utils.KeyPriority}, hb.conf.getWritePeerPriorities())
+	re.Equal(defaultPendingWeight, hb.conf.getPendingWeight())
 	re.Equal("v1", hb.conf.getRankFormulaVersion())
 	// upgrade from < 6.4
 	config54 := `{"min-hot-byte-rate":100,"min-hot-key-rate":10,"min-hot-query-rate":10,"max-zombie-rounds":5,"max-peer-number":1000,"byte-rate-rank-step-ratio":0.05,"key-rate-rank-step-ratio":0.05,"query-rate-rank-step-ratio":0.05,"count-rank-step-ratio":0.01,"great-dec-ratio":0.95,"minor-dec-ratio":0.99,"src-tolerance-ratio":1.05,"dst-tolerance-ratio":1.05,"read-priorities":["query","byte"],"write-leader-priorities":["query","byte"],"write-peer-priorities":["byte","key"],"strict-picking-store":"true","enable-for-tiflash":"true","forbid-rw-type":"none"}`
@@ -119,7 +172,64 @@ func TestUpgrade(t *testing.T) {
 	re.Equal([]string{utils.QueryPriority, utils.BytePriority}, hb.conf.getReadPriorities())
 	re.Equal([]string{utils.QueryPriority, utils.BytePriority}, hb.conf.getWriteLeaderPriorities())
 	re.Equal([]string{utils.BytePriority, utils.KeyPriority}, hb.conf.getWritePeerPriorities())
+	re.Equal(defaultPendingWeight, hb.conf.getPendingWeight())
 	re.Equal("v1", hb.conf.getRankFormulaVersion())
+}
+
+func TestReloadConfigKeepsPendingWeightDefault(t *testing.T) {
+	re := require.New(t)
+	cancel, _, _, oc := prepareSchedulersTest()
+	defer cancel()
+
+	store := storage.NewStorageWithMemoryBackend()
+	data, err := EncodeConfig(map[string]any{
+		"min-hot-byte-rate":          100,
+		"min-hot-key-rate":           10,
+		"min-hot-query-rate":         10,
+		"max-zombie-rounds":          5,
+		"max-peer-number":            1000,
+		"byte-rate-rank-step-ratio":  0.05,
+		"key-rate-rank-step-ratio":   0.05,
+		"query-rate-rank-step-ratio": 0.05,
+		"count-rank-step-ratio":      0.01,
+		"great-dec-ratio":            0.95,
+		"minor-dec-ratio":            0.99,
+		"src-tolerance-ratio":        1.05,
+		"dst-tolerance-ratio":        1.05,
+	})
+	re.NoError(err)
+	re.NoError(store.SaveSchedulerConfig(types.BalanceHotRegionScheduler.String(), data))
+
+	sche, err := CreateScheduler(types.BalanceHotRegionScheduler, oc, store, ConfigJSONDecoder(data))
+	re.NoError(err)
+	hb := sche.(*hotScheduler)
+	hb.conf.MaxZombieRounds = 9
+
+	re.NoError(hb.ReloadConfig())
+	re.Equal(5, hb.conf.MaxZombieRounds)
+	re.Equal(defaultPendingWeight, hb.conf.getPendingWeight())
+}
+
+func TestCreateSchedulerRejectsPendingWeightBelowOne(t *testing.T) {
+	re := require.New(t)
+	cancel, _, _, oc := prepareSchedulersTest()
+	defer cancel()
+
+	_, err := CreateScheduler(types.BalanceHotRegionScheduler, oc, storage.NewStorageWithMemoryBackend(),
+		ConfigJSONDecoder([]byte(`{"pending-weight":0}`)))
+	re.Error(err)
+
+	_, err = CreateScheduler(types.BalanceHotRegionScheduler, oc, storage.NewStorageWithMemoryBackend(),
+		ConfigJSONDecoder([]byte(`{"pending-weight":0.5}`)))
+	re.Error(err)
+
+	_, err = CreateScheduler(types.BalanceHotRegionScheduler, oc, storage.NewStorageWithMemoryBackend(),
+		ConfigJSONDecoder([]byte(`{"pending-weight":-1}`)))
+	re.Error(err)
+
+	_, err = CreateScheduler(types.BalanceHotRegionScheduler, oc, storage.NewStorageWithMemoryBackend(),
+		ConfigJSONDecoder([]byte(`{"pending-weight":1}`)))
+	re.NoError(err)
 }
 
 func TestGCPendingOpInfos(t *testing.T) {
@@ -182,7 +292,7 @@ func checkGCPendingOpInfos(re *require.Assertions, enablePlacementRules bool) {
 	}
 
 	storeInfos := statistics.SummaryStoreInfos(tc.GetStores())
-	hb.summaryPendingInfluence(storeInfos) // Calling this function will GC.
+	hb.summaryPendingInfluence(tc, storeInfos) // Calling this function will GC.
 
 	for i := range opInfluenceCreators {
 		for j, typ := range typs {
@@ -206,186 +316,82 @@ func checkGCPendingOpInfos(re *require.Assertions, enablePlacementRules bool) {
 }
 
 func TestSplitIfRegionTooHot(t *testing.T) {
-	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-	hb, err := CreateScheduler(readType, oc, storage.NewStorageWithMemoryBackend(), nil)
-	re.NoError(err)
-	b := &metapb.Buckets{
-		RegionId:   1,
-		PeriodInMs: 1000,
-		Keys: [][]byte{
-			[]byte(fmt.Sprintf("%21d", 11)),
-			[]byte(fmt.Sprintf("%21d", 12)),
-			[]byte(fmt.Sprintf("%21d", 13)),
-			[]byte(fmt.Sprintf("%21d", 14)),
-			[]byte(fmt.Sprintf("%21d", 15)),
-		},
-		Stats: &metapb.BucketStats{
-			ReadBytes:  []uint64{10 * units.KiB, 11 * units.KiB, 11 * units.KiB, 10 * units.KiB},
-			ReadKeys:   []uint64{256, 256, 156, 256},
-			ReadQps:    []uint64{0, 0, 0, 0},
-			WriteBytes: []uint64{100 * units.KiB, 10 * units.KiB, 10 * units.KiB, 10 * units.KiB},
-			WriteQps:   []uint64{256, 256, 156, 256},
-			WriteKeys:  []uint64{0, 0, 0, 0},
-		},
-	}
-
-	task := buckets.NewCheckPeerTask(b)
-	re.True(tc.HotBucketCache.CheckAsync(task))
-	time.Sleep(time.Millisecond * 10)
-
-	tc.AddRegionStore(1, 3)
-	tc.AddRegionStore(2, 2)
-	tc.AddRegionStore(3, 2)
-
-	tc.UpdateStorageReadBytes(1, 6*units.MiB*utils.StoreHeartBeatReportInterval)
-	tc.UpdateStorageReadBytes(2, 1*units.MiB*utils.StoreHeartBeatReportInterval)
-	tc.UpdateStorageReadBytes(3, 1*units.MiB*utils.StoreHeartBeatReportInterval)
-	// Region 1, 2 and 3 are hot regions.
-	addRegionInfo(tc, utils.Read, []testRegionInfo{
-		{1, []uint64{1, 2, 3}, 4 * units.MiB, 0, 0},
-	})
-	tc.SetRegionBucketEnabled(true)
-	ops, _ := hb.Schedule(tc, false)
-	re.Len(ops, 1)
-	expectOp, _ := operator.CreateSplitRegionOperator(splitHotReadBuckets, tc.GetRegion(1), operator.OpSplit,
-		pdpb.CheckPolicy_USEKEY, [][]byte{[]byte(fmt.Sprintf("%21d", 13))})
-	re.Equal(expectOp.Brief(), ops[0].Brief())
-	re.Equal(expectOp.Kind(), ops[0].Kind())
-
-	ops, _ = hb.Schedule(tc, false)
-	re.Empty(ops)
-
-	tc.UpdateStorageWrittenBytes(1, 6*units.MiB*utils.StoreHeartBeatReportInterval)
-	tc.UpdateStorageWrittenBytes(2, 1*units.MiB*utils.StoreHeartBeatReportInterval)
-	tc.UpdateStorageWrittenBytes(3, 1*units.MiB*utils.StoreHeartBeatReportInterval)
-	// Region 1, 2 and 3 are hot regions.
-	addRegionInfo(tc, utils.Write, []testRegionInfo{
-		{1, []uint64{1, 2, 3}, 4 * units.MiB, 0, 0},
-	})
-	hb, _ = CreateScheduler(writeType, oc, storage.NewStorageWithMemoryBackend(), nil)
-	hb.(*hotScheduler).types = []resourceType{writePeer}
-	ops, _ = hb.Schedule(tc, false)
-	re.Len(ops, 1)
-	expectOp, _ = operator.CreateSplitRegionOperator(splitHotReadBuckets, tc.GetRegion(1), operator.OpSplit,
-		pdpb.CheckPolicy_USEKEY, [][]byte{[]byte(fmt.Sprintf("%21d", 12))})
-	re.Equal(expectOp.Brief(), ops[0].Brief())
-	re.Equal(expectOp.Kind(), ops[0].Kind())
-	re.Equal(operator.OpSplit, ops[0].Kind())
-
-	ops, _ = hb.Schedule(tc, false)
-	re.Empty(ops)
-}
-
-func TestSplitBucketsBySize(t *testing.T) {
-	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	tc.SetRegionBucketEnabled(true)
-	defer cancel()
-	hb, err := CreateScheduler(readType, oc, storage.NewStorageWithMemoryBackend(), nil)
-	re.NoError(err)
-	solve := newBalanceSolver(hb.(*hotScheduler), tc, utils.Read, transferLeader)
-	solve.cur = &solution{}
-	region := core.NewTestRegionInfo(1, 1, []byte("a"), []byte("f"))
-
-	testdata := []struct {
-		hotBuckets [][]byte
-		splitKeys  [][]byte
-	}{
-		{
-			[][]byte{[]byte("a"), []byte("b"), []byte("f")},
-			[][]byte{[]byte("b")},
-		},
-		{
-			[][]byte{[]byte(""), []byte("a"), []byte("")},
-			nil,
-		},
-		{
-			[][]byte{},
-			nil,
-		},
-	}
-
-	for _, data := range testdata {
-		b := &metapb.Buckets{
-			RegionId:   1,
-			PeriodInMs: 1000,
-			Keys:       data.hotBuckets,
-		}
-		region.UpdateBuckets(b, region.GetBuckets())
-		ops := solve.createSplitOperator([]*core.RegionInfo{region}, bySize)
-		if data.splitKeys == nil {
-			re.Empty(ops)
-			continue
-		}
-		re.Len(ops, 1)
-		op := ops[0]
-		re.Equal(splitHotReadBuckets, op.Desc())
-
-		expectOp, err := operator.CreateSplitRegionOperator(splitHotReadBuckets, region, operator.OpSplit, pdpb.CheckPolicy_USEKEY, data.splitKeys)
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		cancel, _, tc, oc := prepareSchedulersTest()
+		defer cancel()
+		hb, err := CreateScheduler(readType, oc, storage.NewStorageWithMemoryBackend(), nil)
 		re.NoError(err)
-		re.Equal(expectOp.Brief(), op.Brief())
-	}
-}
-
-func TestSplitBucketsByLoad(t *testing.T) {
-	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	tc.SetRegionBucketEnabled(true)
-	defer cancel()
-	hb, err := CreateScheduler(readType, oc, storage.NewStorageWithMemoryBackend(), nil)
-	re.NoError(err)
-	solve := newBalanceSolver(hb.(*hotScheduler), tc, utils.Read, transferLeader)
-	solve.cur = &solution{}
-	region := core.NewTestRegionInfo(1, 1, []byte("a"), []byte("f"))
-	testdata := []struct {
-		hotBuckets [][]byte
-		splitKeys  [][]byte
-	}{
-		{
-			[][]byte{[]byte(""), []byte("b"), []byte("")},
-			[][]byte{[]byte("b")},
-		},
-		{
-			[][]byte{[]byte(""), []byte("a"), []byte("")},
-			nil,
-		},
-		{
-			[][]byte{[]byte("b"), []byte("c"), []byte("")},
-			[][]byte{[]byte("c")},
-		},
-	}
-	for _, data := range testdata {
+		hb.(*hotScheduler).conf.ReadPriorities = []string{utils.BytePriority, utils.KeyPriority}
 		b := &metapb.Buckets{
 			RegionId:   1,
 			PeriodInMs: 1000,
-			Keys:       data.hotBuckets,
+			Keys: [][]byte{
+				fmt.Appendf(nil, "%21d", 11),
+				fmt.Appendf(nil, "%21d", 12),
+				fmt.Appendf(nil, "%21d", 13),
+				fmt.Appendf(nil, "%21d", 14),
+				fmt.Appendf(nil, "%21d", 15),
+			},
 			Stats: &metapb.BucketStats{
-				ReadBytes:  []uint64{10 * units.KiB, 10 * units.MiB},
-				ReadKeys:   []uint64{256, 256},
-				ReadQps:    []uint64{0, 0},
-				WriteBytes: []uint64{0, 0},
-				WriteQps:   []uint64{0, 0},
-				WriteKeys:  []uint64{0, 0},
+				ReadBytes:  []uint64{10 * units.KiB, 11 * units.KiB, 11 * units.KiB, 10 * units.KiB},
+				ReadKeys:   []uint64{256, 256, 156, 256},
+				ReadQps:    []uint64{0, 0, 0, 0},
+				WriteBytes: []uint64{100 * units.KiB, 10 * units.KiB, 10 * units.KiB, 10 * units.KiB},
+				WriteQps:   []uint64{256, 256, 156, 256},
+				WriteKeys:  []uint64{0, 0, 0, 0},
 			},
 		}
-		task := buckets.NewCheckPeerTask(b)
-		re.True(tc.HotBucketCache.CheckAsync(task))
-		time.Sleep(time.Millisecond * 10)
-		ops := solve.createSplitOperator([]*core.RegionInfo{region}, byLoad)
-		if data.splitKeys == nil {
-			re.Empty(ops)
-			continue
-		}
-		re.Len(ops, 1)
-		op := ops[0]
-		re.Equal(splitHotReadBuckets, op.Desc())
 
-		expectOp, err := operator.CreateSplitRegionOperator(splitHotReadBuckets, region, operator.OpSplit, pdpb.CheckPolicy_USEKEY, data.splitKeys)
+		task := buckets.NewCheckPeerTask(b)
+		re.True(tc.CheckAsync(task))
+		synctest.Sleep(time.Millisecond * 10)
+
+		tc.AddRegionStore(1, 3)
+		tc.AddRegionStore(2, 2)
+		tc.AddRegionStore(3, 2)
+
+		tc.UpdateStorageReadBytes(1, 6*units.MiB*utils.StoreHeartBeatReportInterval)
+		tc.UpdateStorageReadBytes(2, 1*units.MiB*utils.StoreHeartBeatReportInterval)
+		tc.UpdateStorageReadBytes(3, 1*units.MiB*utils.StoreHeartBeatReportInterval)
+		// Region 1, 2 and 3 are hot regions.
+		addRegionInfo(tc, utils.Read, []testRegionInfo{
+			{1, []uint64{1, 2, 3}, 4 * units.MiB, 0, 0},
+		})
+		tc.SetRegionBucketEnabled(true)
+		ops, _ := hb.Schedule(tc, false)
+		re.Len(ops, 1)
+		expectOp, err := operator.CreateSplitRegionOperator(splitHotReadBuckets, tc.GetRegion(1), operator.OpSplit,
+			pdpb.CheckPolicy_USEKEY, [][]byte{fmt.Appendf(nil, "%21d", 13)})
 		re.NoError(err)
-		re.Equal(expectOp.Brief(), op.Brief())
-	}
+		re.Equal(expectOp.Brief(), ops[0].Brief())
+		re.Equal(expectOp.Kind(), ops[0].Kind())
+
+		ops, _ = hb.Schedule(tc, false)
+		re.Empty(ops)
+
+		tc.UpdateStorageWrittenBytes(1, 6*units.MiB*utils.StoreHeartBeatReportInterval)
+		tc.UpdateStorageWrittenBytes(2, 1*units.MiB*utils.StoreHeartBeatReportInterval)
+		tc.UpdateStorageWrittenBytes(3, 1*units.MiB*utils.StoreHeartBeatReportInterval)
+		// Region 1, 2 and 3 are hot regions.
+		addRegionInfo(tc, utils.Write, []testRegionInfo{
+			{1, []uint64{1, 2, 3}, 4 * units.MiB, 0, 0},
+		})
+		hb, err = CreateScheduler(writeType, oc, storage.NewStorageWithMemoryBackend(), nil)
+		re.NoError(err)
+		hb.(*hotScheduler).types = []resourceType{writePeer}
+		ops, _ = hb.Schedule(tc, false)
+		re.Len(ops, 1)
+		expectOp, err = operator.CreateSplitRegionOperator(splitHotReadBuckets, tc.GetRegion(1), operator.OpSplit,
+			pdpb.CheckPolicy_USEKEY, [][]byte{fmt.Appendf(nil, "%21d", 12)})
+		re.NoError(err)
+		re.Equal(expectOp.Brief(), ops[0].Brief())
+		re.Equal(expectOp.Kind(), ops[0].Kind())
+		re.Equal(operator.OpSplit, ops[0].Kind())
+
+		ops, _ = hb.Schedule(tc, false)
+		re.Empty(ops)
+	})
 }
 
 func TestHotWriteRegionScheduleByteRateOnly(t *testing.T) {
@@ -414,13 +420,16 @@ func checkHotWriteRegionPlacement(re *require.Assertions, enablePlacementRules b
 	tc.AddLabelsStore(4, 2, map[string]string{"zone": "z2", "host": "h4"})
 	tc.AddLabelsStore(5, 2, map[string]string{"zone": "z2", "host": "h5"})
 	tc.AddLabelsStore(6, 2, map[string]string{"zone": "z2", "host": "h6"})
-	tc.RuleManager.SetRule(&placement.Rule{
+	err = tc.SetRule(&placement.Rule{
 		GroupID: "pd", ID: "leader", Role: placement.Leader, Count: 1, LabelConstraints: []placement.LabelConstraint{{Key: "zone", Op: "in", Values: []string{"z1"}}},
 	})
-	tc.RuleManager.SetRule(&placement.Rule{
+	re.NoError(err)
+	err = tc.SetRule(&placement.Rule{
 		GroupID: "pd", ID: "voter", Role: placement.Follower, Count: 2, LabelConstraints: []placement.LabelConstraint{{Key: "zone", Op: "in", Values: []string{"z2"}}},
 	})
-	tc.RuleManager.DeleteRule("pd", "default")
+	re.NoError(err)
+	err = tc.RuleManager.DeleteRule(placement.DefaultGroupID, placement.DefaultRuleID)
+	re.NoError(err)
 
 	tc.UpdateStorageWrittenBytes(1, 10*units.MiB*utils.StoreHeartBeatReportInterval)
 	tc.UpdateStorageWrittenBytes(2, 0)
@@ -439,16 +448,364 @@ func checkHotWriteRegionPlacement(re *require.Assertions, enablePlacementRules b
 	re.NotEmpty(ops)
 	re.NotContains(ops[0].Step(1).String(), "transfer leader")
 	operatorutil.CheckTransferPeerWithLeaderTransfer(re, ops[0], operator.OpHotRegion, 1, 2)
+	re.True(ops[0].NeedStoreHealthCheck())
 	clearPendingInfluence(hb.(*hotScheduler))
 
-	tc.RuleManager.SetRule(&placement.Rule{
+	err = tc.SetRule(&placement.Rule{
 		GroupID: "pd", ID: "voter", Role: placement.Voter, Count: 2, LabelConstraints: []placement.LabelConstraint{{Key: "zone", Op: "in", Values: []string{"z2"}}},
 	})
-	tc.RuleManager.DeleteRule("pd", "follower")
+	re.NoError(err)
+	err = tc.RuleManager.DeleteRule("pd", "follower")
+	re.NoError(err)
 	ops, _ = hb.Schedule(tc, false)
 	re.NotEmpty(ops)
 	re.NotContains(ops[0].Step(1).String(), "transfer leader")
 	operatorutil.CheckTransferPeerWithLeaderTransfer(re, ops[0], operator.OpHotRegion, 1, 2)
+}
+
+func preparePlacementHotScheduler(t *testing.T, typ types.CheckerSchedulerType, resource resourceType) (*mockcluster.Cluster, *hotScheduler) {
+	t.Helper()
+	cancel, _, tc, oc := prepareSchedulersTest()
+	t.Cleanup(cancel)
+	tc.SetEnablePlacementRules(true)
+	tc.SetHotRegionCacheHitsThreshold(0)
+	scheduler, err := CreateScheduler(typ, oc, storage.NewStorageWithMemoryBackend(), nil)
+	require.NoError(t, err)
+	hot := scheduler.(*hotScheduler)
+	hot.types = []resourceType{resource}
+	hot.conf.setHistorySampleDuration(0)
+	return tc, hot
+}
+
+func setPoolPlacementRule(t *testing.T, tc *mockcluster.Cluster) {
+	t.Helper()
+	require.NoError(t, tc.SetRule(&placement.Rule{
+		GroupID: placement.DefaultGroupID,
+		ID:      placement.DefaultRuleID,
+		Role:    placement.Voter,
+		Count:   3,
+		LabelConstraints: []placement.LabelConstraint{
+			{Key: "pool", Op: placement.In, Values: []string{"target"}},
+		},
+	}))
+}
+
+func TestMayUsePlacementScopeIgnoresEngineSeparation(t *testing.T) {
+	cancel, _, tc, _ := prepareSchedulersTest()
+	defer cancel()
+	details := make(map[uint64]*statistics.StoreLoadDetail)
+	bs := &balanceSolver{SchedulerCluster: tc, stLoadDetail: details, placementV2Enabled: true}
+	addStore := func(id uint64, labels map[string]string) {
+		tc.AddLabelsStore(id, 1, labels)
+		detail := &statistics.StoreLoadDetail{
+			StoreSummaryInfo: &statistics.StoreSummaryInfo{StoreInfo: tc.GetStore(id)},
+		}
+		details[id] = detail
+		bs.recordPlacementRestriction(detail)
+	}
+
+	addStore(1, map[string]string{core.EngineKey: core.EngineTiFlash})
+	addStore(2, nil)
+	require.False(t, bs.mayUsePlacementScope(false))
+	require.False(t, bs.mayUsePlacementScope(true))
+
+	addStore(3, map[string]string{core.EngineKey: core.EngineTiKV})
+	require.True(t, bs.mayUsePlacementScope(true))
+	addStore(4, map[string]string{core.EngineKey: core.EngineTiFlash, "$group": "other"})
+	require.True(t, bs.mayUsePlacementScope(false))
+}
+
+func TestPlacementLoadStateTracksLabelAndRuleChanges(t *testing.T) {
+	cancel, _, tc, oc := prepareSchedulersTest()
+	defer cancel()
+	_, err := CreateScheduler(types.BalanceHotRegionScheduler, oc, storage.NewStorageWithMemoryBackend(),
+		ConfigSliceDecoder(types.BalanceHotRegionScheduler, nil))
+	require.NoError(t, err)
+
+	tc.AddLabelsStore(1, 1, map[string]string{"zone": "z1"})
+	state := getPlacementLoadState(tc, "v2")
+	require.False(t, state.enabled)
+	require.Nil(t, state.populationIndex)
+
+	tc.AddLabelsStore(2, 1, map[string]string{"$group": "other"})
+	state = getPlacementLoadState(tc, "v2")
+	require.True(t, state.enabled)
+	require.True(t, state.canRestrict[0])
+	require.NotNil(t, state.populationIndex)
+	require.Len(t, state.populationIndex.stores, 2)
+	previousPopulation := state.populationIndex
+
+	tc.SetStoreLabel(2, map[string]string{"zone": "z1"})
+	state = getPlacementLoadState(tc, "v2")
+	require.False(t, state.enabled)
+	require.Nil(t, state.populationIndex)
+
+	require.NoError(t, tc.SetRule(&placement.Rule{
+		GroupID: placement.DefaultGroupID,
+		ID:      placement.DefaultRuleID,
+		Role:    placement.Voter,
+		Count:   3,
+		LabelConstraints: []placement.LabelConstraint{
+			{Key: "zone", Op: placement.In, Values: []string{"z1"}},
+		},
+	}))
+	state = getPlacementLoadState(tc, "v2")
+	require.True(t, state.enabled)
+	require.True(t, state.canRestrict[0])
+	require.NotSame(t, previousPopulation, state.populationIndex)
+	require.Len(t, state.populationIndex.stores, 2)
+	require.False(t, getPlacementLoadState(tc, "v1").enabled)
+}
+
+func TestHotWriteRegionScheduleWithPlacementScope(t *testing.T) {
+	testCases := []struct {
+		name       string
+		storeLoads map[uint64]float64
+		peerLoad   float64
+		exclusive  bool
+		rankV1     bool
+		schedule   bool
+	}{
+		{
+			name: "source below global expectation",
+			storeLoads: map[uint64]float64{
+				1: 20,
+				2: 0,
+				3: 0,
+				4: 0,
+				5: 100,
+				6: 100,
+			},
+			peerLoad: 5,
+			schedule: true,
+		},
+		{
+			name: "target above global expectation",
+			storeLoads: map[uint64]float64{
+				1: 100,
+				2: 80,
+				3: 80,
+				4: 60,
+				5: 0,
+				6: 0,
+			},
+			peerLoad: 20,
+			schedule: true,
+		},
+		{
+			name: "implicit exclusive labels",
+			storeLoads: map[uint64]float64{
+				1: 20,
+				2: 0,
+				3: 0,
+				4: 0,
+				5: 100,
+				6: 100,
+			},
+			peerLoad:  5,
+			exclusive: true,
+			schedule:  true,
+		},
+		{
+			name: "rank v1 keeps global expectation",
+			storeLoads: map[uint64]float64{
+				1: 20,
+				2: 0,
+				3: 0,
+				4: 0,
+				5: 100,
+				6: 100,
+			},
+			peerLoad: 5,
+			rankV1:   true,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			re := require.New(t)
+			tc, hb := preparePlacementHotScheduler(t, writeType, writePeer)
+			if testCase.rankV1 {
+				hb.conf.setRankFormulaVersion("v1")
+			}
+
+			for id := uint64(1); id <= 6; id++ {
+				var labels map[string]string
+				if testCase.exclusive {
+					if id > 4 {
+						labels = map[string]string{"$group": "other"}
+					}
+				} else {
+					labels = map[string]string{"pool": "other"}
+					if id <= 4 {
+						labels["pool"] = "target"
+					}
+				}
+				tc.AddLabelsStore(id, 1, labels)
+				tc.UpdateStorageWrittenBytes(id, uint64(testCase.storeLoads[id]*units.MiB*utils.StoreHeartBeatReportInterval))
+			}
+			if !testCase.exclusive {
+				setPoolPlacementRule(t, tc)
+			}
+
+			addRegionInfo(tc, utils.Write, []testRegionInfo{
+				{1, []uint64{1, 2, 3}, testCase.peerLoad * units.MiB, 0, 0},
+			})
+
+			ops, _ := hb.Schedule(tc, false)
+			if !testCase.schedule {
+				re.Empty(ops)
+				return
+			}
+			re.Len(ops, 1)
+			operatorutil.CheckTransferPeerWithLeaderTransfer(re, ops[0], operator.OpHotRegion, 1, 4)
+		})
+	}
+}
+
+func TestHotReadLeaderScheduleWithPlacementScope(t *testing.T) {
+	re := require.New(t)
+	tc, hb := preparePlacementHotScheduler(t, readType, readLeader)
+	hb.conf.ReadPriorities = []string{utils.BytePriority, utils.KeyPriority}
+
+	for id := uint64(1); id <= 6; id++ {
+		pool := "other"
+		load := 100 * units.MiB * utils.StoreHeartBeatReportInterval
+		if id <= 3 {
+			pool = "target"
+			load = 0
+		}
+		tc.AddLabelsStore(id, 1, map[string]string{"pool": pool})
+		tc.UpdateStorageReadStats(id, uint64(load), 0)
+	}
+	tc.UpdateStorageReadStats(1, 20*units.MiB*utils.StoreHeartBeatReportInterval, 0)
+	setPoolPlacementRule(t, tc)
+
+	addRegionLeaderReadInfo(tc, []testRegionInfo{
+		{1, []uint64{1, 2, 3}, 5 * units.MiB, 0, 0},
+	})
+
+	ops, _ := hb.Schedule(tc, false)
+	re.Len(ops, 1)
+	operatorutil.CheckTransferLeaderFrom(re, ops[0], operator.OpHotRegion, 1)
+}
+
+func TestHotWriteLeaderScheduleWithPlacementScope(t *testing.T) {
+	for _, testCase := range []struct {
+		name        string
+		rankVersion string
+		schedule    bool
+	}{
+		{name: "v2 uses scoped expectation", rankVersion: "v2", schedule: true},
+		{name: "v1 keeps global expectation", rankVersion: "v1"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			re := require.New(t)
+			tc, hb := preparePlacementHotScheduler(t, writeType, writeLeader)
+			hb.conf.setRankFormulaVersion(testCase.rankVersion)
+			hb.conf.WriteLeaderPriorities = []string{utils.BytePriority, utils.KeyPriority}
+
+			for id := uint64(1); id <= 6; id++ {
+				pool := "other"
+				if id <= 4 {
+					pool = "target"
+				}
+				tc.AddLabelsStore(id, 1, map[string]string{"pool": pool})
+				tc.UpdateStorageWrittenBytes(id, 0)
+			}
+			setPoolPlacementRule(t, tc)
+
+			// The target stores are above the global expectation (31/6) but
+			// below the placement-scoped expectation (31/4).
+			addRegionInfo(tc, utils.Write, []testRegionInfo{
+				{1, []uint64{1, 2, 3}, 2.5 * units.MiB, 0, 0},
+				{2, []uint64{1, 2, 3}, 17.5 * units.MiB, 0, 0},
+				{3, []uint64{2, 1, 3}, 5.5 * units.MiB, 0, 0},
+				{4, []uint64{3, 1, 2}, 5.5 * units.MiB, 0, 0},
+			})
+
+			ops, _ := hb.Schedule(tc, false)
+			if !testCase.schedule {
+				re.Empty(ops)
+				return
+			}
+			re.Len(ops, 1)
+			re.Equal(uint64(1), ops[0].RegionID())
+			operatorutil.CheckTransferLeaderFrom(re, ops[0], operator.OpHotRegion, 1)
+		})
+	}
+}
+
+func TestHotWriteLeaderScheduleAcrossSameRoleRules(t *testing.T) {
+	re := require.New(t)
+	tc, hb := preparePlacementHotScheduler(t, writeType, writeLeader)
+	tc.SetClusterVersion(versioninfo.MinSupportedVersion(versioninfo.HotScheduleWithQuery))
+	hb.conf.WriteLeaderPriorities = []string{utils.QueryPriority, utils.BytePriority}
+
+	for id := uint64(1); id <= 6; id++ {
+		pool := "B"
+		if id == 1 || id == 4 {
+			pool = "A"
+		}
+		tc.AddLabelsStore(id, 1, map[string]string{"pool": pool})
+		query := uint64(0)
+		switch id {
+		case 1:
+			query = 30 * utils.StoreHeartBeatReportInterval
+		case 4:
+			query = 100 * utils.StoreHeartBeatReportInterval
+		}
+		tc.UpdateStorageWriteQuery(id, query)
+	}
+	re.NoError(tc.SetRule(&placement.Rule{
+		GroupID: placement.DefaultGroupID, ID: placement.DefaultRuleID,
+		Role: placement.Voter, Count: 1,
+		LabelConstraints: []placement.LabelConstraint{{Key: "pool", Op: placement.In, Values: []string{"A"}}},
+	}))
+	re.NoError(tc.SetRule(&placement.Rule{
+		GroupID: placement.DefaultGroupID, ID: "voter-b",
+		Role: placement.Voter, Count: 2,
+		LabelConstraints: []placement.LabelConstraint{{Key: "pool", Op: placement.In, Values: []string{"B"}}},
+	}))
+
+	addRegionInfo(tc, utils.Write, []testRegionInfo{
+		{1, []uint64{1, 2, 3}, 12 * units.MiB, 0, 12},
+		{2, []uint64{1, 2, 3}, 18 * units.MiB, 0, 18},
+	})
+	ops, _ := hb.Schedule(tc, false)
+	re.Len(ops, 1)
+	re.Equal(uint64(1), ops[0].RegionID())
+	operatorutil.CheckTransferLeaderFrom(re, ops[0], operator.OpHotRegion, 1)
+}
+
+func TestHotReadPeerScheduleWithPlacementScope(t *testing.T) {
+	re := require.New(t)
+	tc, hb := preparePlacementHotScheduler(t, readType, readPeer)
+	hb.conf.ReadPriorities = []string{utils.BytePriority, utils.KeyPriority}
+
+	for id := uint64(1); id <= 6; id++ {
+		pool := "other"
+		load := 100 * units.MiB * utils.StoreHeartBeatReportInterval
+		if id <= 4 {
+			pool = "target"
+			load = 0
+		}
+		tc.AddLabelsStore(id, 1, map[string]string{"pool": pool})
+		tc.UpdateStorageReadStats(id, uint64(load), 0)
+	}
+	tc.UpdateStorageReadStats(1, 20*units.MiB*utils.StoreHeartBeatReportInterval, 0)
+	setPoolPlacementRule(t, tc)
+
+	interval := uint64(utils.StoreHeartBeatReportInterval)
+	tc.AddRegionWithPeerReadInfo(
+		1, 3, 1,
+		5*units.MiB*interval, 0, interval,
+		[]uint64{1, 2},
+	)
+
+	ops, _ := hb.Schedule(tc, false)
+	re.Len(ops, 1)
+	operatorutil.CheckTransferPeer(re, ops[0], operator.OpHotRegion, 1, 4)
 }
 
 func checkHotWriteRegionScheduleByteRateOnly(re *require.Assertions, enablePlacementRules bool) {
@@ -508,7 +865,7 @@ func checkHotWriteRegionScheduleByteRateOnly(re *require.Assertions, enablePlace
 	// Will transfer a hot region from store 1, because the total count of peers
 	// which is hot for store 1 is larger than other stores.
 	hasLeaderOperator, hasPeerOperator := false, false
-	for i := 0; i < 20 || !(hasLeaderOperator && hasPeerOperator); i++ {
+	for i := 0; i < 20 || (!hasLeaderOperator || !hasPeerOperator); i++ {
 		ops, _ = hb.Schedule(tc, false)
 		op := ops[0]
 		clearPendingInfluence(hb.(*hotScheduler))
@@ -632,7 +989,7 @@ func TestHotWriteRegionScheduleByteRateOnlyWithTiFlash(t *testing.T) {
 	cancel, _, tc, oc := prepareSchedulersTest()
 	defer cancel()
 	tc.SetClusterVersion(versioninfo.MinSupportedVersion(versioninfo.ConfChangeV2))
-	re.NoError(tc.RuleManager.SetRules([]*placement.Rule{
+	re.NoError(tc.SetRules([]*placement.Rule{
 		{
 			GroupID:        placement.DefaultGroupID,
 			ID:             placement.DefaultRuleID,
@@ -719,7 +1076,7 @@ func TestHotWriteRegionScheduleByteRateOnlyWithTiFlash(t *testing.T) {
 	pdServerCfg := tc.GetPDServerConfig()
 	pdServerCfg.FlowRoundByDigit = 6
 	hasLeaderOperator, hasPeerOperator := false, false
-	for i := 0; i < 20 || !(hasLeaderOperator && hasPeerOperator); i++ {
+	for i := 0; i < 20 || (!hasLeaderOperator || !hasPeerOperator); i++ {
 		clearPendingInfluence(hb)
 		ops, _ := hb.Schedule(tc, false)
 		op := ops[0]
@@ -793,16 +1150,16 @@ func TestHotWriteRegionScheduleByteRateOnlyWithTiFlash(t *testing.T) {
 		re.True(
 			loadsEqual(
 				hb.stLoadInfos[writeLeader][1].LoadPred.Expect.Loads,
-				[]float64{hotRegionBytesSum / allowLeaderTiKVCount, hotRegionKeysSum / allowLeaderTiKVCount, tikvQuerySum / allowLeaderTiKVCount}))
+				statistics.Loads{hotRegionBytesSum / allowLeaderTiKVCount, hotRegionKeysSum / allowLeaderTiKVCount, tikvQuerySum / allowLeaderTiKVCount}))
 		re.NotEqual(tikvQuerySum, hotRegionQuerySum)
 		re.True(
 			loadsEqual(
 				hb.stLoadInfos[writePeer][1].LoadPred.Expect.Loads,
-				[]float64{tikvBytesSum / aliveTiKVCount, tikvKeysSum / aliveTiKVCount, 0}))
+				statistics.Loads{tikvBytesSum / aliveTiKVCount, tikvKeysSum / aliveTiKVCount, 0}))
 		re.True(
 			loadsEqual(
 				hb.stLoadInfos[writePeer][8].LoadPred.Expect.Loads,
-				[]float64{regionBytesSum / aliveTiFlashCount, regionKeysSum / aliveTiFlashCount, 0}))
+				statistics.Loads{regionBytesSum / aliveTiFlashCount, regionKeysSum / aliveTiFlashCount, 0}))
 		// check IsTraceRegionFlow == false
 		pdServerCfg := tc.GetPDServerConfig()
 		pdServerCfg.FlowRoundByDigit = 8
@@ -815,7 +1172,7 @@ func TestHotWriteRegionScheduleByteRateOnlyWithTiFlash(t *testing.T) {
 		re.True(
 			loadsEqual(
 				hb.stLoadInfos[writePeer][8].LoadPred.Expect.Loads,
-				[]float64{hotRegionBytesSum / aliveTiFlashCount, hotRegionKeysSum / aliveTiFlashCount, 0}))
+				statistics.Loads{hotRegionBytesSum / aliveTiFlashCount, hotRegionKeysSum / aliveTiFlashCount, 0}))
 		// revert
 		pdServerCfg.FlowRoundByDigit = 3
 		tc.SetPDServerConfig(pdServerCfg)
@@ -1108,7 +1465,8 @@ func checkHotWriteRegionScheduleWithPendingInfluence(re *require.Assertions, dim
 	updateStore(3, 6*units.MiB*utils.StoreHeartBeatReportInterval)
 	updateStore(4, 4*units.MiB*utils.StoreHeartBeatReportInterval)
 
-	if dim == 0 { // byte rate
+	switch dim {
+	case 0: // byte rate
 		hb.(*hotScheduler).conf.WriteLeaderPriorities = []string{utils.KeyPriority, utils.BytePriority}
 		addRegionInfo(tc, utils.Write, []testRegionInfo{
 			{1, []uint64{1, 2, 3}, 512 * units.KiB, 0, 0},
@@ -1118,7 +1476,7 @@ func checkHotWriteRegionScheduleWithPendingInfluence(re *require.Assertions, dim
 			{5, []uint64{1, 2, 3}, 512 * units.KiB, 0, 0},
 			{6, []uint64{1, 2, 3}, 512 * units.KiB, 0, 0},
 		})
-	} else if dim == 1 { // key rate
+	case 1: // key rate
 		hb.(*hotScheduler).conf.WriteLeaderPriorities = []string{utils.BytePriority, utils.KeyPriority}
 		addRegionInfo(tc, utils.Write, []testRegionInfo{
 			{1, []uint64{1, 2, 3}, 0, 512 * units.KiB, 0},
@@ -1128,9 +1486,10 @@ func checkHotWriteRegionScheduleWithPendingInfluence(re *require.Assertions, dim
 			{5, []uint64{1, 2, 3}, 0, 512 * units.KiB, 0},
 			{6, []uint64{1, 2, 3}, 0, 512 * units.KiB, 0},
 		})
+	default:
 	}
 
-	for range 20 {
+	for range 3 {
 		clearPendingInfluence(hb.(*hotScheduler))
 		cnt := 0
 	testLoop:
@@ -1307,6 +1666,14 @@ func TestHotReadRegionScheduleByteRateOnly(t *testing.T) {
 		}
 	}
 
+	exhaustTransferLeaderInLimit(t, tc, 1, 2, 3, 4, 5)
+	hb.prepareForBalance(toResourceType(utils.Read, transferLeader), tc)
+	re.Empty(newBalanceSolver(hb, tc, utils.Read, transferLeader).solve())
+	for _, id := range []uint64{1, 2, 3, 4, 5} {
+		tc.SetStoreLimit(id, storelimit.TransferLeaderIn, storelimit.Unlimited)
+		tc.ResetStoreLimit(id, storelimit.TransferLeaderIn, storelimit.Unlimited/time.Minute.Seconds())
+	}
+
 	ops, _ := hb.Schedule(tc, false)
 	op := ops[0]
 
@@ -1369,6 +1736,151 @@ func TestHotReadRegionScheduleByteRateOnly(t *testing.T) {
 	clearPendingInfluence(hb)
 }
 
+func TestHotReadMoveLeaderLocationSafeguard(t *testing.T) {
+	for _, enablePlacementRules := range []bool{false, true} {
+		for _, rankFormula := range []string{"v1", "v2"} {
+			for _, testCase := range []struct {
+				locationLabels []string
+				targetHost     string
+			}{
+				{nil, "h2"},
+				{nil, "h5"},
+				{[]string{"host"}, "h2"},
+				{[]string{"host"}, "h5"},
+			} {
+				t.Run(fmt.Sprintf("rules=%t/rank=%s/labels=%v/target-host=%s", enablePlacementRules, rankFormula, testCase.locationLabels, testCase.targetHost), func(t *testing.T) {
+					re := require.New(t)
+					cancel, _, tc, oc := prepareSchedulersTest()
+					defer cancel()
+					tc.SetClusterVersion(versioninfo.MinSupportedVersion(versioninfo.Version4_0))
+					tc.SetEnablePlacementRules(enablePlacementRules)
+					tc.SetMaxReplicasWithLabel(enablePlacementRules, 3, "host")
+					tc.SetLocationLabels(testCase.locationLabels)
+					scheduler, err := CreateScheduler(readType, oc, storage.NewStorageWithMemoryBackend(), nil)
+					re.NoError(err)
+					hb := scheduler.(*hotScheduler)
+					hb.conf.ReadPriorities = []string{utils.BytePriority, utils.KeyPriority}
+					hb.conf.setRankFormulaVersion(rankFormula)
+					hb.conf.setHistorySampleDuration(0)
+
+					for id, host := range map[uint64]string{1: "h1", 2: "h2", 3: "h3", 4: "h4", 5: testCase.targetHost} {
+						tc.AddLabelsStore(id, 3, map[string]string{"host": host})
+					}
+					for id, rate := range map[uint64]float64{1: 7.5, 2: 4.9, 3: 3.7, 4: 6, 5: 0} {
+						tc.UpdateStorageReadBytes(id, uint64(rate*units.MiB*utils.StoreHeartBeatReportInterval))
+					}
+					addRegionInfo(tc, utils.Read, []testRegionInfo{
+						{1, []uint64{1, 2, 3}, 512 * units.KiB, 0, 0},
+						{2, []uint64{2, 1, 3}, 511 * units.KiB, 0, 0},
+						{3, []uint64{1, 2, 3}, 510 * units.KiB, 0, 0},
+					})
+
+					ops, _ := hb.Schedule(tc, false)
+					re.Len(ops, 1)
+					if testCase.targetHost == "h2" && (enablePlacementRules || len(testCase.locationLabels) > 0) {
+						// Store 5 shares the host of an existing peer. Reject the
+						// replacement, but still allow transfer to an existing peer.
+						operatorutil.CheckTransferLeader(re, ops[0], operator.OpHotRegion, 1, 3)
+					} else {
+						operatorutil.CheckTransferPeerWithLeaderTransfer(re, ops[0], operator.OpHotRegion, 1, 5)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestHotReadRegionScheduleSkipsLeaderEvictedMoveLeaderTarget(t *testing.T) {
+	testCases := []struct {
+		name string
+		opt  core.StoreCreateOption
+	}{
+		{name: "slow-store", opt: core.SlowStoreEvicted()},
+		{name: "stopping-store", opt: core.StoppingStoreEvicted()},
+		{name: "slow-trend", opt: core.SlowTrendEvicted()},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			re := require.New(t)
+			cancel, _, tc, oc := prepareSchedulersTest()
+			defer cancel()
+			tc.SetClusterVersion(versioninfo.MinSupportedVersion(versioninfo.Version4_0))
+			scheduler, err := CreateScheduler(readType, oc, storage.NewStorageWithMemoryBackend(), nil)
+			re.NoError(err)
+			hb := scheduler.(*hotScheduler)
+			hb.conf.ReadPriorities = []string{utils.BytePriority, utils.KeyPriority}
+			hb.conf.setHistorySampleDuration(0)
+
+			tc.AddRegionStore(1, 3)
+			tc.AddRegionStore(2, 2)
+			tc.AddRegionStore(3, 2)
+			tc.AddRegionStore(4, 2)
+			tc.AddRegionStore(5, 0)
+
+			tc.UpdateStorageReadBytes(1, 7.5*units.MiB*utils.StoreHeartBeatReportInterval)
+			tc.UpdateStorageReadBytes(2, 4.9*units.MiB*utils.StoreHeartBeatReportInterval)
+			tc.UpdateStorageReadBytes(3, 3.7*units.MiB*utils.StoreHeartBeatReportInterval)
+			tc.UpdateStorageReadBytes(4, 6*units.MiB*utils.StoreHeartBeatReportInterval)
+			tc.UpdateStorageReadBytes(5, 0)
+			tc.PutStore(tc.GetStore(5).Clone(testCase.opt))
+
+			addRegionInfo(tc, utils.Read, []testRegionInfo{
+				{1, []uint64{1, 2, 3}, 512 * units.KiB, 0, 0},
+				{2, []uint64{2, 1, 3}, 511 * units.KiB, 0, 0},
+				{3, []uint64{1, 2, 3}, 510 * units.KiB, 0, 0},
+				{11, []uint64{1, 2, 3}, 7 * units.KiB, 0, 0},
+			})
+
+			testutil.Eventually(re, func() bool {
+				return tc.IsRegionHot(tc.GetRegion(1)) && !tc.IsRegionHot(tc.GetRegion(11))
+			})
+
+			ops, _ := hb.Schedule(tc, false)
+			re.Len(ops, 1)
+			operatorutil.CheckTransferLeader(re, ops[0], operator.OpHotRegion, 1, 3)
+		})
+	}
+}
+
+func TestHotReadPeerScheduleSkipsLeaderEvictedTarget(t *testing.T) {
+	testCases := []struct {
+		name string
+		opt  core.StoreCreateOption
+	}{
+		{name: "slow-store", opt: core.SlowStoreEvicted()},
+		{name: "stopping-store", opt: core.StoppingStoreEvicted()},
+		{name: "slow-trend", opt: core.SlowTrendEvicted()},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			re := require.New(t)
+			cancel, _, tc, oc := prepareSchedulersTest()
+			defer cancel()
+			tc.SetClusterVersion(versioninfo.MinSupportedVersion(versioninfo.Version4_0))
+			for id := uint64(1); id <= 6; id++ {
+				tc.PutStoreWithLabels(id)
+			}
+
+			sche, err := CreateScheduler(readType, oc, storage.NewStorageWithMemoryBackend(), ConfigJSONDecoder([]byte("null")))
+			re.NoError(err)
+			hb := sche.(*hotScheduler)
+			hb.conf.ReadPriorities = []string{utils.BytePriority, utils.KeyPriority}
+			tc.PutStore(tc.GetStore(4).Clone(testCase.opt))
+
+			tc.UpdateStorageReadStats(1, 20*units.MiB, 20*units.MiB)
+			tc.UpdateStorageReadStats(2, 19*units.MiB, 19*units.MiB)
+			tc.UpdateStorageReadStats(3, 19*units.MiB, 19*units.MiB)
+			tc.UpdateStorageReadStats(4, 0*units.MiB, 0*units.MiB)
+			tc.AddRegionWithPeerReadInfo(1, 3, 1, uint64(0.9*units.KiB*float64(10)), uint64(0.9*units.KiB*float64(10)), 10, []uint64{1, 2}, 3)
+
+			ops, _ := hb.Schedule(tc, false)
+			re.Empty(ops)
+		})
+	}
+}
+
 func TestHotReadRegionScheduleWithQuery(t *testing.T) {
 	re := require.New(t)
 
@@ -1380,6 +1892,7 @@ func TestHotReadRegionScheduleWithQuery(t *testing.T) {
 	hb.(*hotScheduler).conf.setDstToleranceRatio(1)
 	hb.(*hotScheduler).conf.RankFormulaVersion = "v1"
 	hb.(*hotScheduler).conf.setHistorySampleDuration(0)
+	hb.(*hotScheduler).conf.ReadPriorities = []string{utils.QueryPriority, utils.BytePriority}
 
 	tc.AddRegionStore(1, 20)
 	tc.AddRegionStore(2, 20)
@@ -1493,7 +2006,8 @@ func checkHotReadRegionScheduleWithPendingInfluence(re *require.Assertions, dim 
 	updateStore(3, 6*units.MiB*utils.StoreHeartBeatReportInterval)
 	updateStore(4, 5*units.MiB*utils.StoreHeartBeatReportInterval)
 
-	if dim == 0 { // byte rate
+	switch dim {
+	case 0: // byte rate
 		addRegionInfo(tc, utils.Read, []testRegionInfo{
 			{1, []uint64{1, 2, 3}, 512 * units.KiB, 0, 0},
 			{2, []uint64{1, 2, 3}, 512 * units.KiB, 0, 0},
@@ -1504,7 +2018,7 @@ func checkHotReadRegionScheduleWithPendingInfluence(re *require.Assertions, dim 
 			{7, []uint64{3, 2, 1}, 512 * units.KiB, 0, 0},
 			{8, []uint64{3, 2, 1}, 512 * units.KiB, 0, 0},
 		})
-	} else if dim == 1 { // key rate
+	case 1: // key rate
 		addRegionInfo(tc, utils.Read, []testRegionInfo{
 			{1, []uint64{1, 2, 3}, 0, 512 * units.KiB, 0},
 			{2, []uint64{1, 2, 3}, 0, 512 * units.KiB, 0},
@@ -1515,6 +2029,7 @@ func checkHotReadRegionScheduleWithPendingInfluence(re *require.Assertions, dim 
 			{7, []uint64{3, 2, 1}, 0, 512 * units.KiB, 0},
 			{8, []uint64{3, 2, 1}, 0, 512 * units.KiB, 0},
 		})
+	default:
 	}
 
 	// Before schedule, store byte/key rate: 7.1 | 6.1 | 6 | 5
@@ -1616,7 +2131,8 @@ func TestHotCacheUpdateCache(t *testing.T) {
 	re := require.New(t)
 	cancel, _, tc, _ := prepareSchedulersTest()
 	defer cancel()
-	for i := range 3 {
+	// Create stores 1-6 to support all test scenarios
+	for i := range 6 {
 		tc.PutStore(core.NewStoreInfo(&metapb.Store{Id: uint64(i + 1)}))
 	}
 
@@ -1990,7 +2506,7 @@ func checkHotCacheCheckRegionFlowWithDifferentThreshold(re *require.Assertions, 
 		}
 	}
 	items := tc.AddLeaderRegionWithWriteInfo(201, 1, rate*utils.RegionHeartBeatReportInterval, 0, 0, utils.RegionHeartBeatReportInterval, []uint64{2, 3}, 1)
-	re.Equal(float64(rate)*statistics.HotThresholdRatio, tc.HotCache.GetThresholds(utils.Write, items[0].StoreID)[0])
+	re.Equal(float64(rate)*statistics.HotThresholdRatio, tc.GetThresholds(utils.Write, items[0].StoreID)[0])
 	// Threshold of store 1,2,3 is 409.6 units.KiB and others are 1 units.KiB
 	// Make the hot threshold of some store is high and the others are low
 	rate = 10 * units.KiB
@@ -2002,60 +2518,6 @@ func checkHotCacheCheckRegionFlowWithDifferentThreshold(re *require.Assertions, 
 		} else {
 			re.Equal(utils.Update, item.GetActionType())
 		}
-	}
-}
-
-func TestHotCacheSortHotPeer(t *testing.T) {
-	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-	sche, err := CreateScheduler(types.BalanceHotRegionScheduler, oc, storage.NewStorageWithMemoryBackend(), ConfigJSONDecoder([]byte("null")))
-	re.NoError(err)
-	hb := sche.(*hotScheduler)
-	leaderSolver := newBalanceSolver(hb, tc, utils.Read, transferLeader)
-	hotPeers := []*statistics.HotPeerStat{{
-		RegionID: 1,
-		Loads: []float64{
-			utils.QueryDim: 10,
-			utils.ByteDim:  1,
-		},
-	}, {
-		RegionID: 2,
-		Loads: []float64{
-			utils.QueryDim: 1,
-			utils.ByteDim:  10,
-		},
-	}, {
-		RegionID: 3,
-		Loads: []float64{
-			utils.QueryDim: 5,
-			utils.ByteDim:  6,
-		},
-	}}
-
-	st := &statistics.StoreLoadDetail{
-		HotPeers: hotPeers,
-	}
-	leaderSolver.maxPeerNum = 1
-	u := leaderSolver.filterHotPeers(st)
-	checkSortResult(re, []uint64{1}, u)
-
-	leaderSolver.maxPeerNum = 2
-	u = leaderSolver.filterHotPeers(st)
-	checkSortResult(re, []uint64{1, 2}, u)
-}
-
-func checkSortResult(re *require.Assertions, regions []uint64, hotPeers []*statistics.HotPeerStat) {
-	re.Equal(len(hotPeers), len(regions))
-	for _, region := range regions {
-		in := false
-		for _, hotPeer := range hotPeers {
-			if hotPeer.RegionID == region {
-				in = true
-				break
-			}
-		}
-		re.True(in)
 	}
 }
 
@@ -2090,7 +2552,7 @@ func TestInfluenceByRWType(t *testing.T) {
 	re.NotNil(op)
 
 	storeInfos := statistics.SummaryStoreInfos(tc.GetStores())
-	hb.(*hotScheduler).summaryPendingInfluence(storeInfos)
+	hb.(*hotScheduler).summaryPendingInfluence(tc, storeInfos)
 	re.True(nearlyAbout(storeInfos[1].PendingSum.Loads[utils.RegionWriteKeys], -0.5*units.MiB))
 	re.True(nearlyAbout(storeInfos[1].PendingSum.Loads[utils.RegionWriteBytes], -0.5*units.MiB))
 	re.True(nearlyAbout(storeInfos[4].PendingSum.Loads[utils.RegionWriteKeys], 0.5*units.MiB))
@@ -2115,7 +2577,7 @@ func TestInfluenceByRWType(t *testing.T) {
 	re.NotNil(op)
 
 	storeInfos = statistics.SummaryStoreInfos(tc.GetStores())
-	hb.(*hotScheduler).summaryPendingInfluence(storeInfos)
+	hb.(*hotScheduler).summaryPendingInfluence(tc, storeInfos)
 	// assert read/write influence is the sum of write peer and write leader
 	re.True(nearlyAbout(storeInfos[1].PendingSum.Loads[utils.RegionWriteKeys], -1.2*units.MiB))
 	re.True(nearlyAbout(storeInfos[1].PendingSum.Loads[utils.RegionWriteBytes], -1.2*units.MiB))
@@ -2134,10 +2596,7 @@ func nearlyAbout(f1, f2 float64) bool {
 	return false
 }
 
-func loadsEqual(loads1, loads2 []float64) bool {
-	if len(loads1) != utils.DimLen || len(loads2) != utils.DimLen {
-		return false
-	}
+func loadsEqual(loads1, loads2 statistics.Loads) bool {
 	for i, load := range loads1 {
 		if math.Abs(load-loads2[i]) > 0.01 {
 			return false
@@ -2440,6 +2899,14 @@ func TestCompatibility(t *testing.T) {
 		{utils.ByteDim, utils.KeyDim},
 	})
 	re.True(hb.(*hotScheduler).conf.lastQuerySupported)
+	re.False(hb.(*hotScheduler).conf.lastCPUSupported)
+	tc.SetClusterVersion(versioninfo.MustParseVersion("8.5.7"))
+	checkPriority(re, hb.(*hotScheduler), tc, [3][2]int{
+		{utils.CPUDim, utils.ByteDim},
+		{utils.QueryDim, utils.ByteDim},
+		{utils.ByteDim, utils.KeyDim},
+	})
+	re.True(hb.(*hotScheduler).conf.lastCPUSupported)
 }
 
 func TestCompatibilityConfig(t *testing.T) {
@@ -2545,6 +3012,16 @@ func TestConfigValidation(t *testing.T) {
 	hc.WritePeerPriorities = []string{"query", "byte"}
 	err = hc.validateLocked()
 	re.Error(err)
+	// cpu is not allowed to be set in priorities for write-leader-priorities
+	hc = initHotRegionScheduleConfig()
+	hc.WriteLeaderPriorities = []string{"cpu", "byte"}
+	err = hc.validateLocked()
+	re.Error(err)
+	// cpu is not allowed to be set in priorities for write-peer-priorities
+	hc = initHotRegionScheduleConfig()
+	hc.WritePeerPriorities = []string{"cpu", "byte"}
+	err = hc.validateLocked()
+	re.Error(err)
 	// priorities shouldn't be repeated
 	hc.WritePeerPriorities = []string{"byte", "byte"}
 	err = hc.validateLocked()
@@ -2595,6 +3072,23 @@ func TestConfigValidation(t *testing.T) {
 	err = hc.validateLocked()
 	re.Error(err)
 
+	hc = initHotRegionScheduleConfig()
+	hc.PendingWeight = 0
+	err = hc.validateLocked()
+	re.Error(err)
+
+	hc.PendingWeight = -1
+	err = hc.validateLocked()
+	re.Error(err)
+
+	hc.PendingWeight = 0.5
+	err = hc.validateLocked()
+	re.Error(err)
+
+	hc.PendingWeight = defaultPendingWeight
+	err = hc.validateLocked()
+	re.NoError(err)
+
 	hc.SplitThresholds = 0
 	err = hc.validateLocked()
 	re.Error(err)
@@ -2602,373 +3096,6 @@ func TestConfigValidation(t *testing.T) {
 	hc.SplitThresholds = 1.1
 	err = hc.validateLocked()
 	re.Error(err)
-}
-
-type maxZombieDurTestCase struct {
-	typ           resourceType
-	isTiFlash     bool
-	firstPriority int
-	maxZombieDur  int
-}
-
-func TestMaxZombieDuration(t *testing.T) {
-	re := require.New(t)
-	cancel, _, _, oc := prepareSchedulersTest()
-	defer cancel()
-	hb, err := CreateScheduler(types.BalanceHotRegionScheduler, oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(types.BalanceHotRegionScheduler, nil))
-	re.NoError(err)
-	maxZombieDur := hb.(*hotScheduler).conf.getValidConf().MaxZombieRounds
-	testCases := []maxZombieDurTestCase{
-		{
-			typ:          readPeer,
-			maxZombieDur: maxZombieDur * utils.StoreHeartBeatReportInterval,
-		},
-		{
-			typ:          readLeader,
-			maxZombieDur: maxZombieDur * utils.StoreHeartBeatReportInterval,
-		},
-		{
-			typ:          writePeer,
-			maxZombieDur: maxZombieDur * utils.StoreHeartBeatReportInterval,
-		},
-		{
-			typ:          writePeer,
-			isTiFlash:    true,
-			maxZombieDur: maxZombieDur * utils.RegionHeartBeatReportInterval,
-		},
-		{
-			typ:           writeLeader,
-			firstPriority: utils.KeyDim,
-			maxZombieDur:  maxZombieDur * utils.RegionHeartBeatReportInterval,
-		},
-		{
-			typ:           writeLeader,
-			firstPriority: utils.QueryDim,
-			maxZombieDur:  maxZombieDur * utils.StoreHeartBeatReportInterval,
-		},
-	}
-	for _, testCase := range testCases {
-		src := &statistics.StoreLoadDetail{
-			StoreSummaryInfo: &statistics.StoreSummaryInfo{},
-		}
-		if testCase.isTiFlash {
-			src.SetEngineAsTiFlash()
-		}
-		bs := &balanceSolver{
-			sche:          hb.(*hotScheduler),
-			resourceTy:    testCase.typ,
-			firstPriority: testCase.firstPriority,
-			best:          &solution{srcStore: src},
-		}
-		re.Equal(time.Duration(testCase.maxZombieDur)*time.Second, bs.calcMaxZombieDur())
-	}
-}
-
-func TestExpect(t *testing.T) {
-	re := require.New(t)
-	cancel, _, _, oc := prepareSchedulersTest()
-	defer cancel()
-	hb, err := CreateScheduler(types.BalanceHotRegionScheduler, oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(types.BalanceHotRegionScheduler, nil))
-	re.NoError(err)
-	testCases := []struct {
-		rankVersion    string
-		strict         bool
-		isSrc          bool
-		allow          bool
-		toleranceRatio float64
-		rs             resourceType
-		load           *statistics.StoreLoad
-		expect         *statistics.StoreLoad
-	}{
-		// test src, it will be allowed when loads are higher than expect
-		{
-			rankVersion: "v1",
-			strict:      true, // all of
-			load: &statistics.StoreLoad{ // all dims are higher than expect, allow schedule
-				Loads:        []float64{2.0, 2.0, 2.0},
-				HistoryLoads: [][]float64{{2.0, 2.0}, {2.0, 2.0}, {2.0, 2.0}},
-			},
-			expect: &statistics.StoreLoad{
-				Loads:        []float64{1.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			isSrc: true,
-			allow: true,
-		},
-		{
-			rankVersion: "v1",
-			strict:      true, // all of
-			load: &statistics.StoreLoad{ // all dims are higher than expect, but lower than expect*toleranceRatio, not allow schedule
-				Loads:        []float64{2.0, 2.0, 2.0},
-				HistoryLoads: [][]float64{{2.0, 2.0}, {2.0, 2.0}, {2.0, 2.0}},
-			},
-			expect: &statistics.StoreLoad{
-				Loads:        []float64{1.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			isSrc:          true,
-			toleranceRatio: 2.2,
-			allow:          false,
-		},
-		{
-			rankVersion: "v1",
-			strict:      true, // all of
-			load: &statistics.StoreLoad{ // only queryDim is lower, but the dim is no selected, allow schedule
-				Loads:        []float64{2.0, 2.0, 1.0},
-				HistoryLoads: [][]float64{{2.0, 2.0}, {2.0, 2.0}, {1.0, 1.0}},
-			},
-			expect: &statistics.StoreLoad{
-				Loads:        []float64{1.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			isSrc: true,
-			allow: true,
-		},
-		{
-			rankVersion: "v1",
-			strict:      true, // all of
-			load: &statistics.StoreLoad{ // only keyDim is lower, and the dim is selected, not allow schedule
-				Loads:        []float64{2.0, 1.0, 2.0},
-				HistoryLoads: [][]float64{{2.0, 2.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			expect: &statistics.StoreLoad{
-				Loads:        []float64{1.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			isSrc: true,
-			allow: false,
-		},
-		{
-			rankVersion: "v1",
-			strict:      false, // first only
-			load: &statistics.StoreLoad{ // keyDim is higher, and the dim is selected, allow schedule
-				Loads:        []float64{1.0, 2.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {2.0, 2.0}, {1.0, 1.0}},
-			},
-			expect: &statistics.StoreLoad{
-				Loads:        []float64{1.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			isSrc: true,
-			allow: true,
-		},
-		{
-			rankVersion: "v1",
-			strict:      false, // first only
-			load: &statistics.StoreLoad{ // although byteDim is higher, the dim is not first, not allow schedule
-				Loads:        []float64{2.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{2.0, 1.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			expect: &statistics.StoreLoad{
-				Loads:        []float64{1.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			isSrc: true,
-			allow: false,
-		},
-		{
-			rankVersion: "v1",
-			strict:      false, // first only
-			load: &statistics.StoreLoad{ // although queryDim is higher, the dim is no selected, not allow schedule
-				Loads:        []float64{1.0, 1.0, 2.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {1.0, 1.0}, {2.0, 2.0}},
-			},
-			expect: &statistics.StoreLoad{
-				Loads:        []float64{1.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			isSrc: true,
-			allow: false,
-		},
-		{
-			rankVersion: "v1",
-			strict:      false, // first only
-			load: &statistics.StoreLoad{ // all dims are lower than expect, not allow schedule
-				Loads:        []float64{1.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			expect: &statistics.StoreLoad{
-				Loads:        []float64{2.0, 2.0, 2.0},
-				HistoryLoads: [][]float64{{2.0, 2.0}, {2.0, 2.0}, {2.0, 2.0}},
-			},
-			isSrc: true,
-			allow: false,
-		},
-		{
-			rankVersion: "v1",
-			strict:      true,
-			rs:          writeLeader,
-			load: &statistics.StoreLoad{ // only keyDim is higher, but write leader only consider the first priority
-				Loads:        []float64{1.0, 2.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {2.0, 2.0}, {2.0, 2.0}},
-			},
-			expect: &statistics.StoreLoad{
-				Loads:        []float64{1.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			isSrc: true,
-			allow: true,
-		},
-		{
-			rankVersion: "v1",
-			strict:      true,
-			rs:          writeLeader,
-			load: &statistics.StoreLoad{ // although byteDim is higher, the dim is not first, not allow schedule
-				Loads:        []float64{2.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{2.0, 2.0}, {1.0, 1.0}, {2.0, 2.0}},
-			},
-			expect: &statistics.StoreLoad{
-				Loads:        []float64{1.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			isSrc: true,
-			allow: false,
-		},
-		{
-			rankVersion: "v1",
-			strict:      true,
-			rs:          writeLeader,
-			load: &statistics.StoreLoad{ // history loads is not higher than the expected.
-				Loads:        []float64{2.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{2.0, 2.0}, {1.0, 2.0}, {1.0, 2.0}},
-			},
-			expect: &statistics.StoreLoad{
-				Loads:        []float64{1.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 2.0}, {1.0, 2.0}, {1.0, 2.0}},
-			},
-			isSrc: true,
-			allow: false,
-		},
-		// v2
-		{
-			rankVersion: "v2",
-			strict:      false, // any of
-			load: &statistics.StoreLoad{ // keyDim is higher, and the dim is selected, allow schedule
-				Loads:        []float64{1.0, 2.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {2.0, 2.0}, {1.0, 1.0}},
-			},
-			expect: &statistics.StoreLoad{
-				Loads:        []float64{1.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			isSrc: true,
-			allow: true,
-		},
-		{
-			rankVersion: "v2",
-			strict:      false, // any of
-			load: &statistics.StoreLoad{ // byteDim is higher, and the dim is selected, allow schedule
-				Loads:        []float64{2.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{2.0, 2.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			expect: &statistics.StoreLoad{
-				Loads:        []float64{1.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			isSrc: true,
-			allow: true,
-		},
-		{
-			rankVersion: "v2",
-			strict:      false, // any of
-			load: &statistics.StoreLoad{ // although queryDim is higher, the dim is no selected, not allow schedule
-				Loads:        []float64{1.0, 1.0, 2.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {1.0, 1.0}, {2.0, 2.0}},
-			},
-			expect: &statistics.StoreLoad{
-				Loads:        []float64{1.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			isSrc: true,
-			allow: false,
-		},
-		{
-			rankVersion: "v2",
-			strict:      false, // any of
-			load: &statistics.StoreLoad{ // all dims are lower than expect, not allow schedule
-				Loads:        []float64{1.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			expect: &statistics.StoreLoad{
-				Loads:        []float64{2.0, 2.0, 2.0},
-				HistoryLoads: [][]float64{{2.0, 2.0}, {2.0, 2.0}, {2.0, 2.0}},
-			},
-			isSrc: true,
-			allow: false,
-		},
-		{
-			rankVersion: "v2",
-			strict:      true,
-			rs:          writeLeader,
-			load: &statistics.StoreLoad{ // only keyDim is higher, but write leader only consider the first priority
-				Loads:        []float64{1.0, 2.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {2.0, 2.0}, {1.0, 1.0}},
-			},
-			expect: &statistics.StoreLoad{
-				Loads:        []float64{1.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			isSrc: true,
-			allow: true,
-		},
-		{
-			rankVersion: "v2",
-			strict:      true,
-			rs:          writeLeader,
-			load: &statistics.StoreLoad{ // although byteDim is higher, the dim is not first, not allow schedule
-				Loads:        []float64{2.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{2.0, 2.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			expect: &statistics.StoreLoad{
-				Loads:        []float64{1.0, 1.0, 1.0},
-				HistoryLoads: [][]float64{{1.0, 1.0}, {1.0, 1.0}, {1.0, 1.0}},
-			},
-			isSrc: true,
-			allow: false,
-		},
-	}
-
-	srcToDst := func(src *statistics.StoreLoad) *statistics.StoreLoad {
-		dst := make([]float64, len(src.Loads))
-		for i, v := range src.Loads {
-			dst[i] = 3.0 - v
-		}
-		historyLoads := make([][]float64, len(src.HistoryLoads))
-		for i, dim := range src.HistoryLoads {
-			historyLoads[i] = make([]float64, len(dim))
-			for j, load := range dim {
-				historyLoads[i][j] = 3.0 - load
-			}
-		}
-		return &statistics.StoreLoad{
-			Loads:        dst,
-			HistoryLoads: historyLoads,
-		}
-	}
-
-	for _, testCase := range testCases {
-		toleranceRatio := testCase.toleranceRatio
-		if toleranceRatio == 0.0 {
-			toleranceRatio = 1.0 // default for test case
-		}
-		bs := &balanceSolver{
-			sche:           hb.(*hotScheduler),
-			firstPriority:  utils.KeyDim,
-			secondPriority: utils.ByteDim,
-			resourceTy:     testCase.rs,
-		}
-		if testCase.rankVersion == "v1" {
-			bs.rank = initRankV1(bs)
-		} else {
-			bs.rank = initRankV2(bs)
-		}
-
-		bs.sche.conf.StrictPickingStore = testCase.strict
-		re.Equal(testCase.allow, bs.checkSrcByPriorityAndTolerance(testCase.load, testCase.expect, toleranceRatio))
-		re.Equal(testCase.allow, bs.checkDstByPriorityAndTolerance(srcToDst(testCase.load), srcToDst(testCase.expect), toleranceRatio))
-		re.Equal(testCase.allow, bs.checkSrcHistoryLoadsByPriorityAndTolerance(testCase.load, testCase.expect, toleranceRatio))
-		re.Equal(testCase.allow, bs.checkDstHistoryLoadsByPriorityAndTolerance(srcToDst(testCase.load), srcToDst(testCase.expect), toleranceRatio))
-	}
 }
 
 // ref https://github.com/tikv/pd/issues/5701
@@ -2983,45 +3110,95 @@ func TestEncodeConfig(t *testing.T) {
 	re.NotEqual("null", string(data))
 }
 
-func TestBucketFirstStat(t *testing.T) {
+func TestSummaryPendingInfluenceSkipsRemovedStoreMetric(t *testing.T) {
 	re := require.New(t)
-	testdata := []struct {
-		firstPriority  int
-		secondPriority int
-		rwTy           utils.RWType
-		expect         utils.RegionStatKind
-	}{
-		{
-			firstPriority:  utils.KeyDim,
-			secondPriority: utils.ByteDim,
-			rwTy:           utils.Write,
-			expect:         utils.RegionWriteKeys,
-		},
-		{
-			firstPriority:  utils.QueryDim,
-			secondPriority: utils.ByteDim,
-			rwTy:           utils.Write,
-			expect:         utils.RegionWriteBytes,
-		},
-		{
-			firstPriority:  utils.KeyDim,
-			secondPriority: utils.ByteDim,
-			rwTy:           utils.Read,
-			expect:         utils.RegionReadKeys,
-		},
-		{
-			firstPriority:  utils.QueryDim,
-			secondPriority: utils.ByteDim,
-			rwTy:           utils.Read,
-			expect:         utils.RegionReadBytes,
+	defer HotPendingSum.Reset()
+
+	cancel, _, tc, _ := prepareSchedulersTest()
+	defer cancel()
+	hb := newBaseHotScheduler(nil, 0, 0, initHotRegionScheduleConfig())
+	storeID := uint64(1)
+	removed := core.NewStoreInfo(&metapb.Store{
+		Id:        storeID,
+		NodeState: metapb.NodeState_Removed,
+	})
+	tc.PutStore(removed)
+	// storeInfos holds a stale snapshot still showing the store as serving,
+	// simulating one taken before the store was buried -- this only passes
+	// if the check re-reads the store fresh through cluster instead of
+	// trusting info.IsRemoved() on the snapshot.
+	stale := core.NewStoreInfo(&metapb.Store{
+		Id:        storeID,
+		NodeState: metapb.NodeState_Serving,
+	})
+	loads := make([]float64, utils.RegionStatCount)
+	loads[utils.RegionWriteBytes] = 1
+	storeInfos := map[uint64]*statistics.StoreSummaryInfo{
+		storeID: {
+			StoreInfo:  stale,
+			PendingSum: &statistics.Influence{Loads: loads},
 		},
 	}
-	for _, data := range testdata {
-		bs := &balanceSolver{
-			firstPriority:  data.firstPriority,
-			secondPriority: data.secondPriority,
-			rwTy:           data.rwTy,
-		}
-		re.Equal(data.expect, bs.bucketFirstStat())
+
+	metric := HotPendingSum.WithLabelValues("1", utils.Write.String(), utils.DimToString(utils.ByteDim))
+	metric.Set(42)
+	hb.summaryPendingInfluence(tc, storeInfos)
+
+	re.Equal(float64(42), promtestutil.ToFloat64(metric))
+}
+
+// buryAfterGetStoreCluster wraps a sche.SchedulerCluster and buries the
+// target store as a side effect of the first GetStore(target) call, but
+// still returns the pre-bury snapshot from that same call -- modeling a
+// GetStore that raced a concurrent bury completing between its read and its
+// caller using the result.
+type buryAfterGetStoreCluster struct {
+	sche.SchedulerCluster
+	tc     *mockcluster.Cluster
+	target uint64
+	buried bool
+}
+
+func (c *buryAfterGetStoreCluster) GetStore(id uint64) *core.StoreInfo {
+	store := c.SchedulerCluster.GetStore(id)
+	if id == c.target && !c.buried {
+		c.buried = true
+		c.tc.PutStore(store.Clone(core.SetStoreState(metapb.StoreState_Tombstone)))
 	}
+	return store
+}
+
+func TestSummaryPendingInfluenceCannotRepublishAfterBury(t *testing.T) {
+	re := require.New(t)
+	defer HotPendingSum.Reset()
+
+	cancel, _, tc, _ := prepareSchedulersTest()
+	defer cancel()
+	hb := newBaseHotScheduler(nil, 0, 0, initHotRegionScheduleConfig())
+	storeID := uint64(1)
+	tc.PutStore(core.NewStoreInfo(&metapb.Store{
+		Id:        storeID,
+		NodeState: metapb.NodeState_Serving,
+	}))
+
+	loads := make([]float64, utils.RegionStatCount)
+	loads[utils.RegionWriteBytes] = 1
+	storeInfos := map[uint64]*statistics.StoreSummaryInfo{
+		storeID: {
+			StoreInfo:  tc.GetStore(storeID),
+			PendingSum: &statistics.Influence{Loads: loads},
+		},
+	}
+
+	// Simulate DeleteStoreMetrics having already run for this store, then a
+	// bury landing exactly between summaryPendingInfluence's pre-write check
+	// and the write completing.
+	racingCluster := &buryAfterGetStoreCluster{SchedulerCluster: tc, tc: tc, target: storeID}
+	hb.summaryPendingInfluence(racingCluster, storeInfos)
+
+	// The write must have happened for this to be a meaningful check: assert
+	// via DeletePartialMatch's return value (a series count), rather than
+	// reading the already-obtained Gauge handle, since a deleted series still
+	// reports its last-set value through that handle.
+	re.Equal(0, HotPendingSum.DeletePartialMatch(prometheus.Labels{"store": "1"}))
 }

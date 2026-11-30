@@ -99,7 +99,7 @@ func (m *Manager) serviceLoop() {
 
 // updateInfo updates information from the server.
 func (m *Manager) updateInfo() {
-	if !m.srv.GetMember().IsLeader() {
+	if !m.srv.GetMember().IsServing() {
 		m.isLeader = false
 		m.members = nil
 		if err := m.srv.GetPersistOptions().Reload(m.srv.GetStorage()); err != nil {
@@ -196,6 +196,7 @@ func (m *Manager) startService() {
 	if m.service.IsRunning() {
 		return
 	}
+	failpoint.InjectCall("beforeDashboardServiceStart", m.ctx)
 	if err := m.service.Start(m.ctx); err != nil {
 		log.Error("can not start dashboard server", errs.ZapError(errs.ErrDashboardStart, err))
 	} else {

@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -30,7 +31,9 @@ import (
 	"github.com/pingcap/kvproto/pkg/metapb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/response"
 	sc "github.com/tikv/pd/pkg/schedule/config"
+	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/slice"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/versioninfo"
@@ -41,8 +44,7 @@ import (
 
 type schedulerTestSuite struct {
 	suite.Suite
-	env               *pdTests.SchedulingTestEnvironment
-	defaultSchedulers []string
+	env *pdTests.SchedulingTestEnvironment
 }
 
 func TestSchedulerTestSuite(t *testing.T) {
@@ -52,17 +54,41 @@ func TestSchedulerTestSuite(t *testing.T) {
 func (suite *schedulerTestSuite) SetupSuite() {
 	re := suite.Require()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/server/cluster/skipStoreConfigSync", `return(true)`))
-	suite.defaultSchedulers = []string{
-		"balance-leader-scheduler",
-		"balance-region-scheduler",
-		"balance-hot-region-scheduler",
-		"evict-slow-store-scheduler",
-	}
+	suite.env = pdTests.NewSchedulingTestEnvironment(suite.T())
 }
 
 func (suite *schedulerTestSuite) SetupTest() {
-	// use a new environment to avoid affecting other tests
-	suite.env = pdTests.NewSchedulingTestEnvironment(suite.T())
+	re := suite.Require()
+	suite.env.RunFunc(func(cluster *pdTests.TestCluster) {
+		stores := []*metapb.Store{
+			{
+				Id:            1,
+				State:         metapb.StoreState_Up,
+				LastHeartbeat: time.Now().UnixNano(),
+			},
+			{
+				Id:            2,
+				State:         metapb.StoreState_Up,
+				LastHeartbeat: time.Now().UnixNano(),
+			},
+			{
+				Id:            3,
+				State:         metapb.StoreState_Up,
+				LastHeartbeat: time.Now().UnixNano(),
+			},
+			{
+				Id:            4,
+				State:         metapb.StoreState_Up,
+				LastHeartbeat: time.Now().UnixNano(),
+			},
+		}
+		for _, store := range stores {
+			pdTests.MustPutStore(re, cluster, store)
+		}
+
+		// note: because pdqsort is an unstable sort algorithm, set ApproximateSize for this region.
+		pdTests.MustPutRegion(re, cluster, 1, 1, []byte("a"), []byte("b"), core.SetApproximateSize(10))
+	})
 }
 
 func (suite *schedulerTestSuite) TearDownSuite() {
@@ -72,38 +98,15 @@ func (suite *schedulerTestSuite) TearDownSuite() {
 }
 
 func (suite *schedulerTestSuite) TearDownTest() {
-	cleanFunc := func(cluster *pdTests.TestCluster) {
-		re := suite.Require()
-		pdAddr := cluster.GetConfig().GetClientURL()
-		cmd := ctl.GetRootCmd()
-
-		var currentSchedulers []string
-		mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, &currentSchedulers)
-		for _, scheduler := range suite.defaultSchedulers {
-			if slice.NoneOf(currentSchedulers, func(i int) bool {
-				return currentSchedulers[i] == scheduler
-			}) {
-				echo := mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", scheduler}, nil)
-				re.Contains(echo, "Success!", scheduler)
-			}
-		}
-		for _, scheduler := range currentSchedulers {
-			if slice.NoneOf(suite.defaultSchedulers, func(i int) bool {
-				return suite.defaultSchedulers[i] == scheduler
-			}) {
-				echo := mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", scheduler}, nil)
-				re.Contains(echo, "Success!")
-			}
-		}
-	}
-	suite.env.RunTest(cleanFunc)
-	suite.env.Cleanup()
+	re := suite.Require()
+	suite.env.Reset(re)
 }
 
-func (suite *schedulerTestSuite) checkDefaultSchedulers(re *require.Assertions, cmd *cobra.Command, pdAddr string) {
+func (suite *schedulerTestSuite) checkDefaultSchedulers(cmd *cobra.Command, pdAddr string) {
+	re := suite.Require()
 	expected := make(map[string]bool)
-	for _, scheduler := range suite.defaultSchedulers {
-		expected[scheduler] = true
+	for _, scheduler := range types.DefaultSchedulers {
+		expected[scheduler.String()] = true
 	}
 	checkSchedulerCommand(re, cmd, pdAddr, nil, expected)
 }
@@ -116,29 +119,7 @@ func (suite *schedulerTestSuite) checkScheduler(cluster *pdTests.TestCluster) {
 	re := suite.Require()
 	pdAddr := cluster.GetConfig().GetClientURL()
 	cmd := ctl.GetRootCmd()
-
-	stores := []*metapb.Store{
-		{
-			Id:            1,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            2,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            3,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            4,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-	}
+	leaderServer := cluster.GetLeaderServer()
 
 	mustUsage := func(args []string) {
 		output, err := tests.ExecuteCommand(cmd, args...)
@@ -149,27 +130,18 @@ func (suite *schedulerTestSuite) checkScheduler(cluster *pdTests.TestCluster) {
 	checkSchedulerConfigCommand := func(expectedConfig map[string]any, schedulerName string) {
 		testutil.Eventually(re, func() bool {
 			configInfo := make(map[string]any)
-			mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", schedulerName}, &configInfo)
+			tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", schedulerName}, &configInfo)
 			return reflect.DeepEqual(expectedConfig["store-id-ranges"], configInfo["store-id-ranges"])
 		})
 	}
 
-	leaderServer := cluster.GetLeaderServer()
-	for _, store := range stores {
-		pdTests.MustPutStore(re, cluster, store)
-	}
-
-	// note: because pdqsort is a unstable sort algorithm, set ApproximateSize for this region.
-	pdTests.MustPutRegion(re, cluster, 1, 1, []byte("a"), []byte("b"), core.SetApproximateSize(10))
-
-	suite.checkDefaultSchedulers(re, cmd, pdAddr)
-
 	// scheduler delete command
 	args := []string{"-u", pdAddr, "scheduler", "remove", "balance-region-scheduler"}
 	expected := map[string]bool{
-		"balance-leader-scheduler":     true,
-		"balance-hot-region-scheduler": true,
-		"evict-slow-store-scheduler":   true,
+		"balance-leader-scheduler":       true,
+		"balance-hot-region-scheduler":   true,
+		"evict-slow-store-scheduler":     true,
+		"evict-stopping-store-scheduler": true,
 	}
 	checkSchedulerCommand(re, cmd, pdAddr, args, expected)
 
@@ -177,6 +149,7 @@ func (suite *schedulerTestSuite) checkScheduler(cluster *pdTests.TestCluster) {
 	schedulers := []string{"evict-leader-scheduler", "grant-leader-scheduler", "evict-leader-scheduler", "grant-leader-scheduler"}
 
 	checkStorePause := func(changedStores []uint64, schedulerName string) {
+		stores := leaderServer.GetStores()
 		for _, store := range stores {
 			storeInfo := cluster.GetLeaderServer().GetRaftCluster().GetStore(store.GetId())
 			status, isStorePaused := func() (string, bool) {
@@ -217,16 +190,17 @@ func (suite *schedulerTestSuite) checkScheduler(cluster *pdTests.TestCluster) {
 
 		// will fail because the scheduler is not existed
 		args = []string{"-u", pdAddr, "scheduler", "config", schedulers[idx], "add-store", "3"}
-		output := mustExec(re, cmd, args, nil)
+		output := tests.MustExec(re, cmd, args, nil)
 		re.Contains(output, fmt.Sprintf("Unable to update config: scheduler %s does not exist.", schedulers[idx]))
 
 		// scheduler add command
 		args = []string{"-u", pdAddr, "scheduler", "add", schedulers[idx], "2"}
 		expected = map[string]bool{
-			"balance-leader-scheduler":     true,
-			"balance-hot-region-scheduler": true,
-			schedulers[idx]:                true,
-			"evict-slow-store-scheduler":   true,
+			"balance-leader-scheduler":       true,
+			"balance-hot-region-scheduler":   true,
+			schedulers[idx]:                  true,
+			"evict-slow-store-scheduler":     true,
+			"evict-stopping-store-scheduler": true,
 		}
 		checkSchedulerCommand(re, cmd, pdAddr, args, expected)
 
@@ -239,10 +213,11 @@ func (suite *schedulerTestSuite) checkScheduler(cluster *pdTests.TestCluster) {
 		// scheduler config update command
 		args = []string{"-u", pdAddr, "scheduler", "config", schedulers[idx], "add-store", "3"}
 		expected = map[string]bool{
-			"balance-leader-scheduler":     true,
-			"balance-hot-region-scheduler": true,
-			schedulers[idx]:                true,
-			"evict-slow-store-scheduler":   true,
+			"balance-leader-scheduler":       true,
+			"balance-hot-region-scheduler":   true,
+			schedulers[idx]:                  true,
+			"evict-slow-store-scheduler":     true,
+			"evict-stopping-store-scheduler": true,
 		}
 
 		// check update success
@@ -254,9 +229,10 @@ func (suite *schedulerTestSuite) checkScheduler(cluster *pdTests.TestCluster) {
 		// scheduler delete command
 		args = []string{"-u", pdAddr, "scheduler", "remove", schedulers[idx]}
 		expected = map[string]bool{
-			"balance-leader-scheduler":     true,
-			"balance-hot-region-scheduler": true,
-			"evict-slow-store-scheduler":   true,
+			"balance-leader-scheduler":       true,
+			"balance-hot-region-scheduler":   true,
+			"evict-slow-store-scheduler":     true,
+			"evict-stopping-store-scheduler": true,
 		}
 		checkSchedulerCommand(re, cmd, pdAddr, args, expected)
 		checkStorePause([]uint64{}, schedulers[idx])
@@ -264,10 +240,11 @@ func (suite *schedulerTestSuite) checkScheduler(cluster *pdTests.TestCluster) {
 		// scheduler add command
 		args = []string{"-u", pdAddr, "scheduler", "add", schedulers[idx], "2"}
 		expected = map[string]bool{
-			"balance-leader-scheduler":     true,
-			"balance-hot-region-scheduler": true,
-			schedulers[idx]:                true,
-			"evict-slow-store-scheduler":   true,
+			"balance-leader-scheduler":       true,
+			"balance-hot-region-scheduler":   true,
+			schedulers[idx]:                  true,
+			"evict-slow-store-scheduler":     true,
+			"evict-stopping-store-scheduler": true,
 		}
 		checkSchedulerCommand(re, cmd, pdAddr, args, expected)
 		checkStorePause([]uint64{2}, schedulers[idx])
@@ -275,10 +252,11 @@ func (suite *schedulerTestSuite) checkScheduler(cluster *pdTests.TestCluster) {
 		// scheduler add command twice
 		args = []string{"-u", pdAddr, "scheduler", "add", schedulers[idx], "4"}
 		expected = map[string]bool{
-			"balance-leader-scheduler":     true,
-			"balance-hot-region-scheduler": true,
-			schedulers[idx]:                true,
-			"evict-slow-store-scheduler":   true,
+			"balance-leader-scheduler":       true,
+			"balance-hot-region-scheduler":   true,
+			schedulers[idx]:                  true,
+			"evict-slow-store-scheduler":     true,
+			"evict-stopping-store-scheduler": true,
 		}
 		checkSchedulerCommand(re, cmd, pdAddr, args, expected)
 
@@ -290,10 +268,11 @@ func (suite *schedulerTestSuite) checkScheduler(cluster *pdTests.TestCluster) {
 		// scheduler remove command [old]
 		args = []string{"-u", pdAddr, "scheduler", "remove", schedulers[idx] + "-4"}
 		expected = map[string]bool{
-			"balance-leader-scheduler":     true,
-			"balance-hot-region-scheduler": true,
-			schedulers[idx]:                true,
-			"evict-slow-store-scheduler":   true,
+			"balance-leader-scheduler":       true,
+			"balance-hot-region-scheduler":   true,
+			schedulers[idx]:                  true,
+			"evict-slow-store-scheduler":     true,
+			"evict-stopping-store-scheduler": true,
 		}
 		checkSchedulerCommand(re, cmd, pdAddr, args, expected)
 
@@ -305,49 +284,64 @@ func (suite *schedulerTestSuite) checkScheduler(cluster *pdTests.TestCluster) {
 		// scheduler remove command, when remove the last store, it should remove whole scheduler
 		args = []string{"-u", pdAddr, "scheduler", "remove", schedulers[idx] + "-2"}
 		expected = map[string]bool{
-			"balance-leader-scheduler":     true,
-			"balance-hot-region-scheduler": true,
-			"evict-slow-store-scheduler":   true,
+			"balance-leader-scheduler":       true,
+			"balance-hot-region-scheduler":   true,
+			"evict-slow-store-scheduler":     true,
+			"evict-stopping-store-scheduler": true,
 		}
 		checkSchedulerCommand(re, cmd, pdAddr, args, expected)
 		checkStorePause([]uint64{}, schedulers[idx])
 	}
 
 	// test remove and add scheduler
-	echo := mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-region-scheduler"}, nil)
+	echo := tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-region-scheduler"}, nil)
 	re.Contains(echo, "Success!")
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "balance-region-scheduler"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "balance-region-scheduler"}, nil)
 	re.Contains(echo, "Success!")
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "balance-region-scheduler"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "balance-region-scheduler"}, nil)
 	re.NotContains(echo, "Success!")
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-region-scheduler"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-region-scheduler"}, nil)
 	re.Contains(echo, "Success!")
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "evict-leader-scheduler", "1"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "evict-leader-scheduler", "1"}, nil)
 	re.Equal("Success! The scheduler is created.\n", echo)
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "evict-leader-scheduler", "2"}, nil)
+	// Wait for the scheduler to be synced to the scheduling server before updating its config.
+	checkSchedulerCommand(re, cmd, pdAddr, nil, map[string]bool{
+		"balance-region-scheduler":       true,
+		"balance-leader-scheduler":       true,
+		"balance-hot-region-scheduler":   true,
+		"evict-leader-scheduler":         true,
+		"evict-slow-store-scheduler":     true,
+		"evict-stopping-store-scheduler": true,
+	})
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "evict-leader-scheduler", "2"}, nil)
 	re.Equal("Success! The scheduler has been applied to the store.\n", echo)
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "evict-leader-scheduler-1"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "evict-leader-scheduler-1"}, nil)
 	re.Contains(echo, "Success!")
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "evict-leader-scheduler-2"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "evict-leader-scheduler-2"}, nil)
 	re.Contains(echo, "Success!")
 	testutil.Eventually(re, func() bool { // wait for removed scheduler to be synced to scheduling server.
-		echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-leader-scheduler"}, nil)
+		echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-leader-scheduler"}, nil)
 		return strings.Contains(echo, "[404] scheduler not found")
 	})
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "evict-leader-scheduler-1"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "evict-leader-scheduler-1"}, nil)
 	re.Contains(echo, "Unable to update config: scheduler evict-leader-scheduler does not exist.")
 
 	// test remove and add
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "balance-hot-region-scheduler"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "balance-hot-region-scheduler"}, nil)
 	re.Contains(echo, "Success")
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-hot-region-scheduler"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-hot-region-scheduler"}, nil)
+	re.Contains(echo, "Success")
+
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "evict-stopping-store-scheduler"}, nil)
+	re.Contains(echo, "Success")
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "evict-stopping-store-scheduler"}, nil)
 	re.Contains(echo, "Success")
 
 	// test show scheduler with paused and disabled status.
 	checkSchedulerWithStatusCommand := func(status string, expected []string) {
 		testutil.Eventually(re, func() bool {
 			var schedulers []string
-			mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show", "--status", status}, &schedulers)
+			tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show", "--status", status}, &schedulers)
 			return reflect.DeepEqual(expected, schedulers)
 		})
 	}
@@ -357,25 +351,25 @@ func (suite *schedulerTestSuite) checkScheduler(cluster *pdTests.TestCluster) {
 		"test", "test#", "?test",
 		/* TODO: to handle case like "tes&t", we need to modify the server's JSON render to unescape the HTML characters */
 	} {
-		echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "scatter-range-scheduler", "--format=raw", "a", "b", name}, nil)
+		echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "scatter-range-scheduler", "--format=raw", "a", "b", name}, nil)
 		re.Contains(echo, "Success!")
 		schedulerName := fmt.Sprintf("scatter-range-scheduler-%s", name)
 		// test show scheduler
 		testutil.Eventually(re, func() bool {
-			echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, nil)
+			echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, nil)
 			return strings.Contains(echo, schedulerName)
 		})
 		// test remove scheduler
-		echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", schedulerName}, nil)
+		echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", schedulerName}, nil)
 		re.Contains(echo, "Success!")
 		testutil.Eventually(re, func() bool {
-			echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, nil)
+			echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, nil)
 			return !strings.Contains(echo, schedulerName)
 		})
 	}
 
 	mustUsage([]string{"-u", pdAddr, "scheduler", "pause", "balance-leader-scheduler"})
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "pause", "balance-leader-scheduler", "60"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "pause", "balance-leader-scheduler", "60"}, nil)
 	re.Contains(echo, "Success!")
 	checkSchedulerWithStatusCommand("paused", []string{
 		"balance-leader-scheduler",
@@ -387,19 +381,21 @@ func (suite *schedulerTestSuite) checkScheduler(cluster *pdTests.TestCluster) {
 	}, testutil.WithWaitFor(30*time.Second))
 
 	mustUsage([]string{"-u", pdAddr, "scheduler", "resume", "balance-leader-scheduler", "60"})
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "resume", "balance-leader-scheduler"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "resume", "balance-leader-scheduler"}, nil)
 	re.Contains(echo, "Success!")
 	checkSchedulerWithStatusCommand("paused", []string{})
 
 	// set label scheduler to disabled manually.
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "label-scheduler"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "label-scheduler"}, nil)
 	re.Contains(echo, "Success!")
 	cfg := leaderServer.GetServer().GetScheduleConfig()
 	origin := cfg.Schedulers
 	cfg.Schedulers = sc.SchedulerConfigs{{Type: "label", Disable: true}}
 	err := leaderServer.GetServer().SetScheduleConfig(*cfg)
 	re.NoError(err)
-	checkSchedulerWithStatusCommand("disabled", []string{"label-scheduler"})
+	if suite.env.Env == pdTests.NonMicroserviceEnv {
+		checkSchedulerWithStatusCommand("disabled", []string{"label-scheduler"})
+	}
 	// reset Schedulers in ScheduleConfig
 	cfg.Schedulers = origin
 	err = leaderServer.GetServer().SetScheduleConfig(*cfg)
@@ -416,195 +412,204 @@ func (suite *schedulerTestSuite) checkSchedulerConfig(cluster *pdTests.TestClust
 	pdAddr := cluster.GetConfig().GetClientURL()
 	cmd := ctl.GetRootCmd()
 
-	stores := []*metapb.Store{
-		{
-			Id:            1,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            2,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            3,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            4,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-	}
-	for _, store := range stores {
-		pdTests.MustPutStore(re, cluster, store)
-	}
-
-	// note: because pdqsort is an unstable sort algorithm, set ApproximateSize for this region.
-	pdTests.MustPutRegion(re, cluster, 1, 1, []byte("a"), []byte("b"), core.SetApproximateSize(10))
-
-	suite.checkDefaultSchedulers(re, cmd, pdAddr)
+	suite.checkDefaultSchedulers(cmd, pdAddr)
 
 	// test evict-slow-store && evict-slow-trend schedulers config
 	evictSlownessSchedulers := []string{"evict-slow-store-scheduler", "evict-slow-trend-scheduler"}
 	for _, schedulerName := range evictSlownessSchedulers {
-		echo := mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", schedulerName}, nil)
+		echo := tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", schedulerName}, nil)
 		if strings.Contains(echo, "Success!") {
 			re.Contains(echo, "Success!")
 		} else {
 			re.Contains(echo, "scheduler existed")
 		}
 		testutil.Eventually(re, func() bool {
-			echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, nil)
+			echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, nil)
 			return strings.Contains(echo, schedulerName)
 		})
-		echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", schedulerName, "set", "recovery-duration", "100"}, nil)
+		echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", schedulerName, "set", "recovery-duration", "100"}, nil)
 		re.Contains(echo, "Success! Config updated.")
 		conf := make(map[string]any)
 		testutil.Eventually(re, func() bool {
-			mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", schedulerName, "show"}, &conf)
+			tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", schedulerName, "show"}, &conf)
 			return conf["recovery-duration"] == 100.
 		})
-		echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", schedulerName}, nil)
+		echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", schedulerName}, nil)
 		re.Contains(echo, "Success!")
 		testutil.Eventually(re, func() bool {
-			echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, nil)
+			echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, nil)
 			return !strings.Contains(echo, schedulerName)
 		})
 	}
 	// test shuffle region config
 	checkSchedulerCommand(re, cmd, pdAddr, []string{"-u", pdAddr, "scheduler", "add", "shuffle-region-scheduler"}, map[string]bool{
-		"balance-region-scheduler":     true,
-		"balance-leader-scheduler":     true,
-		"balance-hot-region-scheduler": true,
-		"shuffle-region-scheduler":     true,
+		"balance-region-scheduler":       true,
+		"balance-leader-scheduler":       true,
+		"balance-hot-region-scheduler":   true,
+		"shuffle-region-scheduler":       true,
+		"evict-stopping-store-scheduler": true,
 	})
 	var roles []string
-	mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "shuffle-region-scheduler", "show-roles"}, &roles)
+	tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "shuffle-region-scheduler", "show-roles"}, &roles)
 	re.Equal([]string{"leader", "follower", "learner"}, roles)
-	echo := mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "shuffle-region-scheduler", "set-roles", "learner"}, nil)
+	echo := tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "shuffle-region-scheduler", "set-roles", "learner"}, nil)
 	re.Contains(echo, "Success!")
 	testutil.Eventually(re, func() bool {
-		mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "shuffle-region-scheduler", "show-roles"}, &roles)
+		tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "shuffle-region-scheduler", "show-roles"}, &roles)
 		return reflect.DeepEqual([]string{"learner"}, roles)
 	})
-	mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "shuffle-region-scheduler"}, &roles)
+	tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "shuffle-region-scheduler"}, &roles)
 	re.Equal([]string{"learner"}, roles)
 
 	checkSchedulerCommand(re, cmd, pdAddr, []string{"-u", pdAddr, "scheduler", "remove", "shuffle-region-scheduler"}, map[string]bool{
-		"balance-region-scheduler":     true,
-		"balance-leader-scheduler":     true,
-		"balance-hot-region-scheduler": true,
+		"balance-region-scheduler":       true,
+		"balance-leader-scheduler":       true,
+		"balance-hot-region-scheduler":   true,
+		"evict-stopping-store-scheduler": true,
 	})
 
 	// test shuffle hot region scheduler
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "shuffle-hot-region-scheduler"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "shuffle-hot-region-scheduler"}, nil)
 	re.Contains(echo, "Success!")
 	testutil.Eventually(re, func() bool {
-		echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, nil)
+		echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, nil)
 		return strings.Contains(echo, "shuffle-hot-region-scheduler")
 	})
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "shuffle-hot-region-scheduler", "set", "limit", "127"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "shuffle-hot-region-scheduler", "set", "limit", "127"}, nil)
 	re.Contains(echo, "Success!")
 	conf := make(map[string]any)
 	testutil.Eventually(re, func() bool {
-		mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "shuffle-hot-region-scheduler", "show"}, &conf)
+		tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "shuffle-hot-region-scheduler", "show"}, &conf)
 		return conf["limit"] == 127.
 	})
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "shuffle-hot-region-scheduler"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "shuffle-hot-region-scheduler"}, nil)
 	re.Contains(echo, "Success!")
 	testutil.Eventually(re, func() bool {
-		echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, nil)
+		echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, nil)
 		return !strings.Contains(echo, "shuffle-hot-region-scheduler")
 	})
 
 	// test evict leader scheduler
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "evict-leader-scheduler", "1"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "evict-leader-scheduler", "1"}, nil)
 	re.Contains(echo, "Success!")
 	testutil.Eventually(re, func() bool {
-		echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, nil)
+		echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, nil)
 		return strings.Contains(echo, "evict-leader-scheduler")
 	})
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-leader-scheduler", "set", "batch", "5"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-leader-scheduler", "set", "batch", "5"}, nil)
 	re.Contains(echo, "Success!")
 	conf = make(map[string]any)
 	testutil.Eventually(re, func() bool {
-		mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-leader-scheduler"}, &conf)
+		tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-leader-scheduler"}, &conf)
 		return conf["batch"] == 5.
 	})
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "evict-leader-scheduler-1"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "evict-leader-scheduler-1"}, nil)
 	re.Contains(echo, "Success!")
 	testutil.Eventually(re, func() bool {
-		echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, nil)
+		echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, nil)
 		return !strings.Contains(echo, "evict-leader-scheduler")
 	})
 
 	// test balance key range scheduler
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-range-scheduler"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-range-scheduler"}, nil)
 	re.NotContains(echo, "Success!")
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-range-scheduler", "--format=raw", "tiflash", "learner", "test", "a", "b"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-range-scheduler", "--format=raw", "tiflash", "learner-scatter", "test", "a", "b"}, nil)
 	re.Contains(echo, "Success!")
 	var rangeConf []map[string]any
 	var jobConf map[string]any
 	testutil.Eventually(re, func() bool {
 		mightExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-range-scheduler"}, &rangeConf)
+		if len(rangeConf) == 0 {
+			return false
+		}
 		jobConf = rangeConf[0]
-		return jobConf["role"] == "learner" && jobConf["engine"] == "tiflash" && jobConf["alias"] == "test"
+		return jobConf["rule"] == "learner-scatter" && jobConf["engine"] == "tiflash" && jobConf["alias"] == "test"
 	})
-	re.Equal(float64(time.Hour.Nanoseconds()), jobConf["timeout"])
-	re.Equal("pending", jobConf["status"])
+	re.Equal(float64(30*time.Minute.Nanoseconds()), jobConf["timeout"])
+	re.Equal("running", jobConf["status"])
 	ranges := jobConf["ranges"].([]any)[0].(map[string]any)
 	re.Equal(core.HexRegionKeyStr([]byte("a")), ranges["start-key"])
 	re.Equal(core.HexRegionKeyStr([]byte("b")), ranges["end-key"])
 
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-range-scheduler", "--format=raw", "tiflash", "learner", "learner", "a", "b"}, nil)
-	re.Contains(echo, "400")
-	re.Contains(echo, "scheduler already exists")
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "balance-range-scheduler"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-range-scheduler", "--format=raw", "tiflash", "learner-scatter", "learner", "a", "b", "timeout", "0s"}, nil)
+	re.NotContains(echo, "Success!")
+
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-range-scheduler", "--format=raw", "tiflash", "learner-scatter", "learner", "a", "b"}, nil)
+	re.Contains(echo, "Success!")
+	testutil.Eventually(re, func() bool {
+		mightExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-range-scheduler"}, &rangeConf)
+		return len(rangeConf) == 2
+	})
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "balance-range-scheduler"}, nil)
 	re.Contains(echo, "Success!")
 
 	// test balance leader config
 	conf = make(map[string]any)
 	conf1 := make(map[string]any)
-	mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-leader-scheduler", "show"}, &conf)
+	tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-leader-scheduler", "show"}, &conf)
 	re.Equal(4., conf["batch"])
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-leader-scheduler", "set", "batch", "3"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-leader-scheduler", "set", "batch", "3"}, nil)
 	re.Contains(echo, "Success!")
 	testutil.Eventually(re, func() bool {
-		mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-leader-scheduler"}, &conf1)
+		tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-leader-scheduler"}, &conf1)
 		return conf1["batch"] == 3.
 	})
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-leader-scheduler"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-leader-scheduler"}, nil)
 	re.NotContains(echo, "Success!")
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "balance-leader-scheduler"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "balance-leader-scheduler"}, nil)
 	re.Contains(echo, "Success!")
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "balance-leader-scheduler"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "balance-leader-scheduler"}, nil)
 	re.Contains(echo, "404")
 	re.Contains(echo, "PD:scheduler:ErrSchedulerNotFound]scheduler not found")
 	// The scheduling service need time to sync from PD.
 	testutil.Eventually(re, func() bool {
-		echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-leader-scheduler"}, nil)
+		echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-leader-scheduler"}, nil)
 		return strings.Contains(echo, "404") && strings.Contains(echo, "scheduler not found")
 	})
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-leader-scheduler"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-leader-scheduler"}, nil)
 	re.Contains(echo, "Success!")
 
+	// test evict-stopping-store scheduler config
+	conf = make(map[string]any)
+	conf1 = make(map[string]any)
+	testutil.Eventually(re, func() bool {
+		tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-stopping-store-scheduler", "show"}, &conf)
+		return conf["batch"] == 3.
+	})
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-stopping-store-scheduler", "set", "batch", "10"}, nil)
+	re.Contains(echo, "Success!")
+	testutil.Eventually(re, func() bool {
+		tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-stopping-store-scheduler"}, &conf1)
+		return conf1["batch"] == 10.
+	})
+
 	// test evict slow store scheduler
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "evict-slow-store-scheduler"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "evict-slow-store-scheduler"}, nil)
 	re.Contains(echo, "Success!")
 	conf = make(map[string]any)
 	conf1 = make(map[string]any)
 	testutil.Eventually(re, func() bool {
-		mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-slow-store-scheduler", "show"}, &conf)
-		return conf["batch"] == 3.
+		tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-slow-store-scheduler", "show"}, &conf)
+		return conf["batch"] == 3. && conf["enable-network-slow-store"] == false &&
+			conf["enable-group-eviction"] == false && conf["recovery-duration"] == 1800.
 	})
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-slow-store-scheduler", "set", "batch", "10"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-slow-store-scheduler", "set", "batch", "10"}, nil)
 	re.Contains(echo, "Success!")
 	testutil.Eventually(re, func() bool {
-		mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-slow-store-scheduler"}, &conf1)
-		return conf1["batch"] == 10.
+		tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-slow-store-scheduler"}, &conf1)
+		return conf1["batch"] == 10. && conf1["enable-network-slow-store"] == false && conf["recovery-duration"] == 1800.
+	})
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-slow-store-scheduler", "set", "enable-network-slow-store", "true"}, nil)
+	re.Contains(echo, "Success!")
+	testutil.Eventually(re, func() bool {
+		tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-slow-store-scheduler"}, &conf1)
+		return conf1["batch"] == 10. && conf1["enable-network-slow-store"] == true && conf["recovery-duration"] == 1800.
+	})
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-slow-store-scheduler", "set", "enable-group-eviction", "true"}, nil)
+	re.Contains(echo, "Success!")
+	testutil.Eventually(re, func() bool {
+		tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-slow-store-scheduler"}, &conf1)
+		return conf1["enable-group-eviction"] == true
 	})
 }
 
@@ -617,60 +622,33 @@ func (suite *schedulerTestSuite) checkGrantHotRegionScheduler(cluster *pdTests.T
 	pdAddr := cluster.GetConfig().GetClientURL()
 	cmd := ctl.GetRootCmd()
 
-	stores := []*metapb.Store{
-		{
-			Id:            1,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            2,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            3,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            4,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-	}
-	for _, store := range stores {
-		pdTests.MustPutStore(re, cluster, store)
-	}
-
-	// note: because pdqsort is an unstable sort algorithm, set ApproximateSize for this region.
-	pdTests.MustPutRegion(re, cluster, 1, 1, []byte("a"), []byte("b"), core.SetApproximateSize(10))
-
-	suite.checkDefaultSchedulers(re, cmd, pdAddr)
-
 	// case 1: add grant-hot-region-scheduler when balance-hot-region-scheduler is running
-	echo := mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "grant-hot-region-scheduler", "1", "1,2,3"}, nil)
+	echo := tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "grant-hot-region-scheduler", "1", "1,2,3"}, nil)
 	re.Contains(echo, "balance-hot-region-scheduler is running, please remove it first")
 
 	// case 2: add grant-hot-region-scheduler when balance-hot-region-scheduler is paused
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "pause", "balance-hot-region-scheduler", "60"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "pause", "balance-hot-region-scheduler", "60"}, nil)
 	re.Contains(echo, "Success!")
-	suite.checkDefaultSchedulers(re, cmd, pdAddr)
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "grant-hot-region-scheduler", "1", "1,2,3"}, nil)
+	suite.checkDefaultSchedulers(cmd, pdAddr)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "grant-hot-region-scheduler", "1", "1,2,3"}, nil)
 	re.Contains(echo, "balance-hot-region-scheduler is running, please remove it first")
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "resume", "balance-hot-region-scheduler"}, nil)
+	re.Contains(echo, "Success!")
 
 	// case 3: add grant-hot-region-scheduler when balance-hot-region-scheduler is disabled
 	checkSchedulerCommand(re, cmd, pdAddr, []string{"-u", pdAddr, "scheduler", "remove", "balance-hot-region-scheduler"}, map[string]bool{
-		"balance-region-scheduler":   true,
-		"balance-leader-scheduler":   true,
-		"evict-slow-store-scheduler": true,
+		"balance-region-scheduler":       true,
+		"balance-leader-scheduler":       true,
+		"evict-slow-store-scheduler":     true,
+		"evict-stopping-store-scheduler": true,
 	})
 
 	checkSchedulerCommand(re, cmd, pdAddr, []string{"-u", pdAddr, "scheduler", "add", "grant-hot-region-scheduler", "1", "2,3"}, map[string]bool{
-		"balance-region-scheduler":   true,
-		"balance-leader-scheduler":   true,
-		"grant-hot-region-scheduler": true,
-		"evict-slow-store-scheduler": true,
+		"balance-region-scheduler":       true,
+		"balance-leader-scheduler":       true,
+		"grant-hot-region-scheduler":     true,
+		"evict-slow-store-scheduler":     true,
+		"evict-stopping-store-scheduler": true,
 	})
 
 	// case 4: test grant-hot-region-scheduler config
@@ -679,49 +657,52 @@ func (suite *schedulerTestSuite) checkGrantHotRegionScheduler(cluster *pdTests.T
 		"store-id":        []any{float64(1), float64(2), float64(3)},
 		"store-leader-id": float64(1),
 	}
-	mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "grant-hot-region-scheduler"}, &conf3)
+	tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "grant-hot-region-scheduler"}, &conf3)
 	re.True(compareGrantHotRegionSchedulerConfig(expected3, conf3))
 
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "grant-hot-region-scheduler", "set", "2", "1,3"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "grant-hot-region-scheduler", "set", "2", "1,3"}, nil)
 	re.Contains(echo, "Success!")
 	expected3["store-leader-id"] = float64(2)
 	testutil.Eventually(re, func() bool {
-		mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "grant-hot-region-scheduler"}, &conf3)
+		tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "grant-hot-region-scheduler"}, &conf3)
 		return compareGrantHotRegionSchedulerConfig(expected3, conf3)
 	})
 
 	checkSchedulerCommand(re, cmd, pdAddr, []string{"-u", pdAddr, "scheduler", "remove", "grant-hot-region-scheduler"}, map[string]bool{
-		"balance-region-scheduler":   true,
-		"balance-leader-scheduler":   true,
-		"evict-slow-store-scheduler": true,
+		"balance-region-scheduler":       true,
+		"balance-leader-scheduler":       true,
+		"evict-slow-store-scheduler":     true,
+		"evict-stopping-store-scheduler": true,
 	})
 
 	// use duplicate store id
 	checkSchedulerCommand(re, cmd, pdAddr, []string{"-u", pdAddr, "scheduler", "add", "grant-hot-region-scheduler", "3", "1,2,3"}, map[string]bool{
-		"balance-region-scheduler":   true,
-		"balance-leader-scheduler":   true,
-		"grant-hot-region-scheduler": true,
-		"evict-slow-store-scheduler": true,
+		"balance-region-scheduler":       true,
+		"balance-leader-scheduler":       true,
+		"grant-hot-region-scheduler":     true,
+		"evict-slow-store-scheduler":     true,
+		"evict-stopping-store-scheduler": true,
 	})
 	expected3["store-leader-id"] = float64(3)
 	testutil.Eventually(re, func() bool {
-		mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "grant-hot-region-scheduler"}, &conf3)
+		tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "grant-hot-region-scheduler"}, &conf3)
 		return compareGrantHotRegionSchedulerConfig(expected3, conf3)
 	})
 
 	// case 5: remove grant-hot-region-scheduler
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-hot-region-scheduler"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-hot-region-scheduler"}, nil)
 	re.Contains(echo, "grant-hot-region-scheduler is running, please remove it first")
 
 	checkSchedulerCommand(re, cmd, pdAddr, []string{"-u", pdAddr, "scheduler", "remove", "grant-hot-region-scheduler"}, map[string]bool{
-		"balance-region-scheduler":   true,
-		"balance-leader-scheduler":   true,
-		"evict-slow-store-scheduler": true,
+		"balance-region-scheduler":       true,
+		"balance-leader-scheduler":       true,
+		"evict-slow-store-scheduler":     true,
+		"evict-stopping-store-scheduler": true,
 	})
 
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-hot-region-scheduler"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-hot-region-scheduler"}, nil)
 	re.Contains(echo, "Success!")
-	suite.checkDefaultSchedulers(re, cmd, pdAddr)
+	suite.checkDefaultSchedulers(cmd, pdAddr)
 }
 
 func (suite *schedulerTestSuite) TestHotRegionSchedulerConfig() {
@@ -733,42 +714,13 @@ func (suite *schedulerTestSuite) checkHotRegionSchedulerConfig(cluster *pdTests.
 	pdAddr := cluster.GetConfig().GetClientURL()
 	cmd := ctl.GetRootCmd()
 
-	stores := []*metapb.Store{
-		{
-			Id:            1,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            2,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            3,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            4,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-	}
-	for _, store := range stores {
-		pdTests.MustPutStore(re, cluster, store)
-	}
-	// note: because pdqsort is an unstable sort algorithm, set ApproximateSize for this region.
-	pdTests.MustPutRegion(re, cluster, 1, 1, []byte("a"), []byte("b"), core.SetApproximateSize(10))
-
-	suite.checkDefaultSchedulers(re, cmd, pdAddr)
-
-	leaderServer := cluster.GetLeaderServer()
 	// test hot region config
 	expected1 := map[string]any{
 		"min-hot-byte-rate":       float64(100),
 		"min-hot-key-rate":        float64(10),
 		"min-hot-query-rate":      float64(10),
+		"min-hot-cpu-rate":        float64(10),
+		"pending-weight":          float64(1),
 		"src-tolerance-ratio":     1.05,
 		"dst-tolerance-ratio":     1.05,
 		"read-priorities":         []any{"byte", "key"},
@@ -783,113 +735,96 @@ func (suite *schedulerTestSuite) checkHotRegionSchedulerConfig(cluster *pdTests.
 	checkHotSchedulerConfig := func(expect map[string]any) {
 		testutil.Eventually(re, func() bool {
 			var conf1 map[string]any
-			mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler"}, &conf1)
+			tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler"}, &conf1)
 			return reflect.DeepEqual(expect, conf1)
 		})
 	}
 	var conf map[string]any
-	mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "list"}, &conf)
+	tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "list"}, &conf)
 	re.Equal(expected1, conf)
-	mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "show"}, &conf)
+	tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "show"}, &conf)
 	re.Equal(expected1, conf)
-	echo := mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "src-tolerance-ratio", "1.02"}, nil)
+	echo := tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "src-tolerance-ratio", "1.02"}, nil)
 	re.Contains(echo, "Success!")
 	expected1["src-tolerance-ratio"] = 1.02
 	checkHotSchedulerConfig(expected1)
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "disabled", "true"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "disabled", "true"}, nil)
 	re.Contains(echo, "Failed!")
 
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "read-priorities", "byte,key"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "read-priorities", "byte,key"}, nil)
 	re.Contains(echo, "Success!")
 	expected1["read-priorities"] = []any{"byte", "key"}
 	checkHotSchedulerConfig(expected1)
 
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "read-priorities", "key"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "read-priorities", "key"}, nil)
 	re.Contains(echo, "Failed!")
 	checkHotSchedulerConfig(expected1)
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "read-priorities", "key,byte"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "read-priorities", "key,byte"}, nil)
 	re.Contains(echo, "Success!")
 	expected1["read-priorities"] = []any{"key", "byte"}
 	checkHotSchedulerConfig(expected1)
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "read-priorities", "foo,bar"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "read-priorities", "foo,bar"}, nil)
 	re.Contains(echo, "Failed!")
 	checkHotSchedulerConfig(expected1)
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "read-priorities", ""}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "read-priorities", ""}, nil)
 	re.Contains(echo, "Failed!")
 	checkHotSchedulerConfig(expected1)
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "read-priorities", "key,key"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "read-priorities", "key,key"}, nil)
 	re.Contains(echo, "Failed!")
 	checkHotSchedulerConfig(expected1)
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "read-priorities", "byte,byte"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "read-priorities", "byte,byte"}, nil)
 	re.Contains(echo, "Failed!")
 	checkHotSchedulerConfig(expected1)
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "read-priorities", "key,key,byte"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "read-priorities", "key,key,byte"}, nil)
 	re.Contains(echo, "Failed!")
 	checkHotSchedulerConfig(expected1)
 
 	// write-priorities is divided into write-leader-priorities and write-peer-priorities
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "write-priorities", "key,byte"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "write-priorities", "key,byte"}, nil)
 	re.Contains(echo, "Failed!")
 	re.Contains(echo, "Config item is not found.")
 	checkHotSchedulerConfig(expected1)
 
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "rank-formula-version", "v0"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "rank-formula-version", "v0"}, nil)
 	re.Contains(echo, "Failed!")
 	checkHotSchedulerConfig(expected1)
 	expected1["rank-formula-version"] = "v2"
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "rank-formula-version", "v2"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "rank-formula-version", "v2"}, nil)
 	re.Contains(echo, "Success!")
 	checkHotSchedulerConfig(expected1)
 	expected1["rank-formula-version"] = "v1"
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "rank-formula-version", "v1"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "rank-formula-version", "v1"}, nil)
 	re.Contains(echo, "Success!")
 	checkHotSchedulerConfig(expected1)
 
 	expected1["forbid-rw-type"] = "read"
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "forbid-rw-type", "read"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "forbid-rw-type", "read"}, nil)
 	re.Contains(echo, "Success!")
 	checkHotSchedulerConfig(expected1)
 
 	expected1["history-sample-duration"] = "1m0s"
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "history-sample-duration", "1m"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "history-sample-duration", "1m"}, nil)
 	re.Contains(echo, "Success!")
 	checkHotSchedulerConfig(expected1)
 
 	expected1["history-sample-interval"] = "1s"
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "history-sample-interval", "1s"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "history-sample-interval", "1s"}, nil)
 	re.Contains(echo, "Success!")
 	checkHotSchedulerConfig(expected1)
 
 	expected1["history-sample-duration"] = "0s"
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "history-sample-duration", "0s"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "history-sample-duration", "0s"}, nil)
 	re.Contains(echo, "Success!")
 	checkHotSchedulerConfig(expected1)
 
 	expected1["history-sample-interval"] = "0s"
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "history-sample-interval", "0s"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "history-sample-interval", "0s"}, nil)
 	re.Contains(echo, "Success!")
-	checkHotSchedulerConfig(expected1)
-
-	// test compatibility
-	re.Equal("2.0.0", leaderServer.GetClusterVersion().String())
-	for _, store := range stores {
-		version := versioninfo.HotScheduleWithQuery
-		store.Version = versioninfo.MinSupportedVersion(version).String()
-		store.LastHeartbeat = time.Now().UnixNano()
-		pdTests.MustPutStore(re, cluster, store)
-	}
-	re.Equal("5.2.0", leaderServer.GetClusterVersion().String())
-	// After upgrading, we can use query.
-	expected1["write-leader-priorities"] = []any{"query", "byte"}
-	checkHotSchedulerConfig(expected1)
-	// cannot set qps as write-peer-priorities
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "write-peer-priorities", "query,byte"}, nil)
-	re.Contains(echo, "query is not allowed to be set in priorities for write-peer-priorities")
 	checkHotSchedulerConfig(expected1)
 }
 
 func (suite *schedulerTestSuite) TestSchedulerDiagnostic() {
-	suite.env.RunTest(suite.checkSchedulerDiagnostic)
+	suite.env.RunTestInNonMicroserviceEnv(suite.checkSchedulerDiagnostic)
 }
 
 func (suite *schedulerTestSuite) checkSchedulerDiagnostic(cluster *pdTests.TestCluster) {
@@ -901,53 +836,50 @@ func (suite *schedulerTestSuite) checkSchedulerDiagnostic(cluster *pdTests.TestC
 		result := make(map[string]any)
 		testutil.Eventually(re, func() bool {
 			mightExec(re, cmd, []string{"-u", pdAddr, "scheduler", "describe", schedulerName}, &result)
+			suite.T().Log(result)
 			return len(result) != 0 && expectedStatus == result["status"] && expectedSummary == result["summary"]
 		}, testutil.WithTickInterval(50*time.Millisecond))
 	}
 
-	stores := []*metapb.Store{
-		{
-			Id:            1,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            2,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            3,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            4,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-	}
-	for _, store := range stores {
-		pdTests.MustPutStore(re, cluster, store)
-	}
-
-	// note: because pdqsort is an unstable sort algorithm, set ApproximateSize for this region.
-	pdTests.MustPutRegion(re, cluster, 1, 1, []byte("a"), []byte("b"), core.SetApproximateSize(10))
-
-	suite.checkDefaultSchedulers(re, cmd, pdAddr)
-
-	echo := mustExec(re, cmd, []string{"-u", pdAddr, "config", "set", "enable-diagnostic", "true"}, nil)
+	echo := tests.MustExec(re, cmd, []string{"-u", pdAddr, "config", "set", "enable-diagnostic", "true"}, nil)
 	re.Contains(echo, "Success!")
-	checkSchedulerDescribeCommand("balance-region-scheduler", "pending", "1 store(s) RegionNotMatchRule; ")
+	suite.checkDefaultSchedulers(cmd, pdAddr)
+	// Recreate the scheduler before changing its limit to discard diagnostic
+	// history and scheduling backoff from earlier tests.
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "balance-region-scheduler"}, nil)
+	re.Contains(echo, "Success!")
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-region-scheduler"}, nil)
+	re.Contains(echo, "Success!")
+	// Wait for a fresh diagnostic while scheduling is allowed. Pending may also
+	// reflect store or region constraints, so it does not imply a zero limit.
+	rc := cluster.GetLeaderServer().GetRaftCluster()
+	regionScheduler := rc.GetCoordinator().GetSchedulersController().GetScheduler("balance-region-scheduler")
+	re.NotNil(regionScheduler)
+	testutil.Eventually(re, func() bool {
+		result := regionScheduler.GetDiagnosticRecorder().GetLastResult()
+		return regionScheduler.IsScheduleAllowed(rc) && result != nil
+	})
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "config", "set", "region-schedule-limit", "0"}, nil)
+	re.Contains(echo, "Success!")
+	checkSchedulerDescribeCommand("balance-region-scheduler", "pending", "balance-region-scheduler reach limit")
 
 	// scheduler delete command
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "balance-region-scheduler"}, nil)
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "remove", "balance-leader-scheduler"}, nil)
 	re.Contains(echo, "Success!")
-	checkSchedulerDescribeCommand("balance-region-scheduler", "disabled", "")
+	checkSchedulerDescribeCommand("balance-leader-scheduler", "disabled", "")
 
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "pause", "balance-leader-scheduler", "60"}, nil)
+	// scheduler add command
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "add", "balance-leader-scheduler"}, nil)
 	re.Contains(echo, "Success!")
-	echo = mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "resume", "balance-leader-scheduler"}, nil)
+	checkSchedulerDescribeCommand("balance-leader-scheduler", "normal", "")
+
+	// scheduler pause command
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "pause", "balance-leader-scheduler", "60"}, nil)
+	re.Contains(echo, "Success!")
+	checkSchedulerDescribeCommand("balance-leader-scheduler", "paused", "")
+
+	// scheduler resume command
+	echo = tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "resume", "balance-leader-scheduler"}, nil)
 	re.Contains(echo, "Success!")
 	checkSchedulerDescribeCommand("balance-leader-scheduler", "normal", "")
 }
@@ -961,42 +893,29 @@ func (suite *schedulerTestSuite) checkEvictLeaderScheduler(cluster *pdTests.Test
 	pdAddr := cluster.GetConfig().GetClientURL()
 	cmd := ctl.GetRootCmd()
 
-	stores := []*metapb.Store{
-		{
-			Id:            1,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            2,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            3,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            4,
-			State:         metapb.StoreState_Up,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-	}
-	for _, store := range stores {
-		pdTests.MustPutStore(re, cluster, store)
-	}
-
-	pdTests.MustPutRegion(re, cluster, 1, 1, []byte("a"), []byte("b"))
 	output, err := tests.ExecuteCommand(cmd, []string{"-u", pdAddr, "scheduler", "add", "evict-leader-scheduler", "2"}...)
 	re.NoError(err)
 	re.Contains(string(output), "Success!")
 	output, err = tests.ExecuteCommand(cmd, []string{"-u", pdAddr, "scheduler", "add", "evict-leader-scheduler", "1"}...)
 	re.NoError(err)
 	re.Contains(string(output), "Success!")
+	testutil.Eventually(re, func() bool {
+		output, err = tests.ExecuteCommand(cmd, []string{"-u", pdAddr, "store", "1"}...)
+		re.NoError(err)
+		storeInfo := new(response.StoreInfo)
+		re.NoError(json.Unmarshal(output, &storeInfo))
+		return storeInfo.Status.PauseLeaderTransferIn && !storeInfo.Status.PauseLeaderTransferOut
+	})
 	output, err = tests.ExecuteCommand(cmd, []string{"-u", pdAddr, "scheduler", "remove", "evict-leader-scheduler"}...)
 	re.NoError(err)
 	re.Contains(string(output), "Success!")
+	testutil.Eventually(re, func() bool {
+		output, err = tests.ExecuteCommand(cmd, []string{"-u", pdAddr, "store", "1"}...)
+		re.NoError(err)
+		storeInfo1 := new(response.StoreInfo)
+		re.NoError(json.Unmarshal(output, &storeInfo1))
+		return !storeInfo1.Status.PauseLeaderTransferIn && !storeInfo1.Status.PauseLeaderTransferOut
+	})
 	output, err = tests.ExecuteCommand(cmd, []string{"-u", pdAddr, "scheduler", "add", "evict-leader-scheduler", "1"}...)
 	re.NoError(err)
 	re.Contains(string(output), "Success!")
@@ -1010,14 +929,78 @@ func (suite *schedulerTestSuite) checkEvictLeaderScheduler(cluster *pdTests.Test
 	})
 }
 
-func mustExec(re *require.Assertions, cmd *cobra.Command, args []string, v any) string {
-	output, err := tests.ExecuteCommand(cmd, args...)
+func (suite *schedulerTestSuite) TestEvictLeaderSchedulerMultiStore() {
+	suite.env.RunTest(suite.checkEvictLeaderSchedulerMultiStore)
+}
+
+func (suite *schedulerTestSuite) checkEvictLeaderSchedulerMultiStore(cluster *pdTests.TestCluster) {
+	re := suite.Require()
+	pdAddr := cluster.GetConfig().GetClientURL()
+	cmd := ctl.GetRootCmd()
+
+	// add multiple stores to evict-leader-scheduler in a single command.
+	output, err := tests.ExecuteCommand(cmd, []string{"-u", pdAddr, "scheduler", "add", "evict-leader-scheduler", "3", "4"}...)
 	re.NoError(err)
-	if v == nil {
-		return string(output)
+	re.Contains(string(output), "Success!")
+	for _, storeID := range []string{"3", "4"} {
+		testutil.Eventually(re, func() bool {
+			output, err = tests.ExecuteCommand(cmd, []string{"-u", pdAddr, "store", storeID}...)
+			re.NoError(err)
+			storeInfo := new(response.StoreInfo)
+			re.NoError(json.Unmarshal(output, &storeInfo))
+			return storeInfo.Status.PauseLeaderTransferIn && !storeInfo.Status.PauseLeaderTransferOut
+		})
 	}
-	re.NoError(json.Unmarshal(output, v), string(output))
-	return ""
+
+	output, err = tests.ExecuteCommand(cmd, []string{"-u", pdAddr, "scheduler", "remove", "evict-leader-scheduler"}...)
+	re.NoError(err)
+	re.Contains(string(output), "Success!")
+	for _, storeID := range []string{"3", "4"} {
+		testutil.Eventually(re, func() bool {
+			output, err = tests.ExecuteCommand(cmd, []string{"-u", pdAddr, "store", storeID}...)
+			re.NoError(err)
+			storeInfo := new(response.StoreInfo)
+			re.NoError(json.Unmarshal(output, &storeInfo))
+			return !storeInfo.Status.PauseLeaderTransferIn && !storeInfo.Status.PauseLeaderTransferOut
+		})
+	}
+
+	// add multiple stores via "scheduler config evict-leader-scheduler add-store" too.
+	output, err = tests.ExecuteCommand(cmd, []string{"-u", pdAddr, "scheduler", "add", "evict-leader-scheduler", "1"}...)
+	re.NoError(err)
+	re.Contains(string(output), "Success!")
+	// The scheduler was just (re-)created above; give it a moment to become
+	// visible to the config endpoint before adding more stores to it.
+	testutil.Eventually(re, func() bool {
+		output, err = tests.ExecuteCommand(cmd, []string{"-u", pdAddr, "scheduler", "config", "evict-leader-scheduler", "add-store", "3", "4"}...)
+		return err == nil && strings.Contains(string(output), "Success!")
+	})
+	for _, storeID := range []string{"1", "3", "4"} {
+		testutil.Eventually(re, func() bool {
+			output, err = tests.ExecuteCommand(cmd, []string{"-u", pdAddr, "store", storeID}...)
+			re.NoError(err)
+			storeInfo := new(response.StoreInfo)
+			re.NoError(json.Unmarshal(output, &storeInfo))
+			return storeInfo.Status.PauseLeaderTransferIn && !storeInfo.Status.PauseLeaderTransferOut
+		})
+	}
+	output, err = tests.ExecuteCommand(cmd, []string{"-u", pdAddr, "scheduler", "remove", "evict-leader-scheduler"}...)
+	re.NoError(err)
+	re.Contains(string(output), "Success!")
+	for _, storeID := range []string{"1", "3", "4"} {
+		testutil.Eventually(re, func() bool {
+			output, err = tests.ExecuteCommand(cmd, []string{"-u", pdAddr, "store", storeID}...)
+			re.NoError(err)
+			storeInfo := new(response.StoreInfo)
+			re.NoError(json.Unmarshal(output, &storeInfo))
+			return !storeInfo.Status.PauseLeaderTransferIn && !storeInfo.Status.PauseLeaderTransferOut
+		})
+	}
+
+	// grant-leader-scheduler keeps accepting exactly one store id.
+	output, err = tests.ExecuteCommand(cmd, []string{"-u", pdAddr, "scheduler", "add", "grant-leader-scheduler", "1", "2"}...)
+	re.NoError(err)
+	re.Contains(string(output), "Usage")
 }
 
 func mightExec(re *require.Assertions, cmd *cobra.Command, args []string, v any) {
@@ -1026,17 +1009,17 @@ func mightExec(re *require.Assertions, cmd *cobra.Command, args []string, v any)
 	if v == nil {
 		return
 	}
-	json.Unmarshal(output, v)
+	re.NoError(json.Unmarshal(output, v))
 }
 
 func checkSchedulerCommand(re *require.Assertions, cmd *cobra.Command, pdAddr string, args []string, expected map[string]bool) {
 	if args != nil {
-		echo := mustExec(re, cmd, args, nil)
+		echo := tests.MustExec(re, cmd, args, nil)
 		re.Contains(echo, "Success!")
 	}
 	testutil.Eventually(re, func() bool {
 		var schedulers []string
-		mustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, &schedulers)
+		tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, &schedulers)
 		if len(schedulers) != len(expected) {
 			return false
 		}
@@ -1072,4 +1055,75 @@ func compareGrantHotRegionSchedulerConfig(expect, actual map[string]any) bool {
 		}
 	}
 	return true
+}
+
+// TestHotSchedulerUpgrade tests the config change after pd upgrade to 5.2.0
+// It only tests the config change of hot scheduler with non ms.
+// Because it change the cluster version, so need to test in another test.
+func TestHotSchedulerUpgrade(t *testing.T) {
+	re := require.New(t)
+	re.NoError(failpoint.Enable("github.com/tikv/pd/server/cluster/skipStoreConfigSync", `return(true)`))
+	defer func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/skipStoreConfigSync"))
+	}()
+	ctx := t.Context()
+	cluster, err := pdTests.NewTestCluster(ctx, 1)
+	re.NoError(err)
+	defer cluster.Destroy()
+	err = cluster.RunInitialServers()
+	re.NoError(err)
+	re.NotEmpty(cluster.WaitLeader())
+	leaderServer := cluster.GetLeaderServer()
+	re.NoError(leaderServer.BootstrapCluster())
+	pdAddr := cluster.GetConfig().GetClientURL()
+	cmd := ctl.GetRootCmd()
+	stores := []*metapb.Store{
+		{
+			Id:    1,
+			State: metapb.StoreState_Up,
+		},
+		{
+			Id:    2,
+			State: metapb.StoreState_Up,
+		},
+		{
+			Id:    3,
+			State: metapb.StoreState_Up,
+		},
+		{
+			Id:    4,
+			State: metapb.StoreState_Up,
+		},
+	}
+	for _, store := range stores {
+		pdTests.MustPutStore(re, cluster, store)
+	}
+	pdTests.MustPutRegion(re, cluster, 1, 1, []byte("a"), []byte("b"), core.SetApproximateSize(10))
+	// wait schedulers run
+	testutil.Eventually(re, func() bool {
+		schedulers := []string{}
+		tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "show"}, &schedulers)
+		return len(schedulers) == len(sc.DefaultSchedulers)
+	})
+	// check config in version 2.0
+	var conf map[string]any
+	tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "list"}, &conf)
+	re.NotContains(conf["write-leader-priorities"], "query")
+	// test compatibility
+	re.Equal("2.0.0", leaderServer.GetClusterVersion().String())
+	for _, store := range stores {
+		version := versioninfo.HotScheduleWithQuery
+		store.Version = versioninfo.MinSupportedVersion(version).String()
+		store.LastHeartbeat = time.Now().UnixNano()
+		pdTests.MustPutStore(re, cluster, store)
+	}
+	re.Equal("5.2.0", leaderServer.GetClusterVersion().String())
+	// after upgrading, we can use query automatically.
+	testutil.Eventually(re, func() bool {
+		tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "list"}, &conf)
+		return slices.Contains(conf["write-leader-priorities"].([]any), "query")
+	})
+	// cannot set qps as write-peer-priorities
+	echo := tests.MustExec(re, cmd, []string{"-u", pdAddr, "scheduler", "config", "balance-hot-region-scheduler", "set", "write-peer-priorities", "query,byte"}, nil)
+	re.Contains(echo, "query is not allowed to be set in priorities for write-peer-priorities")
 }

@@ -19,10 +19,12 @@ import (
 	"sync/atomic"
 
 	"github.com/prometheus/client_golang/prometheus"
+
+	resourcegroupmetrics "github.com/tikv/pd/client/resource_group/controller/metrics"
 )
 
 // make sure register metrics only once
-var initialized int32
+var initialized atomic.Int32
 
 func init() {
 	initMetrics(prometheus.Labels{})
@@ -53,13 +55,14 @@ func initRegisteredConsumers() {
 
 // InitAndRegisterMetrics initializes and registers the metrics manually.
 func InitAndRegisterMetrics(constLabels prometheus.Labels) {
-	if atomic.CompareAndSwapInt32(&initialized, 0, 1) {
+	if initialized.CompareAndSwap(0, 1) {
 		// init metrics with constLabels
 		initMetrics(constLabels)
 		initLabelValues()
 		initRegisteredConsumers()
 		// register metrics
 		registerMetrics()
+		resourcegroupmetrics.InitAndRegisterMetrics(constLabels)
 	}
 }
 
@@ -76,6 +79,8 @@ var (
 	TSOBatchSize prometheus.Histogram
 	// TSOBatchSendLatency is the histogram of the latency of sending TSO requests.
 	TSOBatchSendLatency prometheus.Histogram
+	// TSORetryCount is the histogram of the retry count for TSO requests.
+	TSORetryCount prometheus.Histogram
 	// RequestForwarded is the gauge to indicate if the request is forwarded.
 	RequestForwarded *prometheus.GaugeVec
 	// OngoingRequestCountGauge is the gauge to indicate the count of ongoing TSO requests.
@@ -173,6 +178,16 @@ func initMetrics(constLabels prometheus.Labels) {
 			Help:        "tso batch send latency",
 		})
 
+	TSORetryCount = prometheus.NewHistogram(
+		prometheus.HistogramOpts{
+			Namespace:   "pd_client",
+			Subsystem:   "request",
+			Name:        "tso_retry",
+			ConstLabels: constLabels,
+			Help:        "Counter of retry time for TSO request.",
+			Buckets:     []float64{1, 2, 4, 8, 12, 16, 20},
+		})
+
 	RequestForwarded = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace:   "pd_client",
@@ -260,6 +275,7 @@ var (
 	CmdDurationSplitRegions             prometheus.Observer
 	CmdDurationSplitAndScatterRegions   prometheus.Observer
 	CmdDurationLoadKeyspace             prometheus.Observer
+	CmdDurationLoadKeyspaceByID         prometheus.Observer
 	CmdDurationUpdateKeyspaceState      prometheus.Observer
 	CmdDurationGetAllKeyspaces          prometheus.Observer
 	CmdDurationGet                      prometheus.Observer
@@ -269,6 +285,14 @@ var (
 	CmdDurationQueryRegionAsyncWait     prometheus.Observer
 	CmdDurationQueryRegionWait          prometheus.Observer
 	CmdDurationQueryRegion              prometheus.Observer
+	CmdDurationAdvanceTxnSafePoint      prometheus.Observer
+	CmdDurationAdvanceGCSafePoint       prometheus.Observer
+	CmdDurationSetGCBarrier             prometheus.Observer
+	CmdDurationDeleteGCBarrier          prometheus.Observer
+	CmdDurationGetGCState               prometheus.Observer
+	CmdDurationSetGlobalGCBarrier       prometheus.Observer
+	CmdDurationDeleteGlobalGCBarrier    prometheus.Observer
+	CmdDurationGetAllKeyspacesGCStates  prometheus.Observer
 
 	CmdFailedDurationGetRegion                prometheus.Observer
 	CmdFailedDurationTSOWait                  prometheus.Observer
@@ -283,6 +307,7 @@ var (
 	CmdFailedDurationUpdateGCSafePoint        prometheus.Observer
 	CmdFailedDurationUpdateServiceGCSafePoint prometheus.Observer
 	CmdFailedDurationLoadKeyspace             prometheus.Observer
+	CmdFailedDurationLoadKeyspaceByID         prometheus.Observer
 	CmdFailedDurationUpdateKeyspaceState      prometheus.Observer
 	CmdFailedDurationGet                      prometheus.Observer
 	CmdFailedDurationPut                      prometheus.Observer
@@ -291,6 +316,14 @@ var (
 	CmdFailedDurationQueryRegionAsyncWait     prometheus.Observer
 	CmdFailedDurationQueryRegionWait          prometheus.Observer
 	CmdFailedDurationQueryRegion              prometheus.Observer
+	CmdFailedDurationAdvanceTxnSafePoint      prometheus.Observer
+	CmdFailedDurationAdvanceGCSafePoint       prometheus.Observer
+	CmdFailedDurationSetGCBarrier             prometheus.Observer
+	CmdFailedDurationDeleteGCBarrier          prometheus.Observer
+	CmdFailedDurationGetGCState               prometheus.Observer
+	CmdFailedDurationSetGlobalGCBarrier       prometheus.Observer
+	CmdFailedDurationDeleteGlobalGCBarrier    prometheus.Observer
+	CmdFailedDurationGetAllKeyspacesGCStates  prometheus.Observer
 
 	InternalCmdDurationGetClusterInfo prometheus.Observer
 	InternalCmdDurationGetMembers     prometheus.Observer
@@ -334,6 +367,7 @@ func initLabelValues() {
 	CmdDurationSplitRegions = cmdDuration.WithLabelValues("split_regions")
 	CmdDurationSplitAndScatterRegions = cmdDuration.WithLabelValues("split_and_scatter_regions")
 	CmdDurationLoadKeyspace = cmdDuration.WithLabelValues("load_keyspace")
+	CmdDurationLoadKeyspaceByID = cmdDuration.WithLabelValues("load_keyspace_by_id")
 	CmdDurationUpdateKeyspaceState = cmdDuration.WithLabelValues("update_keyspace_state")
 	CmdDurationGetAllKeyspaces = cmdDuration.WithLabelValues("get_all_keyspaces")
 	CmdDurationGet = cmdDuration.WithLabelValues("get")
@@ -343,6 +377,14 @@ func initLabelValues() {
 	CmdDurationQueryRegionAsyncWait = cmdDuration.WithLabelValues("query_region_async_wait")
 	CmdDurationQueryRegionWait = cmdDuration.WithLabelValues("query_region_wait")
 	CmdDurationQueryRegion = cmdDuration.WithLabelValues("query_region")
+	CmdDurationAdvanceTxnSafePoint = cmdDuration.WithLabelValues("advance_txn_safe_point")
+	CmdDurationAdvanceGCSafePoint = cmdDuration.WithLabelValues("advance_gc_safe_point")
+	CmdDurationSetGCBarrier = cmdDuration.WithLabelValues("set_gc_barrier")
+	CmdDurationDeleteGCBarrier = cmdDuration.WithLabelValues("delete_gc_barrier")
+	CmdDurationGetGCState = cmdDuration.WithLabelValues("get_gc_state")
+	CmdDurationSetGlobalGCBarrier = cmdDuration.WithLabelValues("set_global_gc_barrier")
+	CmdDurationDeleteGlobalGCBarrier = cmdDuration.WithLabelValues("delete_global_gc_barrier")
+	CmdDurationGetAllKeyspacesGCStates = cmdDuration.WithLabelValues("get_all_keyspaces_gc_states")
 
 	CmdFailedDurationGetRegion = cmdFailedDuration.WithLabelValues("get_region")
 	CmdFailedDurationTSOWait = cmdFailedDuration.WithLabelValues("wait")
@@ -357,6 +399,7 @@ func initLabelValues() {
 	CmdFailedDurationUpdateGCSafePoint = cmdFailedDuration.WithLabelValues("update_gc_safe_point")
 	CmdFailedDurationUpdateServiceGCSafePoint = cmdFailedDuration.WithLabelValues("update_service_gc_safe_point")
 	CmdFailedDurationLoadKeyspace = cmdFailedDuration.WithLabelValues("load_keyspace")
+	CmdFailedDurationLoadKeyspaceByID = cmdFailedDuration.WithLabelValues("load_keyspace_by_id")
 	CmdFailedDurationUpdateKeyspaceState = cmdFailedDuration.WithLabelValues("update_keyspace_state")
 	CmdFailedDurationGet = cmdFailedDuration.WithLabelValues("get")
 	CmdFailedDurationPut = cmdFailedDuration.WithLabelValues("put")
@@ -365,6 +408,14 @@ func initLabelValues() {
 	CmdFailedDurationQueryRegionAsyncWait = cmdFailedDuration.WithLabelValues("query_region_async_wait")
 	CmdFailedDurationQueryRegionWait = cmdFailedDuration.WithLabelValues("query_region_wait")
 	CmdFailedDurationQueryRegion = cmdFailedDuration.WithLabelValues("query_region")
+	CmdFailedDurationAdvanceTxnSafePoint = cmdFailedDuration.WithLabelValues("advance_txn_safe_point")
+	CmdFailedDurationAdvanceGCSafePoint = cmdFailedDuration.WithLabelValues("advance_gc_safe_point")
+	CmdFailedDurationSetGCBarrier = cmdFailedDuration.WithLabelValues("set_gc_barrier")
+	CmdFailedDurationDeleteGCBarrier = cmdFailedDuration.WithLabelValues("delete_gc_barrier")
+	CmdFailedDurationGetGCState = cmdFailedDuration.WithLabelValues("get_gc_state")
+	CmdFailedDurationSetGlobalGCBarrier = cmdFailedDuration.WithLabelValues("set_global_gc_barrier")
+	CmdFailedDurationDeleteGlobalGCBarrier = cmdFailedDuration.WithLabelValues("delete_global_gc_barrier")
+	CmdFailedDurationGetAllKeyspacesGCStates = cmdFailedDuration.WithLabelValues("get_all_keyspaces_gc_states")
 
 	InternalCmdDurationGetClusterInfo = internalCmdDuration.WithLabelValues("get_cluster_info")
 	InternalCmdDurationGetMembers = internalCmdDuration.WithLabelValues("get_members")
@@ -391,6 +442,7 @@ func registerMetrics() {
 	prometheus.MustRegister(requestDuration)
 	prometheus.MustRegister(TSOBestBatchSize)
 	prometheus.MustRegister(TSOBatchSize)
+	prometheus.MustRegister(TSORetryCount)
 	prometheus.MustRegister(TSOBatchSendLatency)
 	prometheus.MustRegister(RequestForwarded)
 	prometheus.MustRegister(EstimateTSOLatencyGauge)

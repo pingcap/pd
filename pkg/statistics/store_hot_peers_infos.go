@@ -15,8 +15,6 @@
 package statistics
 
 import (
-	"math"
-
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/statistics/utils"
@@ -33,7 +31,7 @@ type StoreHotPeersInfos struct {
 // NOTE: This type is exported by HTTP API. Please pay more attention when modifying it.
 type StoreHotPeersStat map[uint64]*HotPeersStat
 
-// CollectHotPeerInfos only returns TotalBytesRate,TotalKeysRate,TotalQueryRate,Count
+// CollectHotPeerInfos only returns TotalBytesRate,TotalKeysRate,TotalQueryRate,TotalCPURate,Count
 func CollectHotPeerInfos(stores []*core.StoreInfo, regionStats map[uint64][]*HotPeerStat) *StoreHotPeersInfos {
 	peerLoadSum := make([]float64, utils.DimLen)
 	collect := func(kind constant.ResourceKind) StoreHotPeersStat {
@@ -57,6 +55,7 @@ func CollectHotPeerInfos(stores []*core.StoreInfo, regionStats map[uint64][]*Hot
 				TotalBytesRate: peerLoadSum[utils.ByteDim],
 				TotalKeysRate:  peerLoadSum[utils.KeyDim],
 				TotalQueryRate: peerLoadSum[utils.QueryDim],
+				TotalCPURate:   peerLoadSum[utils.CPUDim],
 				Count:          len(peers),
 			}
 		}
@@ -70,7 +69,13 @@ func CollectHotPeerInfos(stores []*core.StoreInfo, regionStats map[uint64][]*Hot
 
 // GetHotStatus returns the hot status for a given type.
 // NOTE: This function is exported by HTTP API. It does not contain `isLearner` and `LastUpdateTime` field. If need, please call `updateRegionInfo`.
-func GetHotStatus(stores []*core.StoreInfo, storesLoads map[uint64][]float64, regionStats map[uint64][]*HotPeerStat, typ utils.RWType, isTraceRegionFlow bool) *StoreHotPeersInfos {
+func GetHotStatus(
+	stores []*core.StoreInfo,
+	storesLoads map[uint64]StoreKindLoads,
+	regionStats map[uint64][]*HotPeerStat,
+	typ utils.RWType,
+	isTraceRegionFlow bool,
+) *StoreHotPeersInfos {
 	stInfos := SummaryStoreInfos(stores)
 	stLoadInfosAsLeader := SummaryStoresLoad(
 		stInfos,
@@ -106,7 +111,7 @@ func GetHotStatus(stores []*core.StoreInfo, storesLoads map[uint64][]float64, re
 // it will filter the hot peer and calculate the current and future stat(rate,count) for each store
 func SummaryStoresLoad(
 	storeInfos map[uint64]*StoreSummaryInfo,
-	storesLoads map[uint64][]float64,
+	storesLoads map[uint64]StoreKindLoads,
 	storesHistoryLoads *StoreHistoryLoads,
 	storeHotPeers map[uint64][]*HotPeerStat,
 	isTraceRegionFlow bool,
@@ -141,7 +146,7 @@ func SummaryStoresLoad(
 
 func summaryStoresLoadByEngine(
 	storeInfos map[uint64]*StoreSummaryInfo,
-	storesLoads map[uint64][]float64,
+	storesLoads map[uint64]StoreKindLoads,
 	storesHistoryLoads *StoreHistoryLoads,
 	storeHotPeers map[uint64][]*HotPeerStat,
 	rwTy utils.RWType,
@@ -149,10 +154,7 @@ func summaryStoresLoadByEngine(
 	collector storeCollector,
 ) []*StoreLoadDetail {
 	loadDetail := make([]*StoreLoadDetail, 0, len(storeInfos))
-	allStoreLoadSum := make([]float64, utils.DimLen)
-	allStoreHistoryLoadSum := make([][]float64, utils.DimLen) // row: dim, column: time
-	allStoreCount := 0
-	allHotPeersCount := 0
+	var summary StoreLoadSummary
 
 	for _, info := range storeInfos {
 		store := info.StoreInfo
@@ -164,41 +166,40 @@ func summaryStoresLoadByEngine(
 
 		// Find all hot peers first
 		var hotPeers []*HotPeerStat
-		peerLoadSum := make([]float64, utils.DimLen)
+		var peerLoadSum Loads
 		// For hot leaders, we need to calculate the sum of the leader's write and read flow rather than the all peers.
 		for _, peer := range filterHotPeers(kind, storeHotPeers[id]) {
-			for i := range peerLoadSum {
-				peerLoadSum[i] += peer.GetLoad(i)
+			peer = peer.Clone()
+			for dim := range utils.DimLen {
+				peerLoadSum[dim] += peer.Loads[dim]
 			}
-			hotPeers = append(hotPeers, peer.Clone())
+			hotPeers = append(hotPeers, peer)
 		}
 		currentLoads := collector.getLoads(storeLoads, peerLoadSum, rwTy, kind)
 
-		var historyLoads [][]float64
+		var historyLoads HistoryLoads
 		if storesHistoryLoads != nil {
-			for i, historyLoads := range storesHistoryLoads.Get(id, rwTy, kind) {
-				if allStoreHistoryLoadSum[i] == nil || len(allStoreHistoryLoadSum[i]) < len(historyLoads) {
-					allStoreHistoryLoadSum[i] = make([]float64, len(historyLoads))
-				}
-				for j, historyLoad := range historyLoads {
-					allStoreHistoryLoadSum[i][j] += historyLoad
-				}
-			}
-			storesHistoryLoads.Add(id, rwTy, kind, currentLoads)
+			historyLoads = storesHistoryLoads.Get(id, rwTy, kind)
 		}
-
-		for i := range allStoreLoadSum {
-			allStoreLoadSum[i] += currentLoads[i]
-		}
-		allStoreCount += 1
-		allHotPeersCount += len(hotPeers)
 
 		// Build store load prediction from current load and pending influence.
-		stLoadPred := (&StoreLoad{
+		currentLoad := StoreLoad{
 			Loads:        currentLoads,
-			Count:        float64(len(hotPeers)),
+			HotPeerCount: float64(len(hotPeers)),
 			HistoryLoads: historyLoads,
-		}).ToLoadPred(rwTy, info.PendingSum)
+		}
+		summary.Add(&currentLoad)
+		// GC(stores) runs earlier in the same prepareForBalance call and
+		// clears a removed store's entry; without this check, this write
+		// -- unconditional on the collector's own filter, which doesn't
+		// reject removed stores for RegionKind -- recreates it in the
+		// same call, making that GC a no-op for this store.
+		if !store.IsRemoved() {
+			if storesHistoryLoads != nil {
+				storesHistoryLoads.Add(id, rwTy, kind, currentLoads)
+			}
+		}
+		stLoadPred := currentLoad.ToLoadPred(rwTy, info.PendingSum)
 
 		// Construct store load info.
 		loadDetail = append(loadDetail, &StoreLoadDetail{
@@ -208,62 +209,32 @@ func summaryStoresLoadByEngine(
 		})
 	}
 
-	if allStoreCount == 0 {
+	if len(loadDetail) == 0 {
 		return loadDetail
 	}
-
-	expectCount := float64(allHotPeersCount) / float64(allStoreCount)
-	expectLoads := make([]float64, len(allStoreLoadSum))
-	for i := range expectLoads {
-		expectLoads[i] = allStoreLoadSum[i] / float64(allStoreCount)
-	}
-
-	// TODO: remove some the max value or min value to avoid the effect of extreme value.
-	expectHistoryLoads := make([][]float64, utils.DimLen) // row: dim, column: time
-	for i := range allStoreHistoryLoadSum {
-		expectHistoryLoads[i] = make([]float64, len(allStoreHistoryLoadSum[i]))
-		for j := range allStoreHistoryLoadSum[i] {
-			expectHistoryLoads[i][j] = allStoreHistoryLoadSum[i][j] / float64(allStoreCount)
-		}
-	}
-	stddevLoads := make([]float64, len(allStoreLoadSum))
-	if allHotPeersCount != 0 {
-		for _, detail := range loadDetail {
-			for i := range expectLoads {
-				stddevLoads[i] += math.Pow(detail.LoadPred.Current.Loads[i]-expectLoads[i], 2)
-			}
-		}
-		for i := range stddevLoads {
-			stddevLoads[i] = math.Sqrt(stddevLoads[i]/float64(allStoreCount)) / expectLoads[i]
-		}
-	}
+	expect, stddev := summary.Result(loadDetail)
 
 	{
 		// Metric for debug.
 		engine := collector.engine()
 		ty := "exp-byte-rate-" + rwTy.String() + "-" + kind.String()
-		hotPeerSummary.WithLabelValues(ty, engine).Set(expectLoads[utils.ByteDim])
+		hotPeerSummary.WithLabelValues(ty, engine).Set(expect.Loads[utils.ByteDim])
 		ty = "exp-key-rate-" + rwTy.String() + "-" + kind.String()
-		hotPeerSummary.WithLabelValues(ty, engine).Set(expectLoads[utils.KeyDim])
+		hotPeerSummary.WithLabelValues(ty, engine).Set(expect.Loads[utils.KeyDim])
 		ty = "exp-query-rate-" + rwTy.String() + "-" + kind.String()
-		hotPeerSummary.WithLabelValues(ty, engine).Set(expectLoads[utils.QueryDim])
+		hotPeerSummary.WithLabelValues(ty, engine).Set(expect.Loads[utils.QueryDim])
+		ty = "exp-cpu-rate-" + rwTy.String() + "-" + kind.String()
+		hotPeerSummary.WithLabelValues(ty, engine).Set(expect.Loads[utils.CPUDim])
 		ty = "exp-count-rate-" + rwTy.String() + "-" + kind.String()
-		hotPeerSummary.WithLabelValues(ty, engine).Set(expectCount)
+		hotPeerSummary.WithLabelValues(ty, engine).Set(expect.HotPeerCount)
 		ty = "stddev-byte-rate-" + rwTy.String() + "-" + kind.String()
-		hotPeerSummary.WithLabelValues(ty, engine).Set(stddevLoads[utils.ByteDim])
+		hotPeerSummary.WithLabelValues(ty, engine).Set(stddev.Loads[utils.ByteDim])
 		ty = "stddev-key-rate-" + rwTy.String() + "-" + kind.String()
-		hotPeerSummary.WithLabelValues(ty, engine).Set(stddevLoads[utils.KeyDim])
+		hotPeerSummary.WithLabelValues(ty, engine).Set(stddev.Loads[utils.KeyDim])
 		ty = "stddev-query-rate-" + rwTy.String() + "-" + kind.String()
-		hotPeerSummary.WithLabelValues(ty, engine).Set(stddevLoads[utils.QueryDim])
-	}
-	expect := StoreLoad{
-		Loads:        expectLoads,
-		Count:        expectCount,
-		HistoryLoads: expectHistoryLoads,
-	}
-	stddev := StoreLoad{
-		Loads: stddevLoads,
-		Count: expectCount,
+		hotPeerSummary.WithLabelValues(ty, engine).Set(stddev.Loads[utils.QueryDim])
+		ty = "stddev-cpu-rate-" + rwTy.String() + "-" + kind.String()
+		hotPeerSummary.WithLabelValues(ty, engine).Set(stddev.Loads[utils.CPUDim])
 	}
 	for _, detail := range loadDetail {
 		detail.LoadPred.Expect = expect

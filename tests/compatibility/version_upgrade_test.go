@@ -20,19 +20,24 @@ import (
 
 	"github.com/coreos/go-semver/semver"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
+	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server"
 	"github.com/tikv/pd/tests"
 )
 
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
+}
+
 func TestStoreRegister(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 1)
 	re.NoError(err)
 	defer cluster.Destroy()
@@ -47,7 +52,7 @@ func TestStoreRegister(t *testing.T) {
 		Header: &pdpb.RequestHeader{ClusterId: leaderServer.GetClusterID()},
 		Store: &metapb.Store{
 			Id:      1,
-			Address: "mock-1",
+			Address: "mock://tikv-1:1",
 			Version: "2.0.1",
 		},
 	}
@@ -75,7 +80,7 @@ func TestStoreRegister(t *testing.T) {
 		Header: &pdpb.RequestHeader{ClusterId: leaderServer.GetClusterID()},
 		Store: &metapb.Store{
 			Id:      4,
-			Address: "mock-4",
+			Address: "mock://tikv-4:4",
 			Version: "1.0.1",
 		},
 	}
@@ -86,8 +91,7 @@ func TestStoreRegister(t *testing.T) {
 
 func TestRollingUpgrade(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 1)
 	re.NoError(err)
 	defer cluster.Destroy()
@@ -102,7 +106,7 @@ func TestRollingUpgrade(t *testing.T) {
 			Header: &pdpb.RequestHeader{ClusterId: leaderServer.GetClusterID()},
 			Store: &metapb.Store{
 				Id:      1,
-				Address: "mock-1",
+				Address: "mock://tikv-1:1",
 				Version: "2.0.1",
 			},
 		},
@@ -110,7 +114,7 @@ func TestRollingUpgrade(t *testing.T) {
 			Header: &pdpb.RequestHeader{ClusterId: leaderServer.GetClusterID()},
 			Store: &metapb.Store{
 				Id:      4,
-				Address: "mock-4",
+				Address: "mock://tikv-4:4",
 				Version: "2.0.1",
 			},
 		},
@@ -118,7 +122,7 @@ func TestRollingUpgrade(t *testing.T) {
 			Header: &pdpb.RequestHeader{ClusterId: leaderServer.GetClusterID()},
 			Store: &metapb.Store{
 				Id:      6,
-				Address: "mock-6",
+				Address: "mock://tikv-6:6",
 				Version: "2.0.1",
 			},
 		},
@@ -126,7 +130,7 @@ func TestRollingUpgrade(t *testing.T) {
 			Header: &pdpb.RequestHeader{ClusterId: leaderServer.GetClusterID()},
 			Store: &metapb.Store{
 				Id:      7,
-				Address: "mock-7",
+				Address: "mock://tikv-7:7",
 				Version: "2.0.1",
 			},
 		},

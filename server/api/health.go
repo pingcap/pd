@@ -18,6 +18,8 @@ import (
 	"net/http"
 
 	"github.com/unrolled/render"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/tikv/pd/server"
 	"github.com/tikv/pd/server/cluster"
@@ -44,15 +46,22 @@ func newHealthHandler(svr *server.Server, rd *render.Render) *healthHandler {
 	}
 }
 
-// @Summary  Health status of PD servers.
-// @Produce  json
-// @Success  200  {array}   Health
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /health [get]
+// GetHealthStatus gets the health status of PD servers.
+//
+//	@Summary	Health status of PD servers.
+//	@Produce	json
+//	@Success	200	{array}		Health
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Failure	503	{string}	string	"PD server is not ready."
+//	@Router		/health [get]
 func (h *healthHandler) GetHealthStatus(w http.ResponseWriter, _ *http.Request) {
 	client := h.svr.GetClient()
 	members, err := cluster.GetMembers(client)
 	if err != nil {
+		if status.Code(err) == codes.Unavailable {
+			h.rd.JSON(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
 		h.rd.JSON(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -74,6 +83,8 @@ func (h *healthHandler) GetHealthStatus(w http.ResponseWriter, _ *http.Request) 
 	h.rd.JSON(w, http.StatusOK, healths)
 }
 
-// @Summary  Ping PD servers.
-// @Router   /ping [get]
+// Ping checks the health of PD servers.
+//
+//	@Summary	Ping PD servers.
+//	@Router		/ping [get]
 func (*healthHandler) Ping(http.ResponseWriter, *http.Request) {}

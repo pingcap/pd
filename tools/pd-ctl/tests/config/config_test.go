@@ -15,9 +15,7 @@
 package config_test
 
 import (
-	"context"
 	"encoding/json"
-	"net/http"
 	"os"
 	"reflect"
 	"strconv"
@@ -43,13 +41,6 @@ import (
 	"github.com/tikv/pd/tools/pd-ctl/tests"
 )
 
-// testDialClient used to dial http request. only used for test.
-var testDialClient = &http.Client{
-	Transport: &http.Transport{
-		DisableKeepAlives: true,
-	},
-}
-
 type testCase struct {
 	name  string
 	value any
@@ -73,8 +64,7 @@ func TestConfigTestSuite(t *testing.T) {
 	suite.Run(t, new(configTestSuite))
 }
 
-func (suite *configTestSuite) SetupTest() {
-	// use a new environment to avoid affecting other tests
+func (suite *configTestSuite) SetupSuite() {
 	suite.env = pdTests.NewSchedulingTestEnvironment(suite.T())
 }
 
@@ -84,23 +74,7 @@ func (suite *configTestSuite) TearDownSuite() {
 
 func (suite *configTestSuite) TearDownTest() {
 	re := suite.Require()
-	cleanFunc := func(cluster *pdTests.TestCluster) {
-		def := placement.GroupBundle{
-			ID: "pd",
-			Rules: []*placement.Rule{
-				{GroupID: "pd", ID: "default", Role: "voter", Count: 3},
-			},
-		}
-		data, err := json.Marshal([]placement.GroupBundle{def})
-		re.NoError(err)
-		leader := cluster.GetLeaderServer()
-		re.NotNil(leader)
-		urlPrefix := leader.GetAddr()
-		err = testutil.CheckPostJSON(testDialClient, urlPrefix+"/pd/api/v1/config/placement-rule", data, testutil.StatusOK(re))
-		re.NoError(err)
-	}
-	suite.env.RunTest(cleanFunc)
-	suite.env.Cleanup()
+	suite.env.Reset(re)
 }
 
 func (suite *configTestSuite) TestConfig() {
@@ -152,10 +126,13 @@ func (suite *configTestSuite) checkConfig(cluster *pdTests.TestCluster) {
 	re.NoError(err)
 
 	origin := svr.GetPDServerConfig().FlowRoundByDigit
-	args = []string{"-u", pdAddr, "config", "set", "flow-round-by-digit", "10"}
-	_, err = tests.ExecuteCommand(cmd, args...)
-	re.NoError(err)
-	re.Equal(10, svr.GetPDServerConfig().FlowRoundByDigit)
+	for i, endpoint := range []string{pdAddr, pdAddr + "/"} {
+		value := 10 + i
+		args = []string{"-u", endpoint, "config", "set", "flow-round-by-digit", strconv.Itoa(value)}
+		_, err = tests.ExecuteCommand(cmd, args...)
+		re.NoError(err)
+		re.Equal(value, svr.GetPDServerConfig().FlowRoundByDigit)
+	}
 
 	args = []string{"-u", pdAddr, "config", "set", "flow-round-by-digit", "-10"}
 	_, err = tests.ExecuteCommand(cmd, args...)
@@ -201,6 +178,12 @@ func (suite *configTestSuite) checkConfig(cluster *pdTests.TestCluster) {
 	re.Equal(20*10000, int(svr.GetScheduleConfig().MaxMergeRegionKeys))
 	re.Equal(20*10000, int(svr.GetScheduleConfig().GetMaxMergeRegionKeys()))
 
+	// set max-affinity-merge-region-size to 1000MB
+	args = []string{"-u", pdAddr, "config", "set", "max-affinity-merge-region-size", "1000"}
+	_, err = tests.ExecuteCommand(cmd, args...)
+	re.NoError(err)
+	re.Equal(1000, int(svr.GetScheduleConfig().GetMaxAffinityMergeRegionSize()))
+
 	// set store limit v2
 	args = []string{"-u", pdAddr, "config", "set", "store-limit-version", "v2"}
 	_, err = tests.ExecuteCommand(cmd, args...)
@@ -237,6 +220,9 @@ func (suite *configTestSuite) checkConfig(cluster *pdTests.TestCluster) {
 	clusterVersion = semver.Version{}
 	re.NoError(json.Unmarshal(output, &clusterVersion))
 	re.Equal(svr.GetClusterVersion(), clusterVersion)
+	args2 = []string{"-u", pdAddr, "config", "set", "cluster-version", "2.0.0"} // reset to default
+	_, err = tests.ExecuteCommand(cmd, args2...)
+	re.NoError(err)
 
 	// config show label-property
 	args1 = []string{"-u", pdAddr, "config", "show", "label-property"}
@@ -368,7 +354,7 @@ func (suite *configTestSuite) checkConfig(cluster *pdTests.TestCluster) {
 func (suite *configTestSuite) TestConfigForwardControl() {
 	re := suite.Require()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/dashboard/adapter/skipDashboardLoop", `return(true)`))
-	suite.env.RunTest(suite.checkConfigForwardControl)
+	suite.env.RunTestInMicroserviceEnv(suite.checkConfigForwardControl) // It only tests scheduling server.
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/dashboard/adapter/skipDashboardLoop"))
 }
 
@@ -377,10 +363,10 @@ func (suite *configTestSuite) checkConfigForwardControl(cluster *pdTests.TestClu
 	leaderServer := cluster.GetLeaderServer()
 	pdAddr := leaderServer.GetAddr()
 
-	f, _ := os.CreateTemp("", "pd_tests")
+	f, err := os.CreateTemp(suite.T().TempDir(), "pd_tests")
+	re.NoError(err)
 	fname := f.Name()
-	f.Close()
-	defer os.RemoveAll(fname)
+	re.NoError(f.Close())
 
 	checkScheduleConfig := func(scheduleCfg *sc.ScheduleConfig, isFromPDService bool) {
 		if schedulingServer := cluster.GetSchedulingPrimaryServer(); schedulingServer != nil {
@@ -487,7 +473,8 @@ func (suite *configTestSuite) checkConfigForwardControl(cluster *pdTests.TestClu
 				checkRules(rules, isFromPDService)
 			} else if options[0] == "load" {
 				var rules []*placement.Rule
-				b, _ := os.ReadFile(fname)
+				b, err := os.ReadFile(fname)
+				re.NoError(err)
 				re.NoError(json.Unmarshal(b, &rules))
 				checkRules(rules, isFromPDService)
 			} else if options[0] == "rule-group" {
@@ -500,7 +487,8 @@ func (suite *configTestSuite) checkConfigForwardControl(cluster *pdTests.TestClu
 				checkRules(bundle.Rules, isFromPDService)
 			} else if options[0] == "rule-bundle" && options[1] == "load" {
 				var bundles []placement.GroupBundle
-				b, _ := os.ReadFile(fname)
+				b, err := os.ReadFile(fname)
+				re.NoError(err)
 				re.NoError(json.Unmarshal(b, &bundles), string(output))
 				checkRules(bundles[0].Rules, isFromPDService)
 			} else {
@@ -520,6 +508,10 @@ func (suite *configTestSuite) checkConfigForwardControl(cluster *pdTests.TestClu
 		sche.GetPersistConfig().SetReplicationConfig(repCfg)
 		re.Equal(uint64(233), sche.GetPersistConfig().GetLeaderScheduleLimit())
 		re.Equal(7, sche.GetPersistConfig().GetMaxReplicas())
+		defer func() {
+			sche.GetPersistConfig().SetScheduleConfig(leaderServer.GetConfig().Schedule.Clone())
+			sche.GetPersistConfig().SetReplicationConfig(leaderServer.GetConfig().Replication.Clone())
+		}()
 	}
 	// show config from PD rather than scheduling server
 	testConfig()
@@ -556,6 +548,10 @@ func (suite *configTestSuite) checkConfigForwardControl(cluster *pdTests.TestClu
 			},
 		}}, true)
 		re.Len(ruleManager.GetAllRules(), 2)
+		defer func() {
+			bundles := leaderServer.GetRaftCluster().GetRuleManager().GetAllGroupBundles()
+			ruleManager.SetAllGroupBundles(bundles, true)
+		}()
 	}
 
 	// show placement rules
@@ -581,9 +577,8 @@ func (suite *configTestSuite) checkPlacementRules(cluster *pdTests.TestCluster) 
 	cmd := ctl.GetRootCmd()
 
 	store := &metapb.Store{
-		Id:            1,
-		State:         metapb.StoreState_Up,
-		LastHeartbeat: time.Now().UnixNano(),
+		Id:    1,
+		State: metapb.StoreState_Up,
 	}
 	pdTests.MustPutStore(re, cluster, store)
 
@@ -594,10 +589,10 @@ func (suite *configTestSuite) checkPlacementRules(cluster *pdTests.TestCluster) 
 	// test show
 	checkShowRuleKey(re, pdAddr, [][2]string{{placement.DefaultGroupID, placement.DefaultRuleID}})
 
-	f, _ := os.CreateTemp("", "pd_tests")
+	f, err := os.CreateTemp(suite.T().TempDir(), "pd_tests")
+	re.NoError(err)
 	fname := f.Name()
-	f.Close()
-	defer os.RemoveAll(fname)
+	re.NoError(f.Close())
 
 	// test load
 	rules := checkLoadRule(re, pdAddr, fname, [][2]string{{placement.DefaultGroupID, placement.DefaultRuleID}})
@@ -614,7 +609,8 @@ func (suite *configTestSuite) checkPlacementRules(cluster *pdTests.TestCluster) 
 		Role:    placement.Voter,
 		Count:   2,
 	})
-	b, _ := json.Marshal(rules)
+	b, err := json.Marshal(rules)
+	re.NoError(err)
 	os.WriteFile(fname, b, 0600)
 	_, err = tests.ExecuteCommand(cmd, "-u", pdAddr, "config", "placement-rules", "save", "--in="+fname)
 	re.NoError(err)
@@ -627,9 +623,10 @@ func (suite *configTestSuite) checkPlacementRules(cluster *pdTests.TestCluster) 
 	checkShowRuleKey(re, pdAddr, [][2]string{{placement.DefaultGroupID, placement.DefaultRuleID}}, "--region=1", "--detail")
 
 	// test delete
-	// need clear up args, so create new a cobra.Command. Otherwise gourp still exists.
+	// need clear up args, so create new a cobra.Command. Otherwise group still exists.
 	rules[0].Count = 0
-	b, _ = json.Marshal(rules)
+	b, err = json.Marshal(rules)
+	re.NoError(err)
 	os.WriteFile(fname, b, 0600)
 	_, err = tests.ExecuteCommand(cmd, "-u", pdAddr, "config", "placement-rules", "save", "--in="+fname)
 	re.NoError(err)
@@ -647,9 +644,8 @@ func (suite *configTestSuite) checkPlacementRuleGroups(cluster *pdTests.TestClus
 	cmd := ctl.GetRootCmd()
 
 	store := &metapb.Store{
-		Id:            1,
-		State:         metapb.StoreState_Up,
-		LastHeartbeat: time.Now().UnixNano(),
+		Id:    1,
+		State: metapb.StoreState_Up,
 	}
 	pdTests.MustPutStore(re, cluster, store)
 	output, err := tests.ExecuteCommand(cmd, "-u", pdAddr, "config", "placement-rules", "enable")
@@ -724,9 +720,8 @@ func (suite *configTestSuite) checkPlacementRuleBundle(cluster *pdTests.TestClus
 	cmd := ctl.GetRootCmd()
 
 	store := &metapb.Store{
-		Id:            1,
-		State:         metapb.StoreState_Up,
-		LastHeartbeat: time.Now().UnixNano(),
+		Id:    1,
+		State: metapb.StoreState_Up,
 	}
 	pdTests.MustPutStore(re, cluster, store)
 
@@ -741,13 +736,13 @@ func (suite *configTestSuite) checkPlacementRuleBundle(cluster *pdTests.TestClus
 	re.NoError(json.Unmarshal(output, &bundle))
 	expect := placement.GroupBundle{ID: placement.DefaultGroupID, Index: 0, Override: false, Rules: []*placement.Rule{{GroupID: placement.DefaultGroupID, ID: placement.DefaultRuleID, Role: placement.Voter, Count: 3}}}
 	expect.Rules[0].CreateTimestamp = bundle.Rules[0].CreateTimestamp // skip create timestamp in mcs
+	expect.Rules[0].Version = bundle.Rules[0].Version                 // skip version
 	re.Equal(expect, bundle)
 
-	f, err := os.CreateTemp("", "pd_tests")
+	f, err := os.CreateTemp(suite.T().TempDir(), "pd_tests")
 	re.NoError(err)
 	fname := f.Name()
-	f.Close()
-	defer os.RemoveAll(fname)
+	re.NoError(f.Close())
 
 	// test load
 	checkLoadRuleBundle(re, pdAddr, fname, []placement.GroupBundle{
@@ -825,7 +820,7 @@ func (suite *configTestSuite) checkPlacementRuleBundle(cluster *pdTests.TestClus
 	bundles = []placement.GroupBundle{{
 		ID: "pd",
 		Rules: []*placement.Rule{
-			{GroupID: "pd", ID: "default", Role: "voter", Count: 3},
+			{GroupID: placement.DefaultGroupID, ID: placement.DefaultRuleID, Role: "voter", Count: 3},
 		},
 	}}
 	b, err = json.Marshal(bundles)
@@ -837,7 +832,7 @@ func (suite *configTestSuite) checkPlacementRuleBundle(cluster *pdTests.TestClus
 	re.NoError(err)
 
 	checkLoadRuleBundle(re, pdAddr, fname, []placement.GroupBundle{
-		{ID: "pd", Index: 0, Override: false, Rules: []*placement.Rule{{GroupID: "pd", ID: placement.DefaultRuleID, Role: placement.Voter, Count: 3}}},
+		{ID: "pd", Index: 0, Override: false, Rules: []*placement.Rule{{GroupID: placement.DefaultGroupID, ID: placement.DefaultRuleID, Role: placement.Voter, Count: 3}}},
 	})
 }
 
@@ -847,7 +842,8 @@ func checkLoadRuleBundle(re *require.Assertions, pdAddr string, fname string, ex
 	testutil.Eventually(re, func() bool { // wait for the config to be synced to the scheduling server
 		_, err := tests.ExecuteCommand(cmd, "-u", pdAddr, "config", "placement-rules", "rule-bundle", "load", "--out="+fname)
 		re.NoError(err)
-		b, _ := os.ReadFile(fname)
+		b, err := os.ReadFile(fname)
+		re.NoError(err)
 		re.NoError(json.Unmarshal(b, &bundles))
 		return len(bundles) == len(expectValues)
 	})
@@ -860,7 +856,8 @@ func checkLoadRule(re *require.Assertions, pdAddr string, fname string, expectVa
 	testutil.Eventually(re, func() bool { // wait for the config to be synced to the scheduling server
 		_, err := tests.ExecuteCommand(cmd, "-u", pdAddr, "config", "placement-rules", "load", "--out="+fname)
 		re.NoError(err)
-		b, _ := os.ReadFile(fname)
+		b, err := os.ReadFile(fname)
+		re.NoError(err)
 		re.NoError(json.Unmarshal(b, &rules))
 		return len(rules) == len(expectValues)
 	})
@@ -899,26 +896,18 @@ func checkShowRuleKey(re *require.Assertions, pdAddr string, expectValues [][2]s
 	}
 }
 
-func TestReplicationMode(t *testing.T) {
-	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	cluster, err := pdTests.NewTestCluster(ctx, 1)
-	re.NoError(err)
-	defer cluster.Destroy()
-	err = cluster.RunInitialServers()
-	re.NoError(err)
-	re.NotEmpty(cluster.WaitLeader())
+func (suite *configTestSuite) TestReplicationMode() {
+	suite.env.RunTest(suite.checkReplicationMode)
+}
+func (suite *configTestSuite) checkReplicationMode(cluster *pdTests.TestCluster) {
+	re := suite.Require()
 	pdAddr := cluster.GetConfig().GetClientURL()
 	cmd := ctl.GetRootCmd()
 
 	store := &metapb.Store{
-		Id:            1,
-		State:         metapb.StoreState_Up,
-		LastHeartbeat: time.Now().UnixNano(),
+		Id:    1,
+		State: metapb.StoreState_Up,
 	}
-	leaderServer := cluster.GetLeaderServer()
-	re.NoError(leaderServer.BootstrapCluster())
 	pdTests.MustPutStore(re, cluster, store)
 
 	conf := config.ReplicationModeConfig{
@@ -937,7 +926,7 @@ func TestReplicationMode(t *testing.T) {
 
 	check()
 
-	_, err = tests.ExecuteCommand(cmd, "-u", pdAddr, "config", "set", "replication-mode", "dr-auto-sync")
+	_, err := tests.ExecuteCommand(cmd, "-u", pdAddr, "config", "set", "replication-mode", "dr-auto-sync")
 	re.NoError(err)
 	conf.ReplicationMode = "dr-auto-sync"
 	check()
@@ -958,32 +947,23 @@ func TestReplicationMode(t *testing.T) {
 	check()
 }
 
-func TestServiceMiddlewareConfig(t *testing.T) {
-	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	cluster, err := pdTests.NewTestCluster(ctx, 1)
-	re.NoError(err)
-	defer cluster.Destroy()
-	err = cluster.RunInitialServers()
-	re.NoError(err)
-	re.NotEmpty(cluster.WaitLeader())
+func (suite *configTestSuite) TestServiceMiddlewareConfig() {
+	suite.env.RunTest(suite.checkServiceMiddlewareConfig)
+}
+
+func (suite *configTestSuite) checkServiceMiddlewareConfig(cluster *pdTests.TestCluster) {
+	re := suite.Require()
 	pdAddr := cluster.GetConfig().GetClientURL()
 	cmd := ctl.GetRootCmd()
 
 	store := &metapb.Store{
-		Id:            1,
-		State:         metapb.StoreState_Up,
-		LastHeartbeat: time.Now().UnixNano(),
+		Id:    1,
+		State: metapb.StoreState_Up,
 	}
-	leaderServer := cluster.GetLeaderServer()
-	re.NoError(leaderServer.BootstrapCluster())
 	pdTests.MustPutStore(re, cluster, store)
 
 	conf := config.ServiceMiddlewareConfig{
-		AuditConfig: config.AuditConfig{
-			EnableAudit: true,
-		},
+		EnableAudit: true,
 		RateLimitConfig: config.RateLimitConfig{
 			EnableRateLimit: true,
 			LimiterConfig:   make(map[string]ratelimit.DimensionConfig),
@@ -1004,9 +984,9 @@ func TestServiceMiddlewareConfig(t *testing.T) {
 
 	check()
 
-	_, err = tests.ExecuteCommand(cmd, "-u", pdAddr, "config", "set", "service-middleware", "audit", "enable-audit", "false")
+	_, err := tests.ExecuteCommand(cmd, "-u", pdAddr, "config", "set", "service-middleware", "audit", "enable-audit", "false")
 	re.NoError(err)
-	conf.AuditConfig.EnableAudit = false
+	conf.EnableAudit = false
 	check()
 	_, err = tests.ExecuteCommand(cmd, "-u", pdAddr, "config", "set", "service-middleware", "rate-limit", "GetRegion", "qps", "100.1")
 	re.NoError(err)
@@ -1069,9 +1049,13 @@ func (suite *configTestSuite) checkUpdateDefaultReplicaConfig(cluster *pdTests.T
 		args := []string{"-u", pdAddr, "config", "show", "replication"}
 		testutil.Eventually(re, func() bool { // wait for the config to be synced to the scheduling server
 			output, err := tests.ExecuteCommand(cmd, args...)
-			re.NoError(err)
+			if err != nil {
+				return false
+			}
 			replicationCfg := sc.ReplicationConfig{}
-			re.NoError(json.Unmarshal(output, &replicationCfg))
+			if err := json.Unmarshal(output, &replicationCfg); err != nil {
+				return false
+			}
 			return replicationCfg.MaxReplicas == expect
 		})
 	}
@@ -1080,9 +1064,13 @@ func (suite *configTestSuite) checkUpdateDefaultReplicaConfig(cluster *pdTests.T
 		args := []string{"-u", pdAddr, "config", "show", "replication"}
 		testutil.Eventually(re, func() bool { // wait for the config to be synced to the scheduling server
 			output, err := tests.ExecuteCommand(cmd, args...)
-			re.NoError(err)
+			if err != nil {
+				return false
+			}
 			replicationCfg := sc.ReplicationConfig{}
-			re.NoError(json.Unmarshal(output, &replicationCfg))
+			if err := json.Unmarshal(output, &replicationCfg); err != nil {
+				return false
+			}
 			return len(replicationCfg.LocationLabels) == expect
 		})
 	}
@@ -1091,9 +1079,13 @@ func (suite *configTestSuite) checkUpdateDefaultReplicaConfig(cluster *pdTests.T
 		args := []string{"-u", pdAddr, "config", "show", "replication"}
 		testutil.Eventually(re, func() bool { // wait for the config to be synced to the scheduling server
 			output, err := tests.ExecuteCommand(cmd, args...)
-			re.NoError(err)
+			if err != nil {
+				return false
+			}
 			replicationCfg := sc.ReplicationConfig{}
-			re.NoError(json.Unmarshal(output, &replicationCfg))
+			if err := json.Unmarshal(output, &replicationCfg); err != nil {
+				return false
+			}
 			return replicationCfg.IsolationLevel == expect
 		})
 	}
@@ -1102,9 +1094,13 @@ func (suite *configTestSuite) checkUpdateDefaultReplicaConfig(cluster *pdTests.T
 		args := []string{"-u", pdAddr, "config", "placement-rules", "show", "--group", placement.DefaultGroupID, "--id", placement.DefaultRuleID}
 		testutil.Eventually(re, func() bool { // wait for the config to be synced to the scheduling server
 			output, err := tests.ExecuteCommand(cmd, args...)
-			re.NoError(err)
+			if err != nil {
+				return false
+			}
 			rule := placement.Rule{}
-			re.NoError(json.Unmarshal(output, &rule))
+			if err := json.Unmarshal(output, &rule); err != nil {
+				return false
+			}
 			return rule.Count == expect
 		})
 	}
@@ -1113,9 +1109,13 @@ func (suite *configTestSuite) checkUpdateDefaultReplicaConfig(cluster *pdTests.T
 		args := []string{"-u", pdAddr, "config", "placement-rules", "show", "--group", placement.DefaultGroupID, "--id", placement.DefaultRuleID}
 		testutil.Eventually(re, func() bool { // wait for the config to be synced to the scheduling server
 			output, err := tests.ExecuteCommand(cmd, args...)
-			re.NoError(err)
+			if err != nil {
+				return false
+			}
 			rule := placement.Rule{}
-			re.NoError(json.Unmarshal(output, &rule))
+			if err := json.Unmarshal(output, &rule); err != nil {
+				return false
+			}
 			return len(rule.LocationLabels) == expect
 		})
 	}
@@ -1124,9 +1124,13 @@ func (suite *configTestSuite) checkUpdateDefaultReplicaConfig(cluster *pdTests.T
 		args := []string{"-u", pdAddr, "config", "placement-rules", "show", "--group", placement.DefaultGroupID, "--id", placement.DefaultRuleID}
 		testutil.Eventually(re, func() bool { // wait for the config to be synced to the scheduling server
 			output, err := tests.ExecuteCommand(cmd, args...)
-			re.NoError(err)
+			if err != nil {
+				return false
+			}
 			rule := placement.Rule{}
-			re.NoError(json.Unmarshal(output, &rule))
+			if err := json.Unmarshal(output, &rule); err != nil {
+				return false
+			}
 			return rule.IsolationLevel == expect
 		})
 	}
@@ -1230,18 +1234,18 @@ func (suite *configTestSuite) checkMaxReplicaChanged(cluster *pdTests.TestCluste
 	re.Contains(string(output), "Success!")
 	re.NotContains(string(output), "which is less than the current replicas")
 	// test meet error when get config failed
-	failpoint.Enable("github.com/tikv/pd/server/api/getReplicationConfigFailed", `return(200)`)
+	re.NoError(failpoint.Enable("github.com/tikv/pd/server/api/getReplicationConfigFailed", `return(200)`))
 	output, err = tests.ExecuteCommand(cmd, "-u", pdAddr, "config", "set", "max-replicas", "3")
 	re.NoError(err)
 	re.Contains(string(output), "Success!")
 	re.Contains(string(output), "Failed to unmarshal config when checking config")
-	failpoint.Disable("github.com/tikv/pd/server/api/getReplicationConfigFailed")
-	failpoint.Enable("github.com/tikv/pd/server/api/getReplicationConfigFailed", `return(500)`)
+	re.NoError(failpoint.Disable("github.com/tikv/pd/server/api/getReplicationConfigFailed"))
+	re.NoError(failpoint.Enable("github.com/tikv/pd/server/api/getReplicationConfigFailed", `return(500)`))
 	output, err = tests.ExecuteCommand(cmd, "-u", pdAddr, "config", "set", "max-replicas", "3")
 	re.NoError(err)
 	re.Contains(string(output), "Success!")
 	re.Contains(string(output), "Failed to get config when checking config")
-	failpoint.Disable("github.com/tikv/pd/server/api/getReplicationConfigFailed")
+	re.NoError(failpoint.Disable("github.com/tikv/pd/server/api/getReplicationConfigFailed"))
 }
 
 func (suite *configTestSuite) TestPDServerConfig() {
@@ -1255,9 +1259,8 @@ func (suite *configTestSuite) checkPDServerConfig(cluster *pdTests.TestCluster) 
 	cmd := ctl.GetRootCmd()
 
 	store := &metapb.Store{
-		Id:            1,
-		State:         metapb.StoreState_Up,
-		LastHeartbeat: time.Now().UnixNano(),
+		Id:    1,
+		State: metapb.StoreState_Up,
 	}
 	pdTests.MustPutStore(re, cluster, store)
 
@@ -1270,7 +1273,7 @@ func (suite *configTestSuite) checkPDServerConfig(cluster *pdTests.TestCluster) 
 	re.Equal(24*time.Hour, conf.MaxResetTSGap.Duration)
 	re.Equal("table", conf.KeyType)
 	re.Equal(typeutil.StringSlice([]string{}), conf.RuntimeServices)
-	re.Equal("", conf.MetricStorage)
+	re.Empty(conf.MetricStorage)
 	if conf.DashboardAddress != "auto" { // dashboard has been assigned
 		re.Equal(leaderServer.GetAddr(), conf.DashboardAddress)
 	}
@@ -1288,9 +1291,8 @@ func (suite *configTestSuite) checkMicroserviceConfig(cluster *pdTests.TestClust
 	cmd := ctl.GetRootCmd()
 
 	store := &metapb.Store{
-		Id:            1,
-		State:         metapb.StoreState_Up,
-		LastHeartbeat: time.Now().UnixNano(),
+		Id:    1,
+		State: metapb.StoreState_Up,
 	}
 	pdTests.MustPutStore(re, cluster, store)
 	svr := leaderServer.GetServer()

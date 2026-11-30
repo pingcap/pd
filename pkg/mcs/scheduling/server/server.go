@@ -19,12 +19,13 @@ import (
 	"net/http"
 	"runtime"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
@@ -37,13 +38,16 @@ import (
 
 	bs "github.com/tikv/pd/pkg/basicserver"
 	"github.com/tikv/pd/pkg/cache"
+	"github.com/tikv/pd/pkg/cgroup"
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mcs/discovery"
+	"github.com/tikv/pd/pkg/mcs/scheduling/server/affinity"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/config"
+	"github.com/tikv/pd/pkg/mcs/scheduling/server/keyspace_meta"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/meta"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/rule"
-	mcsserver "github.com/tikv/pd/pkg/mcs/server"
+	"github.com/tikv/pd/pkg/mcs/server"
 	"github.com/tikv/pd/pkg/mcs/utils"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/member"
@@ -72,11 +76,11 @@ const (
 
 // Server is the scheduling server, and it implements bs.Server.
 type Server struct {
-	*mcsserver.BaseServer
+	*server.BaseServer
 	diagnosticspb.DiagnosticsServer
 
 	// Server state. 0 is not running, 1 is running.
-	isRunning int64
+	isRunning atomic.Int64
 
 	serverLoopCtx    context.Context
 	serverLoopCancel func()
@@ -84,7 +88,6 @@ type Server struct {
 
 	cfg           *config.Config
 	persistConfig *config.PersistConfig
-	basicCluster  *core.BasicCluster
 
 	// for the primary election of scheduling
 	participant *member.Participant
@@ -92,7 +95,7 @@ type Server struct {
 	service           *Service
 	checkMembershipCh chan struct{}
 
-	// primaryCallbacks will be called after the server becomes leader.
+	// primaryCallbacks will be called after the server becomes primary.
 	primaryCallbacks     []func(context.Context) error
 	primaryExitCallbacks []func()
 
@@ -100,28 +103,16 @@ type Server struct {
 	serviceID       *discovery.ServiceRegistryEntry
 	serviceRegister *discovery.ServiceRegister
 
-	cluster   *Cluster
-	hbStreams *hbstream.HeartbeatStreams
-	storage   *endpoint.StorageEndpoint
+	cluster atomic.Value // *Cluster
 
-	// for watching the PD meta info updates that are related to the scheduling.
-	configWatcher *config.Watcher
-	ruleWatcher   *rule.Watcher
-	metaWatcher   *meta.Watcher
+	// Cgroup Monitor
+	cgMonitor cgroup.Monitor
 }
 
 // Name returns the unique name for this server in the scheduling cluster.
 func (s *Server) Name() string {
 	return s.cfg.Name
 }
-
-// ServiceName returns the name of the service.
-func (s *Server) ServiceName() string {
-	return s.ServiceDisplayName()
-}
-
-// ServiceDisplayName returns the service name used in startup logs.
-func (*Server) ServiceDisplayName() string { return serviceName }
 
 // GetAddr returns the server address.
 func (s *Server) GetAddr() string {
@@ -158,6 +149,7 @@ func (s *Server) Run() (err error) {
 		return err
 	}
 
+	s.cgMonitor.StartMonitor(s.Context())
 	return s.startServer()
 }
 
@@ -196,35 +188,27 @@ func (s *Server) updatePDMemberLoop() {
 			log.Warn("failed to list members", errs.ZapError(err))
 			continue
 		}
-		for _, ep := range members.Members {
-			if len(ep.GetClientURLs()) == 0 { // This member is not started yet.
-				log.Info("member is not started yet", zap.String("member-id", strconv.FormatUint(ep.GetID(), 16)), errs.ZapError(err))
-				continue
-			}
-			status, err := s.GetClient().Status(ctx, ep.ClientURLs[0])
-			if err != nil {
-				log.Info("failed to get status of member", zap.String("member-id", strconv.FormatUint(ep.ID, 16)), zap.String("endpoint", ep.ClientURLs[0]), errs.ZapError(err))
-				continue
-			}
-			if status.Leader == ep.ID {
+		etcdutil.ScanEtcdLeader(ctx, s.GetClient(), members.Members, requestTimeout,
+			func(ep *etcdserverpb.Member, status *clientv3.StatusResponse) bool {
 				cc, err := s.GetDelegateClient(ctx, s.GetTLSConfig(), ep.ClientURLs[0])
 				if err != nil {
 					log.Info("failed to get delegate client", errs.ZapError(err))
-					continue
+					return false
 				}
 				if !s.IsServing() {
 					// double check
-					break
+					return true
 				}
-				if s.cluster.SwitchPDLeader(pdpb.NewPDClient(cc)) {
-					if status.Leader != curLeader {
-						log.Info("switch leader", zap.String("leader-id", strconv.FormatUint(ep.ID, 16)), zap.String("endpoint", ep.ClientURLs[0]))
-					}
-					curLeader = ep.ID
-					break
+				cluster := s.GetCluster()
+				if cluster == nil || !cluster.SwitchPDLeader(pdpb.NewPDClient(cc), ep.ClientURLs[0]) {
+					return false
 				}
-			}
-		}
+				if status.Leader != curLeader {
+					log.Info("switch PD leader", zap.String("leader-id", strconv.FormatUint(ep.ID, 16)), zap.String("endpoint", ep.ClientURLs[0]))
+				}
+				curLeader = ep.ID
+				return true
+			})
 	}
 }
 
@@ -240,38 +224,53 @@ func (s *Server) primaryElectionLoop() {
 		default:
 		}
 
-		primary, checkAgain := s.participant.CheckLeader()
+		primary, checkAgain := s.participant.CheckPrimary()
 		if checkAgain {
 			continue
 		}
 		if primary != nil {
 			log.Info("start to watch the primary", zap.Stringer("scheduling-primary", primary))
-			// Watch will keep looping and never return unless the primary/leader has changed.
+			// Watch will keep looping and never return unless the primary has changed.
 			primary.Watch(s.serverLoopCtx)
 			log.Info("the scheduling primary has changed, try to re-campaign a primary")
 		}
 
 		// To make sure the expected primary(if existed) and new primary are on the same server.
-		expectedPrimary := utils.GetExpectedPrimaryFlag(s.GetClient(), &s.participant.MsParam)
-		// skip campaign the primary if the expected primary is not empty and not equal to the current memberValue.
+		expectedPrimary, err := utils.GetExpectedPrimaryFlag(s.GetClient(), &s.participant.MsParam)
+		if err != nil {
+			// Do not campaign on a read failure: an empty flag would be treated as
+			// "no transfer" and skip the affinity guard, so retry instead.
+			log.Warn("failed to get expected primary flag, retry later", errs.ZapError(err))
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+		// skip campaign the primary if the expected primary is not empty and not this member.
 		// expected primary ONLY SET BY `{service}/primary/transfer` API.
-		if len(expectedPrimary) > 0 && !strings.Contains(s.participant.MemberValue(), expectedPrimary) {
+		if len(expectedPrimary) > 0 && !s.participant.IsExpectedPrimary(expectedPrimary) {
 			log.Info("skip campaigning of scheduling primary and check later",
 				zap.String("server-name", s.Name()),
 				zap.String("expected-primary-id", expectedPrimary),
-				zap.Uint64("member-id", s.participant.ID()),
-				zap.String("cur-member-value", s.participant.MemberValue()))
+				zap.Uint64("participant-id", s.participant.ID()),
+				zap.String("cur-participant-value", s.participant.ParticipantString()))
 			time.Sleep(200 * time.Millisecond)
 			continue
 		}
 
-		s.campaignLeader()
+		s.campaignPrimary(expectedPrimary)
 	}
 }
 
-func (s *Server) campaignLeader() {
-	log.Info("start to campaign the primary/leader", zap.String("campaign-scheduling-primary-name", s.participant.Name()))
-	if err := s.participant.CampaignLeader(s.Context(), s.cfg.LeaderLease); err != nil {
+// campaignPrimary campaigns the scheduling primary. expectedPrimary is the value of
+// the expected primary flag observed before campaigning (empty when no transfer is
+// in progress); it is used to bind the campaign to the transfer target atomically
+// and to clean the flag up once this server wins.
+func (s *Server) campaignPrimary(expectedPrimary string) {
+	log.Info("start to campaign the primary", zap.String("campaign-scheduling-primary-name", s.participant.Name()))
+	var cmps []clientv3.Cmp
+	if cmp := utils.ExpectedPrimaryCmp(&s.participant.MsParam, expectedPrimary); cmp != nil {
+		cmps = append(cmps, *cmp)
+	}
+	if err := s.participant.CampaignWithCmps(s.Context(), s.cfg.LeaderLease, cmps...); err != nil {
 		if err.Error() == errs.ErrEtcdTxnConflict.Error() {
 			log.Info("campaign scheduling primary meets error due to txn conflict, another server may campaign successfully",
 				zap.String("campaign-scheduling-primary-name", s.participant.Name()))
@@ -285,16 +284,24 @@ func (s *Server) campaignLeader() {
 
 	// Start keepalive the leadership and enable Scheduling service.
 	ctx, cancel := context.WithCancel(s.serverLoopCtx)
-	var resetLeaderOnce sync.Once
-	defer resetLeaderOnce.Do(func() {
+	var resetPrimaryOnce sync.Once
+	// A named function rather than an inline defer because the step-down branch
+	// below calls it before it logs; see the comment there.
+	resetPrimary := func() {
 		cancel()
-		s.participant.ResetLeader()
+		s.participant.Resign()
 		member.ServiceMemberGauge.WithLabelValues(serviceName).Set(0)
-	})
+	}
+	defer resetPrimaryOnce.Do(resetPrimary)
 
 	// maintain the leadership, after this, Scheduling could be ready to provide service.
-	s.participant.KeepLeader(ctx)
+	s.participant.GetLeadership().Keep(ctx)
 	log.Info("campaign scheduling primary ok", zap.String("campaign-scheduling-primary-name", s.participant.Name()))
+
+	// We have won the campaign, so the expected primary flag (if any) has served its
+	// purpose as the affinity guard. Delete it so steady state is clean and a later
+	// failure re-elects immediately instead of waiting for the flag's TTL.
+	utils.DeleteExpectedPrimaryFlag(s.GetClient(), &s.participant.MsParam, expectedPrimary)
 
 	log.Info("triggering the primary callback functions")
 	for _, cb := range s.primaryCallbacks {
@@ -308,38 +315,38 @@ func (s *Server) campaignLeader() {
 			cb()
 		}
 	}()
-	// check expected primary and watch the primary.
-	exitPrimary := make(chan struct{})
-	lease, err := utils.KeepExpectedPrimaryAlive(ctx, s.GetClient(), exitPrimary,
-		s.cfg.LeaderLease, &keypath.MsParam{
-			ServiceName: constant.SchedulingServiceName,
-		}, s.participant.MemberValue())
-	if err != nil {
-		log.Error("prepare scheduling primary watch error", errs.ZapError(err))
-		return
-	}
-	s.participant.SetExpectedPrimaryLease(lease)
-	s.participant.EnableLeader()
+	// The ready log is written before the promotion for the same reason as in
+	// PD's campaignLeader: between the promotion and the loop below nothing
+	// checks the lease, so nothing that can block may sit there.
+	log.Info("scheduling primary is ready to serve", zap.String("scheduling-primary-name", s.participant.Name()))
+	s.participant.PromoteSelf()
 
 	member.ServiceMemberGauge.WithLabelValues(serviceName).Set(1)
-	log.Info("scheduling primary is ready to serve", zap.String("scheduling-primary-name", s.participant.Name()))
 
-	leaderTicker := time.NewTicker(constant.LeaderTickInterval)
-	defer leaderTicker.Stop()
+	primaryTicker := time.NewTicker(constant.PrimaryTickInterval)
+	defer primaryTicker.Stop()
 
 	for {
 		select {
-		case <-leaderTicker.C:
-			if !s.participant.IsLeader() {
-				log.Info("no longer a primary/leader because lease has expired, the scheduling primary/leader will step down")
+		case <-primaryTicker.C:
+			// Step down once the leader lease is gone. This covers both lease
+			// expiration and a `{service}/primary/transfer` API call, which resigns
+			// this primary by revoking its leader lease.
+			if !s.participant.IsServing() {
+				// Resign before logging, not in the deferred reset above. The
+				// log can block for an unbounded time on a stalled volume, and
+				// the primary is reported through GetServingUrls without
+				// consulting IsServing, so a primary that is still waiting on
+				// that log would keep being handed out.
+				resetPrimaryOnce.Do(resetPrimary)
+				log.Info("no longer a primary because lease has expired or transferred, the scheduling primary will step down")
 				return
 			}
 		case <-ctx.Done():
-			// Server is closed and it should return nil.
+			// Server is closed. A shutdown log can block just as long as a
+			// step-down log, so the resign comes first here too.
+			resetPrimaryOnce.Do(resetPrimary)
 			log.Info("server is closed")
-			return
-		case <-exitPrimary:
-			log.Info("no longer be primary because primary have been updated, the scheduling primary will step down")
 			return
 		}
 	}
@@ -347,12 +354,13 @@ func (s *Server) campaignLeader() {
 
 // Close closes the server.
 func (s *Server) Close() {
-	if !atomic.CompareAndSwapInt64(&s.isRunning, 1, 0) {
+	if !s.isRunning.CompareAndSwap(1, 0) {
 		// server is already closed
 		return
 	}
 
 	log.Info("closing scheduling server ...")
+	s.cgMonitor.StopMonitor()
 	if err := s.serviceRegister.Deregister(); err != nil {
 		log.Error("failed to deregister the service", errs.ZapError(err))
 	}
@@ -367,22 +375,22 @@ func (s *Server) Close() {
 	log.Info("scheduling server is closed")
 }
 
-// IsServing returns whether the server is the leader, if there is embedded etcd, or the primary otherwise.
+// IsServing returns whether the server is the primary.
 func (s *Server) IsServing() bool {
-	return !s.IsClosed() && s.participant.IsLeader()
+	return !s.IsClosed() && s.participant.IsServing()
 }
 
 // IsClosed checks if the server loop is closed
 func (s *Server) IsClosed() bool {
-	return s != nil && atomic.LoadInt64(&s.isRunning) == 0
+	return s != nil && s.isRunning.Load() == 0
 }
 
-// AddServiceReadyCallback adds callbacks when the server becomes the leader, if there is embedded etcd, or the primary otherwise.
+// AddServiceReadyCallback adds callbacks when the server becomes the primary.
 func (s *Server) AddServiceReadyCallback(callbacks ...func(context.Context) error) {
 	s.primaryCallbacks = append(s.primaryCallbacks, callbacks...)
 }
 
-// AddServiceExitCallback adds callbacks when the server becomes the leader, if there is embedded etcd, or the primary otherwise.
+// AddServiceExitCallback adds callbacks when the server becomes the primary.
 func (s *Server) AddServiceExitCallback(callbacks ...func()) {
 	s.primaryExitCallbacks = append(s.primaryExitCallbacks, callbacks...)
 }
@@ -394,12 +402,19 @@ func (s *Server) GetTLSConfig() *grpcutil.TLSConfig {
 
 // GetCluster returns the cluster.
 func (s *Server) GetCluster() *Cluster {
-	return s.cluster
+	cluster := s.cluster.Load()
+	if cluster == nil {
+		return nil
+	}
+	return cluster.(*Cluster)
 }
 
 // GetBasicCluster returns the basic cluster.
 func (s *Server) GetBasicCluster() *core.BasicCluster {
-	return s.basicCluster
+	if cluster := s.GetCluster(); cluster != nil {
+		return cluster.GetBasicCluster()
+	}
+	return nil
 }
 
 // GetCoordinator returns the coordinator.
@@ -431,9 +446,9 @@ func (s *Server) RegisterGRPCService(grpcServer *grpc.Server) {
 	s.service.RegisterGRPCService(grpcServer)
 }
 
-// GetLeaderListenUrls gets service endpoints from the leader in election group.
-func (s *Server) GetLeaderListenUrls() []string {
-	return s.participant.GetLeaderListenUrls()
+// GetServingUrls gets service endpoints.
+func (s *Server) GetServingUrls() []string {
+	return s.participant.GetServingUrls()
 }
 
 func (s *Server) startServer() (err error) {
@@ -452,7 +467,7 @@ func (s *Server) startServer() (err error) {
 		Id:         uniqueID, // id is unique among all participants
 		ListenUrls: []string{s.cfg.GetAdvertiseListenAddr()},
 	}
-	s.participant.InitInfo(p, "primary election")
+	s.participant.InitInfo(p, constant.SchedulingServiceName+" primary election")
 
 	s.service = &Service{Server: s}
 	s.AddServiceReadyCallback(s.startCluster)
@@ -475,60 +490,125 @@ func (s *Server) startServer() (err error) {
 		cb()
 	}
 
-	atomic.StoreInt64(&s.isRunning, 1)
+	s.isRunning.Store(1)
 	return nil
 }
 
-func (s *Server) startCluster(context.Context) error {
-	s.basicCluster = core.NewBasicCluster()
-	s.storage = endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
-	err := s.startMetaConfWatcher()
+func (s *Server) startCluster(ctx context.Context) error {
+	basicCluster := core.NewBasicCluster()
+	storage := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
+
+	var (
+		hbStreams       *hbstream.HeartbeatStreams
+		configWatcher   *config.Watcher
+		metaWatcher     *meta.Watcher
+		ruleWatcher     *rule.Watcher
+		affinityWatcher *affinity.Watcher
+		keyspaceWatcher *keyspace_meta.Watcher
+		cluster         *Cluster
+		err             error
+	)
+
+	var initSucceeded bool
+	defer func() {
+		if initSucceeded {
+			return
+		}
+		// make sure cancel context done when some initialization step failed, to avoid goroutine leak in cluster.
+		if cluster != nil {
+			cluster.stopCluster()
+		}
+		// clean new sources
+		if hbStreams != nil {
+			hbStreams.Close()
+			hbStreams = nil
+		}
+		if configWatcher != nil {
+			configWatcher.Close()
+			configWatcher = nil
+		}
+		if metaWatcher != nil {
+			metaWatcher.Close()
+			metaWatcher = nil
+		}
+		if ruleWatcher != nil {
+			ruleWatcher.Close()
+			ruleWatcher = nil
+		}
+		if affinityWatcher != nil {
+			affinityWatcher.Close()
+			affinityWatcher = nil
+		}
+		if keyspaceWatcher != nil {
+			keyspaceWatcher.Close()
+			keyspaceWatcher = nil
+		}
+		if storage != nil {
+			storage.Close()
+		}
+	}()
+	metaWatcher, configWatcher, err = s.startMetaConfWatcher(ctx, basicCluster, storage)
 	if err != nil {
 		return err
 	}
-	s.hbStreams = hbstream.NewHeartbeatStreams(s.Context(), constant.SchedulingServiceName, s.basicCluster)
-	s.cluster, err = NewCluster(s.Context(), s.persistConfig, s.storage, s.basicCluster, s.hbStreams, s.checkMembershipCh)
+	hbStreams = hbstream.NewHeartbeatStreams(ctx, constant.SchedulingServiceName, basicCluster)
+	cluster, err = NewCluster(ctx, s.persistConfig, storage, basicCluster, hbStreams, s.checkMembershipCh, s.GetHTTPClient(), s.GetBackendEndpoints())
+	storage = nil
+	hbStreams = nil
 	if err != nil {
 		return err
 	}
-	// Inject the cluster components into the config watcher after the scheduler controller is created.
-	s.configWatcher.SetSchedulersController(s.cluster.GetCoordinator().GetSchedulersController())
-	// Start the rule watcher after the cluster is created.
-	err = s.startRuleWatcher()
+
+	am := cluster.GetAffinityManager()
+	configWatcher.SetSchedulersController(cluster.GetCoordinator().GetSchedulersController())
+	ruleWatcher, err = rule.NewWatcher(ctx, s.GetClient(), cluster.GetStorage(),
+		cluster.GetCoordinator().GetCheckerController(), cluster.GetRuleManager(), cluster.GetRegionLabeler(), am)
 	if err != nil {
 		return err
 	}
-	s.cluster.StartBackgroundJobs()
+	affinityWatcher, err = affinity.NewWatcher(ctx, s.GetClient(), am)
+	if err != nil {
+		return err
+	}
+	// keyspaceWatcher is not started yet: nothing consumes cluster.GetKeyspaceCache()
+	// for merge/split decisions. A follow-up PR wires it up and starts it here.
+
+	cluster.SetRuntimeResources(metaWatcher, configWatcher, ruleWatcher, affinityWatcher, keyspaceWatcher)
+	// Set watchers to nil to avoid being closed in defer when cluster initialization is successful,
+	// since cluster will take over the ownership of these watchers and close them when stopping cluster.
+	metaWatcher = nil
+	configWatcher = nil
+	ruleWatcher = nil
+	affinityWatcher = nil
+	keyspaceWatcher = nil
+	cluster.StartBackgroundJobs()
+	s.cluster.Store(cluster)
+	initSucceeded = true
 	return nil
 }
 
 func (s *Server) stopCluster() {
-	s.cluster.StopBackgroundJobs()
-	s.stopWatcher()
-}
-
-func (s *Server) startMetaConfWatcher() (err error) {
-	s.metaWatcher, err = meta.NewWatcher(s.Context(), s.GetClient(), s.basicCluster)
-	if err != nil {
-		return err
+	if cluster := s.GetCluster(); cluster != nil {
+		s.cluster.Store((*Cluster)(nil))
+		cluster.stopCluster()
 	}
-	s.configWatcher, err = config.NewWatcher(s.Context(), s.GetClient(), s.persistConfig, s.storage)
+}
+
+func (s *Server) startMetaConfWatcher(
+	ctx context.Context,
+	basicCluster *core.BasicCluster,
+	storage *endpoint.StorageEndpoint,
+) (metaWatcher *meta.Watcher, configWatcher *config.Watcher, err error) {
+	metaWatcher, err = meta.NewWatcher(ctx, s.GetClient(), basicCluster)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	return err
-}
-
-func (s *Server) startRuleWatcher() (err error) {
-	s.ruleWatcher, err = rule.NewWatcher(s.Context(), s.GetClient(), s.storage,
-		s.cluster.GetCoordinator().GetCheckerController(), s.cluster.GetRuleManager(), s.cluster.GetRegionLabeler())
-	return err
-}
-
-func (s *Server) stopWatcher() {
-	s.ruleWatcher.Close()
-	s.configWatcher.Close()
-	s.metaWatcher.Close()
+	configWatcher, err = config.NewWatcher(ctx, s.GetClient(), s.persistConfig, basicCluster, storage)
+	if err != nil {
+		metaWatcher.Close()
+		return nil, nil, err
+	}
+	return metaWatcher, configWatcher, nil
 }
 
 // GetPersistConfig returns the persist config.
@@ -543,13 +623,14 @@ func (s *Server) GetConfig() *config.Config {
 	cfg.Schedule = *s.persistConfig.GetScheduleConfig().Clone()
 	cfg.Replication = *s.persistConfig.GetReplicationConfig().Clone()
 	cfg.ClusterVersion = *s.persistConfig.GetClusterVersion()
+	cfg.Schedule.MaxMergeRegionKeys = cfg.Schedule.GetMaxMergeRegionKeys()
 	return cfg
 }
 
 // CreateServer creates the Server
 func CreateServer(ctx context.Context, cfg *config.Config) *Server {
 	svr := &Server{
-		BaseServer:        mcsserver.NewBaseServer(ctx),
+		BaseServer:        server.NewBaseServer(ctx),
 		DiagnosticsServer: sysutil.NewDiagnosticsServer(cfg.Log.File.Filename),
 		cfg:               cfg,
 		persistConfig:     config.NewPersistConfig(cfg, cache.NewStringTTL(ctx, sc.DefaultGCInterval, sc.DefaultTTL)),
@@ -561,5 +642,5 @@ func CreateServer(ctx context.Context, cfg *config.Config) *Server {
 // CreateServerWrapper encapsulates the configuration/log/metrics initialization and create the server
 func CreateServerWrapper(cmd *cobra.Command, args []string) {
 	schedulers.Register()
-	mcsserver.RunCommand(cmd, args, CreateServer, config.NewConfig)
+	server.RunCommand(cmd, args, serviceName, CreateServer, config.NewConfig)
 }

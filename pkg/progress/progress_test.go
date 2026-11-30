@@ -16,202 +16,259 @@ package progress
 
 import (
 	"math"
-	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/metapb"
+
+	"github.com/tikv/pd/pkg/core"
 )
 
+type mockPatrolRegionsDurationGetter struct {
+	dur time.Duration
+}
+
+func (m *mockPatrolRegionsDurationGetter) GetPatrolRegionsDuration() time.Duration {
+	return m.dur
+}
+
 func TestProgress(t *testing.T) {
-	re := require.New(t)
-	n := "test"
-	m := NewManager()
-	re.False(m.AddProgress(n, 100, 100, 10*time.Second))
-	p, ls, cs, err := m.Status(n)
-	re.NoError(err)
-	re.Equal(0.0, p)
-	re.Equal(math.MaxFloat64, ls)
-	re.Equal(0.0, cs)
-	time.Sleep(time.Second)
-	re.True(m.AddProgress(n, 100, 100, 10*time.Second))
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			re             = require.New(t)
+			storeID        = uint64(1)
+			storeID2       = uint64(2)
+			updateInterval = time.Second
+			m              = NewManager(&mockPatrolRegionsDurationGetter{10 * time.Second}, updateInterval)
+		)
 
-	m.UpdateProgress(n, 30, 30, false)
-	p, ls, cs, err = m.Status(n)
-	re.NoError(err)
-	re.Equal(0.7, p)
-	re.Less(math.Abs(ls-30.0/7.0), 1e-6)
-	re.Less(math.Abs(cs-7), 1e-6)
-	// there is no scheduling
-	for range 1000 {
-		m.UpdateProgress(n, 30, 30, false)
-	}
-	re.Equal(721, m.progresses[n].history.Len())
-	p, ls, cs, err = m.Status(n)
-	re.NoError(err)
-	re.Equal(0.7, p)
-	re.Equal(math.MaxFloat64, ls)
-	re.Equal(0.0, cs)
+		// test add progress
+		m.addProgress(storeID, preparingAction, 10, 100)
+		p := m.GetProgressByStoreID(storeID)
+		re.Equal(preparingAction, p.Action)
+		re.Equal(0.1, p.ProgressPercent)
+		re.Equal(math.MaxFloat64, p.LeftSecond)
+		re.Equal(0.0, p.CurrentSpeed)
+		p2 := m.GetProgressByStoreID(storeID)
+		re.Equal(p2, p)
 
-	ps := m.GetProgresses(func(p string) bool {
-		return strings.Contains(p, n)
+		m.updateStoreProgress(storeID2, preparingAction, 20, 100)
+		p = m.GetProgressByStoreID(storeID2)
+		re.Equal(preparingAction, p.Action)
+		re.Equal(0.2, p.ProgressPercent)
+		re.Equal(math.MaxFloat64, p.LeftSecond)
+		re.Equal(0.0, p.CurrentSpeed)
+		p2 = m.GetProgressByStoreID(storeID2)
+		re.Equal(p2, p)
+
+		// test update progress
+		m.updateStoreProgress(storeID, preparingAction, 30, 100)
+		p = m.GetProgressByStoreID(storeID)
+		re.Equal(preparingAction, p.Action)
+		re.Equal(0.3, p.ProgressPercent)
+		re.Equal(20.0, p.CurrentSpeed)
+		re.Equal(3.50, p.LeftSecond)
+
+		m.updateStoreProgress(storeID2, preparingAction, 30, 100)
+		p = m.GetProgressByStoreID(storeID2)
+		re.Equal(preparingAction, p.Action)
+		re.Equal(0.3, p.ProgressPercent)
+		re.Equal(10.0, p.CurrentSpeed)
+		re.Equal(7.0, p.LeftSecond)
+
+		// test gc progress
+		m.markProgressAsFinished(storeID)
+		re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/progress/gcExpiredTime", `return("100ms")`))
+		synctest.Sleep(200 * time.Millisecond)
+		m.gcCompletedProgress()
+		re.Nil(m.GetProgressByStoreID(storeID))
+		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/progress/gcExpiredTime"))
 	})
-	re.Len(ps, 1)
-	re.Equal(n, ps[0])
-	ps = m.GetProgresses(func(p string) bool {
-		return strings.Contains(p, "a")
-	})
-	re.Empty(ps)
-	re.True(m.RemoveProgress(n))
-	re.False(m.RemoveProgress(n))
 }
 
-func TestAbnormal(t *testing.T) {
-	re := require.New(t)
-	n := "test"
-	m := NewManager()
-	re.False(m.AddProgress(n, 100, 100, 10*time.Second))
-	p, ls, cs, err := m.Status(n)
-	re.NoError(err)
-	re.Equal(0.0, p)
-	re.Equal(math.MaxFloat64, ls)
-	re.Equal(0.0, cs)
-	// When offline a store, but there are still many write operations
-	m.UpdateProgress(n, 110, 110, false)
-	p, ls, cs, err = m.Status(n)
-	re.NoError(err)
-	re.Equal(0.0, p)
-	re.Equal(math.MaxFloat64, ls)
-	re.Equal(0.0, cs)
-	// It usually won't happens
-	m.UpdateProgressTotal(n, 10)
-	p, ls, cs, err = m.Status(n)
-	re.Error(err)
-	re.Equal(0.0, p)
-	re.Equal(0.0, ls)
-	re.Equal(0.0, cs)
+func TestOnlineAndOffline(t *testing.T) {
+	var (
+		re             = require.New(t)
+		updateInterval = time.Second
+		m              = NewManager(&mockPatrolRegionsDurationGetter{10 * time.Second}, updateInterval)
+	)
+
+	testOnline := func(sourceState, targetState metapb.NodeState) {
+		store := core.NewStoreInfo(&metapb.Store{
+			Id:        1,
+			NodeState: sourceState,
+		})
+		m.UpdateProgress(store, 10, 100)
+		p := m.GetProgressByStoreID(store.GetID())
+		re.Equal(preparingAction, p.Action)
+		re.Equal(0.1, p.ProgressPercent)
+		re.Equal(math.MaxFloat64, p.LeftSecond)
+		re.Equal(0.0, p.CurrentSpeed)
+
+		m.UpdateProgress(store, 20, 100)
+		p = m.GetProgressByStoreID(store.GetID())
+		re.Equal(preparingAction, p.Action)
+		re.Equal(0.2, p.ProgressPercent)
+		re.Equal(8*updateInterval.Seconds(), p.LeftSecond)
+		re.Equal(10.0, p.CurrentSpeed)
+
+		store = store.Clone(core.SetNodeState(targetState))
+		m.UpdateProgress(store, 101, 100)
+		p = m.GetProgressByStoreID(store.GetID())
+		re.Nil(p)
+		p = m.completedProgress[store.GetID()].Progress
+		re.Equal(preparingAction, p.Action)
+		re.Equal(1.0, p.ProgressPercent)
+		re.Equal(0.0, p.LeftSecond)
+		re.Equal(45.0, p.CurrentSpeed)
+	}
+
+	testOffline := func(sourceState, targetState metapb.NodeState) {
+		store := core.NewStoreInfo(&metapb.Store{
+			Id:        1,
+			NodeState: sourceState,
+		})
+		m.UpdateProgress(store, 100, 0)
+		p := m.GetProgressByStoreID(store.GetID())
+		re.Equal(removingAction, p.Action)
+		re.Equal(0.0, p.ProgressPercent)
+		re.Equal(math.MaxFloat64, p.LeftSecond)
+		re.Equal(0.0, p.CurrentSpeed)
+
+		m.UpdateProgress(store, 110, 0)
+		p = m.GetProgressByStoreID(store.GetID())
+		re.Equal(removingAction, p.Action)
+		re.Equal(0.0, p.ProgressPercent)
+		re.Equal(math.MaxFloat64, p.LeftSecond)
+		re.Equal(0.0, p.CurrentSpeed)
+
+		m.UpdateProgress(store, 80, 0)
+		p = m.GetProgressByStoreID(store.GetID())
+		re.Equal(removingAction, p.Action)
+		re.Equal(0.2, p.ProgressPercent)
+		re.Equal(8*updateInterval.Seconds(), p.LeftSecond)
+		re.Equal(10.0, p.CurrentSpeed)
+
+		store = store.Clone(core.SetNodeState(targetState))
+		m.UpdateProgress(store, 0, 0)
+		p = m.GetProgressByStoreID(store.GetID())
+		re.Nil(p)
+		p = m.completedProgress[store.GetID()].Progress
+		re.Equal(removingAction, p.Action)
+		re.Equal(1.0, p.ProgressPercent)
+		re.Equal(0.0, p.LeftSecond)
+		re.Equal(33, int(p.CurrentSpeed))
+	}
+
+	testOnline(metapb.NodeState_Preparing, metapb.NodeState_Serving)
+	testOffline(metapb.NodeState_Removing, metapb.NodeState_Removed)
+	// test twice
+	testOnline(metapb.NodeState_Preparing, metapb.NodeState_Serving)
+	testOffline(metapb.NodeState_Removing, metapb.NodeState_Removed)
+
+	// test online, skip serving and offline directly
+	store := core.NewStoreInfo(&metapb.Store{
+		Id:        1,
+		NodeState: metapb.NodeState_Preparing,
+	})
+
+	m.UpdateProgress(store, 10, 100)
+	p := m.GetProgressByStoreID(store.GetID())
+	re.Equal(preparingAction, p.Action)
+	re.Equal(0.1, p.ProgressPercent)
+	re.Equal(math.MaxFloat64, p.LeftSecond)
+	re.Equal(0.0, p.CurrentSpeed)
+
+	store = store.Clone(core.SetNodeState(metapb.NodeState_Removing))
+	m.UpdateProgress(store, 100, 0)
+	p = m.GetProgressByStoreID(store.GetID())
+	re.NotNil(p)
+	re.Equal(removingAction, p.Action)
+	re.Equal(0.0, p.ProgressPercent)
+	re.Equal(math.MaxFloat64, p.LeftSecond)
+	re.Equal(0.0, p.CurrentSpeed)
+
+	// preparing is completed
+	p = m.completedProgress[store.GetID()].Progress
+	re.Equal(preparingAction, p.Action)
+	re.Equal(1.0, p.ProgressPercent)
+	re.Equal(0.0, p.LeftSecond)
+	re.Equal(90.0, p.CurrentSpeed)
 }
 
-func TestProgressWithDynamicWindow(t *testing.T) {
-	// The full capacity of queue is 721.
-	re := require.New(t)
-	n := "test"
-	m := NewManager()
-	re.False(m.AddProgress(n, 100, 100, 10*time.Second))
-	p, ls, cs, err := m.Status(n)
-	re.NoError(err)
-	re.Equal(0.0, p)
-	re.Equal(math.MaxFloat64, ls)
-	re.Equal(0.0, cs)
-	time.Sleep(time.Second)
-	re.True(m.AddProgress(n, 100, 100, 10*time.Second))
+func TestDynamicPatrolRegionsDuration(t *testing.T) {
+	var (
+		re = require.New(t)
+		// Corresponding window capacity is 121, window length is 10
+		updateInterval = time.Minute
+		store          = core.NewStoreInfo(&metapb.Store{
+			Id:        1,
+			NodeState: metapb.NodeState_Removing,
+		})
+		mockGetter = &mockPatrolRegionsDurationGetter{10 * time.Second}
+		m          = NewManager(mockGetter, updateInterval)
+	)
 
-	m.UpdateProgress(n, 31, 31, false)
-	p, ls, cs, err = m.Status(n)
-	re.NoError(err)
-	re.Equal(0.69, p)
-	re.Less(math.Abs(ls-31.0/6.9), 1e-6)
-	re.Less(math.Abs(cs-6.9), 1e-6)
-	re.Equal(2, m.progresses[n].currentWindowLength)
-	re.Equal(100.0, m.progresses[n].front.Value.(float64))
-
-	m.UpdateProgress(n, 30, 30, false, WindowDurationOption(time.Minute*20))
-	re.Equal(3, m.progresses[n].currentWindowLength)
-	re.Equal(100.0, m.progresses[n].front.Value.(float64))
-	p, ls, cs, err = m.Status(n)
-	re.NoError(err)
-	re.Equal(0.7, p)
-	re.Less(math.Abs(ls-30.0/(7.0/2)), 1e-6)
-	re.Less(math.Abs(cs-3.5), 1e-6)
-
-	for range 1000 {
-		m.UpdateProgress(n, 30, 30, false)
+	checkSecond := func(seconds, expected float64) {
+		re.LessOrEqual(math.Abs(seconds/updateInterval.Seconds()-expected), 0.01,
+			"expected %f", seconds/updateInterval.Seconds())
 	}
-	re.Equal(721, m.progresses[n].history.Len())
-	p, ls, cs, err = m.Status(n)
-	re.NoError(err)
-	re.Equal(0.7, p)
-	re.Equal(math.MaxFloat64, ls)
-	re.Equal(0.0, cs)
-	m.UpdateProgress(n, 29, 29, false, WindowDurationOption(time.Minute*20))
-	re.Equal(121, m.progresses[n].currentWindowLength)
-	re.Equal(30.0, m.progresses[n].front.Value.(float64))
-	re.Equal(721, m.progresses[n].history.Len())
-
-	for range 60 {
-		m.UpdateProgress(n, 28, 28, false)
+	checkSpeed := func(speed, expected float64) {
+		re.LessOrEqual(math.Abs(speed*updateInterval.Seconds()-expected), 0.01,
+			"expected %f", speed*updateInterval.Seconds())
 	}
-	re.Equal(721, m.progresses[n].history.Len())
-	p, ls, cs, err = m.Status(n)
-	re.NoError(err)
-	re.Equal(0.72, p)
-	re.Equal(float64(28/(2./120)*10.), ls)
-	re.Equal(float64(2./120/10.), cs)
 
-	m.UpdateProgress(n, 28, 28, false, WindowDurationOption(time.Minute*10))
-	re.Equal(721, m.progresses[n].history.Len())
-	re.Equal(61, m.progresses[n].currentWindowLength)
-	re.Equal(28.0, m.progresses[n].front.Value.(float64))
-	p, ls, cs, err = m.Status(n)
-	re.NoError(err)
-	re.Equal(0.72, p)
-	re.Equal(math.MaxFloat64, ls)
-	re.Equal(0.0, cs)
-
-	m.UpdateProgress(n, 28, 28, false, WindowDurationOption(time.Minute*20))
-	re.Equal(121, m.progresses[n].currentWindowLength)
-	re.Equal(30.0, m.progresses[n].front.Value.(float64))
-	p, ls, cs, err = m.Status(n)
-	re.NoError(err)
-	re.Equal(0.72, p)
-	re.Equal(float64(28/(2./120)*10.), ls)
-	re.Equal(float64(2./120/10.), cs)
-
-	m.UpdateProgress(n, 1, 1, false, WindowDurationOption(time.Minute*12))
-	re.Equal(73, m.progresses[n].currentWindowLength)
-	re.Equal(30.0, m.progresses[n].front.Value.(float64))
-	p, ls, cs, err = m.Status(n)
-	re.NoError(err)
-	re.Equal(0.99, p)
-	re.Equal(float64(1/(29./72)*10.), ls)
-	re.Equal(float64(29./72/10.), cs)
-
-	m.UpdateProgress(n, 1, 1, false, WindowDurationOption(time.Minute*5))
-	re.Equal(61, m.progresses[n].currentWindowLength)
-	re.Equal(28.0, m.progresses[n].front.Value.(float64))
-	p, ls, cs, err = m.Status(n)
-	re.NoError(err)
-	re.Equal(0.99, p)
-	re.Equal(float64(1/(27./60)*10.), ls)
-	re.Equal(float64(27./60/10.), cs)
-
-	m.UpdateProgress(n, 1, 1, false, WindowDurationOption(time.Minute*180))
-	p, ls, cs, err = m.Status(n)
-	re.Equal(721, m.progresses[n].currentWindowLength)
-	re.Equal(30.0, m.progresses[n].front.Value.(float64))
-	re.NoError(err)
-	re.Equal(0.99, p)
-	re.Equal(float64(1/(29./720)*10.), ls)
-	re.Equal(float64(29./720/10.), cs)
-	for range 2000 {
-		m.UpdateProgress(n, 1, 1, false)
+	currentRegionSize := 1000.0
+	for range 121 {
+		m.UpdateProgress(store, currentRegionSize, 0)
+		currentRegionSize--
 	}
-	re.Equal(721, m.progresses[n].history.Len())
-	p, ls, cs, err = m.Status(n)
-	re.NoError(err)
-	re.Equal(0.99, p)
-	re.Equal(math.MaxFloat64, ls)
-	re.Equal(0.0, cs)
+	p := m.GetProgressByStoreID(store.GetID())
+	re.Equal(removingAction, p.Action)
+	re.Equal(0.12, p.ProgressPercent)
+	checkSecond(p.LeftSecond, 880.0)
+	checkSpeed(p.CurrentSpeed, 1)
 
-	ps := m.GetProgresses(func(p string) bool {
-		return strings.Contains(p, n)
-	})
-	re.Len(ps, 1)
-	re.Equal(n, ps[0])
-	ps = m.GetProgresses(func(p string) bool {
-		return strings.Contains(p, "a")
-	})
-	re.Empty(ps)
-	re.True(m.RemoveProgress(n))
-	re.False(m.RemoveProgress(n))
+	// PatrolRegion has not scanned any offline peers within 5 minutes
+	currentRegionSize++
+	for range 5 {
+		m.UpdateProgress(store, currentRegionSize, 0)
+	}
+
+	p = m.GetProgressByStoreID(store.GetID())
+	// Speed becomes slower
+	checkSecond(p.LeftSecond, 1760.0)
+	checkSpeed(p.CurrentSpeed, 0.5)
+
+	// Before it was 10 minutes(minSpeedCalculationWindow), window length is 10,
+	// Now it is 19 minutes(maxSpeedCalculationWindow), window length is 20.
+	mockGetter.dur = 19 * time.Minute
+	for range 4 { // why 4? because I want to keep ten identical values in the history.
+		m.UpdateProgress(store, currentRegionSize, 0)
+	}
+	p = m.GetProgressByStoreID(store.GetID())
+	// Speed becomes stable, because the patrol region duration is larger.
+	checkSecond(p.LeftSecond, 1672.0)
+	checkSpeed(p.CurrentSpeed, 0.52631)
+	re.Equal(20, m.progresses[store.GetID()].currentWindowLength)
+	front, back := 110.0, 120.0
+	re.Equal(front, m.progresses[store.GetID()].front.Value.(float64))
+	re.Equal(back, m.progresses[store.GetID()].history.Back().Value.(float64))
+
+	for i := range 10 {
+		currentRegionSize--
+		m.UpdateProgress(store, currentRegionSize, 0)
+		p = m.GetProgressByStoreID(store.GetID())
+
+		front++
+		back++
+		re.Equal(front, m.progresses[store.GetID()].front.Value.(float64), i)
+		re.Equal(back, m.progresses[store.GetID()].history.Back().Value.(float64), i)
+		// Speed becomes stable.
+		checkSpeed(p.CurrentSpeed, 0.52631)
+	}
 }

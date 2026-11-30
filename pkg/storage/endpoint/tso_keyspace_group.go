@@ -17,10 +17,12 @@ package endpoint
 import (
 	"context"
 	"encoding/json"
+	"slices"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
-	"github.com/tikv/pd/pkg/slice"
+	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/typeutil"
@@ -74,7 +76,7 @@ func IsUserKindValid(kind string) bool {
 	}
 }
 
-// KeyspaceGroupMember defines an election member which campaigns for the primary of the keyspace group.
+// KeyspaceGroupMember defines an member which campaigns for the primary of the keyspace group.
 // Its `Priority` is used in keyspace group primary weighted-election to balance primaries' distribution.
 // Among multiple replicas of a keyspace group, the higher the priority, the more likely
 // the replica is to be elected as primary.
@@ -153,12 +155,12 @@ func (kg *KeyspaceGroup) IsMerging() bool {
 
 // IsMergeTarget checks if the keyspace group is in merging state and is the merge target.
 func (kg *KeyspaceGroup) IsMergeTarget() bool {
-	return kg.IsMerging() && !slice.Contains(kg.MergeState.MergeList, kg.ID)
+	return kg.IsMerging() && !slices.Contains(kg.MergeState.MergeList, kg.ID)
 }
 
 // IsMergeSource checks if the keyspace group is in merging state and is the merge source.
 func (kg *KeyspaceGroup) IsMergeSource() bool {
-	return kg.IsMerging() && slice.Contains(kg.MergeState.MergeList, kg.ID)
+	return kg.IsMerging() && slices.Contains(kg.MergeState.MergeList, kg.ID)
 }
 
 // KeyspaceGroupStorage is the interface for keyspace group storage.
@@ -175,7 +177,7 @@ var _ KeyspaceGroupStorage = (*StorageEndpoint)(nil)
 
 // LoadKeyspaceGroup loads the keyspace group by ID.
 func (*StorageEndpoint) LoadKeyspaceGroup(txn kv.Txn, id uint32) (*KeyspaceGroup, error) {
-	value, err := txn.Load(keypath.KeyspaceGroupIDPath(id))
+	value, _, err := kv.LoadWithRevision(txn, keypath.KeyspaceGroupIDPath(id))
 	if err != nil || value == "" {
 		return nil, err
 	}
@@ -193,6 +195,9 @@ func (*StorageEndpoint) SaveKeyspaceGroup(txn kv.Txn, kg *KeyspaceGroup) error {
 
 // DeleteKeyspaceGroup deletes the keyspace group.
 func (*StorageEndpoint) DeleteKeyspaceGroup(txn kv.Txn, id uint32) error {
+	if id == constant.DefaultKeyspaceGroupID {
+		return errs.ErrModifyDefaultKeyspaceGroup
+	}
 	return txn.Remove(keypath.KeyspaceGroupIDPath(id))
 }
 

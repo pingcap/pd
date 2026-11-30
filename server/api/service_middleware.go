@@ -46,24 +46,28 @@ func newServiceMiddlewareHandler(svr *server.Server, rd *render.Render) *service
 	}
 }
 
-// @Tags     service_middleware
-// @Summary  Get Service Middleware config.
-// @Produce  json
-// @Success  200  {object}  config.Config
-// @Router   /service-middleware/config [get]
+// GetServiceMiddlewareConfig gets the service middleware config.
+//
+//	@Tags		service_middleware
+//	@Summary	Get Service Middleware config.
+//	@Produce	json
+//	@Success	200	{object}	config.Config
+//	@Router		/service-middleware/config [get]
 func (h *serviceMiddlewareHandler) GetServiceMiddlewareConfig(w http.ResponseWriter, _ *http.Request) {
 	h.rd.JSON(w, http.StatusOK, h.svr.GetServiceMiddlewareConfig())
 }
 
-// @Tags     service_middleware
-// @Summary  Update some service-middleware's config items.
-// @Accept   json
-// @Param    body  body  object  false  "json params"
-// @Produce  json
-// @Success  200  {string}  string  "The config is updated."
-// @Failure  400  {string}  string  "The input is invalid."
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /service-middleware/config [post]
+// SetServiceMiddlewareConfig sets the service middleware config.
+//
+//	@Tags		service_middleware
+//	@Summary	Update some service-middleware's config items.
+//	@Accept		json
+//	@Param		body	body	object	false	"json params"
+//	@Produce	json
+//	@Success	200	{string}	string	"The config is updated."
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/service-middleware/config [post]
 func (h *serviceMiddlewareHandler) SetServiceMiddlewareConfig(w http.ResponseWriter, r *http.Request) {
 	cfg := h.svr.GetServiceMiddlewareConfig()
 	data, err := io.ReadAll(r.Body)
@@ -91,7 +95,7 @@ func (h *serviceMiddlewareHandler) SetServiceMiddlewareConfig(w http.ResponseWri
 			}
 			continue
 		}
-		key := reflectutil.FindJSONFullTagByChildTag(reflect.TypeOf(config.ServiceMiddlewareConfig{}), k)
+		key := reflectutil.FindJSONFullTagByChildTag(reflect.TypeFor[config.ServiceMiddlewareConfig](), k)
 		if key == "" {
 			h.rd.Text(w, http.StatusBadRequest, fmt.Sprintf("config item %s not found", k))
 			return
@@ -134,14 +138,16 @@ func (h *serviceMiddlewareHandler) updateAudit(config *config.ServiceMiddlewareC
 	return err
 }
 
-// @Tags     service_middleware
-// @Summary  update ratelimit config
-// @Param    body  body  object  string  "json params"
-// @Produce  json
-// @Success  200  {string}  string
-// @Failure  400  {string}  string  "The input is invalid."
-// @Failure  500  {string}  string  "config item not found"
-// @Router   /service-middleware/config/rate-limit [post]
+// SetRateLimitConfig updates the rate limit config.
+//
+//	@Tags		service_middleware
+//	@Summary	update ratelimit config
+//	@Param		body	body	object	string	"json params"
+//	@Produce	json
+//	@Success	200	{string}	string
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Failure	500	{string}	string	"config item not found"
+//	@Router		/service-middleware/config/rate-limit [post]
 func (h *serviceMiddlewareHandler) SetRateLimitConfig(w http.ResponseWriter, r *http.Request) {
 	var input map[string]any
 	if err := apiutil.ReadJSONRespondError(h.rd, w, r.Body, &input); err != nil {
@@ -228,14 +234,16 @@ func (h *serviceMiddlewareHandler) SetRateLimitConfig(w http.ResponseWriter, r *
 	}
 }
 
-// @Tags     service_middleware
-// @Summary  update gRPC ratelimit config
-// @Param    body  body  object  string  "json params"
-// @Produce  json
-// @Success  200  {string}  string
-// @Failure  400  {string}  string  "The input is invalid."
-// @Failure  500  {string}  string  "config item not found"
-// @Router   /service-middleware/config/grpc-rate-limit [post]
+// SetGRPCRateLimitConfig updates the gRPC rate limit config.
+//
+//	@Tags		service_middleware
+//	@Summary	update gRPC ratelimit config
+//	@Param		body	body	object	string	"json params"
+//	@Produce	json
+//	@Success	200	{string}	string
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Failure	500	{string}	string	"config item not found"
+//	@Router		/service-middleware/config/grpc-rate-limit [post]
 func (h *serviceMiddlewareHandler) SetGRPCRateLimitConfig(w http.ResponseWriter, r *http.Request) {
 	var input map[string]any
 	if err := apiutil.ReadJSONRespondError(h.rd, w, r.Body, &input); err != nil {

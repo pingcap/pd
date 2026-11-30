@@ -15,9 +15,13 @@
 package schedulers
 
 import (
-	"math/rand"
+	"fmt"
+	"maps"
+	"math"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/gorilla/mux"
 	"github.com/unrolled/render"
@@ -35,21 +39,31 @@ import (
 	"github.com/tikv/pd/pkg/schedule/plan"
 	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/utils/apiutil"
+	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/syncutil"
 )
 
 const (
 	// EvictLeaderBatchSize is the number of operators to transfer
 	// leaders by one scheduling
-	EvictLeaderBatchSize = 3
-	lastStoreDeleteInfo  = "The last store has been deleted"
+	EvictLeaderBatchSize    = 3
+	maxEvictLeaderBatchSize = 100
+	lastStoreDeleteInfo     = "The last store has been deleted"
 )
+
+var invalidEvictLeaderBatchSizeMsg = "batch must be an integer in [1, " + strconv.Itoa(maxEvictLeaderBatchSize) + "]"
+
+func isValidEvictLeaderBatchSize(batchFloat float64) bool {
+	return batchFloat >= 1 &&
+		batchFloat <= maxEvictLeaderBatchSize &&
+		batchFloat == float64(int(batchFloat))
+}
 
 type evictLeaderSchedulerConfig struct {
 	syncutil.RWMutex
 	schedulerConfig
 
-	StoreIDWithRanges map[uint64][]core.KeyRange `json:"store-id-ranges"`
+	StoreIDWithRanges map[uint64][]keyutil.KeyRange `json:"store-id-ranges"`
 	// Batch is used to generate multiple operators by one scheduling
 	Batch             int `json:"batch"`
 	cluster           *core.BasicCluster
@@ -75,7 +89,7 @@ func (conf *evictLeaderSchedulerConfig) getBatch() int {
 func (conf *evictLeaderSchedulerConfig) clone() *evictLeaderSchedulerConfig {
 	conf.RLock()
 	defer conf.RUnlock()
-	storeIDWithRanges := make(map[uint64][]core.KeyRange)
+	storeIDWithRanges := make(map[uint64][]keyutil.KeyRange)
 	for id, ranges := range conf.StoreIDWithRanges {
 		storeIDWithRanges[id] = append(storeIDWithRanges[id], ranges...)
 	}
@@ -106,20 +120,20 @@ func (conf *evictLeaderSchedulerConfig) removeStoreLocked(id uint64) (bool, erro
 	return false, errs.ErrScheduleConfigNotExist.FastGenByArgs()
 }
 
-func (conf *evictLeaderSchedulerConfig) resetStoreLocked(id uint64, keyRange []core.KeyRange) {
+func (conf *evictLeaderSchedulerConfig) resetStoreLocked(id uint64, keyRange []keyutil.KeyRange) {
 	if err := conf.cluster.PauseLeaderTransfer(id, constant.In); err != nil {
 		log.Error("pause leader transfer failed", zap.Uint64("store-id", id), errs.ZapError(err))
 	}
 	conf.StoreIDWithRanges[id] = keyRange
 }
 
-func (conf *evictLeaderSchedulerConfig) resetStore(id uint64, keyRange []core.KeyRange) {
+func (conf *evictLeaderSchedulerConfig) resetStore(id uint64, keyRange []keyutil.KeyRange) {
 	conf.Lock()
 	defer conf.Unlock()
 	conf.resetStoreLocked(id, keyRange)
 }
 
-func (conf *evictLeaderSchedulerConfig) getKeyRangesByID(id uint64) []core.KeyRange {
+func (conf *evictLeaderSchedulerConfig) getKeyRangesByID(id uint64) []keyutil.KeyRange {
 	conf.RLock()
 	defer conf.RUnlock()
 	if ranges, exist := conf.StoreIDWithRanges[id]; exist {
@@ -140,6 +154,9 @@ func (conf *evictLeaderSchedulerConfig) reloadConfig() error {
 	newCfg := &evictLeaderSchedulerConfig{}
 	if err := conf.load(newCfg); err != nil {
 		return err
+	}
+	if newCfg.Batch == 0 {
+		newCfg.Batch = EvictLeaderBatchSize
 	}
 	pauseAndResumeLeaderTransfer(conf.cluster, constant.In, conf.StoreIDWithRanges, newCfg.StoreIDWithRanges)
 	conf.StoreIDWithRanges = newCfg.StoreIDWithRanges
@@ -167,47 +184,79 @@ func (conf *evictLeaderSchedulerConfig) resumeLeaderTransfer(cluster sche.Schedu
 	}
 }
 
-func (conf *evictLeaderSchedulerConfig) pauseLeaderTransferIfStoreNotExist(id uint64) (bool, error) {
-	conf.RLock()
-	defer conf.RUnlock()
-	if _, exist := conf.StoreIDWithRanges[id]; !exist {
-		if err := conf.cluster.PauseLeaderTransfer(id, constant.In); err != nil {
-			return exist, err
-		}
-	}
-	return true, nil
-}
-
-func (conf *evictLeaderSchedulerConfig) resumeLeaderTransferIfExist(id uint64) {
-	conf.RLock()
-	defer conf.RUnlock()
-	conf.cluster.ResumeLeaderTransfer(id, constant.In)
-}
-
-func (conf *evictLeaderSchedulerConfig) update(id uint64, newRanges []core.KeyRange, batch int) error {
+// applyStoreIDs pauses leader transfer for any newly added store, resolves
+// each store's target ranges, and persists everything with a single save —
+// all under one lock, so the whole call is atomic with respect to concurrent
+// config updates on this scheduler. ids may be a single store (a store_id
+// request), several (a store_ids batch), or empty (a batch-size-only
+// update). When hasExplicitRanges is false, a store that already existed
+// keeps its current ranges untouched; a brand-new store defaults to the
+// whole key space. On failure, previously existing stores are restored to
+// their prior ranges and newly added stores (and their leader-transfer
+// pause) are rolled back entirely; Batch is restored too.
+func (conf *evictLeaderSchedulerConfig) applyStoreIDs(ids []uint64, explicitRanges []keyutil.KeyRange, hasExplicitRanges bool, batch int) error {
 	conf.Lock()
 	defer conf.Unlock()
-	if id != 0 {
-		conf.StoreIDWithRanges[id] = newRanges
+
+	prevBatch := conf.Batch
+	prevRanges := make(map[uint64][]keyutil.KeyRange)
+	var pausedIDs []uint64
+
+	// rollback undoes everything applied to StoreIDWithRanges so far in this
+	// call: newly added stores are removed (and un-paused), and previously
+	// existing stores get their old ranges back. It's shared by both failure
+	// points below so a mid-batch pause failure rolls back exactly as
+	// completely as a later save failure does.
+	rollback := func() {
+		for _, id := range pausedIDs {
+			delete(conf.StoreIDWithRanges, id)
+			conf.cluster.ResumeLeaderTransfer(id, constant.In)
+		}
+		maps.Copy(conf.StoreIDWithRanges, prevRanges)
+	}
+
+	for _, id := range ids {
+		old, existed := conf.StoreIDWithRanges[id]
+		if !existed {
+			if err := conf.cluster.PauseLeaderTransfer(id, constant.In); err != nil {
+				rollback()
+				return err
+			}
+			pausedIDs = append(pausedIDs, id)
+			if hasExplicitRanges {
+				conf.StoreIDWithRanges[id] = slices.Clone(explicitRanges)
+			} else {
+				conf.StoreIDWithRanges[id] = []keyutil.KeyRange{keyutil.NewKeyRange("", "")}
+			}
+			continue
+		}
+		if !hasExplicitRanges {
+			// Keep the existing store's current ranges untouched.
+			continue
+		}
+		prevRanges[id] = old
+		conf.StoreIDWithRanges[id] = slices.Clone(explicitRanges)
 	}
 	conf.Batch = batch
-	err := conf.save()
-	if err != nil && id != 0 {
-		_, _ = conf.removeStoreLocked(id)
+
+	if err := conf.save(); err != nil {
+		conf.Batch = prevBatch
+		rollback()
+		return err
 	}
-	return err
+	return nil
 }
 
 func (conf *evictLeaderSchedulerConfig) delete(id uint64) (any, error) {
 	conf.Lock()
 	var resp any
+	keyRanges := conf.StoreIDWithRanges[id]
 	last, err := conf.removeStoreLocked(id)
 	if err != nil {
 		conf.Unlock()
 		return resp, err
 	}
 
-	keyRanges := conf.StoreIDWithRanges[id]
 	err = conf.save()
 	if err != nil {
 		conf.resetStoreLocked(id, keyRanges)
@@ -256,7 +305,7 @@ func (s *evictLeaderScheduler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	s.handler.ServeHTTP(w, r)
 }
 
-// GetName implements the Scheduler interface.
+// EncodeConfig encodes the config to a byte array.
 func (s *evictLeaderScheduler) EncodeConfig() ([]byte, error) {
 	return s.conf.encodeConfig()
 }
@@ -288,7 +337,7 @@ func (s *evictLeaderScheduler) IsScheduleAllowed(cluster sche.SchedulerCluster) 
 // Schedule implements the Scheduler interface.
 func (s *evictLeaderScheduler) Schedule(cluster sche.SchedulerCluster, _ bool) ([]*operator.Operator, []plan.Plan) {
 	evictLeaderCounter.Inc()
-	return scheduleEvictLeaderBatch(s.R, s.GetName(), cluster, s.conf), nil
+	return scheduleEvictLeaderBatch(s.GetName(), cluster, s.conf), nil
 }
 
 func uniqueAppendOperator(dst []*operator.Operator, src ...*operator.Operator) []*operator.Operator {
@@ -308,15 +357,15 @@ func uniqueAppendOperator(dst []*operator.Operator, src ...*operator.Operator) [
 
 type evictLeaderStoresConf interface {
 	getStores() []uint64
-	getKeyRangesByID(id uint64) []core.KeyRange
+	getKeyRangesByID(id uint64) []keyutil.KeyRange
 	getBatch() int
 }
 
-func scheduleEvictLeaderBatch(r *rand.Rand, name string, cluster sche.SchedulerCluster, conf evictLeaderStoresConf) []*operator.Operator {
+func scheduleEvictLeaderBatch(name string, cluster sche.SchedulerCluster, conf evictLeaderStoresConf) []*operator.Operator {
 	var ops []*operator.Operator
 	batchSize := conf.getBatch()
 	for range batchSize {
-		once := scheduleEvictLeaderOnce(r, name, cluster, conf)
+		once := scheduleEvictLeaderOnce(name, cluster, conf)
 		// no more regions
 		if len(once) == 0 {
 			break
@@ -330,7 +379,7 @@ func scheduleEvictLeaderBatch(r *rand.Rand, name string, cluster sche.SchedulerC
 	return ops
 }
 
-func scheduleEvictLeaderOnce(r *rand.Rand, name string, cluster sche.SchedulerCluster, conf evictLeaderStoresConf) []*operator.Operator {
+func scheduleEvictLeaderOnce(name string, cluster sche.SchedulerCluster, conf evictLeaderStoresConf) []*operator.Operator {
 	stores := conf.getStores()
 	ops := make([]*operator.Operator, 0, len(stores))
 	for _, storeID := range stores {
@@ -361,7 +410,7 @@ func scheduleEvictLeaderOnce(r *rand.Rand, name string, cluster sche.SchedulerCl
 		}
 
 		filters = append(filters, &filter.StoreStateFilter{ActionScope: name, TransferLeader: true, OperatorLevel: constant.Urgent})
-		candidates := filter.NewCandidates(r, cluster.GetFollowerStores(region)).
+		candidates := filter.NewCandidates(cluster.GetFollowerStores(region)).
 			FilterTarget(cluster.GetSchedulerConfig(), nil, nil, filters...)
 		// Compatible with old TiKV transfer leader logic.
 		target := candidates.RandomPick()
@@ -392,63 +441,183 @@ type evictLeaderHandler struct {
 	config *evictLeaderSchedulerConfig
 }
 
+// updateConfig handles both a single "store_id" (backward compatible) and a
+// "store_ids" array (batch) the same way: it resolves the target store list
+// first, then calls applyStoreIDs once. No leader-transfer pausing happens
+// until that single call, so an early validation failure (bad batch, bad
+// ranges) never needs to roll anything back — nothing has been touched yet.
 func (handler *evictLeaderHandler) updateConfig(w http.ResponseWriter, r *http.Request) {
 	var input map[string]any
 	if err := apiutil.ReadJSONRespondError(handler.rd, w, r.Body, &input); err != nil {
 		return
 	}
-	var (
-		exist     bool
-		err       error
-		id        uint64
-		newRanges []core.KeyRange
-	)
-	idFloat, inputHasStoreID := input["store_id"].(float64)
-	if inputHasStoreID {
-		id = (uint64)(idFloat)
-		exist, err = handler.config.pauseLeaderTransferIfStoreNotExist(id)
-		if err != nil {
-			handler.rd.JSON(w, http.StatusInternalServerError, err.Error())
-			return
-		}
+
+	ids, err := parseUpdateStoreIDs(input)
+	if err != nil {
+		handler.rd.JSON(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	batch := handler.config.getBatch()
-	batchFloat, ok := input["batch"].(float64)
-	if ok {
-		if batchFloat < 1 || batchFloat > 10 {
-			handler.config.resumeLeaderTransferIfExist(id)
-			handler.rd.JSON(w, http.StatusBadRequest, "batch is invalid, it should be in [1, 10]")
+	batchFloat, inputBatch := input["batch"].(float64)
+	if input["batch"] != nil && !inputBatch {
+		handler.rd.JSON(w, http.StatusBadRequest, fmt.Sprintf("invalid argument for 'batch': expected a number, got %T", input["batch"]))
+		return
+	}
+	if inputBatch {
+		if !isValidEvictLeaderBatchSize(batchFloat) {
+			handler.rd.JSON(w, http.StatusBadRequest, invalidEvictLeaderBatchSizeMsg)
 			return
 		}
 		batch = (int)(batchFloat)
 	}
 
-	ranges, ok := (input["ranges"]).([]string)
-	if ok {
-		if !inputHasStoreID {
-			handler.config.resumeLeaderTransferIfExist(id)
-			handler.rd.JSON(w, http.StatusInternalServerError, errs.ErrSchedulerConfig.FastGenByArgs("id"))
+	rawRanges, hasRanges := input["ranges"]
+	var explicitRanges []keyutil.KeyRange
+	if hasRanges {
+		if len(ids) == 0 {
+			handler.rd.JSON(w, http.StatusBadRequest, errs.ErrSchedulerConfig.FastGenByArgs("id"))
 			return
 		}
-	} else if exist {
-		ranges = handler.config.getRanges(id)
+		strs, ok := decodeStringSlice(rawRanges)
+		if !ok {
+			handler.rd.JSON(w, http.StatusBadRequest, fmt.Sprintf("invalid argument for 'ranges': expected an array of strings, got %T", rawRanges))
+			return
+		}
+		// An empty "ranges" array carries no range pairs to apply; treat it
+		// the same as an omitted field instead of letting getKeyRanges
+		// default it to the whole key space and overwrite existing stores'
+		// custom ranges.
+		if len(strs) > 0 {
+			explicitRanges, err = getKeyRanges(strs)
+			if err != nil {
+				handler.rd.JSON(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		} else {
+			hasRanges = false
+		}
 	}
 
-	newRanges, err = getKeyRanges(ranges)
-	if err != nil {
-		handler.config.resumeLeaderTransferIfExist(id)
-		handler.rd.JSON(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	// StoreIDWithRanges is only changed in update function.
-	err = handler.config.update(id, newRanges, batch)
-	if err != nil {
-		handler.rd.JSON(w, http.StatusInternalServerError, err.Error())
+	if err := handler.config.applyStoreIDs(ids, explicitRanges, hasRanges, batch); err != nil {
+		handler.rd.JSON(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	handler.rd.JSON(w, http.StatusOK, "The scheduler has been applied to the store.")
+}
+
+// parseUpdateStoreIDs reads the target store IDs for a config update from the
+// request body. It accepts a single "store_id" (backward compatible with
+// existing clients), a "store_ids" array to update several stores in one
+// call, or neither (a batch-size-only update).
+func parseUpdateStoreIDs(input map[string]any) ([]uint64, error) {
+	_, hasStoreID := input["store_id"]
+	rawStoreIDs, hasStoreIDs := input["store_ids"]
+	switch {
+	case hasStoreID && hasStoreIDs:
+		return nil, errors.New("only one of store_id and store_ids can be set")
+	case hasStoreIDs:
+		arr, ok := rawStoreIDs.([]any)
+		if !ok || len(arr) == 0 {
+			return nil, errors.New("please input a right store id")
+		}
+		ids := make([]uint64, 0, len(arr))
+		seen := make(map[uint64]struct{}, len(arr))
+		for _, v := range arr {
+			f, ok := v.(float64)
+			if !ok {
+				return nil, errors.New("please input a right store id")
+			}
+			id, ok := storeIDFromFloat(f)
+			if !ok {
+				return nil, errors.New("please input a right store id")
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+		return ids, nil
+	case hasStoreID:
+		f, ok := input["store_id"].(float64)
+		if !ok {
+			return nil, errors.New("please input a right store id")
+		}
+		id, ok := storeIDFromFloat(f)
+		if !ok {
+			return nil, errors.New("please input a right store id")
+		}
+		return []uint64{id}, nil
+	default:
+		return nil, nil
+	}
+}
+
+// storeIDFromFloat converts a JSON-decoded number into a store ID, rejecting
+// fractional, negative, or out-of-range values.
+func storeIDFromFloat(f float64) (uint64, bool) {
+	if f < 0 || f != math.Trunc(f) || f > float64(math.MaxUint64) {
+		return 0, false
+	}
+	return uint64(f), true
+}
+
+// multiStoreIDsArgSeparator joins several store IDs into the single
+// persisted creation arg produced by EvictLeaderMultiStoreArgs, so creating
+// evict-leader-scheduler with several stores writes one args entry instead
+// of creating with one store and adding the rest via a follow-up
+// scheduler-config update (which, in microservice mode, is watched
+// independently of scheduler creation and can race with it).
+const multiStoreIDsArgSeparator = ","
+
+// parseMultiStoreIDsArg parses a comma-joined list of store IDs, as produced
+// by EvictLeaderMultiStoreArgs. Callers only reach this after arg has
+// already failed to parse as a single store ID, so a comma-free arg (a
+// single element after Split) fails here too: it's the same string that
+// already failed once.
+func parseMultiStoreIDsArg(arg string) ([]uint64, bool) {
+	parts := strings.Split(arg, multiStoreIDsArgSeparator)
+	ids := make([]uint64, 0, len(parts))
+	for _, part := range parts {
+		id, err := strconv.ParseUint(part, 10, 64)
+		if err != nil {
+			return nil, false
+		}
+		ids = append(ids, id)
+	}
+	return ids, true
+}
+
+// EvictLeaderMultiStoreArgs encodes several store IDs into the single
+// creation arg evict-leader-scheduler expects for a one-call, multi-store
+// creation request (see parseMultiStoreIDsArg). Callers must pass at least
+// two IDs: a single ID should instead be passed as a plain store-id arg.
+func EvictLeaderMultiStoreArgs(ids []uint64) string {
+	strs := make([]string, 0, len(ids))
+	for _, id := range ids {
+		strs = append(strs, strconv.FormatUint(id, 10))
+	}
+	return strings.Join(strs, multiStoreIDsArgSeparator)
+}
+
+// decodeStringSlice converts a JSON-decoded value into []string. A JSON
+// array always decodes as []any (never []string), so this checks the
+// element types explicitly instead of relying on a direct type assertion.
+func decodeStringSlice(v any) ([]string, bool) {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil, false
+	}
+	strs := make([]string, 0, len(arr))
+	for _, item := range arr {
+		s, ok := item.(string)
+		if !ok {
+			return nil, false
+		}
+		strs = append(strs, s)
+	}
+	return strs, true
 }
 
 func (handler *evictLeaderHandler) listConfig(w http.ResponseWriter, _ *http.Request) {

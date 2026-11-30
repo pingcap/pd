@@ -15,20 +15,26 @@
 package join_fail_test
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 
 	"github.com/pingcap/failpoint"
 
+	"github.com/tikv/pd/pkg/utils/tempurl"
+	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
 )
 
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
+}
+
 func TestFailedPDJoinInStep1(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 1)
 	defer cluster.Destroy()
 	re.NoError(err)
@@ -43,4 +49,41 @@ func TestFailedPDJoinInStep1(t *testing.T) {
 	re.Error(err)
 	re.Contains(err.Error(), "join failed")
 	re.NoError(failpoint.Disable("github.com/tikv/pd/server/join/addMemberFailed"))
+}
+
+func TestFailedToStartPDAfterSuccessfulJoin(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	cluster, err := tests.NewTestCluster(ctx, 1)
+	defer cluster.Destroy()
+	re.NoError(err)
+
+	re.NoError(cluster.RunInitialServers())
+	re.NotEmpty(cluster.WaitLeader())
+
+	client := cluster.GetServer("pd1").GetEtcdClient()
+	pd2PeerURL := tempurl.Alloc()
+	// Add a member to the cluster but don't start it to simulate a successful join with failed start.
+	resp, err := client.MemberAdd(ctx, []string{pd2PeerURL})
+	re.NoError(err)
+	re.Len(resp.Members, 2)
+
+	// Join the second PD and start it.
+	pd2, err := cluster.Join(ctx, func(conf *config.Config, _ string) {
+		conf.AdvertisePeerUrls = pd2PeerURL
+	})
+	re.NoError(err)
+	re.NoError(pd2.Run())
+	re.NotEmpty(cluster.WaitLeader())
+
+	// Check that the new PD has joined the cluster.
+	members, err := client.MemberList(ctx)
+	re.NoError(err)
+	re.Len(members.Members, 2)
+	re.Equal(cluster.GetServer("pd1").GetClusterID(), pd2.GetClusterID())
+	if !pd2.IsLeader() {
+		// Check that PD2 can become the leader.
+		re.NoError(cluster.ResignLeader())
+		re.Equal(cluster.WaitLeader(), pd2.GetConfig().Name)
+	}
 }

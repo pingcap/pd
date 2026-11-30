@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/metapb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server/config"
 	pdTests "github.com/tikv/pd/tests"
@@ -50,6 +51,8 @@ func (suite *operatorTestSuite) SetupSuite() {
 			conf.Replication.MaxReplicas = 2
 			conf.Replication.EnablePlacementRules = false
 			conf.Schedule.MaxStoreDownTime.Duration = time.Hour
+			// The split-region case checks the keys in the operator description.
+			conf.Security.RedactInfoLog = logutil.RedactInfoLogOFF
 		},
 	)
 }
@@ -274,8 +277,10 @@ func (suite *operatorTestSuite) checkOperator(cluster *pdTests.TestCluster) {
 	re.Contains(string(output), "scatter-region")
 
 	// test echo, as the scatter region result is random, both region 1 and region 3 can be the region to be scattered
-	output1, _ := tests.ExecuteCommand(cmd, "-u", pdAddr, "operator", "remove", "1")
-	output2, _ := tests.ExecuteCommand(cmd, "-u", pdAddr, "operator", "remove", "3")
+	output1, err := tests.ExecuteCommand(cmd, "-u", pdAddr, "operator", "remove", "1")
+	re.NoError(err)
+	output2, err := tests.ExecuteCommand(cmd, "-u", pdAddr, "operator", "remove", "3")
+	re.NoError(err)
 	re.Condition(func() bool {
 		return strings.Contains(string(output1), "Success!") || strings.Contains(string(output2), "Success!")
 	})

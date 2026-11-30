@@ -29,6 +29,7 @@ import (
 	"github.com/syndtr/goleveldb/leveldb/util"
 	"go.uber.org/zap"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/encryptionpb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/log"
@@ -80,6 +81,7 @@ type HistoryHotRegion struct {
 	HotRegionType string  `json:"hot_region_type"`
 	HotDegree     int64   `json:"hot_degree"`
 	FlowBytes     float64 `json:"flow_bytes"`
+	FlowCPU       float64 `json:"flow_cpu"`
 	KeyRate       float64 `json:"key_rate"`
 	QueryRate     float64 `json:"query_rate"`
 	StartKey      string  `json:"start_key"`
@@ -197,11 +199,10 @@ func (h *HotRegionStorage) backgroundFlush() {
 		case <-ticker.C:
 			h.updateInterval()
 			h.updateReservedDays()
-			ticker.Reset(h.getCurInterval())
-			if h.getCurReservedDays() == 0 {
-				continue
-			}
-			if h.hotRegionStorageHelper.IsLeader() {
+			interval := h.getCurInterval()
+			ticker.Reset(interval)
+			reservedDays := h.getCurReservedDays()
+			if reservedDays != 0 && h.hotRegionStorageHelper.IsLeader() {
 				if err := h.pullHotRegionInfo(); err != nil {
 					log.Error("get hot_region stat meet error", errs.ZapError(err))
 				}
@@ -209,6 +210,7 @@ func (h *HotRegionStorage) backgroundFlush() {
 					log.Error("get hot_region stat meet error", errs.ZapError(err))
 				}
 			}
+			failpoint.InjectCall("hotRegionStorageConfigUpdated", h, reservedDays, interval)
 		case <-h.hotRegionInfoCtx.Done():
 			return
 		}
@@ -323,7 +325,7 @@ func (h *HotRegionStorage) flush() error {
 		}
 		batch.Put([]byte(key), value)
 	}
-	if err := h.LevelDBKV.Write(batch, nil); err != nil {
+	if err := h.Write(batch, nil); err != nil {
 		return errs.ErrLevelDBWrite.Wrap(err).GenWithStackByCause()
 	}
 	h.batchHotInfo = make(map[string]*HistoryHotRegion)
@@ -367,6 +369,7 @@ func (it *HotRegionStorageIterator) Next() (*HistoryHotRegion, error) {
 		if len(it.iters) == 1 {
 			return nil, nil
 		}
+		it.iters[0] = nil // avoid memory leak
 		it.iters = it.iters[1:]
 		iter = it.iters[0]
 	}

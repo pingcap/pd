@@ -19,7 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math/rand"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -29,12 +29,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
 	"go.uber.org/goleak"
 
-	"github.com/tikv/pd/pkg/mcs/utils/constant"
+	"github.com/tikv/pd/pkg/keyspace/constant"
 	sc "github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
@@ -50,7 +51,7 @@ var (
 )
 
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m, testutil.LeakOptions...)
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
 }
 
 type backupTestSuite struct {
@@ -64,10 +65,11 @@ type backupTestSuite struct {
 }
 
 func TestBackupTestSuite(t *testing.T) {
-	servers, etcdClient, clean := etcdutil.NewTestEtcdCluster(t, 1)
+	servers, etcdClient, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
 	defer clean()
 
 	server, serverConfig := setupServer()
+	defer server.Close()
 	testSuite := &backupTestSuite{
 		etcd:         servers[0],
 		etcdClient:   etcdClient,
@@ -76,6 +78,15 @@ func TestBackupTestSuite(t *testing.T) {
 	}
 
 	suite.Run(t, testSuite)
+}
+
+func TestOutputToFileReturnsFlushError(t *testing.T) {
+	tmpFile, err := os.CreateTemp(t.TempDir(), "pd-backup")
+	require.NoError(t, err)
+	require.NoError(t, tmpFile.Close())
+
+	err = OutputToFile(&BackupInfo{}, tmpFile)
+	require.Error(t, err)
 }
 
 func setupServer() (*httptest.Server, *config.Config) {
@@ -104,7 +115,7 @@ func setupServer() (*httptest.Server, *config.Config) {
 		b, err := json.Marshal(serverConfig)
 		if err != nil {
 			res.WriteHeader(http.StatusInternalServerError)
-			res.Write([]byte(fmt.Sprintf("failed setting up test server: %s", err)))
+			fmt.Fprintf(res, "failed setting up test server: %s", err)
 			return
 		}
 
@@ -158,9 +169,11 @@ func (s *backupTestSuite) TestGetBackupInfo() {
 	}
 	re.Equal(expected, actual)
 
-	tmpFile, err := os.CreateTemp("", "pd_tests")
+	tmpFile, err := os.CreateTemp(s.T().TempDir(), "pd_tests")
 	re.NoError(err)
-	defer os.RemoveAll(tmpFile.Name())
+	s.T().Cleanup(func() {
+		re.NoError(tmpFile.Close())
+	})
 
 	re.NoError(OutputToFile(actual, tmpFile))
 	_, err = tmpFile.Seek(0, 0)

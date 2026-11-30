@@ -18,38 +18,46 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"math/rand"
+	"math/rand/v2"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"go.uber.org/goleak"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/pdpb"
+	"github.com/pingcap/log"
 
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/clients/tso"
 	"github.com/tikv/pd/client/opt"
 	"github.com/tikv/pd/client/pkg/caller"
-	"github.com/tikv/pd/client/pkg/utils/testutil"
 	sd "github.com/tikv/pd/client/servicediscovery"
 	bs "github.com/tikv/pd/pkg/basicserver"
-	"github.com/tikv/pd/pkg/mcs/utils/constant"
-	"github.com/tikv/pd/pkg/slice"
+	"github.com/tikv/pd/pkg/keyspace"
+	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/tempurl"
+	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/tsoutil"
 	"github.com/tikv/pd/server/apiv2/handlers"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
-	"github.com/tikv/pd/tests/integrations/mcs"
+	"github.com/tikv/pd/tests/integrations/mcs/utils"
 	handlersutil "github.com/tikv/pd/tests/server/apiv2/handlers"
 )
 
-var r = rand.New(rand.NewSource(time.Now().UnixNano()))
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
+}
 
 type tsoClientTestSuite struct {
 	suite.Suite
@@ -163,7 +171,7 @@ func (suite *tsoClientTestSuite) SetupTest() {
 		re.True(ok)
 		re.Equal(constant.NullKeyspaceID, innerClient.GetServiceDiscovery().GetKeyspaceID())
 		re.Equal(constant.DefaultKeyspaceGroupID, innerClient.GetServiceDiscovery().GetKeyspaceGroupID())
-		mcs.WaitForTSOServiceAvailable(suite.ctx, re, client)
+		utils.WaitForTSOServiceAvailable(suite.ctx, re, client)
 		suite.clients = make([]pd.Client, 0)
 		suite.clients = append(suite.clients, client)
 	} else {
@@ -182,7 +190,7 @@ func (suite *tsoClientTestSuite) waitForAllKeyspaceGroupsInServing(re *require.A
 			for _, keyspaceID := range keyspaceGroup.keyspaceIDs {
 				served := false
 				for _, server := range suite.tsoCluster.GetServers() {
-					if server.IsKeyspaceServing(keyspaceID, keyspaceGroup.keyspaceGroupID) {
+					if server.IsKeyspaceServingByGroup(keyspaceID, keyspaceGroup.keyspaceGroupID) {
 						served = true
 						break
 					}
@@ -196,9 +204,9 @@ func (suite *tsoClientTestSuite) waitForAllKeyspaceGroupsInServing(re *require.A
 	}, testutil.WithWaitFor(5*time.Second), testutil.WithTickInterval(50*time.Millisecond))
 
 	// Create clients and make sure they all have discovered the tso service.
-	suite.clients = mcs.WaitForMultiKeyspacesTSOAvailable(
+	suite.clients = utils.WaitForMultiKeyspacesTSOAvailable(
 		suite.ctx, re, suite.keyspaceIDs, suite.getBackendEndpoints())
-	re.Equal(len(suite.keyspaceIDs), len(suite.clients))
+	re.Len(suite.keyspaceIDs, len(suite.clients))
 }
 
 func (suite *tsoClientTestSuite) TearDownTest() {
@@ -208,7 +216,8 @@ func (suite *tsoClientTestSuite) TearDownTest() {
 }
 
 func (suite *tsoClientTestSuite) TearDownSuite() {
-	failpoint.Disable("github.com/tikv/pd/pkg/tso/fastUpdatePhysicalInterval")
+	re := suite.Require()
+	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/tso/fastUpdatePhysicalInterval"))
 	suite.cancel()
 	if !suite.legacy {
 		suite.tsoCluster.Destroy()
@@ -217,7 +226,7 @@ func (suite *tsoClientTestSuite) TearDownSuite() {
 }
 
 func (suite *tsoClientTestSuite) TestGetTS() {
-	re := suite.Require()
+	as := assert.New(suite.T())
 	var wg sync.WaitGroup
 	wg.Add(tsoRequestConcurrencyNumber * len(suite.clients))
 	for range tsoRequestConcurrencyNumber {
@@ -227,9 +236,13 @@ func (suite *tsoClientTestSuite) TestGetTS() {
 				var lastTS uint64
 				for range tsoRequestRound {
 					physical, logical, err := client.GetTS(suite.ctx)
-					re.NoError(err)
+					if !as.NoError(err) {
+						return
+					}
 					ts := tsoutil.ComposeTS(physical, logical)
-					re.Less(lastTS, ts)
+					if !as.Less(lastTS, ts) {
+						return
+					}
 					lastTS = ts
 				}
 			}(client)
@@ -239,7 +252,7 @@ func (suite *tsoClientTestSuite) TestGetTS() {
 }
 
 func (suite *tsoClientTestSuite) TestGetTSAsync() {
-	re := suite.Require()
+	as := assert.New(suite.T())
 	var wg sync.WaitGroup
 	wg.Add(tsoRequestConcurrencyNumber * len(suite.clients))
 	for range tsoRequestConcurrencyNumber {
@@ -251,11 +264,15 @@ func (suite *tsoClientTestSuite) TestGetTSAsync() {
 					tsFutures[j] = client.GetTSAsync(suite.ctx)
 				}
 				var lastTS uint64 = math.MaxUint64
-				for j := len(tsFutures) - 1; j >= 0; j-- {
-					physical, logical, err := tsFutures[j].Wait()
-					re.NoError(err)
+				for _, tsFuture := range slices.Backward(tsFutures) {
+					physical, logical, err := tsFuture.Wait()
+					if !as.NoError(err) {
+						return
+					}
 					ts := tsoutil.ComposeTS(physical, logical)
-					re.Greater(lastTS, ts)
+					if !as.Greater(lastTS, ts) {
+						return
+					}
 					lastTS = ts
 				}
 			}(client)
@@ -268,7 +285,7 @@ func (suite *tsoClientTestSuite) TestDiscoverTSOServiceWithLegacyPath() {
 	re := suite.Require()
 	keyspaceID := uint32(1000000)
 	// Make sure this keyspace ID is not in use somewhere.
-	re.False(slice.Contains(suite.keyspaceIDs, keyspaceID))
+	re.False(slices.Contains(suite.keyspaceIDs, keyspaceID))
 	failpointValue := fmt.Sprintf(`return(%d)`, keyspaceID)
 	// Simulate the case that the server has lower version than the client and returns no tso addrs
 	// in the GetClusterInfo RPC.
@@ -281,7 +298,7 @@ func (suite *tsoClientTestSuite) TestDiscoverTSOServiceWithLegacyPath() {
 
 	ctx, cancel := context.WithCancel(suite.ctx)
 	defer cancel()
-	client := mcs.SetupClientWithKeyspaceID(
+	client := utils.SetupClientWithKeyspaceID(
 		ctx, re, keyspaceID, suite.getBackendEndpoints())
 	defer client.Close()
 	var lastTS uint64
@@ -296,6 +313,7 @@ func (suite *tsoClientTestSuite) TestDiscoverTSOServiceWithLegacyPath() {
 
 // TestGetMinTS tests the correctness of GetMinTS.
 func (suite *tsoClientTestSuite) TestGetMinTS() {
+	as := assert.New(suite.T())
 	re := suite.Require()
 	var wg sync.WaitGroup
 	wg.Add(tsoRequestConcurrencyNumber * len(suite.clients))
@@ -306,9 +324,13 @@ func (suite *tsoClientTestSuite) TestGetMinTS() {
 				var lastMinTS uint64
 				for range tsoRequestRound {
 					physical, logical, err := client.GetMinTS(suite.ctx)
-					re.NoError(err)
+					if !as.NoError(err) {
+						return
+					}
 					minTS := tsoutil.ComposeTS(physical, logical)
-					re.Less(lastMinTS, minTS)
+					if !as.Less(lastMinTS, minTS) {
+						return
+					}
 					lastMinTS = minTS
 
 					// Now we check whether the returned ts is the minimum one
@@ -316,9 +338,13 @@ func (suite *tsoClientTestSuite) TestGetMinTS() {
 					// less than the new timestamps of all keyspace groups.
 					for _, client := range suite.clients {
 						physical, logical, err := client.GetTS(suite.ctx)
-						re.NoError(err)
+						if !as.NoError(err) {
+							return
+						}
 						ts := tsoutil.ComposeTS(physical, logical)
-						re.Less(minTS, ts)
+						if !as.Less(minTS, ts) {
+							return
+						}
 					}
 				}
 			}(client)
@@ -327,7 +353,18 @@ func (suite *tsoClientTestSuite) TestGetMinTS() {
 	wg.Wait()
 
 	re.NoError(failpoint.Enable("github.com/tikv/pd/client/servicediscovery/unreachableNetwork1", "return(true)"))
-	time.Sleep(time.Second)
+	testutil.Eventually(re, func() bool {
+		clients := suite.clients[0].GetServiceDiscovery().GetAllServiceClients()
+		if len(clients) == 0 {
+			return false
+		}
+		for _, client := range clients {
+			if client.Available() {
+				return false
+			}
+		}
+		return true
+	})
 	testutil.Eventually(re, func() bool {
 		var err error
 		_, _, err = suite.clients[0].GetMinTS(suite.ctx)
@@ -380,6 +417,7 @@ func (suite *tsoClientTestSuite) TestUpdateAfterResetTSO() {
 }
 
 func (suite *tsoClientTestSuite) TestRandomResignLeader() {
+	as := assert.New(suite.T())
 	re := suite.Require()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/member/skipCampaignLeaderCheck", "return(true)"))
 	defer func() {
@@ -390,63 +428,117 @@ func (suite *tsoClientTestSuite) TestRandomResignLeader() {
 		// After https://github.com/tikv/pd/issues/6376 is fixed, we can use a smaller number here.
 		// currently, the time to discover tso service is usually a little longer than 1s, compared
 		// to the previous time taken < 1s.
-		n := r.Intn(2) + 3
+		n := rand.IntN(2) + 3
 		time.Sleep(time.Duration(n) * time.Second)
 		if !suite.legacy {
-			wg := sync.WaitGroup{}
+			wg := &sync.WaitGroup{}
 			// Select the first keyspace from all keyspace groups. We need to make sure the selected
 			// keyspaces are from different keyspace groups, otherwise multiple goroutines below could
 			// try to resign the primary of the same keyspace group and cause race condition.
 			keyspaceIDs := make([]uint32, 0)
+			keyspaceGroups := make(map[uint32]uint32, 0)
 			for _, keyspaceGroup := range suite.keyspaceGroups {
 				if len(keyspaceGroup.keyspaceIDs) > 0 {
-					keyspaceIDs = append(keyspaceIDs, keyspaceGroup.keyspaceIDs[0])
+					keyspaceID := keyspaceGroup.keyspaceIDs[0]
+					keyspaceIDs = append(keyspaceIDs, keyspaceID)
+					keyspaceGroups[keyspaceID] = keyspaceGroup.keyspaceGroupID
 				}
 			}
 			wg.Add(len(keyspaceIDs))
 			for _, keyspaceID := range keyspaceIDs {
 				go func(keyspaceID uint32) {
 					defer wg.Done()
-					err := suite.tsoCluster.ResignPrimary(keyspaceID, constant.DefaultKeyspaceGroupID)
-					re.NoError(err)
-					suite.tsoCluster.WaitForPrimaryServing(re, keyspaceID, 0)
+					keyspaceGroupID := keyspaceGroups[keyspaceID]
+					if !testutil.EventuallyWithAssert(as, func() bool {
+						return suite.tsoCluster.GetPrimaryServer(keyspaceID, keyspaceGroupID) != nil
+					}, testutil.WithWaitFor(30*time.Second), testutil.WithTickInterval(100*time.Millisecond)) {
+						return
+					}
+					err := suite.tsoCluster.ResignPrimary(keyspaceID, keyspaceGroupID)
+					if !as.NoError(err) {
+						return
+					}
+					if !testutil.EventuallyWithAssert(as, func() bool {
+						return suite.tsoCluster.GetPrimaryServer(keyspaceID, keyspaceGroupID) != nil
+					}, testutil.WithWaitFor(30*time.Second), testutil.WithTickInterval(100*time.Millisecond)) {
+						return
+					}
 				}(keyspaceID)
 			}
 			wg.Wait()
 		} else {
 			err := suite.cluster.ResignLeader()
-			re.NoError(err)
+			if !as.NoError(err) { //nolint:testifylint // parallelAct runs in a worker goroutine, where require is unsafe.
+				return
+			}
 			suite.cluster.WaitLeader()
 		}
 		time.Sleep(time.Duration(n) * time.Second)
 	}
 
-	mcs.CheckMultiKeyspacesTSO(suite.ctx, re, suite.clients, parallelAct)
+	utils.CheckMultiKeyspacesTSO(suite.ctx, as, suite.clients, parallelAct)
 }
 
 func (suite *tsoClientTestSuite) TestRandomShutdown() {
+	as := assert.New(suite.T())
 	re := suite.Require()
-
-	parallelAct := func() {
-		// After https://github.com/tikv/pd/issues/6376 is fixed, we can use a smaller number here.
-		// currently, the time to discover tso service is usually a little longer than 1s, compared
-		// to the previous time taken < 1s.
-		n := r.Intn(2) + 3
-		time.Sleep(time.Duration(n) * time.Second)
-		if !suite.legacy {
-			suite.tsoCluster.WaitForDefaultPrimaryServing(re).Close()
-		} else {
-			suite.cluster.GetLeaderServer().GetServer().Close()
-		}
-		time.Sleep(time.Duration(n) * time.Second)
+	var closedTSOAddr string
+	if !suite.legacy {
+		defer func() {
+			if closedTSOAddr == "" {
+				return
+			}
+			re.NoError(suite.tsoCluster.AddServer(closedTSOAddr))
+		}()
 	}
 
-	mcs.CheckMultiKeyspacesTSO(suite.ctx, re, suite.clients, parallelAct)
+	parallelAct := func() {
+		if !suite.legacy {
+			keyspaceID := keyspace.GetBootstrapKeyspaceID()
+			primary := suite.tsoCluster.GetPrimaryServer(keyspaceID, constant.DefaultKeyspaceGroupID)
+			if !testutil.EventuallyWithAssert(as, func() bool {
+				primary = suite.tsoCluster.GetPrimaryServer(keyspaceID, constant.DefaultKeyspaceGroupID)
+				return primary != nil
+			}, testutil.WithWaitFor(30*time.Second), testutil.WithTickInterval(100*time.Millisecond)) {
+				return
+			}
+			closedTSOAddr = primary.GetAddr()
+			primary.Close()
+			if !testutil.EventuallyWithAssert(as, func() bool {
+				return suite.tsoCluster.GetPrimaryServer(keyspaceID, constant.DefaultKeyspaceGroupID) != nil
+			}, testutil.WithWaitFor(30*time.Second), testutil.WithTickInterval(100*time.Millisecond)) {
+				return
+			}
+			for _, client := range suite.clients {
+				if !testutil.EventuallyWithAssert(as, func() bool {
+					_, _, err := client.GetTS(suite.ctx)
+					return err == nil
+				}) {
+					return
+				}
+			}
+		} else {
+			// After https://github.com/tikv/pd/issues/6376 is fixed, we can use a smaller number here.
+			// currently, the time to discover tso service is usually a little longer than 1s, compared
+			// to the previous time taken < 1s.
+			n := rand.IntN(2) + 3
+			time.Sleep(time.Duration(n) * time.Second)
+			suite.cluster.GetLeaderServer().GetServer().Close()
+			time.Sleep(time.Duration(n) * time.Second)
+		}
+	}
+
+	utils.CheckMultiKeyspacesTSO(suite.ctx, as, suite.clients, parallelAct)
+	if !suite.legacy {
+		re.NotEmpty(closedTSOAddr)
+		return
+	}
 	suite.TearDownSuite()
 	suite.SetupSuite()
 }
 
 func (suite *tsoClientTestSuite) TestGetTSWhileResettingTSOClient() {
+	as := assert.New(suite.T())
 	re := suite.Require()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/client/clients/tso/delayDispatchTSORequest", "return(true)"))
 	var (
@@ -463,10 +555,14 @@ func (suite *tsoClientTestSuite) TestGetTSWhileResettingTSOClient() {
 				for !stopSignal.Load() {
 					physical, logical, err := client.GetTS(suite.ctx)
 					if err != nil {
-						re.ErrorContains(err, context.Canceled.Error())
+						if !as.ErrorContains(err, context.Canceled.Error()) {
+							return
+						}
 					} else {
 						ts := tsoutil.ComposeTS(physical, logical)
-						re.Less(lastTS, ts)
+						if !as.Less(lastTS, ts) {
+							return
+						}
 						lastTS = ts
 					}
 				}
@@ -484,42 +580,190 @@ func (suite *tsoClientTestSuite) TestGetTSWhileResettingTSOClient() {
 	re.NoError(failpoint.Disable("github.com/tikv/pd/client/clients/tso/delayDispatchTSORequest"))
 }
 
-func TestTSONotLeader(t *testing.T) {
-	re := require.New(t)
+func (suite *tsoClientTestSuite) TestTSONotLeaderWhenRebaseErr() {
+	// This test checks the behavior of PD leader resign when rebase fails.
+	if !suite.legacy {
+		suite.T().Skip("skipping test in microservice mode")
+	}
+	re := suite.Require()
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-
-	pdCluster, err := tests.NewTestCluster(ctx, 3)
+	cluster, err := tests.NewTestCluster(ctx, 2)
 	re.NoError(err)
-	defer pdCluster.Destroy()
-	err = pdCluster.RunInitialServers()
+	defer cluster.Destroy()
+	err = cluster.RunInitialServers()
 	re.NoError(err)
-	leaderName := pdCluster.WaitLeader()
+	leaderName := cluster.WaitLeader()
 	re.NotEmpty(leaderName)
-	pdLeader := pdCluster.GetServer(leaderName)
-	backendEndpoints := pdLeader.GetAddr()
-	pdClient, err := pd.NewClientWithContext(context.Background(),
+	pdLeader := cluster.GetServer(leaderName)
+	re.NoError(pdLeader.BootstrapCluster())
+	memberID := pdLeader.GetLeader().GetMemberId()
+	pdClient, err := pd.NewClientWithContext(ctx,
 		caller.TestComponent,
-		[]string{backendEndpoints}, pd.SecurityOption{}, opt.WithMaxErrorRetry(1))
+		[]string{pdLeader.GetAddr()}, pd.SecurityOption{})
 	re.NoError(err)
 	defer pdClient.Close()
-	re.NoError(failpoint.Enable("github.com/tikv/pd/server/rebaseErr", "return(true)"))
+	servers := cluster.GetServers()
+	memberIDs := make([]string, 0, len(servers))
+	for _, server := range servers {
+		memberIDs = append(memberIDs, strconv.FormatUint(server.GetServerID(), 10))
+	}
+	memberIDList := strings.Join(memberIDs, ",")
+
+	const initializationHook = "github.com/tikv/pd/server/cluster/afterTSOInitialized"
+	initialized := make(chan *tests.TestServer, 1)
+	release := make(chan struct{})
+	var initializedOnce sync.Once
+	resume := sync.OnceFunc(func() { close(release) })
+	re.NoError(failpoint.EnableCall(initializationHook, func(id uint64) {
+		for _, server := range servers {
+			if server.GetServerID() == id {
+				initializedOnce.Do(func() { initialized <- server })
+				<-release
+				return
+			}
+		}
+	}))
+	defer func() {
+		resume()
+		re.NoError(failpoint.Disable(initializationHook))
+	}()
+	re.NoError(failpoint.Enable("github.com/tikv/pd/server/rebaseErr", fmt.Sprintf("return(\"%s\")", memberIDList)))
+	re.NoError(failpoint.Enable("github.com/tikv/pd/client/skipRetry", "return(true)"))
+	re.NoError(failpoint.Enable("github.com/tikv/pd/server/exitCampaignLeader", fmt.Sprintf("return(\"%d\")", memberID)))
+	disableFailpoints := sync.OnceFunc(func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/client/skipRetry"))
+		re.NoError(failpoint.Disable("github.com/tikv/pd/server/rebaseErr"))
+		re.NoError(failpoint.Disable("github.com/tikv/pd/server/exitCampaignLeader"))
+	})
+	defer disableFailpoints()
+	var initializingServer *tests.TestServer
+	select {
+	case initializingServer = <-initialized:
+	case <-time.After(30 * time.Second):
+		suite.T().Fatal("leader initialization did not reach the TSO checkpoint")
+	}
+	re.NoError(failpoint.Disable("github.com/tikv/pd/server/exitCampaignLeader"))
+	svr := initializingServer.GetServer()
+	re.NotNil(svr.GetMember().GetLeadership().GetLease())
+	re.True(svr.GetTSOAllocator().IsInitialize())
+	re.False(svr.IsServing())
+	// The existing client may use the new term before ID rebasing completes.
+	getTSError := func() error {
+		_, _, err := pdClient.GetTS(ctx)
+		return err
+	}
+	testutil.Eventually(re, func() bool {
+		return getTSError() == nil
+	}, testutil.WithWaitFor(5*time.Second))
+	// Let this term fail rebasing, but prevent another term from serving TSO
+	// during the rejection assertions below.
+	const campaignHook = "github.com/tikv/pd/server/leaderLoopCheckAgain"
+	re.NoError(failpoint.Enable(campaignHook, fmt.Sprintf("return(\"%s\")", memberIDList)))
+	defer func() { re.NoError(failpoint.Disable(campaignHook)) }()
+	resume()
+	testutil.Eventually(re, func() bool {
+		return svr.GetMember().GetLeadership().GetLease() == nil &&
+			!svr.GetTSOAllocator().IsInitialize()
+	})
+	for range 10 {
+		re.ErrorContains(getTSError(), "not leader")
+	}
+	disableFailpoints()
+	re.NoError(failpoint.Disable(campaignHook))
+	// The TSO should be eventually available.
+	testutil.Eventually(re, func() bool {
+		_, _, err := pdClient.GetTS(ctx)
+		return err == nil
+	}, testutil.WithWaitFor(30*time.Second), testutil.WithTickInterval(100*time.Millisecond))
+}
+
+func (suite *tsoClientTestSuite) TestRetryGetTSNotLeader() {
+	as := assert.New(suite.T())
+	re := suite.Require()
+	pdClient := suite.clients[0]
+	re.NoError(failpoint.Enable("github.com/tikv/pd/client/mockMaxTSORetryTimes", "return(2000)"))
+	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/member/skipCampaignLeaderCheck", "return(true)"))
+	defer func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/client/mockMaxTSORetryTimes"))
+		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/member/skipCampaignLeaderCheck"))
+	}()
+
 	var wg sync.WaitGroup
 	wg.Add(1)
+	ctx1, cancel1 := context.WithCancel(suite.ctx)
+	var lastTS uint64
 	go func(client pd.Client) {
 		defer wg.Done()
-		pdLeader.ResignLeader()
-		for range 10 {
-			_, _, err := client.GetTS(ctx)
-			re.ErrorContains(err, "not leader")
+		for {
+			select {
+			case <-ctx1.Done():
+				return
+			default:
+			}
+			physical, logical, err := client.GetTS(ctx1)
+			if err != nil {
+				if !as.ErrorContains(err, context.Canceled.Error()) {
+					return
+				}
+				continue
+			}
+			ts := tsoutil.ComposeTS(physical, logical)
+			if !as.Less(lastTS, ts) {
+				return
+			}
+			lastTS = ts
 		}
 	}(pdClient)
 
+	for range 5 {
+		time.Sleep(time.Second)
+		err := suite.pdLeaderServer.ResignLeaderWithRetry()
+		re.NoError(err)
+		leaderName := suite.cluster.WaitLeader()
+		re.NotEmpty(leaderName)
+		suite.pdLeaderServer = suite.cluster.GetServer(leaderName)
+	}
+
+	cancel1()
 	wg.Wait()
-	re.NoError(failpoint.Disable("github.com/tikv/pd/server/rebaseErr"))
+	// Make sure the lastTS is not empty
+	re.NotZero(lastTS)
+}
+
+func (suite *tsoClientTestSuite) TestGetTSRetry() {
+	re := suite.Require()
+	pdClient := suite.clients[0]
+
+	re.NoError(failpoint.Enable("github.com/tikv/pd/client/checkRetry", "return(1)"))
+	_, _, err := pdClient.GetTS(suite.ctx)
+	re.NoError(err)
+	re.NoError(failpoint.Disable("github.com/tikv/pd/client/checkRetry"))
+}
+
+func (suite *tsoClientTestSuite) TestTSOServiceDiscovery() {
+	// This test checks the behavior of PD service discovery.
+	if suite.legacy {
+		suite.T().Skip("skipping test in legacy mode")
+	}
+	re := suite.Require()
+	pdClient := suite.clients[0]
+
+	physical, logical, err := pdClient.GetTS(suite.ctx)
+	re.NoError(err)
+	ts := tsoutil.ComposeTS(physical, logical)
+	re.NotEmpty(ts)
+	checkServiceDiscovery(re, pdClient, 3)
+
+	_, cleanup2 := tests.StartSingleTSOTestServer(suite.ctx, re, suite.pdLeaderServer.GetAddr(), tempurl.Alloc())
+	checkServiceDiscovery(re, pdClient, 4)
+	cleanup2()
+	checkServiceDiscovery(re, pdClient, 3)
 }
 
 // When we upgrade the PD cluster, there may be a period of time that the old and new PDs are running at the same time.
+// So we need another cluster to run this test.
 func TestMixedTSODeployment(t *testing.T) {
 	re := require.New(t)
 
@@ -530,8 +774,7 @@ func TestMixedTSODeployment(t *testing.T) {
 		re.NoError(failpoint.Disable("github.com/tikv/pd/client/servicediscovery/skipUpdateServiceMode"))
 	}()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 1)
 	re.NoError(err)
 	defer cluster.Destroy()
@@ -555,27 +798,24 @@ func TestMixedTSODeployment(t *testing.T) {
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	checkTSO(ctx1, re, &wg, backendEndpoints)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for range 2 {
-			n := r.Intn(2) + 1
-			time.Sleep(time.Duration(n) * time.Second)
-			leaderServer.ResignLeader()
-			leaderServer = cluster.GetServer(cluster.WaitLeader())
-			re.NotNil(leaderServer)
-		}
-		cancel1()
-	}()
+	for range 2 {
+		n := rand.IntN(2) + 1
+		time.Sleep(time.Duration(n) * time.Second)
+		err = leaderServer.ResignLeaderWithRetry()
+		re.NoError(err)
+		leaderServer = cluster.GetServer(cluster.WaitLeader())
+		re.NotNil(leaderServer)
+	}
+	cancel1()
 	wg.Wait()
 }
 
 // TestUpgradingPDAndTSOClusters tests the scenario that after we restart the PD cluster
 // then restart the TSO cluster, the TSO service can still serve TSO requests normally.
+// So we need another cluster to run this test.
 func TestUpgradingPDAndTSOClusters(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	// Create an PD cluster which has 3 servers
 	pdCluster, err := tests.NewTestClusterWithKeyspaceGroup(ctx, 3)
@@ -590,7 +830,10 @@ func TestUpgradingPDAndTSOClusters(t *testing.T) {
 
 	// Create a PD client in microservice env to let the PD leader to forward requests to the TSO cluster.
 	re.NoError(failpoint.Enable("github.com/tikv/pd/client/servicediscovery/usePDServiceMode", "return(true)"))
-	pdClient, err := pd.NewClientWithContext(context.Background(),
+	defer func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/client/servicediscovery/usePDServiceMode"))
+	}()
+	pdClient, err := pd.NewClientWithContext(ctx,
 		caller.TestComponent,
 		[]string{backendEndpoints}, pd.SecurityOption{}, opt.WithMaxErrorRetry(1))
 	re.NoError(err)
@@ -599,24 +842,27 @@ func TestUpgradingPDAndTSOClusters(t *testing.T) {
 	// Create a TSO cluster which has 2 servers
 	tsoCluster, err := tests.NewTestTSOCluster(ctx, 2, backendEndpoints)
 	re.NoError(err)
+	defer func() {
+		if tsoCluster != nil {
+			tsoCluster.Destroy()
+		}
+	}()
 	tsoCluster.WaitForDefaultPrimaryServing(re)
 	// The TSO service should be eventually healthy
-	mcs.WaitForTSOServiceAvailable(ctx, re, pdClient)
+	utils.WaitForTSOServiceAvailable(ctx, re, pdClient)
 
 	// Restart the API cluster
 	_, err = tests.RestartTestPDCluster(ctx, pdCluster)
 	re.NoError(err)
 	// The TSO service should be eventually healthy
-	mcs.WaitForTSOServiceAvailable(ctx, re, pdClient)
+	utils.WaitForTSOServiceAvailable(ctx, re, pdClient)
 
 	// Restart the TSO cluster
 	tsoCluster, err = tests.RestartTestTSOCluster(ctx, tsoCluster)
 	re.NoError(err)
-	defer tsoCluster.Destroy()
+	tsoCluster.WaitForDefaultPrimaryServing(re)
 	// The TSO service should be eventually healthy
-	mcs.WaitForTSOServiceAvailable(ctx, re, pdClient)
-
-	re.NoError(failpoint.Disable("github.com/tikv/pd/client/servicediscovery/usePDServiceMode"))
+	utils.WaitForTSOServiceAvailable(ctx, re, pdClient)
 }
 
 func checkTSO(
@@ -626,7 +872,7 @@ func checkTSO(
 	for range tsoRequestConcurrencyNumber {
 		go func() {
 			defer wg.Done()
-			cli := mcs.SetupClientWithAPIContext(ctx, re, pd.NewAPIContextV1(), strings.Split(backendEndpoints, ","))
+			cli := utils.SetupClientWithAPIContext(ctx, re, pd.NewAPIContextV1(), strings.Split(backendEndpoints, ","))
 			defer cli.Close()
 			var ts, lastTS uint64
 			for {
@@ -648,4 +894,196 @@ func checkTSO(
 			}
 		}()
 	}
+}
+
+func checkServiceDiscovery(re *require.Assertions, client pd.Client, urlsLen int) {
+	inner, ok := client.(interface{ GetTSOServiceDiscovery() sd.ServiceDiscovery })
+	if ok {
+		tsoDiscovery := inner.GetTSOServiceDiscovery()
+		err := tsoDiscovery.CheckMemberChanged()
+		re.NoError(err)
+		if tsoDiscovery != nil {
+			urls := tsoDiscovery.(interface{ GetURLs() []string }).GetURLs()
+			re.Len(urls, urlsLen)
+		}
+	}
+}
+
+// Race condition test between TSO request dispatcher and background connection updater
+
+// Connection updater view:
+// 1.1. Builds a stream A for TSO primary upon initialization.
+// 1.2. Store the stream A into connection context manager.
+
+// Request dispatcher view:
+// 2.1. Upon no stream ready, builds a stream B for TSO primary.
+// 2.2. Process the requests via stream B.
+
+// Race timeline:
+// 1.1. Creates stream A but haven't registered it.
+// 2.1. Creates stream B and registers it to the connection context manager.
+// 1.2. Registered stream A and cancelled the context of stream B.
+// 2.2. Observes canceled context of stream B.
+func (suite *tsoClientTestSuite) TestTSOStreamSetupRace() {
+	if !suite.legacy {
+		suite.T().Skip("race is in tryConnectToTSO, which is the non-proxy path")
+	}
+	re := suite.Require()
+
+	const tsoFailpointPrefix = "github.com/tikv/pd/client/clients/tso/"
+
+	backgroundBeforeStore := make(chan struct{})
+	releaseBackgroundStore := make(chan struct{})
+
+	re.NoError(failpoint.EnableCall(tsoFailpointPrefix+"pauseBeforeBackgroundStoreTSOLeaderStream", func() {
+		log.Info("[tso race] 1.1.1 pause background goroutine before CleanAllAndStore")
+		close(backgroundBeforeStore)
+		<-releaseBackgroundStore
+		log.Info("[tso race] 1.2.1 released pause for CleanAllAndStore")
+	}))
+	defer func() {
+		re.NoError(failpoint.Disable(tsoFailpointPrefix + "pauseBeforeBackgroundStoreTSOLeaderStream"))
+	}()
+
+	ctx, cancel := context.WithCancel(suite.ctx)
+	pdClient, err := pd.NewClientWithContext(ctx, caller.TestComponent, suite.getBackendEndpoints(), pd.SecurityOption{})
+	re.NoError(err)
+
+	safeClose := func(ch chan struct{}) {
+		select {
+		case <-ch:
+		default:
+			close(ch)
+		}
+	}
+	defer func() {
+		safeClose(releaseBackgroundStore)
+		pdClient.Close()
+		cancel()
+	}()
+
+	waitFor := func(ch <-chan struct{}, desc string) {
+		select {
+		case <-ch:
+			log.Info("[tso race] " + desc)
+		case <-time.After(30 * time.Second):
+			re.Failf("timed out", "timed out waiting for: %s", desc)
+		}
+	}
+	waitFor(backgroundBeforeStore, "1.1.2 background goroutine reaching CleanAllAndStore")
+
+	re.NoError(failpoint.Disable(tsoFailpointPrefix + "pauseBeforeBackgroundStoreTSOLeaderStream"))
+
+	requestAttachedToStream := make(chan struct{})
+	releaseRequest := make(chan struct{})
+	defer func() {
+		safeClose(releaseRequest)
+	}()
+
+	re.NoError(failpoint.EnableCall(tsoFailpointPrefix+"pauseAfterTSORequestAttachedToStream", func() {
+		log.Info("[tso race] 2.1.1 pausing tso request after attached to stream")
+		close(requestAttachedToStream)
+		<-releaseRequest
+		log.Info("[tso race] 2.2.2 tso request released")
+	}))
+	defer func() {
+		re.NoError(failpoint.Disable(tsoFailpointPrefix + "pauseAfterTSORequestAttachedToStream"))
+	}()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, err := pdClient.GetTS(context.Background())
+		errCh <- err
+	}()
+
+	waitFor(requestAttachedToStream, "2.1.2 request attached to dispatcher's stream")
+
+	re.NoError(failpoint.EnableCall(tsoFailpointPrefix+"notifyAfterBackgroundStoreTSOLeaderStream", func() {
+		log.Info("[tso race] 1.2.2 background goroutine finished CleanAllAndStore")
+		close(releaseRequest)
+		log.Info("[tso race] 2.2.1 releasing pause for TSO request")
+	}))
+	defer func() {
+		re.NoError(failpoint.Disable(tsoFailpointPrefix + "notifyAfterBackgroundStoreTSOLeaderStream"))
+	}()
+
+	close(releaseBackgroundStore)
+	select {
+	case err := <-errCh:
+		re.NoError(err)
+	case <-time.After(30 * time.Second):
+		re.Failf("timed out", "GetTS has not returned")
+	}
+}
+
+func TestPDClientUsesTSODuringPDInitialization(t *testing.T) {
+	re := require.New(t)
+	cluster, err := tests.NewTestCluster(t.Context(), 3)
+	re.NoError(err)
+	t.Cleanup(cluster.Destroy)
+	re.NoError(cluster.RunInitialServers())
+	re.NotEmpty(cluster.WaitLeader())
+	leader := cluster.GetLeaderServer()
+	re.NoError(leader.BootstrapCluster())
+	target := cluster.GetServer(cluster.GetFollower())
+	re.NotNil(target)
+
+	// Keep the default client alive across the handoff, as existing TiDB and
+	// TiKV clients do during a PD upgrade. Constructing a new client also
+	// initializes router metadata, which still requires full PD readiness.
+	clientCtx, clientCancel := context.WithTimeout(t.Context(), time.Minute)
+	t.Cleanup(clientCancel)
+	client, err := pd.NewClientWithContext(clientCtx, caller.TestComponent,
+		[]string{target.GetAddr()}, pd.SecurityOption{},
+		opt.WithCustomTimeoutOption(time.Second), opt.WithMaxErrorRetry(1))
+	re.NoError(err)
+	t.Cleanup(client.Close)
+	re.Equal(leader.GetAddr(), client.GetLeaderURL())
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	physical, logical, err := client.GetTS(ctx)
+	cancel()
+	re.NoError(err)
+	previous := &pdpb.Timestamp{Physical: physical, Logical: logical}
+
+	const hook = "github.com/tikv/pd/server/cluster/afterTSOInitialized"
+	reached := make(chan struct{})
+	release := make(chan struct{})
+	var reachedOnce sync.Once
+	resume := sync.OnceFunc(func() { close(release) })
+	memberID := target.GetServerID()
+	re.NoError(failpoint.EnableCall(hook, func(id uint64) {
+		if id == memberID {
+			reachedOnce.Do(func() { close(reached) })
+			<-release
+		}
+	}))
+	t.Cleanup(func() {
+		resume()
+		re.NoError(failpoint.Disable(hook))
+	})
+	re.NoError(leader.MoveEtcdLeader(leader.GetServerID(), target.GetServerID()))
+	select {
+	case <-reached:
+	case <-time.After(30 * time.Second):
+		t.Fatal("leader initialization did not reach the TSO checkpoint")
+	}
+	re.False(target.GetServer().IsServing())
+
+	// Recovery includes discovering the new owner and reconnecting its TSO
+	// stream while that owner's metadata initialization remains blocked.
+	testutil.Eventually(re, func() bool {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		physical, logical, err = client.GetTS(ctx)
+		return err == nil
+	}, testutil.WithWaitFor(5*time.Second))
+	re.Equal(target.GetAddr(), client.GetLeaderURL())
+	re.Positive(physical)
+	re.Positive(logical)
+	next := &pdpb.Timestamp{Physical: physical, Logical: logical}
+	re.Negative(tsoutil.CompareTimestamp(previous, next))
+	re.False(target.GetServer().IsServing())
+
+	resume()
+	testutil.Eventually(re, target.GetServer().IsServing)
 }

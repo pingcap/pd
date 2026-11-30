@@ -17,6 +17,7 @@ package apiutil
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -25,6 +26,8 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,25 +39,23 @@ import (
 	"github.com/unrolled/render"
 	"go.uber.org/zap"
 
-	"github.com/pingcap/errcode"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/errs"
-	"github.com/tikv/pd/pkg/slice"
 )
 
 const (
-	// componentSignatureKey is used for http request header key to identify component signature.
 	// Deprecated: please use `XCallerIDHeader` below to obtain a more granular source identification.
 	// This is kept for backward compatibility.
+	// componentSignatureKey is used for http request header key to identify component signature.
 	componentSignatureKey = "component"
 	// anonymousValue identifies anonymous request source
 	anonymousValue = "anonymous"
 
 	// PDRedirectorHeader is used to mark which PD redirected this request.
 	PDRedirectorHeader = "PD-Redirector"
-	// PDAllowFollowerHandleHeader is used to mark whether this request is allowed to be handled by the follower PD.
+	// PDAllowFollowerHandleHeader is used to mark whether this request is allowed to be handled by the follower PD locally.
 	PDAllowFollowerHandleHeader = "PD-Allow-follower-handle" // #nosec G101
 	// XForwardedForHeader is used to mark the client IP.
 	XForwardedForHeader = "X-Forwarded-For"
@@ -64,6 +65,8 @@ const (
 	XRealIPHeader = "X-Real-Ip"
 	// XCallerIDHeader is used to mark the caller ID.
 	XCallerIDHeader = "X-Caller-ID"
+	// XPDHandleHeader is used to mark whether this request is handled by the PD.
+	XPDHandleHeader = "X-PD-Handle-By"
 	// XForbiddenForwardToMicroserviceHeader is used to indicate that forwarding the request to a microservice is explicitly disallowed.
 	XForbiddenForwardToMicroserviceHeader = "X-Forbidden-Forward-To-Microservice"
 	// XForwardedToMicroserviceHeader is used to signal that the request has already been forwarded to a microservice.
@@ -109,24 +112,35 @@ func TagJSONError(err error) error {
 	return err
 }
 
-// ErrorResp Respond to the client about the given error, integrating with errcode.ErrorCode.
-//
-// Important: if the `err` is just an error and not an errcode.ErrorCode (given by errors.Cause),
-// then by default an error is assumed to be a 500 Internal Error.
-//
-// If the error is nil, this also responds with a 500 and logs at the error level.
+// ErrorResp writes a structured response for HTTP errors in a Cause or Unwrap chain.
+// Other errors produce HTTP status 500 and a JSON string.
+// A nil error also produces HTTP status 500 and is logged at the error level.
 func ErrorResp(rd *render.Render, w http.ResponseWriter, err error) {
 	if err == nil {
 		log.Error("nil is given to errorResp")
 		rd.JSON(w, http.StatusInternalServerError, "nil error")
 		return
 	}
-	if errCode := errcode.CodeChain(err); errCode != nil {
-		w.Header().Set("TiDB-Error-Code", errCode.Code().CodeStr().String())
-		rd.JSON(w, errCode.Code().HTTPCode(), errcode.NewJSONFormat(errCode))
-	} else {
+	httpErr := errs.FindHTTPError(err)
+	if httpErr == nil {
 		rd.JSON(w, http.StatusInternalServerError, err.Error())
+		return
 	}
+	w.Header().Set("TiDB-Error-Code", httpErr.Code())
+	response := httpErrorResponse{Code: httpErr.Code(), Msg: err.Error(), Data: httpErr.GetClientData()}
+	if errs.IsInternalHTTPError(httpErr) {
+		if tracer := errs.GetStackTracer(err); tracer != nil {
+			response.Stack = tracer.StackTrace()
+		}
+	}
+	rd.JSON(w, httpErr.HTTPCode(), response)
+}
+
+type httpErrorResponse struct {
+	Code  string            `json:"code"`
+	Msg   string            `json:"msg"`
+	Data  any               `json:"data"`
+	Stack errors.StackTrace `json:"stack,omitempty"`
 }
 
 // GetIPPortFromHTTPRequest returns http client host IP and port from context.
@@ -218,7 +232,12 @@ func NewAccessPath(path, method string) AccessPath {
 
 // PostJSON is used to send the POST request to a specific URL
 func PostJSON(client *http.Client, url string, data []byte) (*http.Response, error) {
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewBuffer(data))
+	return PostJSONWithContext(context.Background(), client, url, data)
+}
+
+// PostJSONWithContext is used to send the POST request to a specific URL with the given context.
+func PostJSONWithContext(ctx context.Context, client *http.Client, url string, data []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewBuffer(data))
 	if err != nil {
 		return nil, err
 	}
@@ -235,12 +254,32 @@ func GetJSON(client *http.Client, url string, data []byte) (*http.Response, erro
 	return client.Do(req)
 }
 
+// GetJSONWithoutBody is used to do get request without body
+func GetJSONWithoutBody(client *http.Client, url string) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodGet, url, http.NoBody)
+	if err != nil {
+		return nil, err
+	}
+	return client.Do(req)
+}
+
 // PatchJSON is used to do patch request
 func PatchJSON(client *http.Client, url string, data []byte) (*http.Response, error) {
 	req, err := http.NewRequest(http.MethodPatch, url, bytes.NewBuffer(data))
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("Content-Type", "application/json")
+	return client.Do(req)
+}
+
+// PutJSON is used to do put request
+func PutJSON(client *http.Client, url string, data []byte) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodPut, url, bytes.NewBuffer(data))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
 	return client.Do(req)
 }
 
@@ -253,6 +292,15 @@ func PostJSONIgnoreResp(client *http.Client, url string, data []byte) error {
 // DoDelete is used to send delete request and return http response code.
 func DoDelete(client *http.Client, url string) (*http.Response, error) {
 	req, err := http.NewRequest(http.MethodDelete, url, http.NoBody)
+	if err != nil {
+		return nil, err
+	}
+	return client.Do(req)
+}
+
+// DoDeleteWithContext is used to send delete request with context and return http response.
+func DoDeleteWithContext(ctx context.Context, client *http.Client, url string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, http.NoBody)
 	if err != nil {
 		return nil, err
 	}
@@ -312,30 +360,35 @@ func CollectEscapeStringOption(option string, input map[string]any, collectors .
 
 // CollectStringOption is used to collect string using from input map for given option
 func CollectStringOption(option string, input map[string]any, collectors ...func(v string)) error {
-	if v, ok := input[option].(string); ok {
-		for _, c := range collectors {
-			c(v)
-		}
-		return nil
+	v, exist := input[option]
+	if !exist {
+		return errs.ErrOptionNotExist.FastGenByArgs(option)
 	}
-	return errs.ErrOptionNotExist.FastGenByArgs(option)
+	str, ok := v.(string)
+	if !ok {
+		return errs.ErrOptionTypeInvalid.FastGenByArgs(option)
+	}
+	for _, c := range collectors {
+		c(str)
+	}
+	return nil
 }
 
-// ParseKey is used to parse interface into []byte and string
+// ParseKey decodes a hex-encoded key string and returns the decoded key with the original hex string.
 func ParseKey(name string, input map[string]any) ([]byte, string, error) {
 	k, ok := input[name]
 	if !ok {
 		return nil, "", fmt.Errorf("missing %s", name)
 	}
-	rawKey, ok := k.(string)
+	keyHex, ok := k.(string)
 	if !ok {
 		return nil, "", fmt.Errorf("bad format %s", name)
 	}
-	returned, err := hex.DecodeString(rawKey)
+	key, err := hex.DecodeString(keyHex)
 	if err != nil {
 		return nil, "", fmt.Errorf("split key %s is not in hex format", name)
 	}
-	return returned, rawKey, nil
+	return key, keyHex, nil
 }
 
 // ParseHexKeys decodes hexadecimal src into DecodedLen(len(src)) bytes if the format is "hex".
@@ -387,13 +440,13 @@ func ReadJSONRespondError(rd *render.Render, w http.ResponseWriter, body io.Read
 	if err == nil {
 		return nil
 	}
-	var errCode errcode.ErrorCode
+	var responseErr error
 	if jsonErr, ok := errors.Cause(err).(JSONError); ok {
-		errCode = errcode.NewInvalidInputErr(jsonErr.Err)
+		responseErr = errs.NewInvalidInputErr(jsonErr.Err)
 	} else {
-		errCode = errcode.NewInternalErr(err)
+		responseErr = errs.NewInternalErr(err)
 	}
-	ErrorResp(rd, w, errCode)
+	ErrorResp(rd, w, responseErr)
 	return err
 }
 
@@ -462,9 +515,10 @@ func (p *customReverseProxies) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		r.URL.Host = url.Host
 		r.URL.Scheme = url.Scheme
 
+		// #nosec G704 -- Callers pass parsed PD member or service-discovery endpoints.
 		resp, err := p.client.Do(r)
 		if err != nil {
-			log.Error("request failed", errs.ZapError(errs.ErrSendRequest, err))
+			log.Warn("request failed", errs.ZapError(errs.ErrSendRequest, err))
 			continue
 		}
 		var reader io.ReadCloser
@@ -502,7 +556,7 @@ func (p *customReverseProxies) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		resp.Body.Close()
 		reader.Close()
 		if err != nil {
-			log.Error("write failed", errs.ZapError(errs.ErrWriteHTTPBody, err), zap.String("target-address", url.String()))
+			log.Warn("write failed", errs.ZapError(errs.ErrWriteHTTPBody, err), zap.String("target-address", url.String()))
 			// try next url.
 			continue
 		}
@@ -521,7 +575,7 @@ func copyHeader(dst, src http.Header) {
 		}
 		values := dst[k]
 		for _, v := range vv {
-			if !slice.Contains(values, v) {
+			if !slices.Contains(values, v) {
 				dst.Add(k, v)
 			}
 		}
@@ -539,4 +593,19 @@ func ParseTime(t string) (time.Time, error) {
 		return time.Time{}, err
 	}
 	return time.Unix(i, 0), nil
+}
+
+// IsPathInDirectory checks if the given path is in the specified directory.
+func IsPathInDirectory(path, directory string) bool {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+
+	absDir, err := filepath.Abs(directory)
+	if err != nil {
+		return false
+	}
+
+	return strings.HasPrefix(absPath, absDir)
 }

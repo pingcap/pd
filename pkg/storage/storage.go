@@ -20,12 +20,14 @@ import (
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/metapb"
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/encryption"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/syncutil"
 )
 
@@ -39,15 +41,16 @@ type Storage interface {
 	endpoint.MetaStorage
 	endpoint.RuleStorage
 	endpoint.ReplicationStatusStorage
-	endpoint.GCSafePointStorage
 	endpoint.GCStateStorage
 	endpoint.MinResolvedTSStorage
 	endpoint.ExternalTSStorage
-	endpoint.SafePointV2Storage
 	endpoint.KeyspaceStorage
 	endpoint.ResourceGroupStorage
 	endpoint.TSOStorage
 	endpoint.KeyspaceGroupStorage
+	endpoint.MetaServiceGroupStorage
+	endpoint.MaintenanceStorage
+	endpoint.AffinityStorage
 }
 
 // NewStorageWithMemoryBackend creates a new storage with memory backend.
@@ -103,6 +106,22 @@ func NewCoreStorage(defaultStorage Storage, regionStorage endpoint.RegionStorage
 	}
 }
 
+// RunInTxnWithConditions forwards a conditional transaction to the default storage.
+func (ps *coreStorage) RunInTxnWithConditions(
+	ctx context.Context,
+	conditions []clientv3.Cmp,
+	f func(txn kv.Txn) error,
+) error {
+	if len(conditions) == 0 {
+		return ps.RunInTxn(ctx, f)
+	}
+	runner, ok := ps.Storage.(kv.ConditionalTxnRunner)
+	if !ok {
+		return errors.New("storage backend does not support conditional transactions")
+	}
+	return runner.RunInTxnWithConditions(ctx, conditions, f)
+}
+
 // RetrieveRegionStorage retrieve the region storage from the given storage.
 // If it's a `coreStorage`, it will return the regionStorage inside, otherwise it will return the original storage.
 func RetrieveRegionStorage(s Storage) endpoint.RegionStorage {
@@ -138,16 +157,23 @@ func TrySwitchRegionStorage(s Storage, useLocalRegionStorage bool) endpoint.Regi
 // TryLoadRegionsOnce loads all regions from storage to RegionsInfo.
 // If the underlying storage is the local region storage, it will only load once.
 func TryLoadRegionsOnce(ctx context.Context, s Storage, f func(region *core.RegionInfo) []*core.RegionInfo) error {
+	return TryLoadRegionsOnceWithConditions(ctx, s, f)
+}
+
+// TryLoadRegionsOnceWithConditions loads regions with a fence for shared cleanup.
+// Conditions fence overlap deletion only in the shared default storage; local
+// region cleanup does not affect another member and needs no leadership fence.
+func TryLoadRegionsOnceWithConditions(ctx context.Context, s Storage, f func(region *core.RegionInfo) []*core.RegionInfo, conditions ...clientv3.Cmp) error {
 	ps, ok := s.(*coreStorage)
 	if !ok {
-		return s.LoadRegions(ctx, f)
+		return loadRegionsWithConditions(ctx, s, f, conditions)
 	}
 
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 
 	if !ps.useRegionStorage.Load() {
-		err := ps.Storage.LoadRegions(ctx, f)
+		err := loadRegionsWithConditions(ctx, ps.Storage, f, conditions)
 		if err == nil {
 			ps.regionLoaded = fromEtcd
 		}
@@ -177,6 +203,19 @@ func (ps *coreStorage) LoadRegions(ctx context.Context, f func(region *core.Regi
 		return ps.regionStorage.LoadRegions(ctx, f)
 	}
 	return ps.Storage.LoadRegions(ctx, f)
+}
+
+func loadRegionsWithConditions(ctx context.Context, s endpoint.RegionStorage, f func(region *core.RegionInfo) []*core.RegionInfo, conditions []clientv3.Cmp) error {
+	if len(conditions) == 0 {
+		return s.LoadRegions(ctx, f)
+	}
+	loader, ok := s.(interface {
+		LoadRegionsWithConditions(context.Context, func(*core.RegionInfo) []*core.RegionInfo, ...clientv3.Cmp) error
+	})
+	if !ok {
+		return errors.New("region storage backend does not support conditional loading")
+	}
+	return loader.LoadRegionsWithConditions(ctx, f, conditions...)
 }
 
 // SaveRegion saves one region to storage.
@@ -222,4 +261,13 @@ func AreRegionsLoaded(s Storage) bool {
 		return ps.regionLoaded == fromLeveldb
 	}
 	return ps.regionLoaded == fromEtcd
+}
+
+// IsBootstrapped returns whether the cluster is bootstrapped.
+func IsBootstrapped(s Storage) bool {
+	data, err := s.Load(keypath.ClusterBootstrapTimePath())
+	if err != nil {
+		return false
+	}
+	return data != ""
 }

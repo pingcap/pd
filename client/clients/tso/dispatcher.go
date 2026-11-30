@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math"
 	"runtime/trace"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -84,11 +85,10 @@ type tsoDispatcher struct {
 
 func newTSODispatcher(
 	ctx context.Context,
-	maxBatchSize int,
 	provider tsoServiceProvider,
 ) *tsoDispatcher {
 	dispatcherCtx, dispatcherCancel := context.WithCancel(ctx)
-	tsoRequestCh := make(chan *Request, maxBatchSize*2)
+	tsoRequestCh := make(chan *Request, defaultMaxTSOBatchSize*2)
 	failpoint.Inject("shortDispatcherChannel", func() {
 		tsoRequestCh = make(chan *Request, 1)
 	})
@@ -106,7 +106,7 @@ func newTSODispatcher(
 		batchBufferPool: &sync.Pool{
 			New: func() any {
 				return batch.NewController[*Request](
-					maxBatchSize*2,
+					defaultMaxTSOBatchSize*2,
 					tsoRequestFinisher(0, 0, invalidStreamID),
 					metrics.TSOBestBatchSize,
 				)
@@ -117,21 +117,49 @@ func newTSODispatcher(
 	return td
 }
 
-func (td *tsoDispatcher) revokePendingRequests(err error) {
-	for range len(td.tsoRequestCh) {
-		req := <-td.tsoRequestCh
-		req.TryDone(err)
+func (td *tsoDispatcher) revokePendingRequests() {
+	// Use the context error on shutdown, including TSO client replacement.
+	err := td.ctx.Err()
+	if err == nil {
+		err = errs.ErrClosing
+	}
+	err = errors.WithStack(err)
+	for {
+		select {
+		case req := <-td.tsoRequestCh:
+			req.TryDone(err)
+		default:
+			return
+		}
 	}
 }
 
 func (td *tsoDispatcher) close() {
 	td.cancel()
-	tsoErr := errors.WithStack(errs.ErrClosing)
-	td.revokePendingRequests(tsoErr)
+	td.revokePendingRequests()
 }
 
+// push takes ownership of completing the request, even if it cannot be enqueued.
 func (td *tsoDispatcher) push(request *Request) {
-	td.tsoRequestCh <- request
+	select {
+	case <-request.requestCtx.Done():
+		request.TryDone(request.requestCtx.Err())
+		return
+	case <-request.clientCtx.Done():
+		request.TryDone(request.clientCtx.Err())
+		return
+	case <-td.ctx.Done():
+		request.TryDone(errors.WithStack(td.ctx.Err()))
+		return
+	case td.tsoRequestCh <- request:
+	}
+	failpoint.InjectCall("afterPushTSORequest")
+	// The dispatcher may have exited and drained the queue before this send.
+	// Drain again after cancellation so that a late enqueue is also completed.
+	// Do not access request here: the consumer may already have recycled it.
+	if td.ctx.Err() != nil {
+		td.revokePendingRequests()
+	}
 }
 
 func (td *tsoDispatcher) handleDispatcher(wg *sync.WaitGroup) {
@@ -154,8 +182,7 @@ func (td *tsoDispatcher) handleDispatcher(wg *sync.WaitGroup) {
 			// If you encounter this failure, please check the stack in the logs to see if it's a panic.
 			log.Fatal("batched tso requests not cleared when exiting the tso dispatcher loop", zap.Any("panic", recover()))
 		}
-		tsoErr := errors.WithStack(errs.ErrClosing)
-		td.revokePendingRequests(tsoErr)
+		td.revokePendingRequests()
 		wg.Done()
 	}()
 
@@ -215,15 +242,6 @@ tsoBatchLoop:
 		if maxBatchWaitInterval >= 0 {
 			tsoBatchController.AdjustBestBatchSize()
 		}
-		// Stop the timer if it's not stopped.
-		if !streamLoopTimer.Stop() {
-			select {
-			case <-streamLoopTimer.C: // try to drain from the channel
-			default:
-			}
-		}
-		// We need be careful here, see more details in the comments of Timer.Reset.
-		// https://pkg.go.dev/time@master#Timer.Reset
 		streamLoopTimer.Reset(option.Timeout)
 		// Choose a stream to send the TSO gRPC request.
 	streamChoosingLoop:
@@ -247,7 +265,7 @@ tsoBatchLoop:
 					return
 				case <-streamLoopTimer.C:
 					err = errs.ErrClientCreateTSOStream.FastGenByArgs(errs.RetryTimeoutErr)
-					log.Error("[tso] create tso stream error", errs.ZapError(err))
+					log.Warn("[tso] create tso stream error", errs.ZapError(err))
 					svcDiscovery.ScheduleCheckMemberChanged()
 					// Finish the collected requests if the stream is failed to be created.
 					td.cancelCollectedRequests(tsoBatchController, invalidStreamID, errors.WithStack(err))
@@ -273,7 +291,7 @@ tsoBatchLoop:
 				exit := !td.handleProcessRequestError(ctx, bo, conCtxMgr, streamURL, err)
 				stream = nil
 				if exit {
-					td.cancelCollectedRequests(tsoBatchController, invalidStreamID, errors.WithStack(ctx.Err()))
+					td.cancelCollectedRequests(tsoBatchController, invalidStreamID, errors.WithStack(err))
 					return
 				}
 				continue
@@ -326,7 +344,7 @@ tsoBatchLoop:
 					// There should not be other kinds of errors.
 					log.Info("[tso] stop fetching the pending tso requests due to context canceled",
 						zap.Error(err))
-					td.cancelCollectedRequests(tsoBatchController, invalidStreamID, errors.WithStack(ctx.Err()))
+					td.cancelCollectedRequests(tsoBatchController, invalidStreamID, err)
 					return
 				}
 			}
@@ -384,13 +402,17 @@ func (td *tsoDispatcher) handleProcessRequestError(
 	conCtxMgr.Release(streamURL)
 	// Update the member list to ensure the latest topology is used before the next batch.
 	svcDiscovery := td.provider.getServiceDiscovery()
-	if errs.IsLeaderChange(err) {
+	switch {
+	case errs.IsCalleeMismatch(err):
+		// If the callee ID mismatches, the existing gRPC connection is stale and must be recreated.
+		svcDiscovery.RemoveClientConn(streamURL)
+	case errs.IsLeaderChange(err):
 		// If the leader changed, we better call `CheckMemberChanged` blockingly to
 		// ensure the next round of TSO requests can be sent to the new leader.
 		if err := bo.Exec(ctx, svcDiscovery.CheckMemberChanged); err != nil {
 			log.Error("[tso] check member changed error after the leader changed", zap.Error(err))
 		}
-	} else {
+	default:
 		// For other errors, we can just schedule a member change check asynchronously.
 		svcDiscovery.ScheduleCheckMemberChanged()
 	}
@@ -412,23 +434,24 @@ func (td *tsoDispatcher) processRequests(
 ) error {
 	// `done` must be guaranteed to be eventually called.
 	var (
-		requests     = tbc.GetCollectedRequests()
-		traceRegions = make([]*trace.Region, 0, len(requests))
-		spans        = make([]opentracing.Span, 0, len(requests))
+		requests = tbc.GetCollectedRequests()
+		spans    = make([]opentracing.Span, 0, len(requests))
 	)
+	traceCtx := context.Background()
+	if len(requests) > 0 {
+		traceCtx = requests[0].requestCtx
+	}
+	traceRegion := trace.StartRegion(traceCtx, "pdclient.tsoReqSendBatch")
 	for _, req := range requests {
-		traceRegions = append(traceRegions, trace.StartRegion(req.requestCtx, "pdclient.tsoReqSend"))
 		if span := opentracing.SpanFromContext(req.requestCtx); span != nil && span.Tracer() != nil {
 			spans = append(spans, span.Tracer().StartSpan("pdclient.processRequests", opentracing.ChildOf(span.Context())))
 		}
 	}
 	defer func() {
-		for i := len(spans) - 1; i >= 0; i-- {
-			spans[i].Finish()
+		for _, span := range slices.Backward(spans) {
+			span.Finish()
 		}
-		for i := len(traceRegions) - 1; i >= 0; i-- {
-			traceRegions[i].End()
-		}
+		traceRegion.End()
 	}()
 
 	var (
@@ -635,4 +658,11 @@ func (td *tsoDispatcher) checkTSORPCConcurrency(ctx context.Context, maxBatchWai
 
 func (td *tsoDispatcher) isConcurrentRPCEnabled() bool {
 	return td.rpcConcurrency > 1
+}
+
+// closeContext closes the connection context manager. This is used for testing purpose.
+func (td *tsoDispatcher) closeContext(url string) {
+	cctx := td.provider.getConnectionCtxMgr()
+	cc := cctx.GetConnectionCtx(url)
+	cc.Cancel()
 }

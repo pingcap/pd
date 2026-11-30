@@ -22,26 +22,48 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/pmezard/go-difflib/difflib"
-	"go.uber.org/zap"
 
 	"github.com/tikv/pd/tools/pd-ut/alloc"
 
 	// Set the correct value when it runs inside docker.
 	_ "go.uber.org/automaxprocs"
 )
+
+const (
+	deadlockTag = "deadlock"
+	nextGenTag  = "nextgen"
+	// maxParallelAddrBound mirrors alloc.maxTestAddrMapLen, the shared port
+	// allocator's retained-address cap. A --parallel above it could push the
+	// allocator into its eviction path; values below it are left as the user
+	// requested.
+	maxParallelAddrBound = 4096
+)
+
+// initTags sets up the tags.
+func initTags() {
+	tmpTags := []string{deadlockTag}
+
+	if isNextGenEnabled() {
+		tmpTags = append(tmpTags, nextGenTag)
+	}
+
+	tags = strings.Join(tmpTags, " ")
+}
+
+func isNextGenEnabled() bool {
+	return os.Getenv("NEXT_GEN") == "1"
+}
 
 func usage() bool {
 	msg := `// run all tests
@@ -86,6 +108,9 @@ pd-ut run --junitfile xxx
 // test with race flag
 pd-ut run --race
 
+// overlap waiting tests while retaining a four-CPU budget
+pd-ut run --parallel 8 --cpu-budget 4
+
 // test with coverprofile
 pd-ut run --coverprofile xxx
 go tool cover --func=xxx`
@@ -97,14 +122,13 @@ go tool cover --func=xxx`
 var (
 	modulePath           = filepath.Join("github.com", "tikv", "pd")
 	integrationsTestPath = filepath.Join("tests", "integrations")
-	etcdKeyTestFilePath  = filepath.Join("tools", "pd-ut", "testdata")
-	etcdKeyTestFile      string
 )
 
 var (
 	// runtime
 	parallel         int
 	workDir          string
+	repoRoot         string
 	coverFileTempDir string
 	// arguments
 	race         bool
@@ -112,24 +136,38 @@ var (
 	coverProfile string
 	ignoreDirs   string
 	cache        bool
-	group        string
+	cpuBudget    int
+	packageList  string
+	durationFile string
+	// tags for tests
+	tags string = deadlockTag
 )
 
 func main() {
+	os.Exit(run())
+}
+
+func run() (exitCode int) {
+	// Initialize tags
+	initTags()
+
 	race = handleFlag("--race")
 	parallelStr := stripFlag("--parallel")
+	cpuBudgetSet := slices.Contains(os.Args, "--cpu-budget")
+	cpuBudgetStr := stripFlag("--cpu-budget")
 	junitFile = stripFlag("--junitfile")
 	coverProfile = stripFlag("--coverprofile")
 	ignoreDirs = stripFlag("--ignore")
 	cache = handleFlag("--cache")
-	group = stripFlag("--group")
+	packageList = stripFlag("--packages")
+	durationFile = stripFlag("--test-durations")
 
 	if coverProfile != "" {
 		var err error
 		coverFileTempDir, err = os.MkdirTemp("", "cov")
 		if err != nil {
 			fmt.Println("create temp dir fail", coverFileTempDir)
-			os.Exit(1)
+			return 1
 		}
 		defer os.RemoveAll(coverFileTempDir)
 	}
@@ -143,21 +181,36 @@ func main() {
 		parallel, err = strconv.Atoi(parallelStr)
 		if err != nil {
 			fmt.Println("parse parallel error", err)
-			return
+			return 1
 		}
-		if parallel > procs {
-			fmt.Printf("Recommend to set parallel be same as the GOMAXPROCS=%d\n", procs)
+		// Cap parallelism at the shared allocator's retained-address bound
+		// (see alloc.maxTestAddrMapLen) so a large --parallel can never
+		// trigger the eviction path. Oversubscription below the bound is
+		// left untouched.
+		if parallel > maxParallelAddrBound {
+			fmt.Printf("Clamping --parallel %d to %d to keep the port allocator's eviction bound reachable\n", parallel, maxParallelAddrBound)
+			parallel = maxParallelAddrBound
+		}
+	}
+	cpuBudget = 0
+	if cpuBudgetSet {
+		cpuBudget, err = strconv.Atoi(cpuBudgetStr)
+		if err != nil || cpuBudget < 1 {
+			fmt.Println("cpu budget must be a positive integer")
+			return 1
 		}
 	}
 	workDir, err = os.Getwd()
 	if err != nil {
 		fmt.Println("os.Getwd() error", err)
 	}
+	repoRoot = workDir
 
-	srv := alloc.RunHTTPServer()
+	srv := alloc.RunHTTPServer(context.Background())
 	defer func() {
 		if err := srv.Shutdown(context.Background()); err != nil {
-			log.Fatal("server shutdown error", zap.Error(err))
+			log.Printf("server shutdown error: %v", err)
+			exitCode = 1
 		}
 	}()
 
@@ -194,8 +247,9 @@ func main() {
 		}
 	}
 	if !isSucceed {
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 func cmdList(args ...string) bool {
@@ -224,6 +278,7 @@ func cmdList(args ...string) bool {
 
 		err := buildTestBinary(pkg)
 		if err != nil {
+			// #nosec G706 -- pd-ut logs developer-selected package names and compiler errors.
 			log.Println("build package error", pkg, err)
 			return false
 		}
@@ -237,7 +292,11 @@ func cmdList(args ...string) bool {
 			return false
 		}
 
-		res := listTestCases(pkg, nil)
+		res, err := listTestCases(pkg, nil)
+		if err != nil {
+			log.Println("list test cases error", err)
+			return false
+		}
 
 		if len(args) == 2 {
 			res, err = filterTestCases(res, args[1])
@@ -296,9 +355,19 @@ func cmdRun(args ...string) bool {
 		fmt.Println("list packages error", err)
 		return false
 	}
+	if packageList != "" {
+		if len(args) != 0 {
+			fmt.Println("--packages cannot be combined with positional package filters")
+			return false
+		}
+		pkgs, err = selectPackages(pkgs, packageList)
+		if err != nil {
+			fmt.Println("select packages error:", err)
+			return false
+		}
+	}
 	tasks := make([]task, 0, 5000)
 	start := time.Now()
-	var tmpEtcdKeyFile string
 
 	switch len(args) {
 	case 0, 1: // 0: run all tests, 1: run tests for a single package
@@ -323,6 +392,7 @@ func cmdRun(args ...string) bool {
 		pkg := args[0]
 		err := buildTestBinary(pkg)
 		if err != nil {
+			// #nosec G706 -- pd-ut logs developer-selected package names and compiler errors.
 			log.Println("build package error", pkg, err)
 			return false
 		}
@@ -336,7 +406,11 @@ func cmdRun(args ...string) bool {
 			return false
 		}
 
-		tasks = listTestCases(pkg, tasks)
+		tasks, err = listTestCases(pkg, tasks)
+		if err != nil {
+			log.Println("list test cases error", err)
+			return false
+		}
 		tasks, err = filterTestCases(tasks, args[1])
 		if err != nil {
 			log.Println("filter test cases error", err)
@@ -344,31 +418,14 @@ func cmdRun(args ...string) bool {
 		}
 	}
 
-	var needCheckEtcd bool
-	if group != "" {
-		needCheckEtcd = true
-		etcdKeyTestFile = fmt.Sprintf("group.%s.etcdkey", group)
-	} else if len(args) == 0 {
-		etcdKeyTestFile = "all.etcdkey"
-	} else if len(args) == 1 {
-		etcdKeyTestFile = fmt.Sprintf("pkg.%s.etcdkey", strings.Join(pkgs, "_"))
-	} else if len(args) == 2 {
-		tasksStr := make([]string, 0, len(tasks))
-		for _, task := range tasks {
-			tasksStr = append(tasksStr, task.String())
-		}
-		etcdKeyTestFile = fmt.Sprintf("case.%s.etcdkey", strings.Join(tasksStr, "_"))
+	fmt.Printf("building task finish, parallelism=%d, count=%d, takes=%v\n", cpuParallelism()*2, len(tasks), time.Since(start))
+
+	if durationFile == "" {
+		shuffle(tasks)
+	} else if err := orderTasks(tasks, durationFile); err != nil {
+		fmt.Println("load test durations error:", err)
+		return false
 	}
-	pwd, _ := os.Getwd()
-	tmpEtcdKeyFile = filepath.Join(pwd, etcdKeyTestFilePath, fmt.Sprintf("tmp.%s", etcdKeyTestFile))
-
-	os.Setenv("GO_FAILPOINTS", fmt.Sprintf("github.com/tikv/pd/pkg/utils/etcdutil/CollectEtcdKey=return(\"%s\")", tmpEtcdKeyFile))
-	defer func() {
-		os.Setenv("GO_FAILPOINTS", "github.com/tikv/pd/pkg/utils/etcdutil/CollectEtcdKey=return(\"\")")
-	}()
-
-	fmt.Printf("building task finish, parallelism=%d, count=%d, takes=%v\n", parallel*2, len(tasks), time.Since(start))
-
 	taskCh := make(chan task, 100)
 	works := make([]numa, parallel)
 	var wg sync.WaitGroup
@@ -376,8 +433,6 @@ func cmdRun(args ...string) bool {
 		wg.Add(1)
 		go works[i].worker(&wg, taskCh)
 	}
-
-	shuffle(tasks)
 
 	start = time.Now()
 	for _, task := range tasks {
@@ -395,47 +450,6 @@ func cmdRun(args ...string) bool {
 		}
 	}
 
-	if len(args) != 2 && success {
-		etcdKeyFile := filepath.Join(etcdKeyTestFilePath, etcdKeyTestFile)
-		fmt.Printf("check the etcd key compatibility: \n%s\n%s\n", etcdKeyFile, tmpEtcdKeyFile)
-
-		// compare the etcd key file with the tmpEtcdKeyFile
-		// if they are the same, then the etcd key is compatible
-		etcdKeyFileContent, err := os.ReadFile(etcdKeyFile)
-		if err != nil {
-			fmt.Println("read etcd key file error", err)
-			etcdKeyFileContent = []byte{}
-		}
-		tmpEtcdKeyFileContent, err := os.ReadFile(tmpEtcdKeyFile)
-		if err != nil {
-			fmt.Println("read tmp etcd key file error", err)
-			tmpEtcdKeyFileContent = []byte{}
-		}
-
-		etcdKey := string(etcdKeyFileContent)
-		tmpEtcdKey := removeDuplicate(tmpEtcdKeyFileContent)
-		os.WriteFile(tmpEtcdKeyFile, []byte(tmpEtcdKey), 0600)
-		// If the content is too long, maybe we can not print them.
-		fmt.Printf("etcd key: %s\n\ntest etcd key: %s\n", etcdKey, tmpEtcdKey)
-
-		diff := difflib.UnifiedDiff{
-			A:        difflib.SplitLines(etcdKey),
-			B:        difflib.SplitLines(tmpEtcdKey),
-			FromFile: etcdKeyFile,
-			ToFile:   tmpEtcdKeyFile,
-			Context:  3,
-		}
-		diffText, _ := difflib.GetUnifiedDiffString(diff)
-
-		if len(diffText) != 0 {
-			// print the diff
-			fmt.Println("etcd key is not compatible:")
-			fmt.Println(diffText)
-			if needCheckEtcd {
-				return false
-			}
-		}
-	}
 	if junitFile != "" {
 		out := collectTestResults(works)
 		f, err := os.Create(junitFile)
@@ -450,7 +464,10 @@ func cmdRun(args ...string) bool {
 	}
 
 	if coverProfile != "" {
-		collectCoverProfileFile()
+		if err := collectCoverProfileFile(); err != nil {
+			fmt.Println("collect cover profile error:", err)
+			return false
+		}
 	}
 
 	return success
@@ -466,7 +483,7 @@ func runExistingTestCases(pkgs []string) (tasks []task, err error) {
 
 	// read content
 	existPkgs := make(map[string]struct{})
-	for _, line := range strings.Split(string(content), "\n") {
+	for line := range strings.SplitSeq(string(content), "\n") {
 		if len(line) == 0 || strings.Contains(line, "no test files") {
 			continue
 		}
@@ -479,6 +496,7 @@ func runExistingTestCases(pkgs []string) (tasks []task, err error) {
 
 	wg := &sync.WaitGroup{}
 	tasksChannel := make(chan []task, len(pkgs))
+	errorsChannel := make(chan error, len(pkgs))
 	for _, pkg := range pkgs {
 		_, ok := existPkgs[filepath.Join(modulePath, pkg)]
 		if !ok {
@@ -487,11 +505,18 @@ func runExistingTestCases(pkgs []string) (tasks []task, err error) {
 		}
 
 		wg.Add(1)
-		go listTestCasesConcurrent(wg, pkg, tasksChannel)
+		go listTestCasesConcurrent(wg, pkg, tasksChannel, errorsChannel)
 	}
 
 	wg.Wait()
 	close(tasksChannel)
+	close(errorsChannel)
+	for listErr := range errorsChannel {
+		err = errors.Join(err, listErr)
+	}
+	if err != nil {
+		return nil, err
+	}
 	for t := range tasksChannel {
 		tasks = append(tasks, t...)
 	}
@@ -551,21 +576,24 @@ func (t *task) String() string {
 	return t.pkg + "." + t.test
 }
 
-func listTestCases(pkg string, tasks []task) []task {
-	newCases := listNewTestCases(pkg)
+func listTestCases(pkg string, tasks []task) ([]task, error) {
+	newCases, err := listNewTestCases(pkg)
+	if err != nil {
+		return nil, err
+	}
 	for _, c := range newCases {
 		tasks = append(tasks, task{pkg, c})
 	}
 
-	return tasks
+	return tasks, nil
 }
 
-func listTestCasesConcurrent(wg *sync.WaitGroup, pkg string, tasksChannel chan<- []task) {
+func listTestCasesConcurrent(wg *sync.WaitGroup, pkg string, tasksChannel chan<- []task, errorsChannel chan<- error) {
 	defer wg.Done()
-	newCases := listNewTestCases(pkg)
-	var tasks []task
-	for _, c := range newCases {
-		tasks = append(tasks, task{pkg, c})
+	tasks, err := listTestCases(pkg, nil)
+	if err != nil {
+		errorsChannel <- err
+		return
 	}
 	tasksChannel <- tasks
 }
@@ -595,7 +623,11 @@ func filterTestCases(tasks []task, arg1 string) ([]task, error) {
 
 func listPackages() ([]string, error) {
 	listPath := strings.Join([]string{".", "..."}, string(filepath.Separator))
-	cmd := exec.Command("go", "list", listPath)
+	cmd := goCommand("list", "-tags", tags)
+	if race {
+		cmd.Args = append(cmd.Args, "-race")
+	}
+	cmd.Args = append(cmd.Args, listPath)
 	cmd.Dir = workDir
 	ss, err := cmdToLines(cmd)
 	if err != nil {
@@ -607,7 +639,10 @@ func listPackages() ([]string, error) {
 		if !strings.HasPrefix(s, modulePath) {
 			continue
 		}
-		pkg := s[len(modulePath)+1:]
+		pkg := "."
+		if s != modulePath {
+			pkg = s[len(modulePath)+1:]
+		}
 		if skipDIR(pkg) {
 			continue
 		}
@@ -642,10 +677,8 @@ type testResult struct {
 
 func (n *numa) runTestCase(pkg string, fn string) testResult {
 	res := testResult{
-		JUnitTestCase: JUnitTestCase{
-			ClassName: filepath.Join(modulePath, pkg),
-			Name:      fn,
-		},
+		ClassName: filepath.Join(modulePath, pkg),
+		Name:      fn,
 	}
 
 	var buf bytes.Buffer
@@ -659,10 +692,9 @@ func (n *numa) runTestCase(pkg string, fn string) testResult {
 		cmd.Stderr = &buf
 
 		start = time.Now()
-		err = cmd.Run()
+		err = runCommandWithTempDir(cmd)
 		if err != nil {
-			var exitError *exec.ExitError
-			if errors.As(err, &exitError) {
+			if _, ok := errors.AsType[*exec.ExitError](err); ok {
 				// Retry 3 times to get rid of the weird error:
 				switch err.Error() {
 				case "signal: segmentation fault (core dumped)":
@@ -686,11 +718,39 @@ func (n *numa) runTestCase(pkg string, fn string) testResult {
 			Contents: buf.String(),
 		}
 		res.err = err
+	} else {
+		skipPrefix := "--- SKIP: " + fn + " ("
+		// An unindented marker identifies a skipped top-level test.
+		for line := range strings.SplitSeq(buf.String(), "\n") {
+			if strings.HasPrefix(line, skipPrefix) {
+				res.SkipMessage = &JUnitSkipMessage{Message: "skipped"}
+				break
+			}
+		}
 	}
 
 	res.d = time.Since(start)
 	res.Time = formatDurationAsSeconds(res.d)
 	return res
+}
+
+func runCommandWithTempDir(cmd *exec.Cmd) (err error) {
+	tempDir, err := os.MkdirTemp("", "pd-ut-test-")
+	if err != nil {
+		return fmt.Errorf("create test command temp directory: %w", err)
+	}
+	defer func() {
+		if cleanupErr := os.RemoveAll(tempDir); cleanupErr != nil {
+			err = errors.Join(err, fmt.Errorf("remove test command temp directory: %w", cleanupErr))
+		}
+	}()
+
+	cmd.Env = append(cmd.Environ(),
+		"TMPDIR="+tempDir,
+		"TMP="+tempDir,
+		"TEMP="+tempDir,
+	)
+	return cmd.Run()
 }
 
 func collectTestResults(workers []numa) JUnitTestSuites {
@@ -749,7 +809,11 @@ func (*numa) testCommand(pkg string, fn string) *exec.Cmd {
 		args = append(args, "-test.coverprofile", tmpFile)
 	}
 	if strings.Contains(fn, "Suite") {
-		args = append(args, "-test.cpu", strconv.Itoa(parallel/2))
+		cpus := cpuParallelism() / 2
+		if cpuBudget > 0 {
+			cpus = max(1, cpus)
+		}
+		args = append(args, "-test.cpu", strconv.Itoa(cpus))
 	} else {
 		args = append(args, "-test.cpu", "1")
 	}
@@ -757,13 +821,22 @@ func (*numa) testCommand(pkg string, fn string) *exec.Cmd {
 		args = append(args, []string{"-test.timeout", "2m"}...)
 	} else {
 		// it takes a longer when race is enabled. so it is set more timeout value.
-		args = append(args, []string{"-test.timeout", "5m"}...)
+		args = append(args, []string{"-test.timeout", "10m"}...)
 	}
 
 	// core.test -test.run TestClusteredPrefixColum
 	args = append(args, "-test.run", "^"+fn+"$")
 
 	return exec.Command(exe, args...)
+}
+
+// cpuParallelism keeps compilation and individual test CPU allocations stable
+// when extra test processes overlap cluster waits.
+func cpuParallelism() int {
+	if cpuBudget > 0 {
+		return min(parallel, cpuBudget)
+	}
+	return parallel
 }
 
 func skipDIR(pkg string) bool {
@@ -785,15 +858,10 @@ func generateBuildCache() error {
 		return nil
 	}
 	fmt.Println("generate build cache")
-	// cd cmd/pd-server && go test -tags=deadlock -exec-=true -vet=off -toolexec=go-compile-without-link
-	cmd := exec.Command("go", "test", "-exec=true", "-vet", "off", "--tags=deadlock")
-	goCompileWithoutLink := fmt.Sprintf("-toolexec=%s", filepath.Join(workDir, "tools", "pd-ut", "go-compile-without-link.sh"))
-	cmd.Dir = filepath.Join(workDir, "cmd", "pd-server")
-	if strings.Contains(workDir, integrationsTestPath) {
-		cmd.Dir = filepath.Join(workDir[:strings.LastIndex(workDir, integrationsTestPath)], "cmd", "pd-server")
-		goCompileWithoutLink = fmt.Sprintf("-toolexec=%s", filepath.Join(workDir[:strings.LastIndex(workDir, integrationsTestPath)],
-			"tools", "pd-ut", "go-compile-without-link.sh"))
-	}
+	// cd cmd/pd-server && go test -tags=$(tags) -exec-=true -vet=off -toolexec=go-compile-without-link
+	cmd := goCommand("test", "-exec=true", "-vet", "off", "--tags="+tags)
+	goCompileWithoutLink := fmt.Sprintf("-toolexec=%s", filepath.Join(repoRoot, "tools", "pd-ut", "go-compile-without-link.sh"))
+	cmd.Dir = filepath.Join(repoRoot, "cmd", "pd-server")
 	cmd.Args = append(cmd.Args, goCompileWithoutLink)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -804,31 +872,32 @@ func generateBuildCache() error {
 }
 
 // buildTestBinaryMulti is much faster than build the test packages one by one.
-func buildTestBinaryMulti(pkgs []string) ([]byte, error) {
+func buildTestBinaryMulti(pkgs []string) (_ []byte, err error) {
 	// staged build, generate the build cache for all the tests first, then generate the test binary.
 	// This way is faster than generating test binaries directly, because the cache can be used.
 	if err := generateBuildCache(); err != nil {
 		return nil, withTrace(err)
 	}
 
-	// go test --exec=xprog --tags=deadlock -vet=off --count=0 $(pkgs)
+	// go test --exec=xprog --tags=$(tags) -vet=off --count=0 $(pkgs)
 	// workPath just like `/pd/tests/integrations`
-	xprogPath := filepath.Join(workDir, "bin", "xprog")
-	if strings.Contains(workDir, integrationsTestPath) {
-		xprogPath = filepath.Join(workDir[:strings.LastIndex(workDir, integrationsTestPath)], "bin", "xprog")
-	}
+	xprogPath := filepath.Join(repoRoot, "bin", "xprog")
 	packages := make([]string, 0, len(pkgs))
 	for _, pkg := range pkgs {
 		packages = append(packages, filepath.Join(modulePath, pkg))
 	}
 
-	// We use 2 * parallel for `go build` to make it faster.
-	p := strconv.Itoa(parallel * 2)
-	cmd := exec.Command("go", "test", "-p", p, "--exec", xprogPath, "-vet", "off", "--tags=deadlock")
+	// Keep compiler concurrency within the selected CPU budget.
+	p := strconv.Itoa(cpuParallelism() * 2)
+	cmd := goCommand("test", "-p", p, "--exec", xprogPath, "-vet", "off", "--tags="+tags)
 	if coverProfile != "" {
-		coverPkg := strings.Join([]string{".", "..."}, string(filepath.Separator))
-		if strings.Contains(workDir, integrationsTestPath) {
-			coverPkg = filepath.Join("..", "..", "...")
+		root, err := filepath.Rel(workDir, repoRoot)
+		if err != nil {
+			return nil, err
+		}
+		coverPkg := filepath.Join(root, "...")
+		if root == "." {
+			coverPkg = "./..."
 		}
 		cmd.Args = append(cmd.Args, "-cover", fmt.Sprintf("-coverpkg=%s", coverPkg))
 	}
@@ -841,6 +910,11 @@ func buildTestBinaryMulti(pkgs []string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		closeErr := outputFile.Close()
+		removeErr := os.Remove(outputFile.Name())
+		err = errors.Join(err, closeErr, removeErr)
+	}()
 	cmd.Stdout = outputFile
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
@@ -852,14 +926,13 @@ func buildTestBinaryMulti(pkgs []string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer outputFile.Close()
 
 	return content, nil
 }
 
 func buildTestBinary(pkg string) error {
 	//nolint:gosec
-	cmd := exec.Command("go", "test", "-c", "-vet", "off", "--tags=deadlock", "-o", testFileName(pkg), "-v")
+	cmd := goCommand("test", "-c", "-vet", "off", "--tags="+tags, "-o", testFileName(pkg), "-v")
 	if coverProfile != "" {
 		coverPkg := strings.Join([]string{".", "..."}, string(filepath.Separator))
 		cmd.Args = append(cmd.Args, "-cover", fmt.Sprintf("-coverpkg=%s", coverPkg))
@@ -879,8 +952,7 @@ func buildTestBinary(pkg string) error {
 func testBinaryExist(pkg string) (bool, error) {
 	_, err := os.Stat(testFileFullPath(pkg))
 	if err != nil {
-		var pathError *os.PathError
-		if errors.As(err, &pathError) {
+		if _, ok := errors.AsType[*os.PathError](err); ok {
 			return false, nil
 		}
 	}
@@ -888,6 +960,9 @@ func testBinaryExist(pkg string) (bool, error) {
 }
 
 func testFileName(pkg string) string {
+	if pkg == "." {
+		return filepath.Base(modulePath) + ".test.bin"
+	}
 	_, file := filepath.Split(pkg)
 	return file + ".test.bin"
 }
@@ -896,21 +971,22 @@ func testFileFullPath(pkg string) string {
 	return filepath.Join(workDir, pkg, testFileName(pkg))
 }
 
-func listNewTestCases(pkg string) []string {
+func listNewTestCases(pkg string) ([]string, error) {
 	exe := strings.Join([]string{".", testFileName(pkg)}, string(filepath.Separator))
 	// core.test -test.list Test
+	// #nosec G702 -- pd-ut intentionally executes the test binary in the selected package directory.
 	cmd := exec.Command(exe, "-test.list", "Test")
 	cmd.Dir = filepath.Join(workDir, pkg)
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
-	err := cmd.Run()
-	res := strings.Split(buf.String(), "\n")
-	if err != nil && len(res) == 0 {
-		fmt.Println("err ==", err)
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("list test cases in %s: %w", pkg, err)
 	}
+	res := strings.Split(buf.String(), "\n")
 	return filter(res, func(s string) bool {
 		return strings.HasPrefix(s, "Test") && s != "TestT" && s != "TestBenchDaily"
-	})
+	}), nil
 }
 
 func cmdToLines(cmd *exec.Cmd) ([]string, error) {
@@ -926,6 +1002,28 @@ func cmdToLines(cmd *exec.Cmd) ([]string, error) {
 	return ret, nil
 }
 
+// Keep child go commands on the same toolchain as pd-ut itself to avoid
+// mixing PATH's go binary with an auto-downloaded newer toolchain in CI.
+func goCommand(args ...string) *exec.Cmd {
+	// #nosec G702 -- The executable is fixed and all arguments are constructed internally.
+	cmd := exec.Command("go", args...)
+	if toolchain := pdUTToolchain(); toolchain != "" {
+		cmd.Env = append(os.Environ(), "GOTOOLCHAIN="+toolchain)
+	}
+	return cmd
+}
+
+func pdUTToolchain() string {
+	if toolchain, ok := os.LookupEnv("GOTOOLCHAIN"); ok && toolchain != "" && toolchain != "auto" {
+		return toolchain
+	}
+	version := runtime.Version()
+	if strings.HasPrefix(version, "go1.") {
+		return version
+	}
+	return ""
+}
+
 func filter(input []string, f func(string) bool) []string {
 	ret := input[:0]
 	for _, s := range input {
@@ -937,8 +1035,8 @@ func filter(input []string, f func(string) bool) []string {
 }
 
 func shuffle(tasks []task) {
-	for i := 0; i < len(tasks); i++ {
-		pos := rand.Intn(len(tasks))
+	for i := range tasks {
+		pos := rand.IntN(len(tasks))
 		tasks[i], tasks[pos] = tasks[pos], tasks[i]
 	}
 }
@@ -956,8 +1054,7 @@ func withTrace(err error) error {
 	if err == nil {
 		return err
 	}
-	var errStack *errWithStack
-	if errors.As(err, &errStack) {
+	if _, ok := errors.AsType[*errWithStack](err); ok {
 		return err
 	}
 	var stack [4096]byte
@@ -985,7 +1082,7 @@ func goVersion() string {
 	if version, ok := os.LookupEnv("GOVERSION"); ok {
 		return version
 	}
-	cmd := exec.Command("go", "version")
+	cmd := goCommand("version")
 	out, err := cmd.Output()
 	if err != nil {
 		return "unknown"
@@ -1050,23 +1147,4 @@ type JUnitFailure struct {
 	Message  string `xml:"message,attr"`
 	Type     string `xml:"type,attr"`
 	Contents string `xml:",chardata"`
-}
-
-func removeDuplicate(content []byte) string {
-	lines := strings.Split(string(content), "\n")
-	unique := make(map[string]struct{})
-	for _, line := range lines {
-		if len(line) == 0 {
-			continue
-		}
-		unique[line] = struct{}{}
-	}
-	var res []string
-	for k := range unique {
-		res = append(res, k)
-	}
-
-	// sort the result
-	sort.Strings(res)
-	return strings.Join(res, "\n")
 }

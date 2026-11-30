@@ -17,7 +17,9 @@ package server
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -33,11 +35,14 @@ import (
 	"github.com/pingcap/sysutil"
 
 	bs "github.com/tikv/pd/pkg/basicserver"
+	"github.com/tikv/pd/pkg/cgroup"
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/keyspace"
+	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/mcs/discovery"
-	mcsserver "github.com/tikv/pd/pkg/mcs/server"
+	"github.com/tikv/pd/pkg/mcs/server"
 	"github.com/tikv/pd/pkg/mcs/utils"
-	"github.com/tikv/pd/pkg/mcs/utils/constant"
+	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/member"
 	"github.com/tikv/pd/pkg/systimemon"
 	"github.com/tikv/pd/pkg/tso"
@@ -50,17 +55,17 @@ import (
 )
 
 var _ bs.Server = (*Server)(nil)
-var _ tso.ElectionMember = (*member.Participant)(nil)
+var _ member.Election = (*member.Participant)(nil)
 
 const serviceName = "TSO Service"
 
 // Server is the TSO server, and it implements bs.Server.
 type Server struct {
-	*mcsserver.BaseServer
+	*server.BaseServer
 	diagnosticspb.DiagnosticsServer
 
 	// Server state. 0 is not running, 1 is running.
-	isRunning int64
+	isRunning atomic.Int64
 
 	serverLoopCtx    context.Context
 	serverLoopCancel func()
@@ -78,6 +83,12 @@ type Server struct {
 	// for service registry
 	serviceID       *discovery.ServiceRegistryEntry
 	serviceRegister *discovery.ServiceRegister
+
+	// Cgroup Monitor
+	cgMonitor cgroup.Monitor
+
+	// advertiseListenHost is the host part of the advertise listen address
+	advertiseListenHost string
 }
 
 // Implement the following methods defined in bs.Server
@@ -86,14 +97,6 @@ type Server struct {
 func (s *Server) Name() string {
 	return s.cfg.Name
 }
-
-// ServiceName returns the name of the service.
-func (s *Server) ServiceName() string {
-	return s.ServiceDisplayName()
-}
-
-// ServiceDisplayName returns the service name used in startup logs.
-func (*Server) ServiceDisplayName() string { return serviceName }
 
 // GetBasicServer returns the basic server.
 func (s *Server) GetBasicServer() bs.Server {
@@ -151,22 +154,27 @@ func (s *Server) Run() (err error) {
 		return err
 	}
 
-	if s.serviceID, s.serviceRegister, err = utils.Register(s, constant.TSOServiceName); err != nil {
+	if s.serviceID, s.serviceRegister, err = utils.Register(s, mcs.TSOServiceName); err != nil {
 		return err
 	}
 
+	s.cgMonitor.StartMonitor(s.Context())
 	return s.startServer()
 }
 
 // Close closes the server.
 func (s *Server) Close() {
-	if !atomic.CompareAndSwapInt64(&s.isRunning, 1, 0) {
+	if !s.isRunning.CompareAndSwap(1, 0) {
 		// server is already closed
 		return
 	}
 
 	log.Info("closing tso server ...")
-	// close tso service loops in the keyspace group manager
+	s.cgMonitor.StopMonitor()
+	// Close the TSO service loops in the keyspace group manager, which also resigns the
+	// primary. The TSO service keeps handling the requests until the gRPC server stops, so
+	// they get the leader-change error once the allocators start to close, and the clients
+	// look for the new primary instead of reconnecting to this server.
 	s.keyspaceGroupManager.Close()
 	if err := s.serviceRegister.Deregister(); err != nil {
 		log.Error("failed to deregister the service", errs.ZapError(err))
@@ -182,44 +190,54 @@ func (s *Server) Close() {
 	log.Info("tso server is closed")
 }
 
-// IsServing implements basicserver. It returns whether the server is the leader
-// if there is embedded etcd, or the primary otherwise.
+// IsServing implements basicserver.
 func (s *Server) IsServing() bool {
-	return s.IsKeyspaceServing(constant.DefaultKeyspaceID, constant.DefaultKeyspaceGroupID)
+	keyspaceID := keyspace.GetBootstrapKeyspaceID()
+	return s.IsKeyspaceServingByGroup(keyspaceID, constant.DefaultKeyspaceGroupID)
 }
 
-// IsKeyspaceServing returns whether the server is the primary of the given keyspace.
-// TODO: update basicserver interface to support keyspace.
-func (s *Server) IsKeyspaceServing(keyspaceID, keyspaceGroupID uint32) bool {
-	if atomic.LoadInt64(&s.isRunning) == 0 {
+// IsKeyspaceServingByGroup returns whether the server is the primary of the given keyspace.
+// It only returns true when the keyspace ID matches the keyspace group ID.
+func (s *Server) IsKeyspaceServingByGroup(keyspaceID, keyspaceGroupID uint32) bool {
+	if s.isRunning.Load() == 0 {
 		return false
 	}
+	// We need to check if the keyspace group ID is expected for the given keyspace ID.
+	// It is necessary because checkKeyspaceGroupLeadership will correct the keyspace group ID automatically if keyspace serves.
+	_, _, expected, _, err := s.keyspaceGroupManager.FindGroupByKeyspaceID(keyspaceID)
+	if keyspaceGroupID != expected || err != nil {
+		return false
+	}
+	return s.checkKeyspaceGroupLeadership(keyspaceID, keyspaceGroupID)
+}
 
-	member, err := s.keyspaceGroupManager.GetElectionMember(
+func (s *Server) checkKeyspaceGroupLeadership(keyspaceID, keyspaceGroupID uint32) bool {
+	member, err := s.keyspaceGroupManager.GetMember(
 		keyspaceID, keyspaceGroupID)
 	if err != nil {
-		log.Error("failed to get election member", errs.ZapError(err))
+		log.Error("failed to get member", errs.ZapError(err))
 		return false
 	}
-	return member.IsLeader()
+	return member.IsServing()
 }
 
-// GetLeaderListenUrls gets service endpoints from the leader in election group.
+// GetServingUrls gets service endpoints.
 // The entry at the index 0 is the primary's service endpoint.
-func (s *Server) GetLeaderListenUrls() []string {
-	member, err := s.keyspaceGroupManager.GetElectionMember(
-		constant.DefaultKeyspaceID, constant.DefaultKeyspaceGroupID)
+func (s *Server) GetServingUrls() []string {
+	keyspaceID := keyspace.GetBootstrapKeyspaceID()
+	member, err := s.keyspaceGroupManager.GetMember(
+		keyspaceID, constant.DefaultKeyspaceGroupID)
 	if err != nil {
-		log.Error("failed to get election member", errs.ZapError(err))
+		log.Error("failed to get member", errs.ZapError(err))
 		return nil
 	}
 
-	return member.GetLeaderListenUrls()
+	return member.GetServingUrls()
 }
 
-// GetMember returns the election member of the given keyspace and keyspace group.
-func (s *Server) GetMember(keyspaceID, keyspaceGroupID uint32) (tso.ElectionMember, error) {
-	member, err := s.keyspaceGroupManager.GetElectionMember(keyspaceID, keyspaceGroupID)
+// GetMember returns the member of the given keyspace and keyspace group.
+func (s *Server) GetMember(keyspaceID, keyspaceGroupID uint32) (member.Election, error) {
+	member, err := s.keyspaceGroupManager.GetMember(keyspaceID, keyspaceGroupID)
 	if err != nil {
 		return nil, err
 	}
@@ -228,11 +246,11 @@ func (s *Server) GetMember(keyspaceID, keyspaceGroupID uint32) (tso.ElectionMemb
 
 // ResignPrimary resigns the primary of the given keyspace.
 func (s *Server) ResignPrimary(keyspaceID, keyspaceGroupID uint32) error {
-	member, err := s.keyspaceGroupManager.GetElectionMember(keyspaceID, keyspaceGroupID)
+	member, err := s.keyspaceGroupManager.GetMember(keyspaceID, keyspaceGroupID)
 	if err != nil {
 		return err
 	}
-	member.ResetLeader()
+	member.Resign()
 	return nil
 }
 
@@ -247,7 +265,7 @@ func (*Server) AddServiceReadyCallback(...func(context.Context) error) {
 
 // IsClosed checks if the server loop is closed
 func (s *Server) IsClosed() bool {
-	return atomic.LoadInt64(&s.isRunning) == 0
+	return s.isRunning.Load() == 0
 }
 
 // GetKeyspaceGroupManager returns the manager of keyspace group.
@@ -349,21 +367,38 @@ func (s *Server) startServer() (err error) {
 		cb()
 	}
 
-	atomic.StoreInt64(&s.isRunning, 1)
+	s.isRunning.Store(1)
 	return nil
 }
 
 // CreateServer creates the Server
 func CreateServer(ctx context.Context, cfg *Config) *Server {
+	addr := cfg.GetAdvertiseListenAddr()
+	parsed, err := url.Parse(addr)
+	advertiseListenHost := ""
+	if err != nil {
+		if _, _, splitErr := net.SplitHostPort(addr); splitErr != nil {
+			panic(fmt.Sprintf("invalid advertise listen address: %s", addr))
+		}
+		advertiseListenHost = addr
+	} else {
+		advertiseListenHost = parsed.Host
+		if advertiseListenHost == "" {
+			if _, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+				advertiseListenHost = addr
+			}
+		}
+	}
 	svr := &Server{
-		BaseServer:        mcsserver.NewBaseServer(ctx),
-		DiagnosticsServer: sysutil.NewDiagnosticsServer(cfg.Log.File.Filename),
-		cfg:               cfg,
+		BaseServer:          server.NewBaseServer(ctx),
+		DiagnosticsServer:   sysutil.NewDiagnosticsServer(cfg.Log.File.Filename),
+		cfg:                 cfg,
+		advertiseListenHost: advertiseListenHost,
 	}
 	return svr
 }
 
 // CreateServerWrapper encapsulates the configuration/log/metrics initialization and create the server
 func CreateServerWrapper(cmd *cobra.Command, args []string) {
-	mcsserver.RunCommand(cmd, args, CreateServer, NewConfig)
+	server.RunCommand(cmd, args, serviceName, CreateServer, NewConfig)
 }

@@ -24,27 +24,36 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"go.uber.org/goleak"
 	"go.uber.org/zap/zapcore"
+	"google.golang.org/grpc"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 
+	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/opt"
 	cctx "github.com/tikv/pd/client/pkg/connectionctx"
+	"github.com/tikv/pd/client/pkg/retry"
 	sd "github.com/tikv/pd/client/servicediscovery"
 )
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
 
 type mockTSOServiceProvider struct {
 	option       *opt.Option
 	createStream func(ctx context.Context) *tsoStream
 	conCtxMgr    *cctx.Manager[*tsoStream]
+	svcDiscovery sd.ServiceDiscovery
 }
 
 func newMockTSOServiceProvider(option *opt.Option, createStream func(ctx context.Context) *tsoStream) *mockTSOServiceProvider {
 	return &mockTSOServiceProvider{
 		option:       option,
 		createStream: createStream,
-		conCtxMgr:    cctx.NewManager[*tsoStream](),
+		conCtxMgr:    newConnectionCtxManager(),
 	}
 }
 
@@ -52,7 +61,10 @@ func (m *mockTSOServiceProvider) getOption() *opt.Option {
 	return m.option
 }
 
-func (*mockTSOServiceProvider) getServiceDiscovery() sd.ServiceDiscovery {
+func (m *mockTSOServiceProvider) getServiceDiscovery() sd.ServiceDiscovery {
+	if m.svcDiscovery != nil {
+		return m.svcDiscovery
+	}
 	return sd.NewMockServiceDiscovery([]string{mockStreamURL}, nil)
 }
 
@@ -64,14 +76,14 @@ func (m *mockTSOServiceProvider) updateConnectionCtxs(ctx context.Context) bool 
 	if m.conCtxMgr.Exist(mockStreamURL) {
 		return true
 	}
+	cctx, cancel := context.WithCancel(ctx)
 	var stream *tsoStream
 	if m.createStream == nil {
-		stream = newTSOStream(ctx, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
+		stream = newTSOStream(cctx, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
 	} else {
 		stream = m.createStream(ctx)
 	}
-	m.conCtxMgr.Store(ctx, mockStreamURL, stream)
-	return true
+	return m.conCtxMgr.Store(cctx, cancel, mockStreamURL, stream)
 }
 
 type testTSODispatcherSuite struct {
@@ -93,19 +105,18 @@ func (s *testTSODispatcherSuite) SetupTest() {
 	s.option.Timeout = time.Hour
 	// As the internal logic of the tsoDispatcher allows it to create streams multiple times, but our tests needs
 	// single stable access to the inner stream, we do not allow it to create it more than once in these tests.
-	creating := new(atomic.Bool)
 	// To avoid data race on reading `stream` and `streamInner` fields.
 	created := new(atomic.Bool)
+	streamCreated := make(chan struct{})
+	var streamCreatedOnce sync.Once
 	createStream := func(ctx context.Context) *tsoStream {
-		if !creating.CompareAndSwap(false, true) {
-			s.re.FailNow("testTSODispatcherSuite: trying to create stream more than once, which is unsupported in this tests")
-		}
 		s.streamInner = newMockTSOStreamImpl(ctx, resultModeGenerateOnSignal)
 		s.stream = newTSOStream(ctx, mockStreamURL, s.streamInner)
 		created.Store(true)
+		streamCreatedOnce.Do(func() { close(streamCreated) })
 		return s.stream
 	}
-	s.dispatcher = newTSODispatcher(context.Background(), defaultMaxTSOBatchSize, newMockTSOServiceProvider(s.option, createStream))
+	s.dispatcher = newTSODispatcher(context.Background(), newMockTSOServiceProvider(s.option, createStream))
 	s.reqPool = &sync.Pool{
 		New: func() any {
 			return &Request{
@@ -126,9 +137,7 @@ func (s *testTSODispatcherSuite) SetupTest() {
 		req := s.sendReq(ctx)
 		s.reqMustNotReady(req)
 		// Wait until created
-		for !created.Load() {
-			time.Sleep(time.Millisecond)
-		}
+		<-streamCreated
 		s.streamInner.generateNext()
 		s.reqMustReady(req)
 	}
@@ -176,9 +185,71 @@ func (s *testTSODispatcherSuite) reqMustReady(req *Request) (physical int64, log
 	return physical, logical
 }
 
+func (s *testTSODispatcherSuite) TestEvictStreamWithBatchOnIt() {
+	conCtxMgr := s.dispatcher.provider.getConnectionCtxMgr()
+	// Serve the next batch with a stream bound to the context of its connection, so that
+	// canceling the connection fails the batch on it.
+	oldCtx, oldCancel := context.WithCancel(context.Background())
+	defer oldCancel()
+	oldInner := newMockTSOStreamImpl(oldCtx, resultModeGenerateOnSignal)
+	defer oldInner.stop()
+	s.re.True(conCtxMgr.Store(oldCtx, oldCancel, mockStreamURL, newTSOStream(oldCtx, mockStreamURL, oldInner), true))
+	req := s.sendReq(context.Background())
+	s.reqMustNotReady(req)
+
+	// Overwriting the stream evicts it, which fails the batch on it with an error that GetTS retries.
+	newCtx, newCancel := context.WithCancel(context.Background())
+	defer newCancel()
+	newInner := newMockTSOStreamImpl(newCtx, resultModeGenerateOnSignal)
+	// Keep the timestamps above those already returned by the stream created in SetupTest.
+	newInner.resGenPhysical += 10000
+	defer newInner.stop()
+	s.re.True(conCtxMgr.CleanAllAndStore(newCtx, newCancel, "new-url", newTSOStream(newCtx, "new-url", newInner)))
+	s.re.Error(oldCtx.Err())
+	_, _, err := req.waitTimeout(time.Second)
+	s.re.True(errs.ErrClientTSOStreamClosed.Equal(err), "%v", err)
+
+	// A retried request is served by the new stream.
+	req = s.sendReq(context.Background())
+	s.reqMustNotReady(req)
+	newInner.generateNext()
+	s.reqMustReady(req)
+}
+
 func TestTSODispatcherTestSuite(t *testing.T) {
 	suite.Run(t, new(testTSODispatcherSuite))
 }
+
+type countingServiceDiscovery struct {
+	removeCount   atomic.Int32
+	scheduleCount atomic.Int32
+}
+
+func (*countingServiceDiscovery) Init() error                                        { return nil }
+func (*countingServiceDiscovery) Close()                                             {}
+func (*countingServiceDiscovery) GetClusterID() uint64                               { return 0 }
+func (*countingServiceDiscovery) GetKeyspaceID() uint32                              { return 0 }
+func (*countingServiceDiscovery) SetKeyspaceID(uint32)                               {}
+func (*countingServiceDiscovery) GetKeyspaceGroupID() uint32                         { return 0 }
+func (*countingServiceDiscovery) GetServiceURLs() []string                           { return nil }
+func (*countingServiceDiscovery) GetServingEndpointClientConn() *grpc.ClientConn     { return nil }
+func (*countingServiceDiscovery) GetClientConns() *sync.Map                          { return &sync.Map{} }
+func (*countingServiceDiscovery) GetServingURL() string                              { return "" }
+func (*countingServiceDiscovery) GetBackupURLs() []string                            { return nil }
+func (*countingServiceDiscovery) GetServiceClient() sd.ServiceClient                 { return nil }
+func (*countingServiceDiscovery) GetServiceClientByKind(sd.APIKind) sd.ServiceClient { return nil }
+func (*countingServiceDiscovery) GetAllServiceClients() []sd.ServiceClient           { return nil }
+func (*countingServiceDiscovery) GetOrCreateGRPCConn(string) (*grpc.ClientConn, error) {
+	return nil, nil
+}
+func (s *countingServiceDiscovery) RemoveClientConn(string) { s.removeCount.Add(1) }
+func (s *countingServiceDiscovery) ScheduleCheckMemberChanged() {
+	s.scheduleCount.Add(1)
+}
+func (*countingServiceDiscovery) CheckMemberChanged() error                                      { return nil }
+func (*countingServiceDiscovery) ExecAndAddLeaderSwitchedCallback(sd.LeaderSwitchedCallbackFunc) {}
+func (*countingServiceDiscovery) AddLeaderSwitchedCallback(sd.LeaderSwitchedCallbackFunc)        {}
+func (*countingServiceDiscovery) AddMembersChangedCallback(func())                               {}
 
 func (s *testTSODispatcherSuite) TestBasic() {
 	ctx := context.Background()
@@ -186,6 +257,152 @@ func (s *testTSODispatcherSuite) TestBasic() {
 	s.reqMustNotReady(req)
 	s.streamInner.generateNext()
 	s.reqMustReady(req)
+	// close one context and check if the dispatcher can still work
+	s.dispatcher.closeContext(mockStreamURL)
+	s.streamInner.generateNext()
+	req = s.sendReq(ctx)
+	s.reqMustNotReady(req)
+}
+
+func (s *testTSODispatcherSuite) TestDispatchRequestCancellationAfterEnqueue() {
+	for _, target := range []string{"request", "client", "tso-client"} {
+		s.Run(target, func() {
+			re := require.New(s.T())
+			requestCtx, cancelRequest := context.WithCancel(context.Background())
+			defer cancelRequest()
+			clientCtx, cancelClient := context.WithCancel(context.Background())
+			defer cancelClient()
+			tsoCtx, cancelTSO := context.WithCancel(context.Background())
+			defer cancelTSO()
+			cancel := map[string]context.CancelFunc{
+				"request": cancelRequest, "client": cancelClient, "tso-client": cancelTSO,
+			}[target]
+			canceledAfterEnqueue := false
+			re.NoError(failpoint.EnableCall("github.com/tikv/pd/client/clients/tso/afterPushTSORequest", func() {
+				cancel()
+				canceledAfterEnqueue = true
+			}))
+			defer func() {
+				re.NoError(failpoint.Disable("github.com/tikv/pd/client/clients/tso/afterPushTSORequest"))
+			}()
+
+			cli := &Cli{ctx: tsoCtx}
+			cli.dispatcher.Store(s.dispatcher)
+			req := s.getReq(requestCtx)
+			req.clientCtx = clientCtx
+			retryable, err := cli.DispatchRequest(req)
+			re.True(canceledAfterEnqueue, "cancellation must happen after the request is enqueued")
+			re.False(retryable)
+			// An enqueue must not report an error that makes innerClient finish it again.
+			re.NoError(err)
+			re.Empty(req.done, "only the dispatcher may complete the enqueued request")
+
+			s.streamInner.generateNext()
+			select {
+			case err = <-req.done:
+				re.NoError(err)
+			case <-time.After(time.Second):
+				s.T().Fatal("dispatcher did not complete the enqueued request")
+			}
+			re.Positive(req.physical)
+			re.Positive(req.logical)
+		})
+	}
+}
+
+func TestPushToClosedDispatcher(t *testing.T) {
+	for _, target := range []string{"before-enqueue", "after-enqueue"} {
+		t.Run(target, func(t *testing.T) {
+			re := require.New(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			td := &tsoDispatcher{ctx: ctx, cancel: cancel, tsoRequestCh: make(chan *Request, 1)}
+			t.Cleanup(td.close)
+			if target == "before-enqueue" {
+				td.close()
+			} else {
+				re.NoError(failpoint.EnableCall("github.com/tikv/pd/client/clients/tso/afterPushTSORequest", func() {
+					// Cancel without draining so push must complete the enqueued request.
+					td.cancel()
+				}))
+				t.Cleanup(func() {
+					re.NoError(failpoint.Disable("github.com/tikv/pd/client/clients/tso/afterPushTSORequest"))
+				})
+			}
+			req := &Request{requestCtx: context.Background(), clientCtx: context.Background(), done: make(chan error, 1)}
+			td.push(req)
+			select {
+			case err := <-req.done:
+				re.ErrorIs(err, context.Canceled)
+			default:
+				t.Fatal("request sent to a closed dispatcher was not completed")
+			}
+			re.Empty(td.tsoRequestCh)
+		})
+	}
+}
+
+func TestPushCancellationWithFullQueue(t *testing.T) {
+	for _, target := range []string{"request", "client", "dispatcher"} {
+		t.Run(target, func(t *testing.T) {
+			re := require.New(t)
+			requestCtx, cancelRequest := context.WithCancel(context.Background())
+			defer cancelRequest()
+			clientCtx, cancelClient := context.WithCancel(context.Background())
+			defer cancelClient()
+			ctx, cancelDispatcher := context.WithCancel(context.Background())
+			td := &tsoDispatcher{ctx: ctx, cancel: cancelDispatcher, tsoRequestCh: make(chan *Request, 1)}
+			// No consumer can free this slot before cleanup.
+			td.tsoRequestCh <- &Request{done: make(chan error, 1)}
+			req := &Request{requestCtx: requestCtx, clientCtx: clientCtx, done: make(chan error, 1)}
+			pushed := make(chan struct{})
+			go func() {
+				td.push(req)
+				close(pushed)
+			}()
+			t.Cleanup(func() {
+				td.close()
+				<-pushed
+			})
+			cancel := map[string]context.CancelFunc{
+				"request": cancelRequest, "client": cancelClient, "dispatcher": cancelDispatcher,
+			}[target]
+			cancel()
+			select {
+			case <-pushed:
+			case <-time.After(time.Second):
+				t.Fatal("enqueue did not stop after cancellation")
+			}
+			select {
+			case err := <-req.done:
+				re.ErrorIs(err, context.Canceled)
+			default:
+				t.Fatal("canceled request was not completed")
+			}
+		})
+	}
+}
+
+func (s *testTSODispatcherSuite) TestHandleProcessRequestErrorRemoveConnOnCalleeMismatch() {
+	svcDiscovery := &countingServiceDiscovery{}
+	td := newTSODispatcher(context.Background(), &mockTSOServiceProvider{
+		option:       s.option,
+		conCtxMgr:    cctx.NewManager[*tsoStream](),
+		svcDiscovery: svcDiscovery,
+	})
+	defer td.close()
+	bo := retry.InitialBackoffer(time.Millisecond, time.Millisecond, time.Millisecond)
+
+	ok := td.handleProcessRequestError(
+		context.Background(),
+		bo,
+		cctx.NewManager[*tsoStream](),
+		mockStreamURL,
+		fmt.Errorf("%s", errs.MismatchCalleeIDErr),
+	)
+
+	s.re.True(ok)
+	s.re.Equal(int32(1), svcDiscovery.removeCount.Load())
+	s.re.Zero(svcDiscovery.scheduleCount.Load())
 }
 
 func (s *testTSODispatcherSuite) checkIdleTokenCount(expectedTotal int) {
@@ -245,13 +462,7 @@ func (s *testTSODispatcherSuite) testStaticConcurrencyImpl(concurrency int) {
 	// Also note that in current implementation, the tsoStream tries to receive the next result before checking
 	// the `tsoStream.pendingRequests` queue. Changing this behavior may need to update this test.
 	for i := range tokenCount + 3 {
-		expectedPending := tokenCount + 1 - i
-		if expectedPending > tokenCount {
-			expectedPending = tokenCount
-		}
-		if expectedPending < 0 {
-			expectedPending = 0
-		}
+		expectedPending := max(min(tokenCount+1-i, tokenCount), 0)
 
 		// Spin for a while as the dispatcher loop may have not finished sending next batch to pendingRequests
 		spinStart := time.Now()
@@ -350,7 +561,7 @@ func BenchmarkTSODispatcherHandleRequests(b *testing.B) {
 		return req
 	}
 
-	dispatcher := newTSODispatcher(ctx, defaultMaxTSOBatchSize, newMockTSOServiceProvider(opt.NewOption(), nil))
+	dispatcher := newTSODispatcher(ctx, newMockTSOServiceProvider(opt.NewOption(), nil))
 	var wg sync.WaitGroup
 	wg.Add(1)
 
@@ -361,7 +572,7 @@ func BenchmarkTSODispatcherHandleRequests(b *testing.B) {
 	}()
 
 	b.ResetTimer()
-	for range b.N {
+	for b.Loop() {
 		req := getReq()
 		dispatcher.push(req)
 		_, _, err := req.Wait()

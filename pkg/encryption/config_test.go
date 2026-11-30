@@ -29,7 +29,8 @@ func TestAdjustDefaultValue(t *testing.T) {
 	err := config.Adjust()
 	re.NoError(err)
 	re.Equal(methodPlaintext, config.DataEncryptionMethod)
-	defaultRotationPeriod, _ := time.ParseDuration(defaultDataKeyRotationPeriod)
+	defaultRotationPeriod, err := time.ParseDuration(defaultDataKeyRotationPeriod)
+	re.NoError(err)
 	re.Equal(defaultRotationPeriod, config.DataKeyRotationPeriod.Duration)
 	re.Equal(masterKeyTypePlaintext, config.MasterKey.Type)
 }
@@ -50,4 +51,28 @@ func TestAdjustInvalidMasterKeyType(t *testing.T) {
 	re := require.New(t)
 	config := &Config{MasterKey: MasterKeyConfig{Type: "unknown"}}
 	re.Error(config.Adjust())
+}
+
+func TestAdjustEncryptionMasterKey(t *testing.T) {
+	for _, method := range []string{"", methodPlaintext, methodAes128Ctr, methodAes192Ctr, methodAes256Ctr} {
+		for _, masterKeyType := range []string{"", masterKeyTypePlaintext, masterKeyTypeFile, masterKeyTypeKMS} {
+			t.Run(method+"/"+masterKeyType, func(t *testing.T) {
+				re := require.New(t)
+				config := &Config{
+					DataEncryptionMethod: method,
+					MasterKey: MasterKeyConfig{
+						Type:                masterKeyType,
+						MasterKeyFileConfig: MasterKeyFileConfig{FilePath: "/path/to/master-key"},
+						MasterKeyKMSConfig: MasterKeyKMSConfig{
+							KmsKeyID:  "test-key-id",
+							KmsRegion: "us-west-2",
+						},
+					},
+				}
+				// Master-key safety depends on the persisted dictionary at manager startup.
+				re.NoError(config.Adjust())
+				re.NoError(config.Adjust())
+			})
+		}
+	}
 }

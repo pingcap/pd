@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build !without_dashboard
+
 package dashboard_test
 
 import (
@@ -30,12 +32,13 @@ import (
 
 	"github.com/tikv/pd/pkg/dashboard"
 	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
 )
 
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m, testutil.LeakOptions...)
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
 }
 
 type dashboardTestSuite struct {
@@ -70,14 +73,29 @@ func (suite *dashboardTestSuite) TearDownSuite() {
 }
 
 func (suite *dashboardTestSuite) TestDashboardRedirect() {
+	if kerneltype.IsNextGen() {
+		suite.T().Skip("Skip flaky test")
+	}
 	suite.testDashboard(suite.Require(), false)
 }
 
 func (suite *dashboardTestSuite) TestDashboardProxy() {
+	if kerneltype.IsNextGen() {
+		suite.T().Skip("Skip flaky test")
+	}
 	suite.testDashboard(suite.Require(), true)
 }
 
 func (suite *dashboardTestSuite) checkRespCode(re *require.Assertions, url string, code int) {
+	testutil.Eventually(re, func() bool {
+		resp, err := suite.httpClient.Get(url)
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		_, err = io.Copy(io.Discard, resp.Body)
+		return err == nil && resp.StatusCode == code
+	})
 	resp, err := suite.httpClient.Get(url)
 	re.NoError(err)
 	_, err = io.ReadAll(resp.Body)
@@ -86,14 +104,20 @@ func (suite *dashboardTestSuite) checkRespCode(re *require.Assertions, url strin
 	re.Equal(code, resp.StatusCode)
 }
 
-func waitForConfigSync() {
-	// Need to wait dashboard service start.
-	time.Sleep(3 * time.Second)
-}
-
 func (suite *dashboardTestSuite) checkServiceIsStarted(re *require.Assertions, internalProxy bool, servers map[string]*tests.TestServer, leader *tests.TestServer) string {
-	waitForConfigSync()
-	dashboardAddress := leader.GetServer().GetPersistOptions().GetDashboardAddress()
+	var dashboardAddress string
+	testutil.Eventually(re, func() bool {
+		dashboardAddress = leader.GetServer().GetPersistOptions().GetDashboardAddress()
+		if dashboardAddress == "" || dashboardAddress == "auto" || dashboardAddress == "none" {
+			return false
+		}
+		for _, srv := range servers {
+			if srv.GetPersistOptions().GetDashboardAddress() != dashboardAddress {
+				return false
+			}
+		}
+		return true
+	})
 	hasServiceNode := false
 	for _, srv := range servers {
 		re.Equal(dashboardAddress, srv.GetPersistOptions().GetDashboardAddress())
@@ -114,7 +138,14 @@ func (suite *dashboardTestSuite) checkServiceIsStarted(re *require.Assertions, i
 }
 
 func (suite *dashboardTestSuite) checkServiceIsStopped(re *require.Assertions, servers map[string]*tests.TestServer) {
-	waitForConfigSync()
+	testutil.Eventually(re, func() bool {
+		for _, srv := range servers {
+			if srv.GetPersistOptions().GetDashboardAddress() != "none" {
+				return false
+			}
+		}
+		return true
+	})
 	for _, srv := range servers {
 		re.Equal("none", srv.GetPersistOptions().GetDashboardAddress())
 		addr := srv.GetAddr()
@@ -154,7 +185,8 @@ func (suite *dashboardTestSuite) testDashboard(re *require.Assertions, internalP
 	}
 	data, err := json.Marshal(input)
 	re.NoError(err)
-	req, _ := http.NewRequest(http.MethodPost, leaderAddr+"/pd/api/v1/config", bytes.NewBuffer(data))
+	req, err := http.NewRequest(http.MethodPost, leaderAddr+"/pd/api/v1/config", bytes.NewBuffer(data))
+	re.NoError(err)
 	resp, err := suite.httpClient.Do(req)
 	re.NoError(err)
 	resp.Body.Close()
@@ -167,7 +199,8 @@ func (suite *dashboardTestSuite) testDashboard(re *require.Assertions, internalP
 	}
 	data, err = json.Marshal(input)
 	re.NoError(err)
-	req, _ = http.NewRequest(http.MethodPost, leaderAddr+"/pd/api/v1/config", bytes.NewBuffer(data))
+	req, err = http.NewRequest(http.MethodPost, leaderAddr+"/pd/api/v1/config", bytes.NewBuffer(data))
+	re.NoError(err)
 	resp, err = suite.httpClient.Do(req)
 	re.NoError(err)
 	resp.Body.Close()

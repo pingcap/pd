@@ -18,7 +18,9 @@ import (
 	"context"
 	"testing"
 
+	"github.com/sasha-s/go-deadlock"
 	"github.com/stretchr/testify/suite"
+	"go.uber.org/goleak"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
@@ -27,7 +29,14 @@ import (
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/schedule/config"
+	"github.com/tikv/pd/pkg/utils/testutil"
 )
+
+func TestMain(m *testing.M) {
+	// Pooled timers cannot cross synctest bubble boundaries.
+	deadlock.Opts.TimerPool = deadlock.TimerPoolDisabled
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
+}
 
 type operatorBuilderTestSuite struct {
 	suite.Suite
@@ -80,6 +89,16 @@ func (suite *operatorBuilderTestSuite) TestNewBuilder() {
 	region = region.Clone(core.WithLeader(nil))
 	builder = NewBuilder("test", suite.cluster, region)
 	re.Error(builder.err)
+}
+
+func (suite *operatorBuilderTestSuite) TestLabelMatchCaseInsensitive() {
+	re := suite.Require()
+	suite.cluster.AddLabelsStore(11, 0, map[string]string{"zone": "Z1", "host": "H1"})
+	suite.cluster.AddLabelsStore(12, 0, map[string]string{"zone": "Z1", "host": "H2"})
+	builder := suite.newBuilder()
+	re.Equal(2, builder.labelMatch(1, 11))
+	re.Equal(1, builder.labelMatch(1, 12))
+	re.Equal(0, builder.labelMatch(8, 11))
 }
 
 func (suite *operatorBuilderTestSuite) newBuilder() *Builder {

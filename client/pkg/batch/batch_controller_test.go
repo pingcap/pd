@@ -19,7 +19,12 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 )
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
 
 const testMaxBatchSize = 20
 
@@ -85,8 +90,7 @@ func TestFinishCollectedRequests(t *testing.T) {
 }
 
 func TestFetchPendingRequests(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	re := require.New(t)
 	bc := NewController[int](testMaxBatchSize, nil, nil)

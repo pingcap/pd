@@ -22,17 +22,24 @@ import "time"
 
 // TestRequestInfo is used to test the request info interface.
 type TestRequestInfo struct {
-	isWrite    bool
-	writeBytes uint64
-	storeID    uint64
+	isWrite            bool
+	writeBytes         uint64
+	numReplicas        int64
+	storeID            uint64
+	accessType         AccessLocationType
+	requestSource      string
+	predictedReadBytes uint64
+	isCop              bool
 }
 
 // NewTestRequestInfo creates a new TestRequestInfo.
-func NewTestRequestInfo(isWrite bool, writeBytes uint64, storeID uint64) *TestRequestInfo {
+func NewTestRequestInfo(isWrite bool, writeBytes uint64, storeID uint64, locationType AccessLocationType) *TestRequestInfo {
 	return &TestRequestInfo{
-		isWrite:    isWrite,
-		writeBytes: writeBytes,
-		storeID:    storeID,
+		isWrite:     isWrite,
+		writeBytes:  writeBytes,
+		numReplicas: 1,
+		storeID:     storeID,
+		accessType:  locationType,
 	}
 }
 
@@ -52,8 +59,33 @@ func (tri *TestRequestInfo) StoreID() uint64 {
 }
 
 // ReplicaNumber implements the RequestInfo interface.
-func (*TestRequestInfo) ReplicaNumber() int64 {
-	return 1
+func (tri *TestRequestInfo) ReplicaNumber() int64 {
+	return tri.numReplicas
+}
+
+// RequestSize implements the RequestSize interface.
+func (tri *TestRequestInfo) RequestSize() uint64 {
+	return tri.writeBytes
+}
+
+// AccessLocationType implements the AccessLocationType interface.
+func (tri *TestRequestInfo) AccessLocationType() AccessLocationType {
+	return tri.accessType
+}
+
+// RequestSource implements the optional request-source provider recognized by the controller.
+func (tri *TestRequestInfo) RequestSource() string {
+	return tri.requestSource
+}
+
+// PredictedReadBytes implements the optional predictedReadBytesProvider interface.
+func (tri *TestRequestInfo) PredictedReadBytes() uint64 {
+	return tri.predictedReadBytes
+}
+
+// IsCop implements the optional copRequestInfo interface.
+func (tri *TestRequestInfo) IsCop() bool {
+	return tri.isCop
 }
 
 // TestResponseInfo is used to test the response info interface.
@@ -85,4 +117,9 @@ func (tri *TestResponseInfo) KVCPU() time.Duration {
 // Succeed implements the ResponseInfo interface.
 func (tri *TestResponseInfo) Succeed() bool {
 	return tri.succeed
+}
+
+// ResponseSize implements the ResponseSize interface.
+func (tri *TestResponseInfo) ResponseSize() uint64 {
+	return tri.readBytes
 }

@@ -1,0 +1,309 @@
+// Copyright 2026 TiKV Project Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package cluster
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
+
+	"github.com/tikv/pd/pkg/codec"
+	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/mock/mockid"
+	"github.com/tikv/pd/pkg/schedule/hbstream"
+	"github.com/tikv/pd/pkg/schedule/labeler"
+	"github.com/tikv/pd/pkg/schedule/scatter"
+	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/utils/testutil"
+)
+
+type rejectedSplitIDAllocator struct {
+	*mockid.IDAllocator
+	calls int
+}
+
+func (a *rejectedSplitIDAllocator) Alloc(uint32) (uint64, uint32, error) {
+	a.calls++
+	return 0, 0, errors.New("unexpected split ID allocation")
+}
+
+func TestHandleAskBatchSplitRejectsInvalidRequestBeforeAllocation(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		count   uint32
+		peers   int
+		newer   bool
+		message string
+	}{
+		{"count limit", core.MaxBatchSplitCount + 1, 0, false, "exceeds maximum"},
+		{"count overflow", math.MaxUint32, 0, false, "exceeds maximum"},
+		{"peer product", core.MaxBatchSplitCount, 32766, true, "split response exceeds maximum"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cluster, _ := newSplitScatterTestCluster(t)
+			original := cluster.id
+			allocator := &rejectedSplitIDAllocator{IDAllocator: mockid.NewIDAllocator()}
+			cluster.id = allocator
+			region := cluster.GetRegion(100)
+			meta := region.GetMeta()
+			if test.peers != 0 {
+				peers := make([]*metapb.Peer, test.peers)
+				for i := range peers {
+					peers[i] = &metapb.Peer{Id: uint64(i + 1), StoreId: uint64(i + 1)}
+				}
+				meta = region.Clone(core.SetPeers(peers)).GetMeta()
+				if test.newer {
+					meta.RegionEpoch.ConfVer++
+				}
+			}
+			request := &pdpb.AskBatchSplitRequest{Region: meta, SplitCount: test.count}
+			require.Less(t, request.Size(), 1<<20)
+			resp, err := cluster.HandleAskBatchSplit(request)
+			require.Zero(t, allocator.calls, "invalid requests must not reach the allocator")
+			require.ErrorContains(t, err, test.message)
+			require.Nil(t, resp)
+
+			request.Region = region.Clone(core.SetRegionVersion(0)).GetMeta()
+			resp, err = cluster.HandleAskBatchSplit(request)
+			require.ErrorContains(t, err, "invalid region epoch")
+			require.Nil(t, resp)
+			require.Zero(t, allocator.calls, "region validation must precede count validation and allocation")
+
+			cluster.id = original
+			request.Region = region.GetMeta()
+			request.SplitCount = 1
+			resp, err = cluster.HandleAskBatchSplit(request)
+			require.NoError(t, err)
+			require.Len(t, resp.GetIds(), 1)
+		})
+	}
+}
+
+const (
+	// CPU usage is only populated to mimic load-split region heartbeat data.
+	// Current split-scatter dispatch does not rank pending regions by CPU.
+	splitScatterNoCPUUsage       uint64 = 0
+	splitScatterReportedCPUUsage uint64 = 1
+)
+
+func TestHandleAskBatchSplitSchedulesSplitScatterInPatrol(t *testing.T) {
+	re := require.New(t)
+	cluster, cancelPatrol := newSplitScatterTestCluster(t)
+
+	request := &pdpb.AskBatchSplitRequest{
+		Region:     cluster.GetRegion(100).GetMeta(),
+		SplitCount: 2,
+		Reason:     pdpb.SplitReason_LOAD,
+	}
+	resp, err := cluster.HandleAskBatchSplit(request)
+	re.NoError(err)
+	re.Len(resp.GetIds(), 2)
+
+	splitRegionIDs := []uint64{
+		resp.GetIds()[0].GetNewRegionId(),
+		resp.GetIds()[1].GetNewRegionId(),
+	}
+	// TiKV sets source and both children to oldVersion+2.
+	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), newSplitScatterRegion(100, []byte(""), []byte("m"), splitScatterNoCPUUsage).Clone(core.SetRegionVersion(3))))
+	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), newSplitScatterRegion(splitRegionIDs[0], []byte("m"), []byte("t"), splitScatterReportedCPUUsage).Clone(core.SetRegionVersion(3))))
+	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), newSplitScatterRegion(splitRegionIDs[1], []byte("t"), []byte(""), splitScatterReportedCPUUsage).Clone(core.SetRegionVersion(3))))
+
+	dispatchSplitScatterInPatrol(t, cluster, cancelPatrol, func() bool {
+		return cluster.GetOperatorController().GetOperator(splitRegionIDs[0]) != nil &&
+			cluster.GetOperatorController().GetOperator(splitRegionIDs[1]) != nil
+	})
+
+	group := ""
+	for _, regionID := range splitRegionIDs {
+		op := cluster.GetOperatorController().GetOperator(regionID)
+		re.NotNil(op)
+		re.Equal(scatter.InternalScatterOperatorDesc, op.Desc())
+		opGroup, ok := op.GetAdditionalInfo("group")
+		re.True(ok)
+		if group == "" {
+			group = opGroup
+			re.True(strings.HasPrefix(group, "split-scatter-100-"))
+			continue
+		}
+		re.Equal(group, opGroup)
+	}
+	re.NotEmpty(group)
+}
+
+func TestHandleAskBatchSplitSeedsIndexBaselineForFirstSplitRegion(t *testing.T) {
+	re := require.New(t)
+	cluster, cancelPatrol := newSplitScatterTestCluster(t)
+
+	re.NoError(cluster.putRegion(newSplitScatterRegion(90, newSplitScatterIndexKey("a"), newSplitScatterIndexKey("j"), splitScatterNoCPUUsage)))
+	re.NoError(cluster.putRegion(newSplitScatterRegion(91, newSplitScatterIndexKey("j"), newSplitScatterIndexKey("t"), splitScatterNoCPUUsage)))
+	re.NoError(cluster.putRegion(newSplitScatterRegion(100, newSplitScatterIndexKey("t"), newSplitScatterIndexKey("z"), splitScatterNoCPUUsage)))
+
+	request := &pdpb.AskBatchSplitRequest{
+		Region:     cluster.GetRegion(100).GetMeta(),
+		SplitCount: 1,
+		Reason:     pdpb.SplitReason_LOAD,
+	}
+	resp, err := cluster.HandleAskBatchSplit(request)
+	re.NoError(err)
+	re.Len(resp.GetIds(), 1)
+
+	splitRegionID := resp.GetIds()[0].GetNewRegionId()
+	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), newSplitScatterRegion(100, newSplitScatterIndexKey("w"), newSplitScatterIndexKey("z"), splitScatterNoCPUUsage).Clone(core.WithIncVersion())))
+	re.NoError(cluster.processRegionHeartbeat(
+		core.ContextTODO(),
+		newSplitScatterRegion(splitRegionID, newSplitScatterIndexKey("t"), newSplitScatterIndexKey("w"), splitScatterReportedCPUUsage).Clone(core.WithIncVersion()),
+	))
+
+	dispatchSplitScatterInPatrol(t, cluster, cancelPatrol, func() bool {
+		return cluster.GetOperatorController().GetOperator(splitRegionID) != nil
+	})
+
+	op := cluster.GetOperatorController().GetOperator(splitRegionID)
+	re.NotNil(op)
+	re.Equal(scatter.InternalScatterOperatorDesc, op.Desc())
+	opGroup, ok := op.GetAdditionalInfo("group")
+	re.True(ok)
+	re.Equal("split-scatter-index-42-7", opGroup)
+	batchGroup, ok := op.GetAdditionalInfo("batch-group")
+	re.True(ok)
+	re.Equal(fmt.Sprintf("split-scatter-100-%d", splitRegionID), batchGroup)
+}
+
+func TestHandleAskBatchSplitSkipsSplitScatterForSizeReason(t *testing.T) {
+	re := require.New(t)
+	cluster, cancelPatrol := newSplitScatterTestCluster(t)
+
+	request := &pdpb.AskBatchSplitRequest{
+		Region:     cluster.GetRegion(100).GetMeta(),
+		SplitCount: 1,
+		Reason:     pdpb.SplitReason_SIZE,
+	}
+	resp, err := cluster.HandleAskBatchSplit(request)
+	re.NoError(err)
+	re.Len(resp.GetIds(), 1)
+
+	splitRegionID := resp.GetIds()[0].GetNewRegionId()
+	re.NoError(cluster.processRegionHeartbeat(
+		core.ContextTODO(),
+		newSplitScatterRegion(splitRegionID, []byte("m"), []byte(""), splitScatterReportedCPUUsage),
+	))
+
+	dispatched := make(chan struct{})
+	notifyDispatched := sync.OnceFunc(func() { close(dispatched) })
+	re.NoError(failpoint.EnableCall("github.com/tikv/pd/pkg/schedule/checker/afterSplitScatterDispatch", notifyDispatched))
+	t.Cleanup(func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/checker/afterSplitScatterDispatch"))
+	})
+	dispatchSplitScatterInPatrol(t, cluster, cancelPatrol, func() bool {
+		select {
+		case <-dispatched:
+			return true
+		default:
+			return false
+		}
+	})
+
+	re.Nil(cluster.GetOperatorController().GetOperator(splitRegionID))
+	re.Nil(cluster.GetOperatorController().GetOperator(100))
+}
+
+func newSplitScatterTestCluster(t *testing.T) (*RaftCluster, context.CancelFunc) {
+	t.Helper()
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	cluster.regionLabeler, err = labeler.NewRegionLabeler(ctx, cluster.storage, time.Second*5)
+	re.NoError(err)
+	hbStreams := hbstream.NewTestHeartbeatStreams(ctx, cluster.BasicCluster, false)
+	cluster.initCoordinator(ctx, cluster, hbStreams)
+	t.Cleanup(func() {
+		hbStreams.Close()
+	})
+
+	now := time.Now()
+	for _, store := range newTestStores(4, "6.0.0") {
+		re.NoError(cluster.setStore(store.Clone(core.SetLastHeartbeatTS(now))))
+	}
+
+	re.NoError(cluster.putRegion(newSplitScatterRegion(100, []byte(""), []byte("m"), splitScatterNoCPUUsage)))
+	return cluster, cancel
+}
+
+func dispatchSplitScatterInPatrol(t *testing.T, cluster *RaftCluster, cancelPatrol context.CancelFunc, wait func() bool) {
+	t.Helper()
+	checkerController := cluster.GetCoordinator().GetCheckerController()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		checkerController.PatrolRegions()
+	}()
+	testutil.Eventually(require.New(t), wait)
+	cancelPatrol()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("patrol regions did not exit after cancel")
+	}
+}
+
+func newSplitScatterRegion(regionID uint64, start, end []byte, cpuUsage uint64) *core.RegionInfo {
+	return newSplitScatterRegionWithStores(regionID, start, end, cpuUsage, 1, 2, 3)
+}
+
+func newSplitScatterRegionWithStores(regionID uint64, start, end []byte, cpuUsage uint64, stores ...uint64) *core.RegionInfo {
+	peers := []*metapb.Peer{}
+	for i, storeID := range stores {
+		peers = append(peers, &metapb.Peer{
+			Id:      regionID*10 + uint64(i) + 1,
+			StoreId: storeID,
+		})
+	}
+	region := &metapb.Region{
+		Id:       regionID,
+		StartKey: start,
+		EndKey:   end,
+		Peers:    peers,
+		RegionEpoch: &metapb.RegionEpoch{
+			ConfVer: 1,
+			Version: 1,
+		},
+	}
+	return core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+		Region:   region,
+		Leader:   peers[0],
+		CpuStats: &pdpb.CPUStats{UnifiedRead: cpuUsage},
+	}, 0)
+}
+
+func newSplitScatterIndexKey(suffix string) []byte {
+	key := codec.GenerateIndexKey(42, 7)
+	key = append(key, suffix...)
+	return codec.EncodeBytes(key)
+}

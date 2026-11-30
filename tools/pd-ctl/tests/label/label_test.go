@@ -15,11 +15,9 @@
 package label_test
 
 import (
-	"context"
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -34,8 +32,7 @@ import (
 
 func TestLabel(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := pdTests.NewTestCluster(ctx, 1, func(cfg *config.Config, _ string) { cfg.Replication.StrictlyMatchLabel = false })
 	re.NoError(err)
 	defer cluster.Destroy()
@@ -57,7 +54,6 @@ func TestLabel(t *testing.T) {
 							Value: "us-west",
 						},
 					},
-					LastHeartbeat: time.Now().UnixNano(),
 				},
 				StateName: metapb.StoreState_Up.String(),
 			},
@@ -73,7 +69,6 @@ func TestLabel(t *testing.T) {
 							Value: "us-east",
 						},
 					},
-					LastHeartbeat: time.Now().UnixNano(),
 				},
 				StateName: metapb.StoreState_Up.String(),
 			},
@@ -89,7 +84,6 @@ func TestLabel(t *testing.T) {
 							Value: "us-west",
 						},
 					},
-					LastHeartbeat: time.Now().UnixNano(),
 				},
 				StateName: metapb.StoreState_Up.String(),
 			},

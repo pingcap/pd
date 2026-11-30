@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -50,7 +51,7 @@ func BootstrapCluster(ctx context.Context, cli pdpb.PDClient, header *pdpb.Reque
 
 	store := &metapb.Store{
 		Id:      1,
-		Address: fmt.Sprintf("localhost:%d", 2),
+		Address: fmt.Sprintf("mock://tikv-1:%d", 2),
 		Version: version,
 	}
 	region := &metapb.Region{
@@ -139,7 +140,7 @@ type Regions struct {
 }
 
 // NewRegions initializes the regions with the given region count and replica count.
-func NewRegions(regionCount, replicaCount int, header *pdpb.RequestHeader) *Regions {
+func NewRegions(regionCount, replicaCount, storeCount int, header *pdpb.RequestHeader) *Regions {
 	rs := &Regions{
 		regionCount:  regionCount,
 		replicaCount: replicaCount,
@@ -180,7 +181,7 @@ func NewRegions(regionCount, replicaCount int, header *pdpb.RequestHeader) *Regi
 
 		peers := make([]*metapb.Peer, 0, replicaCount)
 		for j := range replicaCount {
-			peers = append(peers, &metapb.Peer{Id: id, StoreId: uint64((i+j)%replicaCount + 1)})
+			peers = append(peers, &metapb.Peer{Id: id, StoreId: uint64((i+j)%storeCount + 1)})
 			id += 1
 		}
 
@@ -280,11 +281,11 @@ func randomPick(slice []int, total int, ratio float64) []int {
 	rand.Shuffle(total, func(i, j int) {
 		slice[i], slice[j] = slice[j], slice[i]
 	})
-	return append(slice[:0:0], slice[0:int(float64(total)*ratio)]...)
+	return slices.Clone(slice[0:int(float64(total)*ratio)])
 }
 
 func pick(slice []int, total int, ratio float64) []int {
-	return append(slice[:0:0], slice[0:int(float64(total)*ratio)]...)
+	return slices.Clone(slice[0:int(float64(total)*ratio)])
 }
 
 // HandleRegionHeartbeat handles the region heartbeat for the given store.

@@ -27,9 +27,14 @@ const OpWaiting = "waiting"
 type OpKind uint32
 
 // Flags for operators.
+// Note: The order matters! SchedulerKind() returns the lowest bit (via LowBit algorithm) to identify
+// the primary operator type for counting. Place higher-priority operator types earlier.
+// See #3778 for details.
 const (
 	// Initiated by admin.
 	OpAdmin OpKind = 1 << iota
+	// Initiated by affinity checker.
+	OpAffinity
 	// Initiated by merge checker or merge scheduler. Note that it may not include region merge.
 	// the order describe the operator's producer and is very helpful to decouple scheduler or checker limit
 	OpMerge
@@ -49,6 +54,8 @@ const (
 	OpWitnessLeader
 	// Include witness transfer.
 	OpWitness
+	// Initiated by internal split-scatter dispatcher.
+	OpSplitScatter
 	opMax
 )
 
@@ -63,6 +70,8 @@ var flagToName = map[OpKind]string{
 	OpRange:         "range",
 	OpWitness:       "witness",
 	OpWitnessLeader: "witness-leader",
+	OpAffinity:      "affinity",
+	OpSplitScatter:  "split-scatter",
 }
 
 var nameToFlag = map[string]OpKind{
@@ -75,6 +84,8 @@ var nameToFlag = map[string]OpKind{
 	"merge":          OpMerge,
 	"range":          OpRange,
 	"witness-leader": OpWitnessLeader,
+	"affinity":       OpAffinity,
+	"split-scatter":  OpSplitScatter,
 }
 
 func (k OpKind) String() string {
@@ -93,7 +104,7 @@ func (k OpKind) String() string {
 // ParseOperatorKind converts string (flag name list concat by ',') to OpKind.
 func ParseOperatorKind(str string) (OpKind, error) {
 	var k OpKind
-	for _, flagName := range strings.Split(str, ",") {
+	for flagName := range strings.SplitSeq(str, ",") {
 		flag, ok := nameToFlag[flagName]
 		if !ok {
 			return 0, errors.Errorf("unknown flag name: %s", flagName)

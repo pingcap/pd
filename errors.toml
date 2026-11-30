@@ -6,9 +6,64 @@ error = '''
 KMS error
 '''
 
+["PD:affinity:ErrAffinityGroupConflict"]
+error = '''
+affinity group %s cannot appear in both add and remove operations in the same request
+'''
+
+["PD:affinity:ErrAffinityGroupContent"]
+error = '''
+invalid affinity group content, %s
+'''
+
+["PD:affinity:ErrAffinityGroupExist"]
+error = '''
+affinity group %s already exists
+'''
+
+["PD:affinity:ErrAffinityGroupNotFound"]
+error = '''
+affinity group %s not found
+'''
+
+["PD:affinity:ErrAffinityInternal"]
+error = '''
+affinity internal error
+'''
+
+["PD:affinity:ErrAffinityLabelProtected"]
+error = '''
+affinity label rules must be changed through the affinity API
+'''
+
+["PD:affinity:ErrEmptyRequest"]
+error = '''
+%s
+'''
+
+["PD:affinity:ErrInvalidGroupID"]
+error = '''
+invalid group id %s: should contain only letters (a-z, A-Z), numbers (0-9), hyphens (-) and underscores (_), and be 1-64 characters long
+'''
+
+["PD:affinity:ErrInvalidKeyFormat"]
+error = '''
+invalid hex %s key '%s' for group '%s'
+'''
+
+["PD:affinity:ErrInvalidLabelRuleFormat"]
+error = '''
+invalid label rule data format %s
+'''
+
 ["PD:apiutil:ErrOptionNotExist"]
 error = '''
 the option %s does not exist
+'''
+
+["PD:apiutil:ErrOptionTypeInvalid"]
+error = '''
+the type of option %s is invalid
 '''
 
 ["PD:apiutil:ErrRedirect"]
@@ -144,21 +199,6 @@ invalid argument for %s: %v
 ["PD:core:ErrNoStoreForRegionLeader"]
 error = '''
 can not remove store %d since there are no extra up store to store the leader
-'''
-
-["PD:core:ErrPauseLeaderTransferIn"]
-error = '''
-store %v is paused for leader transfer in
-'''
-
-["PD:core:ErrPauseLeaderTransferOut"]
-error = '''
-store %v is paused for leader transfer out
-'''
-
-["PD:core:ErrSlowStoreEvicted"]
-error = '''
-store %v is evicted as a slow store
 '''
 
 ["PD:core:ErrSlowTrendEvicted"]
@@ -381,11 +421,6 @@ error = '''
 etcd move leader error
 '''
 
-["PD:etcd:ErrEtcdTLSConfig"]
-error = '''
-etcd TLS config error
-'''
-
 ["PD:etcd:ErrEtcdTxnConflict"]
 error = '''
 etcd transaction failed, conflicted and rolled back
@@ -398,7 +433,7 @@ internal etcd transaction error occurred
 
 ["PD:etcd:ErrEtcdTxnResponse"]
 error = '''
-etcd transaction returned invalid response: %v
+etcd transaction returned unexpected response: %v
 '''
 
 ["PD:etcd:ErrEtcdURLMap"]
@@ -443,12 +478,27 @@ trying to set a GC barrier on ts %d which is already behind the txn safe point %
 
 ["PD:gc:ErrGCOnInvalidKeyspace"]
 error = '''
-trying to manage GC in keyspace %v where keyspace level GC is not enabled
+trying to manage GC in keyspace %v (id: %v) where keyspace level GC is not enabled
 '''
 
 ["PD:gc:ErrGCSafePointExceedsTxnSafePoint"]
 error = '''
 trying to update GC safe point to a too large value that exceeds the txn safe point, current value: %v, given: %v, current txn safe point: %v
+'''
+
+["PD:gc:ErrGCStateWatcherSlowConsumer"]
+error = '''
+gc state watcher is too slow
+'''
+
+["PD:gc:ErrGlobalGCBarrierTSBehindTxnSafePoint"]
+error = '''
+trying to set a global GC barrier on ts %d which is already behind the txn safe point %d of keyspace %s
+'''
+
+["PD:gc:ErrGlobalGCBarrierTSUnsafe"]
+error = '''
+cannot guarantee global GC protection at timestamp %d (minimum accepted timestamp %d)
 '''
 
 ["PD:gc:ErrReservedGCBarrierID"]
@@ -496,6 +546,11 @@ error = '''
 security config error: %s
 '''
 
+["PD:grpcutil:ErrTLSConfig"]
+error = '''
+TLS config error
+'''
+
 ["PD:hex:ErrHexDecodingString"]
 error = '''
 decode string %s error
@@ -514,6 +569,11 @@ send HTTP request failed
 ["PD:http:ErrWriteHTTPBody"]
 error = '''
 write HTTP body failed
+'''
+
+["PD:idalloc:ErrIDExhausted"]
+error = '''
+id exhausted
 '''
 
 ["PD:ioutil:ErrIORead"]
@@ -536,14 +596,44 @@ error = '''
 exceed max etcd txn operations
 '''
 
+["PD:keyspace:ErrGroupHasAssignedKeyspaces"]
+error = '''
+cannot delete meta-service group with assigned keyspaces
+'''
+
 ["PD:keyspace:ErrIllegalOperation"]
 error = '''
 unknown operation
 '''
 
+["PD:keyspace:ErrInvalidAssignmentCount"]
+error = '''
+assignment count must be non-negative
+'''
+
+["PD:keyspace:ErrKeyspaceConfigPreconditionFailed"]
+error = '''
+keyspace config precondition failed, %s
+'''
+
 ["PD:keyspace:ErrKeyspaceExists"]
 error = '''
 keyspace already exists
+'''
+
+["PD:keyspace:ErrKeyspaceGCConfigInvalid"]
+error = '''
+invalid gc_management_type %q: expected unified or keyspace_level
+'''
+
+["PD:keyspace:ErrKeyspaceGCModeImmutable"]
+error = '''
+cannot change effective gc mode from %s to %s
+'''
+
+["PD:keyspace:ErrKeyspaceGCModeMismatch"]
+error = '''
+gc management type %q is incompatible with kernel %s
 '''
 
 ["PD:keyspace:ErrKeyspaceGroupExists"]
@@ -559,6 +649,11 @@ keyspace group %v is in merging state
 ["PD:keyspace:ErrKeyspaceGroupInSplit"]
 error = '''
 keyspace group %v is in split state
+'''
+
+["PD:keyspace:ErrKeyspaceGroupModRevisionStale"]
+error = '''
+keyspace group mod revision is stale
 '''
 
 ["PD:keyspace:ErrKeyspaceGroupNotEnoughReplicas"]
@@ -591,6 +686,11 @@ error = '''
 keyspace group with empty keyspace
 '''
 
+["PD:keyspace:ErrKeyspaceLegacyGCConfigUnsupported"]
+error = '''
+safe_point_version is no longer supported in write requests
+'''
+
 ["PD:keyspace:ErrKeyspaceNotFound"]
 error = '''
 keyspace does not exist
@@ -606,6 +706,16 @@ error = '''
 keyspace is not in this keyspace group
 '''
 
+["PD:keyspace:ErrMetaServiceGroupDisabled"]
+error = '''
+meta-service group is disabled
+'''
+
+["PD:keyspace:ErrMetaServiceGroupUnhealthy"]
+error = '''
+meta-service group etcd server is unhealthy
+'''
+
 ["PD:keyspace:ErrModifyDefaultKeyspace"]
 error = '''
 cannot modify default keyspace's state
@@ -614,6 +724,11 @@ cannot modify default keyspace's state
 ["PD:keyspace:ErrModifyDefaultKeyspaceGroup"]
 error = '''
 default keyspace group cannot be modified
+'''
+
+["PD:keyspace:ErrModifyReservedKeyspace"]
+error = '''
+cannot modify reserved keyspace's state
 '''
 
 ["PD:keyspace:ErrNoAvailableNode"]
@@ -634,6 +749,11 @@ region split failed
 ["PD:keyspace:ErrRegionSplitTimeout"]
 error = '''
 region split timeout
+'''
+
+["PD:keyspace:ErrUnknownMetaServiceGroup"]
+error = '''
+unknown meta-service group
 '''
 
 ["PD:keyspace:ErrUnsupportedOperationInKeyspace"]
@@ -686,9 +806,14 @@ error = '''
 etcd leader not found
 '''
 
-["PD:member:ErrMarshalLeader"]
+["PD:member:ErrMarshalMember"]
 error = '''
-marshal leader failed
+marshal member failed
+'''
+
+["PD:member:ErrMarshalParticipant"]
+error = '''
+marshal participant failed
 '''
 
 ["PD:netstat:ErrNetstatTCPSocks"]
@@ -843,7 +968,17 @@ the %s resource group does not exist
 
 ["PD:resourcemanager:ErrInvalidGroup"]
 error = '''
-invalid group settings, please check the group name, priority and the number of resources
+invalid group settings, please check %s
+'''
+
+["PD:resourcemanager:ErrKeyspaceNotExists"]
+error = '''
+the keyspace does not exist with id %d
+'''
+
+["PD:resourcemanager:ErrKeyspaceNotExistsByName"]
+error = '''
+keyspace not found with name: %s
 '''
 
 ["PD:scatter:ErrEmptyRegion"]
@@ -881,6 +1016,11 @@ error = '''
 unknown interval growth type error
 '''
 
+["PD:scheduler:ErrNoStoreToBeSelected"]
+error = '''
+no store to be selected
+'''
+
 ["PD:scheduler:ErrScheduleConfigNotExist"]
 error = '''
 the config does not exist
@@ -893,7 +1033,7 @@ wrong scheduler config %s
 
 ["PD:scheduler:ErrSchedulerCreateFuncNotRegistered"]
 error = '''
-create func of %v is not registered
+create func is not registered
 '''
 
 ["PD:scheduler:ErrSchedulerDuplicated"]

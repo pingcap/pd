@@ -18,10 +18,10 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
@@ -45,6 +45,52 @@ type operatorTestSuite struct {
 
 func TestOperatorTestSuite(t *testing.T) {
 	suite.Run(t, new(operatorTestSuite))
+}
+
+func TestAdjustStepCostUsesRegionKeys(t *testing.T) {
+	tests := []struct {
+		size int64
+		keys int64
+		cost int64
+	}{
+		{size: 1, keys: 0, cost: 0},
+		{size: 1, keys: 1, cost: storelimit.SmallRegionInfluence[storelimit.AddPeer]},
+		{size: 1, keys: 2, cost: storelimit.SmallRegionInfluence[storelimit.AddPeer]},
+		{size: 2, keys: 1, cost: storelimit.SmallRegionInfluence[storelimit.AddPeer]},
+		{size: 21, keys: 2, cost: storelimit.RegionInfluence[storelimit.AddPeer]},
+	}
+	for _, tt := range tests {
+		var influence StoreInfluence
+		influence.AdjustStepCost(storelimit.AddPeer, tt.size, tt.keys)
+		require.Equal(t, tt.cost, influence.GetStepCost(storelimit.AddPeer))
+	}
+}
+
+func TestPeerInfluenceUsesRegionKeys(t *testing.T) {
+	region := newTestRegion(1, 1, [2]uint64{1, 1}, [2]uint64{2, 2}).Clone(
+		core.SetApproximateSize(1),
+		core.SetApproximateKeys(2),
+	)
+
+	addInfluence := NewOpInfluence()
+	AddPeer{ToStore: 3}.Influence(addInfluence, region)
+	require.Equal(t, storelimit.SmallRegionInfluence[storelimit.AddPeer], addInfluence.GetStoreInfluence(3).GetStepCost(storelimit.AddPeer))
+
+	addLearnerInfluence := NewOpInfluence()
+	AddLearner{ToStore: 3}.Influence(addLearnerInfluence, region)
+	require.Equal(t, storelimit.SmallRegionInfluence[storelimit.AddPeer], addLearnerInfluence.GetStoreInfluence(3).GetStepCost(storelimit.AddPeer))
+
+	removeInfluence := NewOpInfluence()
+	RemovePeer{FromStore: 1}.Influence(removeInfluence, region)
+	require.Equal(t, storelimit.SmallRegionInfluence[storelimit.RemovePeer], removeInfluence.GetStoreInfluence(1).GetStepCost(storelimit.RemovePeer))
+
+	witnessInfluence := NewOpInfluence()
+	BecomeWitness{StoreID: 1, PeerID: 1}.Influence(witnessInfluence, region)
+	require.Equal(t, storelimit.SmallRegionInfluence[storelimit.RemovePeer], witnessInfluence.GetStoreInfluence(1).GetStepCost(storelimit.RemovePeer))
+
+	nonWitnessInfluence := NewOpInfluence()
+	BecomeNonWitness{StoreID: 1, PeerID: 1}.Influence(nonWitnessInfluence, region)
+	require.Equal(t, storelimit.SmallRegionInfluence[storelimit.AddPeer], nonWitnessInfluence.GetStoreInfluence(1).GetStepCost(storelimit.AddPeer))
 }
 
 func (suite *operatorTestSuite) SetupTest() {
@@ -136,7 +182,7 @@ func (suite *operatorTestSuite) TestOperator() {
 	checkSteps(re, op, steps)
 	op.Start()
 	re.Equal(RemovePeer{FromStore: 2}, op.Check(region))
-	re.Equal(int32(2), atomic.LoadInt32(&op.currentStep))
+	re.Equal(int32(2), op.currentStep.Load())
 	re.False(op.CheckTimeout())
 	op.SetStatusReachTime(STARTED, op.GetStartTime().Add(-FastStepWaitTime-2*FastStepWaitTime+time.Second))
 	re.False(op.CheckTimeout())
@@ -156,7 +202,7 @@ func (suite *operatorTestSuite) TestOperator() {
 
 	// case2: check timeout operator will return false not panic.
 	op = NewTestOperator(1, &metapb.RegionEpoch{}, OpRegion, TransferLeader{ToStore: 1, FromStore: 4})
-	op.currentStep = 1
+	op.currentStep.Store(1)
 	re.True(op.status.To(STARTED))
 	re.True(op.status.To(TIMEOUT))
 	re.False(op.CheckSuccess())
@@ -176,7 +222,27 @@ func (suite *operatorTestSuite) TestInfluence() {
 		storeOpInfluence[2] = &StoreInfluence{}
 	}
 
-	AddLearner{ToStore: 2, PeerID: 2, SendStore: 1}.Influence(opInfluence, region)
+	// Leader-transfer cost is independent of region size.
+	for _, size := range []int64{1, 1024} {
+		TransferLeader{FromStore: 1, ToStore: 2}.Influence(&opInfluence, region.Clone(core.SetApproximateSize(size)))
+		re.Zero(storeOpInfluence[1].GetStepCost(storelimit.TransferLeaderIn))
+		re.Equal(storelimit.RegionInfluence[storelimit.TransferLeaderIn], storeOpInfluence[2].GetStepCost(storelimit.TransferLeaderIn))
+		resetInfluence()
+	}
+
+	for _, targets := range [][]uint64{{2, 3}, {3}, {2, 3, 3}} {
+		influence := NewOpInfluence()
+		TransferLeader{FromStore: 1, ToStore: 2, ToStores: targets}.Influence(influence, region)
+		re.Zero(influence.GetStoreInfluence(1).GetStepCost(storelimit.TransferLeaderIn))
+		for _, id := range []uint64{2, 3} {
+			re.Equal(storelimit.RegionInfluence[storelimit.TransferLeaderIn], influence.GetStoreInfluence(id).GetStepCost(storelimit.TransferLeaderIn))
+		}
+		re.Equal(int64(1), influence.GetStoreInfluence(2).LeaderCount)
+		re.Zero(influence.GetStoreInfluence(3).LeaderCount)
+		re.Zero(influence.GetStoreInfluence(3).LeaderSize)
+	}
+
+	AddLearner{ToStore: 2, PeerID: 2, SendStore: 1}.Influence(&opInfluence, region)
 	re.Equal(StoreInfluence{
 		LeaderSize:  0,
 		LeaderCount: 0,
@@ -194,7 +260,7 @@ func (suite *operatorTestSuite) TestInfluence() {
 	}, *storeOpInfluence[1])
 	resetInfluence()
 
-	BecomeNonWitness{SendStore: 2, PeerID: 2, StoreID: 1}.Influence(opInfluence, region)
+	BecomeNonWitness{SendStore: 2, PeerID: 2, StoreID: 1}.Influence(&opInfluence, region)
 	re.Equal(StoreInfluence{
 		LeaderSize:   0,
 		LeaderCount:  0,
@@ -213,7 +279,7 @@ func (suite *operatorTestSuite) TestInfluence() {
 	}, *storeOpInfluence[2])
 	resetInfluence()
 
-	AddPeer{ToStore: 2, PeerID: 2}.Influence(opInfluence, region)
+	AddPeer{ToStore: 2, PeerID: 2}.Influence(&opInfluence, region)
 	re.Equal(StoreInfluence{
 		LeaderSize:  0,
 		LeaderCount: 0,
@@ -222,7 +288,7 @@ func (suite *operatorTestSuite) TestInfluence() {
 		StepCost:    map[storelimit.Type]int64{storelimit.AddPeer: 1000},
 	}, *storeOpInfluence[2])
 
-	TransferLeader{FromStore: 1, ToStore: 2}.Influence(opInfluence, region)
+	TransferLeader{FromStore: 1, ToStore: 2}.Influence(&opInfluence, region)
 	re.Equal(StoreInfluence{
 		LeaderSize:  -50,
 		LeaderCount: -1,
@@ -235,10 +301,13 @@ func (suite *operatorTestSuite) TestInfluence() {
 		LeaderCount: 1,
 		RegionSize:  50,
 		RegionCount: 1,
-		StepCost:    map[storelimit.Type]int64{storelimit.AddPeer: 1000},
+		StepCost: map[storelimit.Type]int64{
+			storelimit.AddPeer:          1000,
+			storelimit.TransferLeaderIn: 1000,
+		},
 	}, *storeOpInfluence[2])
 
-	RemovePeer{FromStore: 1}.Influence(opInfluence, region)
+	RemovePeer{FromStore: 1}.Influence(&opInfluence, region)
 	re.Equal(StoreInfluence{
 		LeaderSize:  -50,
 		LeaderCount: -1,
@@ -251,10 +320,13 @@ func (suite *operatorTestSuite) TestInfluence() {
 		LeaderCount: 1,
 		RegionSize:  50,
 		RegionCount: 1,
-		StepCost:    map[storelimit.Type]int64{storelimit.AddPeer: 1000},
+		StepCost: map[storelimit.Type]int64{
+			storelimit.AddPeer:          1000,
+			storelimit.TransferLeaderIn: 1000,
+		},
 	}, *storeOpInfluence[2])
 
-	MergeRegion{IsPassive: false}.Influence(opInfluence, region)
+	MergeRegion{IsPassive: false}.Influence(&opInfluence, region)
 	re.Equal(StoreInfluence{
 		LeaderSize:  -50,
 		LeaderCount: -1,
@@ -267,10 +339,13 @@ func (suite *operatorTestSuite) TestInfluence() {
 		LeaderCount: 1,
 		RegionSize:  50,
 		RegionCount: 1,
-		StepCost:    map[storelimit.Type]int64{storelimit.AddPeer: 1000},
+		StepCost: map[storelimit.Type]int64{
+			storelimit.AddPeer:          1000,
+			storelimit.TransferLeaderIn: 1000,
+		},
 	}, *storeOpInfluence[2])
 
-	MergeRegion{IsPassive: true}.Influence(opInfluence, region)
+	MergeRegion{IsPassive: true}.Influence(&opInfluence, region)
 	re.Equal(StoreInfluence{
 		LeaderSize:  -50,
 		LeaderCount: -2,
@@ -283,7 +358,10 @@ func (suite *operatorTestSuite) TestInfluence() {
 		LeaderCount: 1,
 		RegionSize:  50,
 		RegionCount: 0,
-		StepCost:    map[storelimit.Type]int64{storelimit.AddPeer: 1000},
+		StepCost: map[storelimit.Type]int64{
+			storelimit.AddPeer:          1000,
+			storelimit.TransferLeaderIn: 1000,
+		},
 	}, *storeOpInfluence[2])
 }
 
@@ -313,7 +391,7 @@ func (suite *operatorTestSuite) TestCheckSuccess() {
 		re.False(op.CheckSuccess())
 		re.True(op.Start())
 		re.False(op.CheckSuccess())
-		op.currentStep = int32(len(op.steps))
+		op.currentStep.Store(int32(len(op.steps)))
 		re.True(op.CheckSuccess())
 		re.True(op.CheckSuccess())
 	}
@@ -324,7 +402,7 @@ func (suite *operatorTestSuite) TestCheckSuccess() {
 			RemovePeer{FromStore: 2},
 		}
 		op := NewTestOperator(1, &metapb.RegionEpoch{}, OpLeader|OpRegion, steps...)
-		op.currentStep = int32(len(op.steps))
+		op.currentStep.Store(int32(len(op.steps)))
 		re.Equal(CREATED, op.Status())
 		re.False(op.CheckSuccess())
 		re.True(op.Start())
@@ -344,7 +422,7 @@ func (suite *operatorTestSuite) TestCheckTimeout() {
 		op := NewTestOperator(1, &metapb.RegionEpoch{}, OpLeader|OpRegion, steps...)
 		re.Equal(CREATED, op.Status())
 		re.True(op.Start())
-		op.currentStep = int32(len(op.steps))
+		op.currentStep.Store(int32(len(op.steps)))
 		re.False(op.CheckTimeout())
 		re.Equal(SUCCESS, op.Status())
 	}
@@ -357,8 +435,25 @@ func (suite *operatorTestSuite) TestCheckTimeout() {
 		op := NewTestOperator(1, &metapb.RegionEpoch{}, OpLeader|OpRegion, steps...)
 		re.Equal(CREATED, op.Status())
 		re.True(op.Start())
-		op.currentStep = int32(len(op.steps))
+		op.currentStep.Store(int32(len(op.steps)))
 		op.SetStatusReachTime(STARTED, time.Now().Add(-SlowStepWaitTime))
+		re.False(op.CheckTimeout())
+		re.Equal(SUCCESS, op.Status())
+	}
+}
+
+func (suite *operatorTestSuite) TestLimitTimeout() {
+	re := suite.Require()
+	step := SplitRegion{StartKey: []byte("a"), EndKey: []byte("z")}
+	for _, size := range []int64{1, 1315} {
+		op := NewOperator("split", "split", 1, &metapb.RegionEpoch{}, OpSplit, size, step)
+		original := op.timeout
+		op.LimitTimeout(5 * time.Minute)
+		re.Equal(min(original, 5*time.Minute), op.timeout)
+		re.Equal(size, op.ApproximateSize)
+		re.True(op.Start())
+		op.SetStatusReachTime(STARTED, time.Now().Add(-6*time.Minute))
+		op.currentStep.Store(int32(op.Len()))
 		re.False(op.CheckTimeout())
 		re.Equal(SUCCESS, op.Status())
 	}
@@ -477,9 +572,53 @@ func (suite *operatorTestSuite) TestSchedulerKind() {
 			op:     NewTestOperator(1, &metapb.RegionEpoch{}, OpLeader),
 			expect: OpLeader,
 		},
+		{
+			op:     NewTestOperator(1, &metapb.RegionEpoch{}, OpAffinity|OpRegion),
+			expect: OpAffinity,
+		}, {
+			op:     NewTestOperator(1, &metapb.RegionEpoch{}, OpSplitScatter|OpRegion),
+			expect: OpSplitScatter,
+		}, {
+			op:     NewTestOperator(1, &metapb.RegionEpoch{}, OpAdmin|OpSplitScatter|OpRegion),
+			expect: OpAdmin,
+		}, {
+			op:     NewTestOperator(1, &metapb.RegionEpoch{}, OpAffinity|OpLeader),
+			expect: OpAffinity,
+		}, {
+			op:     NewTestOperator(1, &metapb.RegionEpoch{}, OpAffinity|OpMerge|OpRegion),
+			expect: OpAffinity,
+		}, {
+			op:     NewTestOperator(1, &metapb.RegionEpoch{}, OpAdmin|OpAffinity|OpRegion),
+			expect: OpAdmin,
+		},
 	}
 	for _, v := range testData {
 		re.Equal(v.expect, v.op.SchedulerKind())
+	}
+}
+
+func (suite *operatorTestSuite) TestOpKindValues() {
+	re := suite.Require()
+	testCases := []struct {
+		name string
+		kind OpKind
+		want OpKind
+	}{
+		{"admin", OpAdmin, 1 << 0},
+		{"affinity", OpAffinity, 1 << 1},
+		{"merge", OpMerge, 1 << 2},
+		{"range", OpRange, 1 << 3},
+		{"replica", OpReplica, 1 << 4},
+		{"split", OpSplit, 1 << 5},
+		{"hot-region", OpHotRegion, 1 << 6},
+		{"region", OpRegion, 1 << 7},
+		{"leader", OpLeader, 1 << 8},
+		{"witness-leader", OpWitnessLeader, 1 << 9},
+		{"witness", OpWitness, 1 << 10},
+		{"split-scatter", OpSplitScatter, 1 << 11},
+	}
+	for _, testCase := range testCases {
+		re.Equal(testCase.want, testCase.kind, "unexpected %s kind value", testCase.name)
 	}
 }
 
@@ -535,13 +674,13 @@ func (suite *operatorTestSuite) TestRecord() {
 	re := suite.Require()
 	operator := NewTestOperator(1, &metapb.RegionEpoch{}, OpLeader, AddLearner{ToStore: 1, PeerID: 1}, RemovePeer{FromStore: 1, PeerID: 1})
 	now := time.Now()
-	time.Sleep(time.Second)
 	ob := operator.Record(now)
 	re.Equal(now, ob.FinishTime)
 	re.Greater(ob.duration.Seconds(), time.Second.Seconds())
 }
 
 func (suite *operatorTestSuite) TestToJSONObject() {
+	re := suite.Require()
 	steps := []OpStep{
 		AddPeer{ToStore: 1, PeerID: 1},
 		TransferLeader{FromStore: 3, ToStore: 1},
@@ -550,28 +689,28 @@ func (suite *operatorTestSuite) TestToJSONObject() {
 	op := NewTestOperator(101, &metapb.RegionEpoch{}, OpLeader|OpRegion, steps...)
 	op.Start()
 	obj := op.ToJSONObject()
-	suite.Equal("test", obj.Desc)
-	suite.Equal("test", obj.Brief)
-	suite.Equal(uint64(101), obj.RegionID)
-	suite.Equal(OpLeader|OpRegion, obj.Kind)
-	suite.Equal("12m0s", obj.Timeout)
-	suite.Equal(STARTED, obj.Status)
+	re.Equal("test", obj.Desc)
+	re.Equal("test", obj.Brief)
+	re.Equal(uint64(101), obj.RegionID)
+	re.Equal(OpLeader|OpRegion, obj.Kind)
+	re.Equal("12m0s", obj.Timeout)
+	re.Equal(STARTED, obj.Status)
 
 	// Test SUCCESS status.
 	region := newTestRegion(1, 1, [2]uint64{1, 1}, [2]uint64{2, 2})
-	suite.Nil(op.Check(region))
-	suite.Equal(SUCCESS, op.Status())
+	re.Nil(op.Check(region))
+	re.Equal(SUCCESS, op.Status())
 	obj = op.ToJSONObject()
-	suite.Equal(SUCCESS, obj.Status)
+	re.Equal(SUCCESS, obj.Status)
 
 	// Test TIMEOUT status.
 	steps = []OpStep{TransferLeader{FromStore: 2, ToStore: 1}}
 	op = NewTestOperator(1, &metapb.RegionEpoch{}, OpLeader, steps...)
 	op.Start()
 	op.SetStatusReachTime(STARTED, op.GetStartTime().Add(-FastStepWaitTime-time.Second))
-	suite.True(op.CheckTimeout())
+	re.True(op.CheckTimeout())
 	obj = op.ToJSONObject()
-	suite.Equal(TIMEOUT, obj.Status)
+	re.Equal(TIMEOUT, obj.Status)
 }
 
 func TestOperatorCheckConcurrently(t *testing.T) {
@@ -589,11 +728,78 @@ func TestOperatorCheckConcurrently(t *testing.T) {
 	op.Start()
 	var wg sync.WaitGroup
 	for range 10 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			re.Nil(op.Check(region))
-		}()
+		wg.Go(func() {
+			assert.Nil(t, op.Check(region))
+		})
 	}
 	wg.Wait()
+}
+
+// pausedAddPeer pauses IsFinish on the given region until resume is closed.
+type pausedAddPeer struct {
+	AddPeer
+	region  *core.RegionInfo
+	entered chan struct{}
+	resume  chan struct{}
+}
+
+func (s pausedAddPeer) IsFinish(region *core.RegionInfo) bool {
+	if region == s.region {
+		close(s.entered)
+		<-s.resume
+	}
+	return s.AddPeer.IsFinish(region)
+}
+
+// TestOperatorCheckDoesNotMoveBack checks that a Check with an older region does not move the
+// progress back after a Check with a newer region has finished the operator.
+func TestOperatorCheckDoesNotMoveBack(t *testing.T) {
+	re := require.New(t)
+	older := newTestRegion(1, 1, [2]uint64{1, 1}, [2]uint64{2, 2})
+	newer := older.Clone(core.WithLeader(older.GetStorePeer(2)))
+	entered, resume := make(chan struct{}), make(chan struct{})
+	addPeer := pausedAddPeer{ToStore: 2, PeerID: 2, region: older, entered: entered, resume: resume}
+	op := NewTestOperator(1, &metapb.RegionEpoch{}, OpRegion, addPeer, TransferLeader{FromStore: 1, ToStore: 2})
+	re.True(op.Start())
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// It finds the first step finished, then is paused before advancing the progress.
+		op.Check(older)
+	}()
+	<-entered
+	step := op.Check(newer)
+	close(resume)
+	<-done
+
+	re.Nil(step)
+	re.Equal(SUCCESS, op.Status())
+	re.Equal(int32(2), op.currentStep.Load())
+}
+
+func TestOperatorTotalInfluenceConcurrently(t *testing.T) {
+	region := newTestRegion(1, 1, [2]uint64{1, 1}, [2]uint64{2, 2})
+	op := NewTestOperator(1, &metapb.RegionEpoch{}, OpLeader, TransferLeader{FromStore: 1, ToStore: 2})
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			influence := NewOpInfluence()
+			op.TotalInfluence(influence, region)
+			assert.Equal(t, int64(-1), influence.GetStoreInfluence(1).LeaderCount)
+			assert.Equal(t, int64(1), influence.GetStoreInfluence(2).LeaderCount)
+		})
+	}
+	wg.Wait()
+}
+
+func TestOperatorStoreHealthCheck(t *testing.T) {
+	re := require.New(t)
+	op := NewTestOperator(1, &metapb.RegionEpoch{}, OpRegion, AddPeer{ToStore: 1, PeerID: 1})
+	// Not tied to creation: defaults to false, and can be toggled any time after Build/NewOperator.
+	re.False(op.NeedStoreHealthCheck())
+	op.SetStoreHealthCheck(true)
+	re.True(op.NeedStoreHealthCheck())
+	op.SetStoreHealthCheck(false)
+	re.False(op.NeedStoreHealthCheck())
 }

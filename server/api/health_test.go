@@ -1,4 +1,4 @@
-// Copyright 2018 TiKV Project Authors.
+// Copyright 2026 TiKV Project Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,57 +15,23 @@
 package api
 
 import (
-	"encoding/json"
-	"io"
-	"strings"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/unrolled/render"
 
 	"github.com/tikv/pd/server"
-	"github.com/tikv/pd/server/config"
 )
 
-func checkSliceResponse(re *require.Assertions, body []byte, cfgs []*config.Config, unhealthy string) {
-	var got []Health
-	re.NoError(json.Unmarshal(body, &got))
-	re.Len(cfgs, len(got))
-
-	for _, h := range got {
-		for _, cfg := range cfgs {
-			if h.Name != cfg.Name {
-				continue
-			}
-			relaxEqualStings(re, h.ClientUrls, strings.Split(cfg.ClientUrls, ","))
-		}
-		if h.Name == unhealthy {
-			re.False(h.Health)
-			continue
-		}
-		re.True(h.Health)
-	}
-}
-
-func TestHealthSlice(t *testing.T) {
+func TestGetHealthStatusReturnsUnavailableWhenEtcdClientNotStarted(t *testing.T) {
 	re := require.New(t)
-	cfgs, svrs, clean := mustNewCluster(re, 3)
-	defer clean()
-	var leader, follower *server.Server
+	h := newHealthHandler(&server.Server{}, render.New())
+	w := httptest.NewRecorder()
 
-	for _, svr := range svrs {
-		if !svr.IsClosed() && svr.GetMember().IsLeader() {
-			leader = svr
-		} else {
-			follower = svr
-		}
-	}
-	mustBootstrapCluster(re, leader)
-	addr := leader.GetConfig().ClientUrls + apiPrefix + "/api/v1/health"
-	follower.Close()
-	resp, err := testDialClient.Get(addr)
-	re.NoError(err)
-	defer resp.Body.Close()
-	buf, err := io.ReadAll(resp.Body)
-	re.NoError(err)
-	checkSliceResponse(re, buf, cfgs, follower.GetConfig().Name)
+	h.GetHealthStatus(w, httptest.NewRequest(http.MethodGet, "/pd/api/v1/health", http.NoBody))
+
+	re.Equal(http.StatusServiceUnavailable, w.Code)
+	re.Contains(w.Body.String(), "server is started, but etcd not started")
 }

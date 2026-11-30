@@ -15,47 +15,88 @@
 package schedulers
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/docker/go-units"
+	"github.com/sasha-s/go-deadlock"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"go.uber.org/goleak"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
+	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/plan"
 	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/operatorutil"
+	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/versioninfo"
 )
 
+func TestMain(m *testing.M) {
+	// Pooled timers cannot cross synctest bubble boundaries.
+	deadlock.Opts.TimerPool = deadlock.TimerPoolDisabled
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
+}
+
 func TestBalanceLeaderSchedulerConfigClone(t *testing.T) {
 	re := require.New(t)
-	keyRanges1, _ := getKeyRanges([]string{"a", "b", "c", "d"})
+	keyRanges1, err := getKeyRanges([]string{"a", "b", "c", "d"})
+	re.NoError(err)
 	conf := &balanceLeaderSchedulerConfig{
-		balanceLeaderSchedulerParam: balanceLeaderSchedulerParam{
-			Ranges: keyRanges1,
-			Batch:  10,
-		},
+		Ranges: keyRanges1,
+		Batch:  10,
 	}
 	conf2 := conf.clone()
 	re.Equal(conf.Batch, conf2.Batch)
 	re.Equal(conf.Ranges, conf2.Ranges)
 
-	keyRanges2, _ := getKeyRanges([]string{"e", "f", "g", "h"})
+	keyRanges2, err := getKeyRanges([]string{"e", "f", "g", "h"})
+	re.NoError(err)
 	// update conf2
 	conf2.Ranges[1] = keyRanges2[1]
 	re.NotEqual(conf.Ranges, conf2.Ranges)
+}
+
+func TestBalanceLeaderBatchLimit(t *testing.T) {
+	re := require.New(t)
+	cancel, _, _, oc := prepareSchedulersTest()
+	defer cancel()
+
+	lb, err := CreateScheduler(types.BalanceLeaderScheduler, oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(types.BalanceLeaderScheduler, []string{"", ""}))
+	re.NoError(err)
+
+	body, err := json.Marshal(map[string]any{"batch": MaxBalanceLeaderBatchSize})
+	re.NoError(err)
+	req := httptest.NewRequest(http.MethodPost, "/config", bytes.NewReader(body))
+	resp := httptest.NewRecorder()
+	lb.ServeHTTP(resp, req)
+	re.Equal(http.StatusOK, resp.Code)
+	re.Equal(MaxBalanceLeaderBatchSize, lb.(*balanceLeaderScheduler).conf.getBatch())
+
+	body, err = json.Marshal(map[string]any{"batch": MaxBalanceLeaderBatchSize + 1})
+	re.NoError(err)
+	req = httptest.NewRequest(http.MethodPost, "/config", bytes.NewReader(body))
+	resp = httptest.NewRecorder()
+	lb.ServeHTTP(resp, req)
+	re.Equal(http.StatusBadRequest, resp.Code)
+	re.Equal(MaxBalanceLeaderBatchSize, lb.(*balanceLeaderScheduler).conf.getBatch())
 }
 
 type balanceLeaderSchedulerTestSuite struct {
@@ -131,6 +172,13 @@ func (suite *balanceLeaderSchedulerTestSuite) TestBalanceLimit() {
 	// Region1:    F    F    F    L
 	suite.tc.UpdateLeaderCount(4, 16)
 	re.NotEmpty(suite.schedule())
+	exhaustTransferLeaderInLimit(suite.T(), suite.tc, 1, 2, 3, 4)
+	re.Empty(suite.schedule())
+	suite.tc.SetStoreLimit(2, storelimit.TransferLeaderIn, storelimit.Unlimited)
+	suite.tc.ResetStoreLimit(2, storelimit.TransferLeaderIn, storelimit.Unlimited/time.Minute.Seconds())
+	ops := suite.schedule()
+	re.Len(ops, 1)
+	operatorutil.CheckTransferLeader(re, ops[0], operator.OpLeader, 4, 2)
 }
 
 func (suite *balanceLeaderSchedulerTestSuite) TestBalanceLeaderSchedulePolicy() {
@@ -424,7 +472,8 @@ func (suite *balanceLeaderRangeSchedulerTestSuite) TestSingleRangeBalance() {
 	re.NotEmpty(ops)
 	re.Len(ops, 1)
 	re.Len(ops[0].Counters, 1)
-	re.Len(ops[0].FinishedCounters, 1)
+	re.Len(ops[0].FinishedCounters, 2)
+	re.True(ops[0].NeedStoreHealthCheck())
 	lb, err = CreateScheduler(types.BalanceLeaderScheduler, suite.oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(types.BalanceLeaderScheduler, []string{"h", "n"}))
 	re.NoError(err)
 	ops, _ = lb.Schedule(suite.tc, false)
@@ -449,6 +498,14 @@ func (suite *balanceLeaderRangeSchedulerTestSuite) TestSingleRangeBalance() {
 	re.NoError(err)
 	ops, _ = lb.Schedule(suite.tc, false)
 	re.Empty(ops)
+
+	kye := keyutil.NewKeyRange("a", "g")
+	suite.tc.KeyRangeManager.Append([]keyutil.KeyRange{kye})
+	lb, err = CreateScheduler(types.BalanceLeaderScheduler, suite.oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(types.BalanceLeaderScheduler, []string{"", ""}))
+	re.NoError(err)
+	ops, _ = lb.Schedule(suite.tc, false)
+	re.Empty(ops)
+	suite.tc.KeyRangeManager.Delete([]keyutil.KeyRange{kye})
 }
 
 func (suite *balanceLeaderRangeSchedulerTestSuite) TestMultiRangeBalance() {
@@ -522,6 +579,28 @@ func (suite *balanceLeaderRangeSchedulerTestSuite) TestBatchBalance() {
 		regions[op.RegionID()] = struct{}{}
 	}
 	re.Len(regions, 4)
+}
+
+func TestBalanceLeaderMaxBatchSchedule(t *testing.T) {
+	re := require.New(t)
+	cancel, _, tc, oc := prepareSchedulersTest()
+	defer cancel()
+
+	tc.AddLeaderStore(1, MaxBalanceLeaderBatchSize*10)
+	tc.AddLeaderStore(2, 0)
+	tc.AddLeaderStore(3, 0)
+	for i := 1; i <= MaxBalanceLeaderBatchSize*20; i++ {
+		tc.AddLeaderRegion(uint64(i), 1, 2, 3)
+	}
+
+	lb, err := CreateScheduler(types.BalanceLeaderScheduler, oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(types.BalanceLeaderScheduler, []string{"", ""}))
+	re.NoError(err)
+	lb.(*balanceLeaderScheduler).conf.Batch = MaxBalanceLeaderBatchSize
+
+	testutil.Eventually(re, func() bool {
+		ops, _ := lb.Schedule(tc, false)
+		return len(ops) == MaxBalanceLeaderBatchSize
+	})
 }
 
 func (suite *balanceLeaderRangeSchedulerTestSuite) TestReSortStores() {
@@ -616,15 +695,15 @@ func checkBalanceLeaderLimit(re *require.Assertions, enablePlacementRules bool) 
 		regions = append(regions, &metapb.Region{
 			Id:       id + 4,
 			Peers:    peers,
-			StartKey: []byte(fmt.Sprintf("s_%02d", i)),
-			EndKey:   []byte(fmt.Sprintf("s_%02d", i+1)),
+			StartKey: fmt.Appendf(nil, "s_%02d", i),
+			EndKey:   fmt.Appendf(nil, "s_%02d", i+1),
 		})
 		id += 4
 	}
 
 	regions[49].EndKey = []byte("")
 	for _, meta := range regions {
-		leader := rand.Intn(4) % 3
+		leader := rand.IntN(4) % 3
 		regionInfo := core.NewRegionInfo(
 			meta,
 			meta.Peers[leader],
@@ -671,11 +750,11 @@ func BenchmarkCandidateStores(b *testing.B) {
 	defer cancel()
 
 	for id := uint64(1); id < uint64(10000); id++ {
-		leaderCount := int(rand.Int31n(10000))
+		leaderCount := int(rand.Int32N(10000))
 		tc.AddLeaderStore(id, leaderCount)
 	}
-	b.ResetTimer()
-	for range b.N {
+
+	for b.Loop() {
 		updateAndResortStoresInCandidateStores(tc)
 	}
 }
@@ -691,9 +770,9 @@ func updateAndResortStoresInCandidateStores(tc *mockcluster.Cluster) {
 	for id, store := range stores {
 		offsets := cs.binarySearchStores(store)
 		if id%2 == 1 {
-			deltaMap[store.GetID()] = int64(rand.Int31n(10000))
+			deltaMap[store.GetID()] = int64(rand.Int32N(10000))
 		} else {
-			deltaMap[store.GetID()] = int64(-rand.Int31n(10000))
+			deltaMap[store.GetID()] = int64(-rand.Int32N(10000))
 		}
 		cs.resortStoreWithPos(offsets[0])
 	}

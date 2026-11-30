@@ -21,12 +21,14 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/tikv/pd/pkg/mcs/utils/constant"
+	"github.com/tikv/pd/pkg/keyspace/constant"
 )
 
 const (
 	// GCWorkerServiceSafePointID is the service id of GC worker.
 	GCWorkerServiceSafePointID = "gc_worker"
+	// NativeBRServiceSafePointID is the service id of native BR.
+	NativeBRServiceSafePointID = "native_br"
 )
 
 // Leader and primary are the same thing in this context.
@@ -42,9 +44,10 @@ const (
 	storeLeaderWeightPathFormat = "/pd/%d/schedule/store_weight/%020d/leader" // "/pd/{cluster_id}/schedule/store_weight/{store_id}/leader"
 	storeRegionWeightPathFormat = "/pd/%d/schedule/store_weight/%020d/region" // "/pd/{cluster_id}/schedule/store_weight/{store_id}/region"
 
-	serviceMiddlewarePathFormat = "/pd/%d/service_middleware"                  // "/pd/{cluster_id}/service_middleware"
-	replicationModePathFormat   = "/pd/%d/replication_mode/%s"                 // "/pd/{cluster_id}/replication_mode/{mode}"
-	recoveringMarkPathFormat    = "/pd/%d/cluster/markers/snapshot-recovering" // "/pd/{cluster_id}/cluster/markers/snapshot-recovering"
+	serviceMiddlewarePathFormat   = "/pd/%d/service_middleware"                  // "/pd/{cluster_id}/service_middleware"
+	replicationModePathFormat     = "/pd/%d/replication_mode/%s"                 // "/pd/{cluster_id}/replication_mode/{mode}"
+	recoveringMarkPathFormat      = "/pd/%d/cluster/markers/snapshot-recovering" // "/pd/{cluster_id}/cluster/markers/snapshot-recovering"
+	pitrRestoreModeMarkPathFormat = "/pd/%d/cluster/markers/pitr-restore-mode"   // "/pd/{cluster_id}/cluster/markers/pitr-restore-mode"
 
 	memberBinaryDeployPathFormat   = "/pd/%d/member/%d/deploy_path"     // "/pd/{cluster_id}/member/{member_id}/deploy_path"
 	memberGitHashPath              = "/pd/%d/member/%d/git_hash"        // "/pd/{cluster_id}/member/{member_id}/git_hash"
@@ -55,8 +58,11 @@ const (
 	// ruleConfigPrefixFormat is used to watch rulePathFormat and ruleGroupPathFormat, so it should be the parent directory of them.
 	ruleCommonPrefixFormat  = "/pd/%d/rule"            // "/pd/{cluster_id}/rule"
 	ruleGroupPathFormat     = "/pd/%d/rule_group/%s"   // "/pd/{cluster_id}/rule_group/{group_id}"
-	regionLablePathFormat   = "/pd/%d/region_label/%s" // "/pd/{cluster_id}/region_label/{label_id}"
+	regionLabelPathFormat   = "/pd/%d/region_label/%s" // "/pd/{cluster_id}/region_label/{label_id}"
 	regionLabelPrefixFormat = "/pd/%d/region_label/"   // "/pd/{cluster_id}/region_label/"
+
+	// Maintenance task path format
+	maintenanceTaskPathFormat = "/pd/%d/maintenance/%s" // "/pd/{cluster_id}/maintenance/{task_type}"
 
 	// "%08d" adds extra padding to make encoded ID ordered.
 	// Encoded ID can be decoded directly with strconv.ParseUint. Width of the
@@ -71,6 +77,8 @@ const (
 	keyspaceLevelTxnSafePointPath     = "/keyspaces/tidb/%d/tidb/store/gcworker/saved_safe_point" // "/keyspaces/tidb/{keyspace_id}/tidb/store/gcworker/saved_safe_point"
 	unifiedGCBarrierPathFormat        = "/pd/%d/gc/safe_point/service/%s"                         // "/pd/{cluster_id}/gc/safe_point/service/{barrier_id}"
 	keyspaceLevelGCBarrierPathFormat  = "/pd/%d/keyspaces/service_safe_point/%08d/%s"             // "/pd/{cluster_id}/keyspaces/service_safe_point/{keyspace_id}/{barrier_id}"
+	globalGCBarrierPathFormat         = "/pd/%d/gc/global_gc_barriers/%s"                         // "/pd/{cluster_id}/gc/global_gc_barriers/{barrier_id}"
+	globalGCBarrierPathPrefix         = "/pd/%d/gc/global_gc_barriers/"
 	unifiedTiDBMinStartTSPrefix       = "/tidb/server/minstartts/"
 	keyspaceLevelTiDBMinStartTSPrefix = "/keyspaces/tidb/%d/tidb/server/minstartts/" // "/keyspaces/tidb/{keyspace_id}/tidb/server/minstartts"
 	gcSafePointV2PrefixFormat         = keyspaceLevelGCSafePointPrefixFormat
@@ -94,25 +102,44 @@ const (
 	servicePathFormat  = "/ms/%d/%s/registry/"   // "/ms/{cluster_id}/{service_name}/registry/"
 	registryPathFormat = "/ms/%d/%s/registry/%s" // "/ms/{cluster_id}/{service_name}/registry/{service_addr}"
 
-	msLeaderPathFormat           = "/ms/%d/%s/primary"                                // "/ms/{cluster_id}/{service_name}/primary"
-	msTsoDefaultLeaderPathFormat = "/ms/%d/tso/00000/primary"                         // "/ms/{cluster_id}/tso/00000/primary"
-	msTsoKespaceLeaderPathFormat = "/ms/%d/tso/keyspace_groups/election/%05d/primary" // "/ms/{cluster_id}/tso/keyspace_groups/election/{group_id}/primary"
+	msPrimaryPathFormat           = "/ms/%d/%s/primary"                                // "/ms/{cluster_id}/{service_name}/primary"
+	msTsoDefaultPrimaryPathFormat = "/ms/%d/tso/00000/primary"                         // "/ms/{cluster_id}/tso/00000/primary"
+	msTsoKespacePrimaryPathFormat = "/ms/%d/tso/keyspace_groups/election/%05d/primary" // "/ms/{cluster_id}/tso/keyspace_groups/election/{group_id}/primary"
 
-	// `expected_primary` is the flag to indicate the expected primary/leader.
-	// 1. When the leader was campaigned successfully, it will set the `expected_primary` flag.
-	// 2. Using `{service}/primary/transfer` API will revoke the previous lease and set a new `expected_primary` flag.
-	// This flag used to help new primary to campaign successfully while other secondaries can skip the campaign.
-	msExpectedLeaderPathFormat           = "/ms/%d/%s/primary/expected_primary"                                // "/ms/{cluster_id}/{service_name}/primary/expected_primary"
-	msTsoDefaultExpectedLeaderPathFormat = "/ms/%d/tso/00000/primary/expected_primary"                         // "/ms/{cluster_id}/tso/00000/primary"
-	msTsoKespaceExpectedLeaderPathFormat = "/ms/%d/tso/keyspace_groups/election/%05d/primary/expected_primary" // "/ms/{cluster_id}/tso/keyspace_groups/election/{group_id}/primary"
+	// `expected_primary` is a transient flag to indicate the expected primary.
+	// It is ONLY written by the `{service}/primary/transfer` API (with a TTL), which
+	// then resigns the current primary; the target member wins the campaign only if
+	// the flag still names it, and deletes the flag (and revokes its lease) once it
+	// wins. In steady state the flag is absent. It lets the transfer target campaign
+	// successfully while other secondaries skip the campaign.
+	msExpectedPrimaryPathFormat            = "/ms/%d/%s/primary/expected_primary"                                // "/ms/{cluster_id}/{service_name}/primary/expected_primary"
+	msTsoDefaultExpectedPrimaryPathFormat  = "/ms/%d/tso/00000/primary/expected_primary"                         // "/ms/{cluster_id}/tso/00000/primary"
+	msTsoKeyspaceExpectedPrimaryPathFormat = "/ms/%d/tso/keyspace_groups/election/%05d/primary/expected_primary" // "/ms/{cluster_id}/tso/keyspace_groups/election/{group_id}/primary"
 
 	// resource group path
+	keyspaceResourceGroupSettingsPathPrefixFormat = "resource_group/keyspace/settings/"      // "resource_group/keyspace/settings/"
+	keyspaceResourceGroupSettingsPathFormat       = "resource_group/keyspace/settings/%d/%s" // "resource_group/keyspace/settings/{keyspace_id}/{group_name}"
+	keyspaceResourceGroupStatesPathPrefixFormat   = "resource_group/keyspace/states/"        // "resource_group/keyspace/states/"
+	keyspaceResourceGroupStatesPathFormat         = "resource_group/keyspace/states/%d/%s"   // "resource_group/keyspace/states/{keyspace_id}/{group_name}"
+	// service limit path
+	keyspaceServiceLimitsPathPrefixFormat = "resource_group/keyspace/service_limits/"   // "resource_group/keyspace/service_limits/"
+	keyspaceServiceLimitsPathFormat       = "resource_group/keyspace/service_limits/%d" // "resource_group/keyspace/service_limits/{keyspace_id}"
+	// legacy resource group path without introducing keyspace, to keep compatibility,
+	// resource groups loaded from the legacy path will be assigned to the default keyspace ID.
 	resourceGroupSettingsPathFormat = "resource_group/settings/%s" // "resource_group/settings/{group_name}"
 	resourceGroupStatesPathFormat   = "resource_group/states/%s"   // "resource_group/states/{group_name}"
 	controllerConfigPath            = "resource_group/controller"  // "resource_group/controller"
 
-	timestampPathFormat   = "/pd/%d/timestamp"              // "/pd/{cluster_id}/timestamp"
-	msTimestampPathFormat = "/ms/%d/tso/%05d/gta/timestamp" // "/ms/{cluster_id}/tso/{group_id}/gta/timestamp"
+	timestampPathFormat  = "/pd/%d/timestamp" // "/pd/{cluster_id}/timestamp"
+	msTSOPrefixFormat    = "/ms/%d/tso/"
+	tsoGroupPrefixFormat = msTSOPrefixFormat + "%0*d/"
+	tsoGroupIDWidth      = 5
+	groupWindowSuffix    = "gta/timestamp"
+
+	affinityGroupPathFormat = "/pd/%d/affinity_groups/%s" // "/pd/{cluster_id}/affinity_groups/{group_id}"
+
+	// meta-service group related paths
+	metaServiceGroupStatusFormat = "/pd/%d/meta_service_groups/%s/status" // "/pd/{cluster_id}/meta_service_groups/{group_id}/status"
 )
 
 // MsParam is the parameter of microservice.
@@ -151,7 +178,7 @@ func ClusterPath() string {
 	return fmt.Sprintf(clusterPathFormat, ClusterID())
 }
 
-// ClusterBootstrapTimeKey returns the path to save the cluster bootstrap timestamp.
+// ClusterBootstrapTimePath returns the path to save the cluster bootstrap time.
 func ClusterBootstrapTimePath() string {
 	return fmt.Sprintf(clusterBootstrapTimePathFormat, ClusterID())
 }
@@ -185,6 +212,11 @@ func ExternalTimestampPath() string {
 // RecoveringMarkPath returns the path to save the recovering mark.
 func RecoveringMarkPath() string {
 	return fmt.Sprintf(recoveringMarkPathFormat, ClusterID())
+}
+
+// PitrRestoreModeMarkPath returns the path to save the pitr restore mode mark.
+func PitrRestoreModeMarkPath() string {
+	return fmt.Sprintf(pitrRestoreModeMarkPathFormat, ClusterID())
 }
 
 // KeyspaceMetaPrefix returns the prefix of keyspaces' metadata.
@@ -242,7 +274,56 @@ func TimestampPath(groupID uint32) string {
 	if groupID == constant.DefaultKeyspaceGroupID {
 		return fmt.Sprintf(timestampPathFormat, ClusterID())
 	}
-	return fmt.Sprintf(msTimestampPathFormat, ClusterID(), groupID)
+	return fmt.Sprintf(tsoGroupPrefixFormat+groupWindowSuffix, ClusterID(), tsoGroupIDWidth, groupID)
+}
+
+// LegacyLocalTSOPrefix contains the default group's historical per-DC windows.
+func LegacyLocalTSOPrefix() string {
+	return fmt.Sprintf("/pd/%d/lta/", ClusterID())
+}
+
+// TSOMicroservicePrefix contains the numbered TSO group directories.
+func TSOMicroservicePrefix() string {
+	return fmt.Sprintf(msTSOPrefixFormat, ClusterID())
+}
+
+// TSOGroupWindowRange returns the half-open range of non-default TSO group directories.
+func TSOGroupWindowRange() (start, end string) {
+	start = fmt.Sprintf(tsoGroupPrefixFormat, ClusterID(), tsoGroupIDWidth, constant.DefaultKeyspaceGroupID+1)
+	// ':' follows '9' in byte order, before registry and election keys.
+	return start, TSOMicroservicePrefix() + ":"
+}
+
+// IsTSOGroupWindowPath reports whether a path relative to TSOMicroservicePrefix is a non-default group's window.
+func IsTSOGroupWindowPath(relative string) bool {
+	group, suffix, ok := strings.Cut(relative, "/")
+	if !ok || len(group) != tsoGroupIDWidth {
+		return false
+	}
+	id, err := strconv.ParseUint(group, 10, 32)
+	if err != nil || id == uint64(constant.DefaultKeyspaceGroupID) {
+		return false
+	}
+	if suffix == groupWindowSuffix {
+		return true
+	}
+	local, ok := strings.CutPrefix(suffix, "lta/")
+	return ok && IsLocalTSOWindowPath(local)
+}
+
+// IsLocalTSOWindowPath reports whether a path relative to a legacy lta/ directory is a per-DC window.
+func IsLocalTSOWindowPath(relative string) bool {
+	dc, ok := strings.CutSuffix(relative, "/timestamp")
+	if !ok {
+		return false
+	}
+	// Legacy allocators used path.Join, so a DC can span multiple clean path components.
+	for component := range strings.SplitSeq(dc, "/") {
+		if component == "" || component == "." || component == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // RegionPath returns the region meta info key path with the given region ID.
@@ -278,4 +359,9 @@ func RegionPath(regionID uint64) string {
 	buf.Write(b)
 
 	return buf.String()
+}
+
+// MetaServiceGroupStatusPath returns the path for the meta-service group status.
+func MetaServiceGroupStatusPath(groupID string) string {
+	return fmt.Sprintf(metaServiceGroupStatusFormat, ClusterID(), groupID)
 }

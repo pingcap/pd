@@ -14,6 +14,8 @@
 
 package slice
 
+import "slices"
+
 // AnyOf returns true if any element in the slice matches the predict func.
 func AnyOf[T any](s []T, p func(int) bool) bool {
 	for i := range s {
@@ -38,13 +40,10 @@ func AllOf[T any](s []T, p func(int) bool) bool {
 }
 
 // Contains returns true if the given slice contains the value.
+//
+// Deprecated: Use slices.Contains instead.
 func Contains[T comparable](slice []T, value T) bool {
-	for _, v := range slice {
-		if v == value {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(slice, value)
 }
 
 // Remove removes the value from the slice.
@@ -56,5 +55,47 @@ func Remove[T comparable](slice []T, value T) []T {
 			j++
 		}
 	}
+	var zero T
+	for k := j; k < len(slice); k++ {
+		slice[k] = zero
+	}
 	return slice[:j]
+}
+
+// EqualWithoutOrder checks if two slices are equal without considering the order.
+// Both slices a and b must not contain any duplicate elements.
+func EqualWithoutOrder[T comparable](a, b []T) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, item := range a {
+		if !slices.Contains(b, item) {
+			return false
+		}
+	}
+	return true
+}
+
+// HasDupInSorted takes a sorted slice and checks whether it contains any duplicate elements.
+func HasDupInSorted[T comparable](sortedSlice []T) bool {
+	for i := 1; i < len(sortedSlice); i++ {
+		if sortedSlice[i] == sortedSlice[i-1] {
+			return true
+		}
+	}
+	return false
+}
+
+// SplitIntoBatches splits the slice of items of type T into batches with `batchSize` items per batch.
+func SplitIntoBatches[T any](slice []T, batchSize int) [][]T {
+	if batchSize <= 0 {
+		return [][]T{slice}
+	}
+	sliceLen := len(slice)
+	batches := make([][]T, 0, (sliceLen+batchSize-1)/batchSize)
+	for i := 0; i < sliceLen; i += batchSize {
+		end := min(i+batchSize, sliceLen)
+		batches = append(batches, slice[i:end])
+	}
+	return batches
 }

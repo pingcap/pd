@@ -27,6 +27,7 @@ import (
 	"github.com/unrolled/render"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
@@ -50,13 +51,15 @@ func newRegionHandler(svr *server.Server, rd *render.Render) *regionHandler {
 	}
 }
 
-// @Tags     region
-// @Summary  Search for a region by region ID.
-// @Param    id  path  integer  true  "Region Id"
-// @Produce  json
-// @Success  200  {object}  response.RegionInfo
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /region/id/{id} [get]
+// GetRegionByID returns the region info by region ID.
+//
+//	@Tags		region
+//	@Summary	Search for a region by region ID.
+//	@Param		id	path	integer	true	"Region Id"
+//	@Produce	json
+//	@Success	200	{object}	response.RegionInfo
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/region/id/{id} [get]
 func (h *regionHandler) GetRegionByID(w http.ResponseWriter, r *http.Request) {
 	rc := getCluster(r)
 
@@ -73,6 +76,11 @@ func (h *regionHandler) GetRegionByID(w http.ResponseWriter, r *http.Request) {
 	}
 
 	regionInfo := rc.GetRegion(regionID)
+	failpoint.Inject("RejectGetRegionByIDWhenAccessLeader", func() {
+		if h.svr.GetMember().IsServing() {
+			regionInfo = nil
+		}
+	})
 	if regionInfo == nil {
 		h.rd.JSON(w, http.StatusNotFound, errs.ErrRegionNotFound.FastGenByArgs(regionID).Error())
 		return
@@ -86,12 +94,14 @@ func (h *regionHandler) GetRegionByID(w http.ResponseWriter, r *http.Request) {
 	h.rd.Data(w, http.StatusOK, b)
 }
 
-// @Tags     region
-// @Summary  Search for a region by a key. GetRegion is named to be consistent with gRPC
-// @Param    key  path  string  true  "Region key"
-// @Produce  json
-// @Success  200  {object}  response.RegionInfo
-// @Router   /region/key/{key} [get]
+// GetRegion returns the region info by region key.
+//
+//	@Tags		region
+//	@Summary	Search for a region by a key. GetRegion is named to be consistent with gRPC
+//	@Param		key	path	string	true	"Region key"
+//	@Produce	json
+//	@Success	200	{object}	response.RegionInfo
+//	@Router		/region/key/{key} [get]
 func (h *regionHandler) GetRegion(w http.ResponseWriter, r *http.Request) {
 	rc := getCluster(r)
 	vars := mux.Vars(r)
@@ -122,19 +132,21 @@ func (h *regionHandler) GetRegion(w http.ResponseWriter, r *http.Request) {
 	h.rd.Data(w, http.StatusOK, b)
 }
 
-// @Tags     region
-// @Summary  Check if regions in the given key ranges are replicated. Returns 'REPLICATED', 'INPROGRESS', or 'PENDING'. 'PENDING' means that there is at least one region pending for scheduling. Similarly, 'INPROGRESS' means there is at least one region in scheduling.
-// @Param    startKey  query  string  true  "Regions start key, hex encoded"
-// @Param    endKey    query  string  true  "Regions end key, hex encoded"
-// @Produce  plain
-// @Success  200  {string}  string  "INPROGRESS"
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /regions/replicated [get]
+// CheckRegionsReplicated checks if regions in the given key ranges are replicated.
+//
+//	@Tags		region
+//	@Summary	Check if regions in the given key ranges are replicated. Returns 'REPLICATED', 'INPROGRESS', or 'PENDING'. 'PENDING' means that there is at least one region pending for scheduling. Similarly, 'INPROGRESS' means there is at least one region in scheduling.
+//	@Param		startKey	query	string	true	"Regions start key, hex encoded"
+//	@Param		endKey		query	string	true	"Regions end key, hex encoded"
+//	@Produce	plain
+//	@Success	200	{string}	string	"INPROGRESS"
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/regions/replicated [get]
 func (h *regionsHandler) CheckRegionsReplicated(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
-	rawStartKey := vars["startKey"]
-	rawEndKey := vars["endKey"]
-	state, err := h.Handler.CheckRegionsReplicated(rawStartKey, rawEndKey)
+	startKeyHex := vars["startKey"]
+	endKeyHex := vars["endKey"]
+	state, err := h.Handler.CheckRegionsReplicated(startKeyHex, endKeyHex)
 	if err != nil {
 		h.rd.JSON(w, http.StatusBadRequest, err.Error())
 		return
@@ -156,14 +168,18 @@ func newRegionsHandler(svr *server.Server, rd *render.Render) *regionsHandler {
 	}
 }
 
-// @Tags     region
-// @Summary  List all regions in the cluster.
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Router   /regions [get]
+// GetRegions returns all regions in the cluster.
+//
+//	@Tags		region
+//	@Summary	List all regions in the cluster.
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Router		/regions [get]
 func (h *regionsHandler) GetRegions(w http.ResponseWriter, r *http.Request) {
 	rc := getCluster(r)
 	regions := rc.GetRegions()
+	failpoint.InjectCall("slowRequest", r.Context())
+
 	b, err := response.MarshalRegionsInfoJSON(r.Context(), regions)
 	if err != nil {
 		h.rd.JSON(w, http.StatusInternalServerError, err.Error())
@@ -172,15 +188,17 @@ func (h *regionsHandler) GetRegions(w http.ResponseWriter, r *http.Request) {
 	h.rd.Data(w, http.StatusOK, b)
 }
 
-// @Tags     region
-// @Summary  List regions in a given range [startKey, endKey).
-// @Param    key     query  string   true   "Region range start key"
-// @Param    endkey  query  string   true   "Region range end key"
-// @Param    limit   query  integer  false  "Limit count"  default(16)
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /regions/key [get]
+// ScanRegions returns all regions in the given range [startKey, endKey).
+//
+//	@Tags		region
+//	@Summary	List regions in a given range [startKey, endKey).
+//	@Param		key		query	string	true	"Region range start key"
+//	@Param		endkey	query	string	true	"Region range end key"
+//	@Param		limit	query	integer	false	"Limit count"	default(16)
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/regions/key [get]
 func (h *regionsHandler) ScanRegions(w http.ResponseWriter, r *http.Request) {
 	rc := getCluster(r)
 	query := r.URL.Query()
@@ -206,24 +224,28 @@ func (h *regionsHandler) ScanRegions(w http.ResponseWriter, r *http.Request) {
 	h.rd.Data(w, http.StatusOK, b)
 }
 
-// @Tags     region
-// @Summary  Get count of regions.
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Router   /regions/count [get]
+// GetRegionCount returns the count of all regions in the cluster.
+//
+//	@Tags		region
+//	@Summary	Get count of regions.
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Router		/regions/count [get]
 func (h *regionsHandler) GetRegionCount(w http.ResponseWriter, r *http.Request) {
 	rc := getCluster(r)
 	count := rc.GetTotalRegionCount()
 	h.rd.JSON(w, http.StatusOK, &response.RegionsInfo{Count: count})
 }
 
-// @Tags     region
-// @Summary  List all regions of a specific store.
-// @Param    id  path  integer  true  "Store Id"
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /regions/store/{id} [get]
+// GetStoreRegions returns all regions of a specific store.
+//
+//	@Tags		region
+//	@Summary	List all regions of a specific store.
+//	@Param		id	path	integer	true	"Store Id"
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/regions/store/{id} [get]
 func (h *regionsHandler) GetStoreRegions(w http.ResponseWriter, r *http.Request) {
 	rc := getCluster(r)
 
@@ -252,14 +274,16 @@ func (h *regionsHandler) GetStoreRegions(w http.ResponseWriter, r *http.Request)
 	h.rd.Data(w, http.StatusOK, b)
 }
 
-// @Tags     region
-// @Summary  List regions belongs to the given keyspace ID.
-// @Param    keyspace_id  query  string   true   "Keyspace ID"
-// @Param    limit        query  integer  false  "Limit count"  default(16)
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /regions/keyspace/id/{id} [get]
+// GetKeyspaceRegions returns all regions of a specific keyspace ID.
+//
+//	@Tags		region
+//	@Summary	List regions belongs to the given keyspace ID.
+//	@Param		keyspace_id	query	string	true	"Keyspace ID"
+//	@Param		limit		query	integer	false	"Limit count"	default(16)
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/regions/keyspace/id/{id} [get]
 func (h *regionsHandler) GetKeyspaceRegions(w http.ResponseWriter, r *http.Request) {
 	rc := getCluster(r)
 	vars := mux.Vars(r)
@@ -300,12 +324,14 @@ func (h *regionsHandler) GetKeyspaceRegions(w http.ResponseWriter, r *http.Reque
 	h.rd.Data(w, http.StatusOK, b)
 }
 
-// @Tags     region
-// @Summary  List all regions that miss peer.
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /regions/check/miss-peer [get]
+// GetMissPeerRegions returns all regions that miss peer.
+//
+//	@Tags		region
+//	@Summary	List all regions that miss peer.
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/regions/check/miss-peer [get]
 func (h *regionsHandler) GetMissPeerRegions(w http.ResponseWriter, r *http.Request) {
 	h.getRegionsByType(w, statistics.MissPeer, r)
 }
@@ -329,93 +355,110 @@ func (h *regionsHandler) getRegionsByType(
 	h.rd.Data(w, http.StatusOK, b)
 }
 
-// @Tags     region
-// @Summary  List all regions that has extra peer.
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /regions/check/extra-peer [get]
+// GetExtraPeerRegions returns all regions that has extra peer.
+//
+//	@Tags		region
+//	@Summary	List all regions that has extra peer.
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/regions/check/extra-peer [get]
 func (h *regionsHandler) GetExtraPeerRegions(w http.ResponseWriter, r *http.Request) {
 	h.getRegionsByType(w, statistics.ExtraPeer, r)
 }
 
-// @Tags     region
-// @Summary  List all regions that has pending peer.
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /regions/check/pending-peer [get]
+// GetPendingPeerRegions returns all regions that has pending peer.
+//
+//	@Tags		region
+//	@Summary	List all regions that has pending peer.
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/regions/check/pending-peer [get]
 func (h *regionsHandler) GetPendingPeerRegions(w http.ResponseWriter, r *http.Request) {
 	h.getRegionsByType(w, statistics.PendingPeer, r)
 }
 
-// @Tags     region
-// @Summary  List all regions that has down peer.
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /regions/check/down-peer [get]
+// GetDownPeerRegions returns all regions that has down peer.
+//
+//	@Tags		region
+//	@Summary	List all regions that has down peer.
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/regions/check/down-peer [get]
 func (h *regionsHandler) GetDownPeerRegions(w http.ResponseWriter, r *http.Request) {
 	h.getRegionsByType(w, statistics.DownPeer, r)
 }
 
-// @Tags     region
-// @Summary  List all regions that has learner peer.
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /regions/check/learner-peer [get]
+// GetLearnerPeerRegions returns all regions that has learner peer.
+//
+//	@Tags		region
+//	@Summary	List all regions that has learner peer.
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/regions/check/learner-peer [get]
 func (h *regionsHandler) GetLearnerPeerRegions(w http.ResponseWriter, r *http.Request) {
 	h.getRegionsByType(w, statistics.LearnerPeer, r)
 }
 
-// @Tags     region
-// @Summary  List all regions that has offline peer.
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /regions/check/offline-peer [get]
+// GetOfflinePeerRegions returns all regions that has offline peer.
+//
+//	@Tags		region
+//	@Summary	List all regions that has offline peer.
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/regions/check/offline-peer [get]
 func (h *regionsHandler) GetOfflinePeerRegions(w http.ResponseWriter, r *http.Request) {
 	h.getRegionsByType(w, statistics.OfflinePeer, r)
 }
 
-// @Tags     region
-// @Summary  List all regions that are oversized.
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /regions/check/oversized-region [get]
+// GetOverSizedRegions returns all regions that are oversized.
+//
+//	@Tags		region
+//	@Summary	List all regions that are oversized.
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/regions/check/oversized-region [get]
 func (h *regionsHandler) GetOverSizedRegions(w http.ResponseWriter, r *http.Request) {
 	h.getRegionsByType(w, statistics.OversizedRegion, r)
 }
 
-// @Tags     region
-// @Summary  List all regions that are undersized.
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /regions/check/undersized-region [get]
+// GetUndersizedRegions returns all regions that are undersized.
+//
+//	@Tags		region
+//	@Summary	List all regions that are undersized.
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/regions/check/undersized-region [get]
 func (h *regionsHandler) GetUndersizedRegions(w http.ResponseWriter, r *http.Request) {
 	h.getRegionsByType(w, statistics.UndersizedRegion, r)
 }
 
-// @Tags     region
-// @Summary  List all empty regions.
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /regions/check/empty-region [get]
+// GetEmptyRegions returns all regions that are empty.
+//
+//	@Tags		region
+//	@Summary	List all empty regions.
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/regions/check/empty-region [get]
 func (h *regionsHandler) GetEmptyRegions(w http.ResponseWriter, r *http.Request) {
 	h.getRegionsByType(w, statistics.EmptyRegion, r)
 }
 
-type histItem struct {
+// HistItem is used to represent a histogram item.
+type HistItem struct {
 	Start int64 `json:"start"`
 	End   int64 `json:"end"`
 	Count int64 `json:"count"`
 }
 
-type histSlice []*histItem
+type histSlice []*HistItem
 
 func (hist histSlice) Len() int {
 	return len(hist)
@@ -429,13 +472,15 @@ func (hist histSlice) Less(i, j int) bool {
 	return hist[i].Start < hist[j].Start
 }
 
-// @Tags     region
-// @Summary  Get size of histogram.
-// @Param    bound  query  integer  false  "Size bound of region histogram"  minimum(1)
-// @Produce  json
-// @Success  200  {array}   histItem
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /regions/check/hist-size [get]
+// GetSizeHistogram returns the size histogram of all regions.
+//
+//	@Tags		region
+//	@Summary	Get size of histogram.
+//	@Param		bound	query	integer	false	"Size bound of region histogram"	minimum(1)
+//	@Produce	json
+//	@Success	200	{array}		HistItem
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/regions/check/hist-size [get]
 func (h *regionsHandler) GetSizeHistogram(w http.ResponseWriter, r *http.Request) {
 	bound := minRegionHistogramSize
 	bound, err := calBound(bound, r)
@@ -453,13 +498,15 @@ func (h *regionsHandler) GetSizeHistogram(w http.ResponseWriter, r *http.Request
 	h.rd.JSON(w, http.StatusOK, histItems)
 }
 
-// @Tags     region
-// @Summary  Get keys of histogram.
-// @Param    bound  query  integer  false  "Key bound of region histogram"  minimum(1000)
-// @Produce  json
-// @Success  200  {array}   histItem
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /regions/check/hist-keys [get]
+// GetKeysHistogram returns the keys histogram of all regions.
+//
+//	@Tags		region
+//	@Summary	Get keys of histogram.
+//	@Param		bound	query	integer	false	"Key bound of region histogram"	minimum(1000)
+//	@Produce	json
+//	@Success	200	{array}		HistItem
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/regions/check/hist-keys [get]
 func (h *regionsHandler) GetKeysHistogram(w http.ResponseWriter, r *http.Request) {
 	bound := minRegionHistogramKeys
 	bound, err := calBound(bound, r)
@@ -490,7 +537,7 @@ func calBound(bound int, r *http.Request) (int, error) {
 	return bound, nil
 }
 
-func calHist(bound int, list *[]int64) *[]*histItem {
+func calHist(bound int, list *[]int64) *[]*HistItem {
 	var histMap = make(map[int64]int)
 	for _, item := range *list {
 		multiple := item / int64(bound)
@@ -500,9 +547,9 @@ func calHist(bound int, list *[]int64) *[]*histItem {
 			histMap[multiple] = 1
 		}
 	}
-	histItems := make([]*histItem, 0, len(histMap))
+	histItems := make([]*HistItem, 0, len(histMap))
 	for multiple, count := range histMap {
-		histInfo := &histItem{}
+		histInfo := &HistItem{}
 		histInfo.Start = multiple * int64(bound)
 		histInfo.End = (multiple+1)*int64(bound) - 1
 		histInfo.Count = int64(count)
@@ -512,24 +559,28 @@ func calHist(bound int, list *[]int64) *[]*histItem {
 	return &histItems
 }
 
-// @Tags     region
-// @Summary  List all range holes without any region info.
-// @Produce  json
-// @Success  200  {object}  [][]string
-// @Router   /regions/range-holes [get]
+// GetRangeHoles returns all range holes without any region info.
+//
+//	@Tags		region
+//	@Summary	List all range holes without any region info.
+//	@Produce	json
+//	@Success	200	{object}	[][]string
+//	@Router		/regions/range-holes [get]
 func (h *regionsHandler) GetRangeHoles(w http.ResponseWriter, r *http.Request) {
 	rc := getCluster(r)
 	h.rd.JSON(w, http.StatusOK, rc.GetRangeHoles())
 }
 
-// @Tags     region
-// @Summary  List sibling regions of a specific region.
-// @Param    id  path  integer  true  "Region Id"
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  400  {string}  string  "The input is invalid."
-// @Failure  404  {string}  string  "The region does not exist."
-// @Router   /regions/sibling/{id} [get]
+// GetRegionSiblings returns the sibling regions of a specific region.
+//
+//	@Tags		region
+//	@Summary	List sibling regions of a specific region.
+//	@Param		id	path	integer	true	"Region Id"
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Failure	404	{string}	string	"The region does not exist."
+//	@Router		/regions/sibling/{id} [get]
 func (h *regionsHandler) GetRegionSiblings(w http.ResponseWriter, r *http.Request) {
 	rc := getCluster(r)
 
@@ -559,135 +610,155 @@ const (
 	minRegionHistogramKeys = 1000
 )
 
-// @Tags     region
-// @Summary  List regions with the highest write flow.
-// @Param    limit  query  integer  false  "Limit count"  default(16)
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /regions/writeflow [get]
+// GetTopWriteFlowRegions returns the regions with the highest write flow.
+//
+//	@Tags		region
+//	@Summary	List regions with the highest write flow.
+//	@Param		limit	query	integer	false	"Limit count"	default(16)
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/regions/writeflow [get]
 func (h *regionsHandler) GetTopWriteFlowRegions(w http.ResponseWriter, r *http.Request) {
 	h.getTopNRegions(w, r, func(a, b *core.RegionInfo) bool { return a.GetBytesWritten() < b.GetBytesWritten() })
 }
 
-// @Tags     region
-// @Summary  List regions with the highest write flow.
-// @Param    limit  query  integer  false  "Limit count"  default(16)
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /regions/writequery [get]
+// GetTopWriteQueryRegions returns the regions with the highest write query flow.
+//
+//	@Tags		region
+//	@Summary	List regions with the highest write flow.
+//	@Param		limit	query	integer	false	"Limit count"	default(16)
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/regions/writequery [get]
 func (h *regionsHandler) GetTopWriteQueryRegions(w http.ResponseWriter, r *http.Request) {
 	h.getTopNRegions(w, r, func(a, b *core.RegionInfo) bool {
 		return a.GetWriteQueryNum() < b.GetWriteQueryNum()
 	})
 }
 
-// @Tags     region
-// @Summary  List regions with the highest read flow.
-// @Param    limit  query  integer  false  "Limit count"  default(16)
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /regions/readflow [get]
+// GetTopReadFlowRegions returns the regions with the highest read flow.
+//
+//	@Tags		region
+//	@Summary	List regions with the highest read flow.
+//	@Param		limit	query	integer	false	"Limit count"	default(16)
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/regions/readflow [get]
 func (h *regionsHandler) GetTopReadFlowRegions(w http.ResponseWriter, r *http.Request) {
 	h.getTopNRegions(w, r, func(a, b *core.RegionInfo) bool { return a.GetBytesRead() < b.GetBytesRead() })
 }
 
-// @Tags     region
-// @Summary  List regions with the highest write flow.
-// @Param    limit  query  integer  false  "Limit count"  default(16)
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /regions/readquery [get]
+// GetTopReadQueryRegions returns the regions with the highest read query flow.
+//
+//	@Tags		region
+//	@Summary	List regions with the highest write flow.
+//	@Param		limit	query	integer	false	"Limit count"	default(16)
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/regions/readquery [get]
 func (h *regionsHandler) GetTopReadQueryRegions(w http.ResponseWriter, r *http.Request) {
 	h.getTopNRegions(w, r, func(a, b *core.RegionInfo) bool {
 		return a.GetReadQueryNum() < b.GetReadQueryNum()
 	})
 }
 
-// @Tags     region
-// @Summary  List regions with the largest conf version.
-// @Param    limit  query  integer  false  "Limit count"  default(16)
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /regions/confver [get]
+// GetTopConfVerRegions returns the regions with the largest conf version.
+//
+//	@Tags		region
+//	@Summary	List regions with the largest conf version.
+//	@Param		limit	query	integer	false	"Limit count"	default(16)
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/regions/confver [get]
 func (h *regionsHandler) GetTopConfVerRegions(w http.ResponseWriter, r *http.Request) {
 	h.getTopNRegions(w, r, func(a, b *core.RegionInfo) bool {
 		return a.GetMeta().GetRegionEpoch().GetConfVer() < b.GetMeta().GetRegionEpoch().GetConfVer()
 	})
 }
 
-// @Tags     region
-// @Summary  List regions with the largest version.
-// @Param    limit  query  integer  false  "Limit count"  default(16)
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /regions/version [get]
+// GetTopVersionRegions returns the regions with the largest version.
+//
+//	@Tags		region
+//	@Summary	List regions with the largest version.
+//	@Param		limit	query	integer	false	"Limit count"	default(16)
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/regions/version [get]
 func (h *regionsHandler) GetTopVersionRegions(w http.ResponseWriter, r *http.Request) {
 	h.getTopNRegions(w, r, func(a, b *core.RegionInfo) bool {
 		return a.GetMeta().GetRegionEpoch().GetVersion() < b.GetMeta().GetRegionEpoch().GetVersion()
 	})
 }
 
-// @Tags     region
-// @Summary  List regions with the largest size.
-// @Param    limit  query  integer  false  "Limit count"  default(16)
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /regions/size [get]
+// GetTopSizeRegions returns the regions with the largest size.
+//
+//	@Tags		region
+//	@Summary	List regions with the largest size.
+//	@Param		limit	query	integer	false	"Limit count"	default(16)
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/regions/size [get]
 func (h *regionsHandler) GetTopSizeRegions(w http.ResponseWriter, r *http.Request) {
 	h.getTopNRegions(w, r, func(a, b *core.RegionInfo) bool {
 		return a.GetApproximateSize() < b.GetApproximateSize()
 	})
 }
 
-// @Tags     region
-// @Summary  List regions with the largest keys.
-// @Param    limit  query  integer  false  "Limit count"  default(16)
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /regions/keys [get]
+// GetTopKeysRegions returns the regions with the largest keys.
+//
+//	@Tags		region
+//	@Summary	List regions with the largest keys.
+//	@Param		limit	query	integer	false	"Limit count"	default(16)
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/regions/keys [get]
 func (h *regionsHandler) GetTopKeysRegions(w http.ResponseWriter, r *http.Request) {
 	h.getTopNRegions(w, r, func(a, b *core.RegionInfo) bool {
 		return a.GetApproximateKeys() < b.GetApproximateKeys()
 	})
 }
 
-// @Tags     region
-// @Summary  List regions with the highest CPU usage.
-// @Param    limit  query  integer  false  "Limit count"  default(16)
-// @Produce  json
-// @Success  200  {object}  response.RegionsInfo
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /regions/cpu [get]
+// GetTopCPURegions returns the regions with the highest CPU usage.
+//
+//	@Tags		region
+//	@Summary	List regions with the highest CPU usage.
+//	@Param		limit	query	integer	false	"Limit count"	default(16)
+//	@Produce	json
+//	@Success	200	{object}	response.RegionsInfo
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/regions/cpu [get]
 func (h *regionsHandler) GetTopCPURegions(w http.ResponseWriter, r *http.Request) {
 	h.getTopNRegions(w, r, func(a, b *core.RegionInfo) bool {
 		return a.GetCPUUsage() < b.GetCPUUsage()
 	})
 }
 
-// @Tags     region
-// @Summary  Accelerate regions scheduling a in given range, only receive hex format for keys
-// @Accept   json
-// @Param    body   body   object   true   "json params"
-// @Param    limit  query  integer  false  "Limit count"  default(256)
-// @Produce  json
-// @Success  200  {string}  string  "Accelerate regions scheduling in a given range [startKey, endKey)"
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /regions/accelerate-schedule [post]
+// AccelerateRegionsScheduleInRange accelerates regions scheduling in a given range.
+//
+//	@Tags		region
+//	@Summary	Accelerate regions scheduling a in given range, only receive hex format for keys
+//	@Accept		json
+//	@Param		body	body	object	true	"json params"
+//	@Param		limit	query	integer	false	"Limit count"	default(256)
+//	@Produce	json
+//	@Success	200	{string}	string	"Accelerate regions scheduling in a given range [startKey, endKey)"
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/regions/accelerate-schedule [post]
 func (h *regionsHandler) AccelerateRegionsScheduleInRange(w http.ResponseWriter, r *http.Request) {
 	var input map[string]any
 	if err := apiutil.ReadJSONRespondError(h.rd, w, r.Body, &input); err != nil {
 		return
 	}
-	rawStartKey, ok1 := input["start_key"].(string)
-	rawEndKey, ok2 := input["end_key"].(string)
+	startKeyHex, ok1 := input["start_key"].(string)
+	endKeyHex, ok2 := input["end_key"].(string)
 	if !ok1 || !ok2 {
 		h.rd.JSON(w, http.StatusBadRequest, "start_key or end_key is not string")
 		return
@@ -699,23 +770,25 @@ func (h *regionsHandler) AccelerateRegionsScheduleInRange(w http.ResponseWriter,
 		return
 	}
 
-	err = h.Handler.AccelerateRegionsScheduleInRange(rawStartKey, rawEndKey, limit)
+	err = h.Handler.AccelerateRegionsScheduleInRange(startKeyHex, endKeyHex, limit)
 	if err != nil {
 		h.rd.JSON(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	h.rd.Text(w, http.StatusOK, fmt.Sprintf("Accelerate regions scheduling in a given range [%s,%s)", rawStartKey, rawEndKey))
+	h.rd.Text(w, http.StatusOK, fmt.Sprintf("Accelerate regions scheduling in a given range [%s,%s)", startKeyHex, endKeyHex))
 }
 
-// @Tags     region
-// @Summary  Accelerate regions scheduling in given ranges, only receive hex format for keys
-// @Accept   json
-// @Param    body   body   object   true   "json params"
-// @Param    limit  query  integer  false  "Limit count"  default(256)
-// @Produce  json
-// @Success  200  {string}  string  "Accelerate regions scheduling in given ranges [startKey1, endKey1), [startKey2, endKey2), ..."
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /regions/accelerate-schedule/batch [post]
+// AccelerateRegionsScheduleInRanges accelerates regions scheduling in given ranges.
+//
+//	@Tags		region
+//	@Summary	Accelerate regions scheduling in given ranges, only receive hex format for keys
+//	@Accept		json
+//	@Param		body	body	object	true	"json params"
+//	@Param		limit	query	integer	false	"Limit count"	default(256)
+//	@Produce	json
+//	@Success	200	{string}	string	"Accelerate regions scheduling in given ranges [startKey1, endKey1), [startKey2, endKey2), ..."
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/regions/accelerate-schedule/batch [post]
 func (h *regionsHandler) AccelerateRegionsScheduleInRanges(w http.ResponseWriter, r *http.Request) {
 	var input []map[string]any
 	if err := apiutil.ReadJSONRespondError(h.rd, w, r.Body, &input); err != nil {
@@ -732,19 +805,19 @@ func (h *regionsHandler) AccelerateRegionsScheduleInRanges(w http.ResponseWriter
 	msgBuilder.WriteString("Accelerate regions scheduling in given ranges: ")
 	var startKeys, endKeys [][]byte
 	for _, rg := range input {
-		startKey, rawStartKey, err := apiutil.ParseKey("start_key", rg)
+		startKey, startKeyHex, err := apiutil.ParseKey("start_key", rg)
 		if err != nil {
 			h.rd.JSON(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		endKey, rawEndKey, err := apiutil.ParseKey("end_key", rg)
+		endKey, endKeyHex, err := apiutil.ParseKey("end_key", rg)
 		if err != nil {
 			h.rd.JSON(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		startKeys = append(startKeys, startKey)
 		endKeys = append(endKeys, endKey)
-		msgBuilder.WriteString(fmt.Sprintf("[%s,%s), ", rawStartKey, rawEndKey))
+		fmt.Fprintf(&msgBuilder, "[%s,%s), ", startKeyHex, endKeyHex)
 	}
 	err = h.Handler.AccelerateRegionsScheduleInRanges(startKeys, endKeys, limit)
 	if err != nil {
@@ -770,21 +843,23 @@ func (h *regionsHandler) getTopNRegions(w http.ResponseWriter, r *http.Request, 
 	h.rd.Data(w, http.StatusOK, b)
 }
 
-// @Tags     region
-// @Summary  Scatter regions by given key ranges or regions id distributed by given group with given retry limit
-// @Accept   json
-// @Param    body  body  object  true  "json params"
-// @Produce  json
-// @Success  200  {string}  string  "Scatter regions by given key ranges or regions id distributed by given group with given retry limit"
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /regions/scatter [post]
+// ScatterRegions scatters regions by given key ranges or regions id distributed by given group with given retry limit.
+//
+//	@Tags		region
+//	@Summary	Scatter regions by given key ranges or regions id distributed by given group with given retry limit
+//	@Accept		json
+//	@Param		body	body	object	true	"json params"
+//	@Produce	json
+//	@Success	200	{string}	string	"Scatter regions by given key ranges or regions id distributed by given group with given retry limit"
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/regions/scatter [post]
 func (h *regionsHandler) ScatterRegions(w http.ResponseWriter, r *http.Request) {
 	var input map[string]any
 	if err := apiutil.ReadJSONRespondError(h.rd, w, r.Body, &input); err != nil {
 		return
 	}
-	rawStartKey, ok1 := input["start_key"].(string)
-	rawEndKey, ok2 := input["end_key"].(string)
+	startKeyHex, ok1 := input["start_key"].(string)
+	endKeyHex, ok2 := input["end_key"].(string)
 	group, _ := input["group"].(string)
 	retryLimit := 5
 	if rl, ok := input["retry_limit"].(float64); ok {
@@ -793,7 +868,7 @@ func (h *regionsHandler) ScatterRegions(w http.ResponseWriter, r *http.Request) 
 
 	opsCount, failures, err := func() (int, map[uint64]error, error) {
 		if ok1 && ok2 {
-			return h.ScatterRegionsByRange(rawStartKey, rawEndKey, group, retryLimit)
+			return h.ScatterRegionsByRange(startKeyHex, endKeyHex, group, retryLimit)
 		}
 		ids, ok := typeutil.JSONToUint64Slice(input["regions_id"])
 		if !ok {
@@ -809,14 +884,16 @@ func (h *regionsHandler) ScatterRegions(w http.ResponseWriter, r *http.Request) 
 	h.rd.JSON(w, http.StatusOK, &s)
 }
 
-// @Tags     region
-// @Summary  Split regions with given split keys
-// @Accept   json
-// @Param    body  body  object  true  "json params"
-// @Produce  json
-// @Success  200  {string}  string  "Split regions with given split keys"
-// @Failure  400  {string}  string  "The input is invalid."
-// @Router   /regions/split [post]
+// SplitRegions splits regions by given split keys.
+//
+//	@Tags		region
+//	@Summary	Split regions with given split keys
+//	@Accept		json
+//	@Param		body	body	object	true	"json params"
+//	@Produce	json
+//	@Success	200	{string}	string	"Split regions with given split keys"
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Router		/regions/split [post]
 func (h *regionsHandler) SplitRegions(w http.ResponseWriter, r *http.Request) {
 	var input map[string]any
 	if err := apiutil.ReadJSONRespondError(h.rd, w, r.Body, &input); err != nil {
@@ -827,16 +904,29 @@ func (h *regionsHandler) SplitRegions(w http.ResponseWriter, r *http.Request) {
 		h.rd.JSON(w, http.StatusBadRequest, "split_keys should be provided.")
 		return
 	}
-	rawSplitKeys := s.([]any)
-	if len(rawSplitKeys) < 1 {
+	splitKeyValues, ok := s.([]any)
+	if !ok {
+		h.rd.JSON(w, http.StatusBadRequest, "split_keys should be an array.")
+		return
+	}
+	if len(splitKeyValues) < 1 {
 		h.rd.JSON(w, http.StatusBadRequest, "empty split keys.")
 		return
+	}
+	splitKeyHexes := make([]string, 0, len(splitKeyValues))
+	for _, splitKeyValue := range splitKeyValues {
+		splitKeyHex, ok := splitKeyValue.(string)
+		if !ok {
+			h.rd.JSON(w, http.StatusBadRequest, "split_keys should contain only strings.")
+			return
+		}
+		splitKeyHexes = append(splitKeyHexes, splitKeyHex)
 	}
 	retryLimit := 5
 	if rl, ok := input["retry_limit"].(float64); ok {
 		retryLimit = int(rl)
 	}
-	s, err := h.Handler.SplitRegions(r.Context(), rawSplitKeys, retryLimit)
+	s, err := h.Handler.SplitRegions(r.Context(), splitKeyHexes, retryLimit)
 	if err != nil {
 		h.rd.JSON(w, http.StatusInternalServerError, err.Error())
 		return
@@ -864,6 +954,7 @@ func (h *RegionHeap) Push(x any) {
 func (h *RegionHeap) Pop() any {
 	pos := len(h.regions) - 1
 	x := h.regions[pos]
+	h.regions[pos] = nil // avoid memory leak
 	h.regions = h.regions[:pos]
 	return x
 }

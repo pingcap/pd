@@ -31,8 +31,7 @@ import (
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
-	tu "github.com/tikv/pd/pkg/utils/testutil"
-	"github.com/tikv/pd/server/config"
+	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/tests"
 )
 
@@ -46,14 +45,46 @@ func TestOperatorTestSuite(t *testing.T) {
 }
 
 func (suite *operatorTestSuite) SetupSuite() {
-	suite.env = tests.NewSchedulingTestEnvironment(suite.T(),
-		func(conf *config.Config, _ string) {
-			conf.Replication.MaxReplicas = 1
-		})
+	suite.env = tests.NewSchedulingTestEnvironment(suite.T())
 }
 
 func (suite *operatorTestSuite) TearDownSuite() {
 	suite.env.Cleanup()
+}
+
+func (suite *operatorTestSuite) SetupTest() {
+	re := suite.Require()
+	suite.env.RunFunc(func(cluster *tests.TestCluster) {
+		pauseAllCheckers(re, cluster)
+		stores := []*metapb.Store{
+			{
+				Id:        1,
+				State:     metapb.StoreState_Up,
+				NodeState: metapb.NodeState_Serving,
+				Labels:    []*metapb.StoreLabel{{Key: "key", Value: "1"}},
+			},
+			{
+				Id:        2,
+				State:     metapb.StoreState_Up,
+				NodeState: metapb.NodeState_Serving,
+				Labels:    []*metapb.StoreLabel{{Key: "key", Value: "2"}},
+			},
+			{
+				Id:        3,
+				State:     metapb.StoreState_Up,
+				NodeState: metapb.NodeState_Serving,
+				Labels:    []*metapb.StoreLabel{{Key: "key", Value: "3"}},
+			},
+		}
+		for _, store := range stores {
+			tests.MustPutStore(re, cluster, store)
+		}
+	})
+}
+
+func (suite *operatorTestSuite) TearDownTest() {
+	re := suite.Require()
+	suite.env.Reset(re)
 }
 
 func (suite *operatorTestSuite) TestAddRemovePeer() {
@@ -62,31 +93,6 @@ func (suite *operatorTestSuite) TestAddRemovePeer() {
 
 func (suite *operatorTestSuite) checkAddRemovePeer(cluster *tests.TestCluster) {
 	re := suite.Require()
-	pauseAllCheckers(re, cluster)
-	stores := []*metapb.Store{
-		{
-			Id:            1,
-			State:         metapb.StoreState_Up,
-			NodeState:     metapb.NodeState_Serving,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            2,
-			State:         metapb.StoreState_Up,
-			NodeState:     metapb.NodeState_Serving,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            3,
-			State:         metapb.StoreState_Up,
-			NodeState:     metapb.NodeState_Serving,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-	}
-
-	for _, store := range stores {
-		tests.MustPutStore(re, cluster, store)
-	}
 	peer1 := &metapb.Peer{Id: 1, StoreId: 1}
 	peer2 := &metapb.Peer{Id: 2, StoreId: 2}
 	region := &metapb.Region{
@@ -104,36 +110,36 @@ func (suite *operatorTestSuite) checkAddRemovePeer(cluster *tests.TestCluster) {
 
 	urlPrefix := fmt.Sprintf("%s/pd/api/v1", cluster.GetLeaderServer().GetAddr())
 	regionURL := fmt.Sprintf("%s/operators/%d", urlPrefix, region.GetId())
-	err := tu.CheckGetJSON(tests.TestDialClient, regionURL, nil,
-		tu.StatusNotOK(re), tu.StringContain(re, "operator not found"))
+	err := testutil.CheckGetJSON(tests.TestDialClient, regionURL, nil,
+		testutil.StatusNotOK(re), testutil.StringContain(re, "operator not found"))
 	re.NoError(err)
 	recordURL := fmt.Sprintf("%s/operators/records?from=%s", urlPrefix, strconv.FormatInt(time.Now().Unix(), 10))
-	err = tu.CheckGetJSON(tests.TestDialClient, recordURL, nil,
-		tu.StatusNotOK(re), tu.StringContain(re, "operator not found"))
+	err = testutil.CheckGetJSON(tests.TestDialClient, recordURL, nil,
+		testutil.StatusNotOK(re), testutil.StringContain(re, "operator not found"))
 	re.NoError(err)
 
-	err = tu.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"add-peer", "region_id": 1, "store_id": 3}`), tu.StatusOK(re))
+	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"add-peer", "region_id": 1, "store_id": 3}`), testutil.StatusOK(re))
 	re.NoError(err)
-	err = tu.CheckGetJSON(tests.TestDialClient, regionURL, nil,
-		tu.StatusOK(re), tu.StringContain(re, "add learner peer 1 on store 3"), tu.StringContain(re, "RUNNING"))
-	re.NoError(err)
-
-	err = tu.CheckDelete(tests.TestDialClient, regionURL, tu.StatusOK(re))
-	re.NoError(err)
-	err = tu.CheckGetJSON(tests.TestDialClient, recordURL, nil,
-		tu.StatusOK(re), tu.StringContain(re, "admin-add-peer {add peer: store [3]}"))
+	err = testutil.CheckGetJSON(tests.TestDialClient, regionURL, nil,
+		testutil.StatusOK(re), testutil.StringContain(re, "add learner peer 1 on store 3"), testutil.StringContain(re, "RUNNING"))
 	re.NoError(err)
 
-	err = tu.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"remove-peer", "region_id": 1, "store_id": 2}`), tu.StatusOK(re))
+	err = testutil.CheckDelete(tests.TestDialClient, regionURL, testutil.StatusOK(re))
 	re.NoError(err)
-	err = tu.CheckGetJSON(tests.TestDialClient, regionURL, nil,
-		tu.StatusOK(re), tu.StringContain(re, "remove peer on store 2"), tu.StringContain(re, "RUNNING"))
+	err = testutil.CheckGetJSON(tests.TestDialClient, recordURL, nil,
+		testutil.StatusOK(re), testutil.StringContain(re, "admin-add-peer {add peer: store [3]}"))
 	re.NoError(err)
 
-	err = tu.CheckDelete(tests.TestDialClient, regionURL, tu.StatusOK(re))
+	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"remove-peer", "region_id": 1, "store_id": 2}`), testutil.StatusOK(re))
 	re.NoError(err)
-	err = tu.CheckGetJSON(tests.TestDialClient, recordURL, nil,
-		tu.StatusOK(re), tu.StringContain(re, "admin-remove-peer {rm peer: store [2]}"))
+	err = testutil.CheckGetJSON(tests.TestDialClient, regionURL, nil,
+		testutil.StatusOK(re), testutil.StringContain(re, "remove peer on store 2"), testutil.StringContain(re, "RUNNING"))
+	re.NoError(err)
+
+	err = testutil.CheckDelete(tests.TestDialClient, regionURL, testutil.StatusOK(re))
+	re.NoError(err)
+	err = testutil.CheckGetJSON(tests.TestDialClient, recordURL, nil,
+		testutil.StatusOK(re), testutil.StringContain(re, "admin-remove-peer {rm peer: store [2]}"))
 	re.NoError(err)
 
 	tests.MustPutStore(re, cluster, &metapb.Store{
@@ -142,27 +148,27 @@ func (suite *operatorTestSuite) checkAddRemovePeer(cluster *tests.TestCluster) {
 		NodeState:     metapb.NodeState_Serving,
 		LastHeartbeat: time.Now().UnixNano(),
 	})
-	err = tu.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"add-learner", "region_id": 1, "store_id": 4}`), tu.StatusOK(re))
+	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"add-learner", "region_id": 1, "store_id": 4}`), testutil.StatusOK(re))
 	re.NoError(err)
-	err = tu.CheckGetJSON(tests.TestDialClient, regionURL, nil,
-		tu.StatusOK(re), tu.StringContain(re, "add learner peer 2 on store 4"))
+	err = testutil.CheckGetJSON(tests.TestDialClient, regionURL, nil,
+		testutil.StatusOK(re), testutil.StringContain(re, "add learner peer 2 on store 4"))
 	re.NoError(err)
 
 	// Fail to add peer to tombstone store.
 	err = cluster.GetLeaderServer().GetRaftCluster().RemoveStore(3, true)
 	re.NoError(err)
-	err = tu.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"add-peer", "region_id": 1, "store_id": 3}`), tu.StatusNotOK(re))
+	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"add-peer", "region_id": 1, "store_id": 3}`), testutil.StatusNotOK(re))
 	re.NoError(err)
-	err = tu.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"transfer-peer", "region_id": 1, "from_store_id": 1, "to_store_id": 3}`), tu.StatusNotOK(re))
+	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"transfer-peer", "region_id": 1, "from_store_id": 1, "to_store_id": 3}`), testutil.StatusNotOK(re))
 	re.NoError(err)
-	err = tu.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"transfer-region", "region_id": 1, "to_store_ids": [1, 2, 3]}`), tu.StatusNotOK(re))
+	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"transfer-region", "region_id": 1, "to_store_ids": [1, 2, 3]}`), testutil.StatusNotOK(re))
 	re.NoError(err)
 
-	// Fail to get operator if from is latest.
-	time.Sleep(time.Second)
-	url := fmt.Sprintf("%s/operators/records?from=%s", urlPrefix, strconv.FormatInt(time.Now().Unix(), 10))
-	err = tu.CheckGetJSON(tests.TestDialClient, url, nil,
-		tu.StatusNotOK(re), tu.StringContain(re, "operator not found"))
+	// A query starting after the existing records must return no operators.
+	from := time.Now().Unix() + 1
+	url := fmt.Sprintf("%s/operators/records?from=%s", urlPrefix, strconv.FormatInt(from, 10))
+	err = testutil.CheckGetJSON(tests.TestDialClient, url, nil,
+		testutil.StatusNotOK(re), testutil.StringContain(re, "operator not found"))
 	re.NoError(err)
 }
 
@@ -172,96 +178,43 @@ func (suite *operatorTestSuite) TestMergeRegionOperator() {
 
 func (suite *operatorTestSuite) checkMergeRegionOperator(cluster *tests.TestCluster) {
 	re := suite.Require()
-	stores := []*metapb.Store{
-		{
-			Id:            1,
-			State:         metapb.StoreState_Up,
-			NodeState:     metapb.NodeState_Serving,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            2,
-			State:         metapb.StoreState_Up,
-			NodeState:     metapb.NodeState_Serving,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            3,
-			State:         metapb.StoreState_Up,
-			NodeState:     metapb.NodeState_Serving,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-	}
-
-	for _, store := range stores {
-		tests.MustPutStore(re, cluster, store)
-	}
-
-	pauseAllCheckers(re, cluster)
-	r1 := core.NewTestRegionInfo(10, 1, []byte(""), []byte("b"), core.SetWrittenBytes(1000), core.SetReadBytes(1000), core.SetRegionConfVer(1), core.SetRegionVersion(1))
+	r1 := core.NewTestRegionInfo(10, 1, []byte(""), []byte("b"),
+		core.SetPeers([]*metapb.Peer{{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}}),
+		core.SetWrittenBytes(1000), core.SetReadBytes(1000), core.SetRegionConfVer(1), core.SetRegionVersion(1))
 	tests.MustPutRegionInfo(re, cluster, r1)
-	r2 := core.NewTestRegionInfo(20, 1, []byte("b"), []byte("c"), core.SetWrittenBytes(2000), core.SetReadBytes(0), core.SetRegionConfVer(2), core.SetRegionVersion(3))
+	r2 := core.NewTestRegionInfo(20, 1, []byte("b"), []byte("c"),
+		core.SetPeers([]*metapb.Peer{{Id: 21, StoreId: 1}, {Id: 22, StoreId: 2}, {Id: 23, StoreId: 3}}),
+		core.SetWrittenBytes(2000), core.SetReadBytes(0), core.SetRegionConfVer(2), core.SetRegionVersion(3))
 	tests.MustPutRegionInfo(re, cluster, r2)
-	r3 := core.NewTestRegionInfo(30, 1, []byte("c"), []byte(""), core.SetWrittenBytes(500), core.SetReadBytes(800), core.SetRegionConfVer(3), core.SetRegionVersion(2))
+	r3 := core.NewTestRegionInfo(30, 1, []byte("c"), []byte(""),
+		core.SetPeers([]*metapb.Peer{{Id: 31, StoreId: 1}, {Id: 32, StoreId: 2}, {Id: 33, StoreId: 3}}),
+		core.SetWrittenBytes(500), core.SetReadBytes(800), core.SetRegionConfVer(3), core.SetRegionVersion(2))
 	tests.MustPutRegionInfo(re, cluster, r3)
 
 	urlPrefix := fmt.Sprintf("%s/pd/api/v1", cluster.GetLeaderServer().GetAddr())
-	err := tu.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"merge-region", "source_region_id": 10, "target_region_id": 20}`), tu.StatusOK(re))
+	err := testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"merge-region", "source_region_id": 10, "target_region_id": 20}`), testutil.StatusOK(re))
 	re.NoError(err)
 
-	tu.CheckDelete(tests.TestDialClient, fmt.Sprintf("%s/operators/%d", urlPrefix, 10), tu.StatusOK(re))
-	err = tu.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"merge-region", "source_region_id": 20, "target_region_id": 10}`), tu.StatusOK(re))
+	err = testutil.CheckDelete(tests.TestDialClient, fmt.Sprintf("%s/operators/%d", urlPrefix, 10), testutil.StatusOK(re))
 	re.NoError(err)
-	tu.CheckDelete(tests.TestDialClient, fmt.Sprintf("%s/operators/%d", urlPrefix, 10), tu.StatusOK(re))
-	err = tu.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"merge-region", "source_region_id": 10, "target_region_id": 30}`),
-		tu.StatusNotOK(re), tu.StringContain(re, "not adjacent"))
+	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"merge-region", "source_region_id": 20, "target_region_id": 10}`), testutil.StatusOK(re))
 	re.NoError(err)
-	err = tu.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"merge-region", "source_region_id": 30, "target_region_id": 10}`),
-		tu.StatusNotOK(re), tu.StringContain(re, "not adjacent"))
+	err = testutil.CheckDelete(tests.TestDialClient, fmt.Sprintf("%s/operators/%d", urlPrefix, 10), testutil.StatusOK(re))
+	re.NoError(err)
+	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"merge-region", "source_region_id": 10, "target_region_id": 30}`),
+		testutil.StatusNotOK(re), testutil.StringContain(re, "not adjacent"))
+	re.NoError(err)
+	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"merge-region", "source_region_id": 30, "target_region_id": 10}`),
+		testutil.StatusNotOK(re), testutil.StringContain(re, "not adjacent"))
 	re.NoError(err)
 }
 
 func (suite *operatorTestSuite) TestTransferRegionWithPlacementRule() {
-	// use a new environment to avoid affecting other tests
-	env := tests.NewSchedulingTestEnvironment(suite.T(),
-		func(conf *config.Config, _ string) {
-			conf.Replication.MaxReplicas = 3
-		})
-	env.RunTest(suite.checkTransferRegionWithPlacementRule)
-	env.Cleanup()
+	suite.env.RunTest(suite.checkTransferRegionWithPlacementRule)
 }
 
 func (suite *operatorTestSuite) checkTransferRegionWithPlacementRule(cluster *tests.TestCluster) {
 	re := suite.Require()
-	pauseAllCheckers(re, cluster)
-	stores := []*metapb.Store{
-		{
-			Id:            1,
-			State:         metapb.StoreState_Up,
-			NodeState:     metapb.NodeState_Serving,
-			LastHeartbeat: time.Now().UnixNano(),
-			Labels:        []*metapb.StoreLabel{{Key: "key", Value: "1"}},
-		},
-		{
-			Id:            2,
-			State:         metapb.StoreState_Up,
-			NodeState:     metapb.NodeState_Serving,
-			LastHeartbeat: time.Now().UnixNano(),
-			Labels:        []*metapb.StoreLabel{{Key: "key", Value: "2"}},
-		},
-		{
-			Id:            3,
-			State:         metapb.StoreState_Up,
-			NodeState:     metapb.NodeState_Serving,
-			LastHeartbeat: time.Now().UnixNano(),
-			Labels:        []*metapb.StoreLabel{{Key: "key", Value: "3"}},
-		},
-	}
-
-	for _, store := range stores {
-		tests.MustPutStore(re, cluster, store)
-	}
-
 	peer1 := &metapb.Peer{Id: 1, StoreId: 1}
 	peer2 := &metapb.Peer{Id: 2, StoreId: 2}
 
@@ -278,9 +231,9 @@ func (suite *operatorTestSuite) checkTransferRegionWithPlacementRule(cluster *te
 	tests.MustPutRegionInfo(re, cluster, core.NewRegionInfo(region, peer1))
 
 	urlPrefix := fmt.Sprintf("%s/pd/api/v1", cluster.GetLeaderServer().GetAddr())
-	regionURL := fmt.Sprintf("%s/operators/%d", urlPrefix, region.GetId())
-	err := tu.CheckGetJSON(tests.TestDialClient, regionURL, nil,
-		tu.StatusNotOK(re), tu.StringContain(re, "operator not found"))
+	operatorURL := fmt.Sprintf("%s/operators/%d", urlPrefix, region.GetId())
+	err := testutil.CheckGetJSON(tests.TestDialClient, operatorURL, nil,
+		testutil.StatusNotOK(re), testutil.StringContain(re, "operator not found"))
 	re.NoError(err)
 	convertStepsToStr := func(steps []string) string {
 		stepStrs := make([]string, len(steps))
@@ -442,8 +395,7 @@ func (suite *operatorTestSuite) checkTransferRegionWithPlacementRule(cluster *te
 			}),
 		},
 	}
-	svr := cluster.GetLeaderServer()
-	url := fmt.Sprintf("%s/pd/api/v1/config", svr.GetAddr())
+	configURL := fmt.Sprintf("%s/config", urlPrefix)
 	for _, testCase := range testCases {
 		suite.T().Log(testCase.name)
 		data := make(map[string]any)
@@ -454,111 +406,82 @@ func (suite *operatorTestSuite) checkTransferRegionWithPlacementRule(cluster *te
 		}
 		reqData, e := json.Marshal(data)
 		re.NoError(e)
-		err := tu.CheckPostJSON(tests.TestDialClient, url, reqData, tu.StatusOK(re))
+		err := testutil.CheckPostJSON(tests.TestDialClient, configURL, reqData, testutil.StatusOK(re))
 		re.NoError(err)
+		// Wait for the leader server to update the config
+		testutil.Eventually(re, func() bool {
+			return cluster.GetLeaderServer().GetRaftCluster().GetCheckerConfig().IsPlacementRulesEnabled() == testCase.placementRuleEnable
+		})
 		if sche := cluster.GetSchedulingPrimaryServer(); sche != nil {
 			// wait for the scheduling server to update the config
-			tu.Eventually(re, func() bool {
+			testutil.Eventually(re, func() bool {
 				return sche.GetCluster().GetCheckerConfig().IsPlacementRulesEnabled() == testCase.placementRuleEnable
 			})
 		}
-		manager := svr.GetRaftCluster().GetRuleManager()
-		if sche := cluster.GetSchedulingPrimaryServer(); sche != nil {
-			manager = sche.GetCluster().GetRuleManager()
-		}
 
-		if testCase.placementRuleEnable {
-			err := manager.Initialize(
-				svr.GetRaftCluster().GetOpts().GetMaxReplicas(),
-				svr.GetRaftCluster().GetOpts().GetLocationLabels(),
-				svr.GetRaftCluster().GetOpts().GetIsolationLevel(),
-				false)
+		if testCase.placementRuleEnable && len(testCase.rules) > 0 {
+			// add customized rule
+			bundles := placement.GroupBundle{
+				ID:    testCase.rules[0].GroupID, // suppose the group id is the same in all rules
+				Rules: testCase.rules,
+			}
+			data, err := json.Marshal([]placement.GroupBundle{bundles})
 			re.NoError(err)
-		}
-		if len(testCase.rules) > 0 {
-			// add customized rule first and then remove default rule
-			err := manager.SetRules(testCase.rules)
-			re.NoError(err)
-			err = manager.DeleteRule(placement.DefaultGroupID, placement.DefaultRuleID)
+			ruleURL := fmt.Sprintf("%s/config/placement-rule", urlPrefix)
+			err = testutil.CheckPostJSON(tests.TestDialClient, ruleURL, data, testutil.StatusOK(re))
 			re.NoError(err)
 		}
 		if testCase.expectedError == nil {
-			err = tu.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), testCase.input, tu.StatusOK(re))
+			err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), testCase.input, testutil.StatusOK(re))
 		} else {
-			err = tu.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), testCase.input,
-				tu.StatusNotOK(re), tu.StringContain(re, testCase.expectedError.Error()))
+			err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), testCase.input,
+				testutil.StatusNotOK(re), testutil.StringContain(re, testCase.expectedError.Error()))
 		}
 		re.NoError(err)
 		if len(testCase.expectSteps) > 0 {
-			err = tu.CheckGetJSON(tests.TestDialClient, regionURL, nil,
-				tu.StatusOK(re), tu.StringContain(re, testCase.expectSteps))
+			err = testutil.CheckGetJSON(tests.TestDialClient, operatorURL, nil,
+				testutil.StatusOK(re), testutil.StringContain(re, testCase.expectSteps))
 			re.NoError(err)
-			err = tu.CheckDelete(tests.TestDialClient, regionURL, tu.StatusOK(re))
+			err = testutil.CheckDelete(tests.TestDialClient, operatorURL, testutil.StatusOK(re))
 		} else {
-			err = tu.CheckDelete(tests.TestDialClient, regionURL, tu.StatusNotOK(re))
+			err = testutil.CheckDelete(tests.TestDialClient, operatorURL, testutil.StatusNotOK(re))
 		}
 		re.NoError(err)
 	}
 }
 
 func (suite *operatorTestSuite) TestGetOperatorsAsObject() {
-	// use a new environment to avoid being affected by other tests
-	env := tests.NewSchedulingTestEnvironment(suite.T(),
-		func(conf *config.Config, _ string) {
-			conf.Replication.MaxReplicas = 1
-		})
-	env.RunTest(suite.checkGetOperatorsAsObject)
-	env.Cleanup()
+	suite.env.RunTest(suite.checkGetOperatorsAsObject)
 }
 
 func (suite *operatorTestSuite) checkGetOperatorsAsObject(cluster *tests.TestCluster) {
 	re := suite.Require()
-	pauseAllCheckers(re, cluster)
-	stores := []*metapb.Store{
-		{
-			Id:            1,
-			State:         metapb.StoreState_Up,
-			NodeState:     metapb.NodeState_Serving,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            2,
-			State:         metapb.StoreState_Up,
-			NodeState:     metapb.NodeState_Serving,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            3,
-			State:         metapb.StoreState_Up,
-			NodeState:     metapb.NodeState_Serving,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-	}
-
-	for _, store := range stores {
-		tests.MustPutStore(re, cluster, store)
-	}
+	r1 := core.NewTestRegionInfo(10, 1, []byte(""), []byte("b"),
+		core.SetPeers([]*metapb.Peer{{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}}),
+		core.SetWrittenBytes(1000), core.SetReadBytes(1000), core.SetRegionConfVer(1), core.SetRegionVersion(1))
+	tests.MustPutRegionInfo(re, cluster, r1)
+	r2 := core.NewTestRegionInfo(20, 1, []byte("b"), []byte("c"),
+		core.SetPeers([]*metapb.Peer{{Id: 21, StoreId: 1}, {Id: 22, StoreId: 2}, {Id: 23, StoreId: 3}}),
+		core.SetWrittenBytes(2000), core.SetReadBytes(0), core.SetRegionConfVer(2), core.SetRegionVersion(3))
+	tests.MustPutRegionInfo(re, cluster, r2)
+	r3 := core.NewTestRegionInfo(30, 1, []byte("c"), []byte(""),
+		core.SetPeers([]*metapb.Peer{{Id: 31, StoreId: 1}, {Id: 32, StoreId: 2}, {Id: 33, StoreId: 3}}),
+		core.SetWrittenBytes(500), core.SetReadBytes(800), core.SetRegionConfVer(3), core.SetRegionVersion(2))
+	tests.MustPutRegionInfo(re, cluster, r3)
 
 	urlPrefix := fmt.Sprintf("%s/pd/api/v1", cluster.GetLeaderServer().GetAddr())
 	objURL := fmt.Sprintf("%s/operators?object=1", urlPrefix)
 	resp := make([]operator.OpObject, 0)
 
 	// No operator.
-	err := tu.ReadGetJSON(re, tests.TestDialClient, objURL, &resp)
+	err := testutil.ReadGetJSON(re, tests.TestDialClient, objURL, &resp)
 	re.NoError(err)
 	re.Empty(resp)
 
 	// Merge operator.
-	r1 := core.NewTestRegionInfo(10, 1, []byte(""), []byte("b"), core.SetWrittenBytes(1000), core.SetReadBytes(1000), core.SetRegionConfVer(1), core.SetRegionVersion(1))
-	tests.MustPutRegionInfo(re, cluster, r1)
-	r2 := core.NewTestRegionInfo(20, 1, []byte("b"), []byte("c"), core.SetWrittenBytes(2000), core.SetReadBytes(0), core.SetRegionConfVer(2), core.SetRegionVersion(3))
-	tests.MustPutRegionInfo(re, cluster, r2)
-	r3 := core.NewTestRegionInfo(30, 1, []byte("c"), []byte("d"), core.SetWrittenBytes(500), core.SetReadBytes(800), core.SetRegionConfVer(3), core.SetRegionVersion(2))
-	tests.MustPutRegionInfo(re, cluster, r3)
-
-	err = tu.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"merge-region", "source_region_id": 10, "target_region_id": 20}`), tu.StatusOK(re))
+	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"merge-region", "source_region_id": 10, "target_region_id": 20}`), testutil.StatusOK(re))
 	re.NoError(err)
-	err = tu.ReadGetJSON(re, tests.TestDialClient, objURL, &resp)
+	err = testutil.ReadGetJSON(re, tests.TestDialClient, objURL, &resp)
 	re.NoError(err)
 	re.Len(resp, 2)
 	less := func(i, j int) bool {
@@ -573,7 +496,7 @@ func (suite *operatorTestSuite) checkGetOperatorsAsObject(cluster *tests.TestClu
 		ConfVer: 1,
 		Version: 1,
 	}, resp[0].RegionEpoch)
-	re.Equal(operator.OpAdmin|operator.OpMerge, resp[0].Kind)
+	re.Equal(operator.OpAdmin, resp[0].Kind)
 	re.Truef(resp[0].Status == operator.CREATED || resp[0].Status == operator.STARTED, "unexpected status %s", resp[0].Status)
 	re.Equal(uint64(20), resp[1].RegionID)
 	re.Equal("admin-merge-region", resp[1].Desc)
@@ -593,9 +516,9 @@ func (suite *operatorTestSuite) checkGetOperatorsAsObject(cluster *tests.TestClu
 	}
 	regionInfo := core.NewRegionInfo(region, peer1)
 	tests.MustPutRegionInfo(re, cluster, regionInfo)
-	err = tu.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"add-peer", "region_id": 40, "store_id": 3}`), tu.StatusOK(re))
+	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"add-peer", "region_id": 40, "store_id": 3}`), testutil.StatusOK(re))
 	re.NoError(err)
-	err = tu.ReadGetJSON(re, tests.TestDialClient, objURL, &resp)
+	err = testutil.ReadGetJSON(re, tests.TestDialClient, objURL, &resp)
 	re.NoError(err)
 	re.Len(resp, 3)
 	sort.Slice(resp, less)
@@ -609,49 +532,30 @@ func (suite *operatorTestSuite) TestRemoveOperators() {
 
 func (suite *operatorTestSuite) checkRemoveOperators(cluster *tests.TestCluster) {
 	re := suite.Require()
-	stores := []*metapb.Store{
-		{
-			Id:            1,
-			State:         metapb.StoreState_Up,
-			NodeState:     metapb.NodeState_Serving,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            2,
-			State:         metapb.StoreState_Up,
-			NodeState:     metapb.NodeState_Serving,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-		{
-			Id:            4,
-			State:         metapb.StoreState_Up,
-			NodeState:     metapb.NodeState_Serving,
-			LastHeartbeat: time.Now().UnixNano(),
-		},
-	}
 
-	for _, store := range stores {
-		tests.MustPutStore(re, cluster, store)
-	}
-
-	pauseAllCheckers(re, cluster)
-	r1 := core.NewTestRegionInfo(10, 1, []byte(""), []byte("b"), core.SetWrittenBytes(1000), core.SetReadBytes(1000), core.SetRegionConfVer(1), core.SetRegionVersion(1))
+	r1 := core.NewTestRegionInfo(10, 1, []byte(""), []byte("b"),
+		core.SetPeers([]*metapb.Peer{{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}}),
+		core.SetWrittenBytes(1000), core.SetReadBytes(1000), core.SetRegionConfVer(1), core.SetRegionVersion(1))
 	tests.MustPutRegionInfo(re, cluster, r1)
-	r2 := core.NewTestRegionInfo(20, 1, []byte("b"), []byte("c"), core.SetWrittenBytes(2000), core.SetReadBytes(0), core.SetRegionConfVer(2), core.SetRegionVersion(3))
+	r2 := core.NewTestRegionInfo(20, 1, []byte("b"), []byte("c"),
+		core.SetPeers([]*metapb.Peer{{Id: 21, StoreId: 1}, {Id: 22, StoreId: 2}, {Id: 23, StoreId: 3}}),
+		core.SetWrittenBytes(2000), core.SetReadBytes(0), core.SetRegionConfVer(2), core.SetRegionVersion(3))
 	tests.MustPutRegionInfo(re, cluster, r2)
-	r3 := core.NewTestRegionInfo(30, 1, []byte("c"), []byte(""), core.SetWrittenBytes(500), core.SetReadBytes(800), core.SetRegionConfVer(3), core.SetRegionVersion(2))
+	r3 := core.NewTestRegionInfo(30, 1, []byte("c"), []byte(""),
+		core.SetPeers([]*metapb.Peer{{Id: 31, StoreId: 1}, {Id: 32, StoreId: 2}, {Id: 33, StoreId: 3}}),
+		core.SetWrittenBytes(500), core.SetReadBytes(800), core.SetRegionConfVer(3), core.SetRegionVersion(2))
 	tests.MustPutRegionInfo(re, cluster, r3)
 
 	urlPrefix := fmt.Sprintf("%s/pd/api/v1", cluster.GetLeaderServer().GetAddr())
-	err := tu.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"merge-region", "source_region_id": 10, "target_region_id": 20}`), tu.StatusOK(re))
+	err := testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"merge-region", "source_region_id": 10, "target_region_id": 20}`), testutil.StatusOK(re))
 	re.NoError(err)
-	err = tu.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"add-peer", "region_id": 30, "store_id": 4}`), tu.StatusOK(re))
+	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"remove-peer", "region_id": 30, "store_id": 3}`), testutil.StatusOK(re))
 	re.NoError(err)
 	url := fmt.Sprintf("%s/operators", urlPrefix)
-	err = tu.CheckGetJSON(tests.TestDialClient, url, nil, tu.StatusOK(re), tu.StringContain(re, "merge: region 10 to 20"), tu.StringContain(re, "add peer: store [4]"))
+	err = testutil.CheckGetJSON(tests.TestDialClient, url, nil, testutil.StatusOK(re), testutil.StringContain(re, "merge: region 10 to 20"), testutil.StringContain(re, "rm peer: store [3]"))
 	re.NoError(err)
-	err = tu.CheckDelete(tests.TestDialClient, url, tu.StatusOK(re))
+	err = testutil.CheckDelete(tests.TestDialClient, url, testutil.StatusOK(re))
 	re.NoError(err)
-	err = tu.CheckGetJSON(tests.TestDialClient, url, nil, tu.StatusOK(re), tu.StringNotContain(re, "merge: region 10 to 20"), tu.StringNotContain(re, "add peer: store [4]"))
+	err = testutil.CheckGetJSON(tests.TestDialClient, url, nil, testutil.StatusOK(re), testutil.StringNotContain(re, "merge: region 10 to 20"), testutil.StringNotContain(re, "rm peer: store [3]"))
 	re.NoError(err)
 }

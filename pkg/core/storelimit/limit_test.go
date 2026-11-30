@@ -16,16 +16,23 @@ package storelimit
 
 import (
 	"container/list"
-	"context"
-	"math/rand"
-	"sync/atomic"
+	"math/rand/v2"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/sasha-s/go-deadlock"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 
 	"github.com/tikv/pd/pkg/core/constant"
 )
+
+func TestMain(m *testing.M) {
+	// Pooled timers cannot cross synctest bubble boundaries.
+	deadlock.Opts.TimerPool = deadlock.TimerPoolDisabled
+	goleak.VerifyTestMain(m)
+}
 
 func TestStoreLimit(t *testing.T) {
 	re := require.New(t)
@@ -37,6 +44,9 @@ func TestStoreLimit(t *testing.T) {
 	re.False(limit.Take(influence, AddPeer, constant.Low))
 
 	limit.Reset(float64(rate), AddPeer)
+	re.False(limit.Available(influence, AddPeer, constant.Low))
+	re.False(limit.Take(influence, AddPeer, constant.Low))
+	limit.Refresh(AddPeer, func() float64 { return float64(rate) })
 	re.False(limit.Available(influence, AddPeer, constant.Low))
 	re.False(limit.Take(influence, AddPeer, constant.Low))
 
@@ -52,11 +62,8 @@ func TestSlidingWindow(t *testing.T) {
 	re.Len(s.windows, int(constant.PriorityLevelLen))
 	// capacity:[10, 10, 10, 10]
 	for i, v := range s.windows {
-		cap := capacity >> i
-		if cap < minSnapSize {
-			cap = minSnapSize
-		}
-		re.EqualValues(v.capacity, cap)
+		cap := max(capacity>>i, minSnapSize)
+		re.Equal(v.capacity, cap)
 	}
 	// case 0: test core.Low level
 	re.True(s.Available(capacity, SendSnapshot, constant.Low))
@@ -67,10 +74,10 @@ func TestSlidingWindow(t *testing.T) {
 
 	// case 1: it will occupy the normal window size not the core.High window.
 	re.True(s.Take(capacity, SendSnapshot, constant.High))
-	re.EqualValues([]int64{capacity, 0, 0, 0}, s.GetUsed())
+	re.Equal([]int64{capacity, 0, 0, 0}, s.GetUsed())
 	re.EqualValues(0, s.windows[constant.High].getUsed())
 	s.Ack(capacity, SendSnapshot)
-	re.EqualValues([]int64{0, 0, 0, 0}, s.GetUsed())
+	re.Equal([]int64{0, 0, 0, 0}, s.GetUsed())
 
 	// case 2: it will occupy the core.High window size if the normal window is full.
 	capacity = 2000
@@ -80,14 +87,18 @@ func TestSlidingWindow(t *testing.T) {
 	re.False(s.Take(capacity, SendSnapshot, constant.Low))
 	re.True(s.Take(capacity-minSnapSize, SendSnapshot, constant.Medium))
 	re.False(s.Take(capacity-minSnapSize, SendSnapshot, constant.Medium))
-	re.EqualValues([]int64{capacity + capacity - minSnapSize*2, capacity - minSnapSize, 0, 0}, s.GetUsed())
+	re.Equal([]int64{capacity + capacity - minSnapSize*2, capacity - minSnapSize, 0, 0}, s.GetUsed())
 	s.Ack(capacity-minSnapSize, SendSnapshot)
 	s.Ack(capacity-minSnapSize, SendSnapshot)
 	re.Equal([]int64{capacity - minSnapSize, 0, 0, 0}, s.GetUsed())
 
-	// case 3: skip the type is not the SendSnapshot
-	for range 10 {
-		re.True(s.Take(capacity, AddPeer, constant.Low))
+	// case 3: non-snapshot types bypass the window without changing its usage.
+	used := s.GetUsed()
+	for _, typ := range []Type{AddPeer, RemovePeer, TransferLeaderIn} {
+		re.True(s.Available(capacity, typ, constant.Low))
+		re.True(s.Take(capacity, typ, constant.Low))
+		s.Ack(capacity, typ)
+		re.Equal(used, s.GetUsed())
 	}
 }
 
@@ -115,60 +126,47 @@ func TestWindow(t *testing.T) {
 }
 
 func TestFeedback(t *testing.T) {
-	s := NewSlidingWindows()
-	re := require.New(t)
-	type SnapshotStats struct {
-		total     int64
-		remaining int64
-		size      int64
-		start     int64
-	}
-	// region size is 10GB, snapshot write limit is 100MB/s and the snapshot concurrency is 3.
-	// the best strategy is that the tikv executing queue equals the wait.
-	const regionSize, limit, wait = int64(10000), int64(100), int64(4)
-	var iter atomic.Int32
-	iter.Store(100)
-	ops := make(chan int64, 10)
-	ctx, cancel := context.WithCancel(context.Background())
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		s := NewSlidingWindows()
+		type SnapshotStats struct {
+			expectCost int64
+			remaining  int64
+			size       int64
+			start      int64
+		}
+		// region size is 10GB, snapshot write limit is 100MB/s and the snapshot concurrency is 3.
+		// the best strategy is that the tikv executing queue equals the wait.
+		const regionSize, limit, wait = int64(10000), int64(100), int64(4)
+		iter := 100
 
-	// generate the operator
-	go func() {
-		for {
-			if s.Available(regionSize, SendSnapshot, constant.Low) && iter.Load() > 0 {
-				iter.Add(-1)
-				size := regionSize - rand.Int63n(regionSize/10)
+		// receive the operator
+		queue := list.List{}
+		interval := time.Microsecond * 100
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		// create one region operator
+		generateOp := func(tick int64) {
+			if s.Available(regionSize, SendSnapshot, constant.Low) && iter > 0 {
+				iter--
+				size := regionSize - rand.Int64N(regionSize/10)
+				stats := &SnapshotStats{
+					expectCost: size / limit,
+					remaining:  size,
+					size:       size,
+					start:      tick,
+				}
 				s.Take(size, SendSnapshot, constant.Low)
-				ops <- size
-			}
-			if iter.Load() == 0 {
-				cancel()
-				return
+				queue.PushBack(stats)
 			}
 		}
-	}()
 
-	// receive the operator
-	queue := list.List{}
-	interval := time.Microsecond * 100
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	// tick is the time that the snapshot has been executed.
-	tick := int64(0)
-	for {
-		select {
-		case op := <-ops:
-			stats := &SnapshotStats{
-				total:     op / limit,
-				remaining: op,
-				size:      op,
-				start:     tick,
-			}
-			queue.PushBack(stats)
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
+		// tick is the time that the snapshot has been executed.
+		tick := int64(0)
+		for range ticker.C {
 			tick++
+			generateOp(tick)
 			first := queue.Front()
 			if first == nil {
 				continue
@@ -179,18 +177,16 @@ func TestFeedback(t *testing.T) {
 				continue
 			}
 			cost := tick - stats.start
-			exec := stats.total
-			if exec < 5 {
-				exec = 5
-			}
+			exec := max(stats.expectCost, 5)
 			err := exec*wait - cost
 			queue.Remove(first)
 			s.Feedback(float64(err))
-			if iter.Load() < 5 {
+			if iter <= 0 {
 				re.Greater(float64(s.GetCap()), float64(regionSize*(wait-2)))
 				re.Less(float64(s.GetCap()), float64(regionSize*wait))
+				return
 			}
 			s.Ack(stats.size, SendSnapshot)
 		}
-	}
+	})
 }

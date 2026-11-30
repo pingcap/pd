@@ -15,6 +15,8 @@
 package id
 
 import (
+	"math"
+
 	"github.com/prometheus/client_golang/prometheus"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
@@ -22,11 +24,13 @@ import (
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/syncutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
+	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 )
 
 type label string
@@ -36,6 +40,9 @@ const (
 	DefaultLabel label = "idalloc"
 	// KeyspaceLabel is the label for keyspace id allocator.
 	KeyspaceLabel label = "keyspace-idAlloc"
+
+	// DefaultAllocStep is the default step size for id allocation.
+	DefaultAllocStep = uint64(1000)
 )
 
 // Allocator is the allocator to generate unique ID.
@@ -50,19 +57,18 @@ type Allocator interface {
 	Rebase() error
 }
 
-const defaultAllocStep = uint64(1000)
-
 // allocatorImpl is used to allocate ID.
 type allocatorImpl struct {
 	mu   syncutil.RWMutex
 	base uint64
 	end  uint64
 
-	client  *clientv3.Client
-	label   label
-	member  string
-	step    uint64
-	metrics *metrics
+	client       *clientv3.Client
+	label        label
+	member       string
+	step         uint64
+	metrics      *metrics
+	effectiveEnd uint64
 }
 
 // metrics is a collection of idAllocator's metrics.
@@ -88,8 +94,18 @@ func NewAllocator(params *AllocatorParams) Allocator {
 		metrics: &metrics{idGauge: idGauge.WithLabelValues(string(params.Label))},
 	}
 	if allocator.step == 0 {
-		allocator.step = defaultAllocStep
+		allocator.step = DefaultAllocStep
 	}
+	var effectiveEnd uint64
+	effectiveEnd = math.MaxUint64
+	if params.Label == KeyspaceLabel {
+		if kerneltype.IsNextGen() {
+			effectiveEnd = constant.ReservedKeyspaceIDStart - 1 // Last allocable ID for NextGen
+		} else {
+			effectiveEnd = uint64(constant.MaxValidKeyspaceID) // Last allocable ID for non NextGen
+		}
+	}
+	allocator.effectiveEnd = effectiveEnd
 	return allocator
 }
 
@@ -98,15 +114,15 @@ func (alloc *allocatorImpl) Alloc(count uint32) (uint64, uint32, error) {
 	alloc.mu.Lock()
 	defer alloc.mu.Unlock()
 
-	for range count {
-		if alloc.base == alloc.end {
-			if err := alloc.rebaseLocked(true); err != nil {
-				return 0, 0, err
-			}
+	if uint64(count) > alloc.end-alloc.base {
+		if alloc.base >= alloc.effectiveEnd || uint64(count) > alloc.effectiveEnd-alloc.base {
+			return 0, 0, errs.ErrIDExhausted.FastGenByArgs()
 		}
-
-		alloc.base++
+		if err := alloc.rebaseLocked(true, count); err != nil {
+			return 0, 0, err
+		}
 	}
+	alloc.base += uint64(count)
 
 	return alloc.base, count, nil
 }
@@ -116,10 +132,18 @@ func (alloc *allocatorImpl) SetBase(newBase uint64) error {
 	alloc.mu.Lock()
 	defer alloc.mu.Unlock()
 
+	// Ensure the newBase is valid.
+	if newBase >= alloc.effectiveEnd {
+		return errs.ErrIDExhausted.FastGenByArgs()
+	}
+	previousEnd := alloc.end
 	// set current end to new base, rebaseLocked will change it later.
 	alloc.end = newBase
-
-	return alloc.rebaseLocked(false)
+	if err := alloc.rebaseLocked(false, 0); err != nil {
+		alloc.end = previousEnd
+		return err
+	}
+	return nil
 }
 
 // Rebase resets the base for the allocator from the persistent window boundary,
@@ -129,10 +153,10 @@ func (alloc *allocatorImpl) Rebase() error {
 	alloc.mu.Lock()
 	defer alloc.mu.Unlock()
 
-	return alloc.rebaseLocked(true)
+	return alloc.rebaseLocked(true, 0)
 }
 
-func (alloc *allocatorImpl) rebaseLocked(checkCurrEnd bool) error {
+func (alloc *allocatorImpl) rebaseLocked(checkCurrEnd bool, count uint32) error {
 	var key string
 	if alloc.label == KeyspaceLabel {
 		key = keypath.KeyspaceAllocIDPath()
@@ -140,7 +164,7 @@ func (alloc *allocatorImpl) rebaseLocked(checkCurrEnd bool) error {
 		key = keypath.AllocIDPath()
 	}
 
-	leaderPath := keypath.LeaderPath(nil)
+	leaderPath := keypath.ElectionPath(nil)
 	var (
 		cmps = []clientv3.Cmp{clientv3.Compare(clientv3.Value(leaderPath), "=", alloc.member)}
 		end  uint64
@@ -167,8 +191,26 @@ func (alloc *allocatorImpl) rebaseLocked(checkCurrEnd bool) error {
 		end = alloc.end
 	}
 
-	end += alloc.step
-	value := typeutil.Uint64ToBytes(end)
+	base := end
+	if count != 0 && end == alloc.end {
+		// Extend our current window only if no other allocator reserved IDs
+		// after it. Otherwise discard the remainder to keep the batch contiguous.
+		base = alloc.base
+	}
+	if end > alloc.effectiveEnd || uint64(count) > alloc.effectiveEnd-base {
+		return errs.ErrIDExhausted.FastGenByArgs()
+	}
+	newEnd := alloc.effectiveEnd
+	// An explicit Rebase at the limit still verifies leadership, with an empty window.
+	if end < alloc.effectiveEnd {
+		needed := max(uint64(count), 1) - (end - base)
+		steps := (needed-1)/alloc.step + 1
+		if steps <= (alloc.effectiveEnd-end)/alloc.step {
+			newEnd = end + steps*alloc.step
+		}
+	}
+
+	value := typeutil.Uint64ToBytes(newEnd)
 	txn := kv.NewSlowLogTxn(alloc.client)
 	resp, err := txn.If(cmps...).Then(clientv3.OpPut(key, string(value))).Commit()
 	if err != nil {
@@ -178,12 +220,12 @@ func (alloc *allocatorImpl) rebaseLocked(checkCurrEnd bool) error {
 		return errs.ErrEtcdTxnConflict.FastGenByArgs()
 	}
 
-	alloc.metrics.idGauge.Set(float64(end))
-	alloc.end = end
-	alloc.base = end - alloc.step
+	alloc.metrics.idGauge.Set(float64(newEnd))
+	alloc.end = newEnd
+	alloc.base = base
 	// please do not reorder the first field, it's need when getting the new-end
 	// see: https://docs.pingcap.com/tidb/dev/pd-recover#get-allocated-id-from-pd-log
-	log.Info("idAllocator allocates a new id", zap.Uint64("new-end", end), zap.Uint64("new-base", alloc.base),
+	log.Info("idAllocator allocates a new id", zap.Uint64("new-end", newEnd), zap.Uint64("new-base", alloc.base),
 		zap.String("label", string(alloc.label)), zap.Bool("check-curr-end", checkCurrEnd))
 	return nil
 }

@@ -18,9 +18,10 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
-	"net/url"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/log"
+	"github.com/pingcap/metering_sdk/config"
 
 	"github.com/tikv/pd/pkg/errs"
 	rm "github.com/tikv/pd/pkg/mcs/resourcemanager/server"
@@ -56,7 +58,7 @@ type Config struct {
 	Name              string `toml:"name" json:"name"`
 	DataDir           string `toml:"data-dir" json:"data-dir"`
 	ForceNewCluster   bool   `json:"force-new-cluster"`
-	EnableGRPCGateway bool   `json:"enable-grpc-gateway"`
+	EnableGRPCGateway bool   `toml:"enable-grpc-gateway" json:"enable-grpc-gateway"`
 
 	InitialCluster      string `toml:"initial-cluster" json:"initial-cluster"`
 	InitialClusterState string `toml:"initial-cluster-state" json:"initial-cluster-state"`
@@ -142,6 +144,8 @@ type Config struct {
 
 	Security configutil.SecurityConfig `toml:"security" json:"security"`
 
+	// LabelProperty has been deprecated since v5.2, and the scheduling service
+	// in microservice mode does not support it. Use placement rules instead.
 	LabelProperty LabelPropertyConfig `toml:"label-property" json:"label-property"`
 
 	// For all warnings during parsing.
@@ -164,6 +168,8 @@ type Config struct {
 	Microservice MicroserviceConfig `toml:"micro-service" json:"micro-service"`
 
 	Controller rm.ControllerConfig `toml:"controller" json:"controller"`
+
+	Metering config.MeteringConfig `toml:"metering" json:"metering"`
 }
 
 // NewConfig creates a new config.
@@ -210,11 +216,15 @@ const (
 
 	// DefaultMinResolvedTSPersistenceInterval is the default value of min resolved ts persistent interval.
 	DefaultMinResolvedTSPersistenceInterval = time.Second
+	// DefaultGCKeyspaceIndexLoadConcurrency is the default metadata scan concurrency.
+	DefaultGCKeyspaceIndexLoadConcurrency = 4
+	maxGCKeyspaceIndexLoadConcurrency     = 16
+	// DefaultGCStateCacheWarmupConcurrency is the default GC state warmup concurrency.
+	DefaultGCStateCacheWarmupConcurrency = 4
+	maxGCStateCacheWarmupConcurrency     = 16
 
-	defaultEnableGRPCGateway   = true
+	defaultEnableGRPCGateway   = false
 	defaultDisableErrorVerbose = true
-	defaultEnableWitness       = false
-	defaultHaltScheduling      = false
 
 	defaultDashboardAddress = "auto"
 
@@ -223,7 +233,8 @@ const (
 	defaultMaxConcurrentTSOProxyStreamings = 5000
 	defaultTSOProxyRecvFromClientTimeout   = 1 * time.Hour
 
-	defaultTSOSaveInterval = time.Duration(defaultLeaderLease) * time.Second
+	// DefaultTSOSaveInterval is the default value of the config `TSOSaveInterval`.
+	DefaultTSOSaveInterval = time.Duration(defaultLeaderLease) * time.Second
 	// defaultTSOUpdatePhysicalInterval is the default value of the config `TSOUpdatePhysicalInterval`.
 	defaultTSOUpdatePhysicalInterval = 50 * time.Millisecond
 	// MaxTSOUpdatePhysicalInterval is the max value of the config `TSOUpdatePhysicalInterval`.
@@ -239,7 +250,7 @@ const (
 	defaultServerMemoryLimitGCTrigger = 0.7
 	minServerMemoryLimitGCTrigger     = 0.5
 	maxServerMemoryLimitGCTrigger     = 0.99
-	defaultEnableGOGCTuner            = false
+	defaultEnableGOGCTuner            = true
 	defaultGCTunerThreshold           = 0.6
 	minGCTunerThreshold               = 0
 	maxGCTunerThreshold               = 0.9
@@ -249,8 +260,9 @@ const (
 	minCheckRegionSplitInterval     = 1 * time.Millisecond
 	maxCheckRegionSplitInterval     = 100 * time.Millisecond
 
-	defaultEnableSchedulingFallback  = true
-	defaultEnableTSODynamicSwitching = false
+	defaultEnableSchedulingFallback      = true
+	defaultEnableTSODynamicSwitching     = false
+	defaultEnableResourceManagerFallback = true
 )
 
 var (
@@ -343,12 +355,38 @@ func (c *Config) Validate() error {
 		return errors.New("log directory shouldn't be the subdirectory of data directory")
 	}
 
+	if len(c.Security.ClientCertAllowedCNs) > 0 {
+		if c.EnableGRPCGateway {
+			return errors.New("security.client-cert-allowed-cn requires enable-grpc-gateway = false")
+		}
+		if slices.Contains(c.Security.ClientCertAllowedCNs, "") {
+			return errors.New("security.client-cert-allowed-cn must not contain empty CNs")
+		}
+		if c.Security.CAPath == "" || c.Security.CertPath == "" || c.Security.KeyPath == "" {
+			return errors.New("security.client-cert-allowed-cn requires cacert-path, cert-path and key-path")
+		}
+		urls, err := parseUrls(c.ClientUrls)
+		if err != nil {
+			return err
+		}
+		for _, u := range urls {
+			if u.Scheme != "https" {
+				return errors.New("security.client-cert-allowed-cn requires HTTPS client URLs")
+			}
+		}
+	}
+
 	return nil
 }
 
 // Adjust is used to adjust the PD configurations.
 func (c *Config) Adjust(meta *toml.MetaData, reloading bool) error {
-	configMetaData := configutil.NewConfigMetadata(meta)
+	return c.AdjustWithMetadata(configutil.NewConfigMetadata(meta), reloading)
+}
+
+// AdjustWithMetadata is used to adjust the PD configurations whose metadata may
+// be nested in a larger configuration file.
+func (c *Config) AdjustWithMetadata(configMetaData *configutil.ConfigMetaData, reloading bool) error {
 	if err := configMetaData.CheckUndecoded(); err != nil {
 		c.WarningMsgs = append(c.WarningMsgs, err.Error())
 	}
@@ -388,8 +426,12 @@ func (c *Config) Adjust(meta *toml.MetaData, reloading bool) error {
 	configutil.AdjustString(&c.InitialClusterState, defaultInitialClusterState)
 	configutil.AdjustString(&c.InitialClusterToken, defaultInitialClusterToken)
 
+	// Join is a comma-separated list of endpoints (see the field comment and
+	// server/join, which splits it on ","), so validate it per endpoint rather
+	// than passing the whole list to a single url.Parse, which accepts it as
+	// one malformed URL with a host of "pd-0:2379,http:".
 	if len(c.Join) > 0 {
-		if _, err := url.Parse(c.Join); err != nil {
+		if _, err := parseUrls(c.Join); err != nil {
 			return errors.Errorf("failed to parse join addr:%s, err:%v", c.Join, err)
 		}
 	}
@@ -398,7 +440,7 @@ func (c *Config) Adjust(meta *toml.MetaData, reloading bool) error {
 	configutil.AdjustDuration(&c.TSOProxyRecvFromClientTimeout, defaultTSOProxyRecvFromClientTimeout)
 
 	configutil.AdjustInt64(&c.LeaderLease, defaultLeaderLease)
-	configutil.AdjustDuration(&c.TSOSaveInterval, defaultTSOSaveInterval)
+	configutil.AdjustDuration(&c.TSOSaveInterval, DefaultTSOSaveInterval)
 	configutil.AdjustDuration(&c.TSOUpdatePhysicalInterval, defaultTSOUpdatePhysicalInterval)
 
 	if c.TSOUpdatePhysicalInterval.Duration > MaxTSOUpdatePhysicalInterval {
@@ -455,11 +497,13 @@ func (c *Config) Adjust(meta *toml.MetaData, reloading bool) error {
 
 	c.ReplicationMode.adjust(configMetaData.Child("replication-mode"))
 
-	c.Keyspace.adjust(configMetaData.Child("keyspace"))
+	if err := c.Keyspace.adjust(configMetaData.Child("keyspace")); err != nil {
+		return err
+	}
 
 	c.Microservice.adjust(configMetaData.Child("micro-service"))
 
-	if err := c.Security.Encryption.Adjust(); err != nil {
+	if err := c.Security.Adjust(configMetaData.Child("security")); err != nil {
 		return err
 	}
 
@@ -521,9 +565,19 @@ type PDServerConfig struct {
 	GCTunerThreshold float64 `toml:"gc-tuner-threshold" json:"gc-tuner-threshold"`
 	// BlockSafePointV1 is used to control gc safe point v1 and service safe point v1 can not be updated.
 	BlockSafePointV1 bool `toml:"block-safe-point-v1" json:"block-safe-point-v1,string"`
+	// GCKeyspaceIndexLoadConcurrency limits metadata scans in each full-load attempt.
+	GCKeyspaceIndexLoadConcurrency int `toml:"gc-keyspace-index-load-concurrency" json:"gc-keyspace-index-load-concurrency"`
+	// GCStateCacheWarmupConcurrency limits GC state reads in each initial warmup campaign.
+	GCStateCacheWarmupConcurrency int `toml:"gc-state-cache-warmup-concurrency" json:"gc-state-cache-warmup-concurrency"`
 }
 
 func (c *PDServerConfig) adjust(meta *configutil.ConfigMetaData) error {
+	if !meta.IsDefined("gc-keyspace-index-load-concurrency") {
+		configutil.AdjustInt(&c.GCKeyspaceIndexLoadConcurrency, DefaultGCKeyspaceIndexLoadConcurrency)
+	}
+	if !meta.IsDefined("gc-state-cache-warmup-concurrency") {
+		configutil.AdjustInt(&c.GCStateCacheWarmupConcurrency, DefaultGCStateCacheWarmupConcurrency)
+	}
 	configutil.AdjustDuration(&c.MaxResetTSGap, defaultMaxResetTSGap)
 	if !meta.IsDefined("use-region-storage") {
 		c.UseRegionStorage = defaultUseRegionStorage
@@ -589,7 +643,7 @@ func migrateConfigurationFromFile(meta *configutil.ConfigMetaData) error {
 
 // Clone returns a cloned PD server config.
 func (c *PDServerConfig) Clone() *PDServerConfig {
-	runtimeServices := append(c.RuntimeServices[:0:0], c.RuntimeServices...)
+	runtimeServices := slices.Clone(c.RuntimeServices)
 	cfg := *c
 	cfg.RuntimeServices = runtimeServices
 	return &cfg
@@ -597,6 +651,9 @@ func (c *PDServerConfig) Clone() *PDServerConfig {
 
 // Validate is used to validate if some pd-server configurations are right.
 func (c *PDServerConfig) Validate() error {
+	if err := c.validateGCConcurrency(); err != nil {
+		return err
+	}
 	switch c.DashboardAddress {
 	case "auto":
 	case "none":
@@ -625,6 +682,16 @@ func (c *PDServerConfig) Validate() error {
 	return nil
 }
 
+func (c *PDServerConfig) validateGCConcurrency() error {
+	if c.GCKeyspaceIndexLoadConcurrency < 1 || c.GCKeyspaceIndexLoadConcurrency > maxGCKeyspaceIndexLoadConcurrency {
+		return errors.Errorf("gc-keyspace-index-load-concurrency must be between 1 and %d", maxGCKeyspaceIndexLoadConcurrency)
+	}
+	if c.GCStateCacheWarmupConcurrency < 1 || c.GCStateCacheWarmupConcurrency > maxGCStateCacheWarmupConcurrency {
+		return errors.Errorf("gc-state-cache-warmup-concurrency must be between 1 and %d", maxGCStateCacheWarmupConcurrency)
+	}
+	return nil
+}
+
 // StoreLabel is the config item of LabelPropertyConfig.
 type StoreLabel struct {
 	Key   string `toml:"key" json:"key"`
@@ -646,8 +713,8 @@ func (c LabelPropertyConfig) Clone() LabelPropertyConfig {
 	return m
 }
 
-// GetLeaderLease returns the leader lease.
-func (c *Config) GetLeaderLease() int64 {
+// GetLease returns the leader lease.
+func (c *Config) GetLease() int64 {
 	return c.LeaderLease
 }
 
@@ -700,9 +767,11 @@ func (c *Config) GenEmbedEtcdConfig() (*embed.Config, error) {
 	cfg.ClientTLSInfo.TrustedCAFile = c.Security.CAPath
 	cfg.ClientTLSInfo.CertFile = c.Security.CertPath
 	cfg.ClientTLSInfo.KeyFile = c.Security.KeyPath
-	// Keep compatibility with https://github.com/tikv/pd/pull/2305
-	// Only check client cert when there are multiple CNs.
-	if len(c.Security.CertAllowedCNs) > 1 {
+	if len(c.Security.ClientCertAllowedCNs) > 0 {
+		cfg.ClientTLSInfo.AllowedCNs = c.Security.ClientCertAllowedCNs
+	} else if len(c.Security.CertAllowedCNs) > 1 {
+		// Preserve the legacy single-CN behavior for existing configurations.
+		// See https://github.com/tikv/pd/pull/2305.
 		cfg.ClientTLSInfo.AllowedCNs = c.Security.CertAllowedCNs
 	}
 	cfg.PeerTLSInfo.ClientCertAuth = len(c.Security.CAPath) != 0
@@ -745,6 +814,7 @@ type DashboardConfig struct {
 	TiDBCertPath          string `toml:"tidb-cert-path" json:"tidb-cert-path"`
 	TiDBKeyPath           string `toml:"tidb-key-path" json:"tidb-key-path"`
 	PublicPathPrefix      string `toml:"public-path-prefix" json:"public-path-prefix"`
+	TempDir               string `toml:"temp-dir" json:"temp-dir"`
 	InternalProxy         bool   `toml:"internal-proxy" json:"internal-proxy"`
 	EnableTelemetry       bool   `toml:"enable-telemetry" json:"enable-telemetry"`
 	EnableExperimental    bool   `toml:"enable-experimental" json:"enable-experimental"`
@@ -826,6 +896,10 @@ func (c *DRAutoSyncReplicationConfig) adjust(meta *configutil.ConfigMetaData) {
 type MicroserviceConfig struct {
 	EnableSchedulingFallback  bool `toml:"enable-scheduling-fallback" json:"enable-scheduling-fallback,string"`
 	EnableTSODynamicSwitching bool `toml:"enable-tso-dynamic-switching" json:"enable-tso-dynamic-switching,string"`
+	// If EnableResourceManagerFallback is false, resource manager service only
+	// works when api service is healthy. Please make sure api service is highly
+	// available before disabling this option.
+	EnableResourceManagerFallback bool `toml:"enable-resource-manager-fallback" json:"enable-resource-manager-fallback,string"`
 }
 
 func (c *MicroserviceConfig) adjust(meta *configutil.ConfigMetaData) {
@@ -834,6 +908,9 @@ func (c *MicroserviceConfig) adjust(meta *configutil.ConfigMetaData) {
 	}
 	if !meta.IsDefined("enable-tso-dynamic-switching") {
 		c.EnableTSODynamicSwitching = defaultEnableTSODynamicSwitching
+	}
+	if !meta.IsDefined("enable-resource-manager-fallback") {
+		c.EnableResourceManagerFallback = defaultEnableResourceManagerFallback
 	}
 }
 
@@ -853,6 +930,11 @@ func (c *MicroserviceConfig) IsTSODynamicSwitchingEnabled() bool {
 	return c.EnableTSODynamicSwitching
 }
 
+// IsResourceManagerFallbackEnabled returns whether to enable resource manager service fallback to api service.
+func (c *MicroserviceConfig) IsResourceManagerFallbackEnabled() bool {
+	return c.EnableResourceManagerFallback
+}
+
 // KeyspaceConfig is the configuration for keyspace management.
 type KeyspaceConfig struct {
 	// PreAlloc contains the keyspace to be allocated during keyspace manager initialization.
@@ -863,6 +945,9 @@ type KeyspaceConfig struct {
 	WaitRegionSplitTimeout typeutil.Duration `toml:"wait-region-split-timeout" json:"wait-region-split-timeout"`
 	// CheckRegionSplitInterval indicates the interval to check whether the region split is complete
 	CheckRegionSplitInterval typeutil.Duration `toml:"check-region-split-interval" json:"check-region-split-interval"`
+	// MetaServiceGroups is the available external meta-service groups.
+	// The key is the meta-service group name, and the value is the corresponding endpoint.
+	MetaServiceGroups map[string]string `toml:"meta-service-groups" json:"meta-service-groups"`
 }
 
 // Validate checks if keyspace config falls within acceptable range.
@@ -877,7 +962,7 @@ func (c *KeyspaceConfig) Validate() error {
 	return nil
 }
 
-func (c *KeyspaceConfig) adjust(meta *configutil.ConfigMetaData) {
+func (c *KeyspaceConfig) adjust(meta *configutil.ConfigMetaData) error {
 	if !meta.IsDefined("wait-region-split") {
 		c.WaitRegionSplit = true
 	}
@@ -887,19 +972,64 @@ func (c *KeyspaceConfig) adjust(meta *configutil.ConfigMetaData) {
 	if !meta.IsDefined("check-region-split-interval") {
 		c.CheckRegionSplitInterval = typeutil.NewDuration(defaultCheckRegionSplitInterval)
 	}
+
+	return AdjustMetaServiceGroups(c.MetaServiceGroups)
+}
+
+// IsValidMetaServiceGroupID reports whether id is safe to use as a single path
+// segment in /meta-service-groups/{id}/status. A '/' would split the path and
+// make the group impossible to patch, so it is the only rejected character;
+// everything else is left as-is to avoid breaking existing group IDs.
+func IsValidMetaServiceGroupID(id string) bool {
+	return !strings.Contains(id, "/")
+}
+
+// AdjustMetaServiceGroups validates and adjusts the meta-service groups configuration.
+func AdjustMetaServiceGroups(metaGroups map[string]string) error {
+	dict := make(map[string]string, len(metaGroups))
+	for groupID, endpoint := range metaGroups {
+		id := strings.TrimSpace(groupID)
+		if id == "" {
+			return errors.New("[keyspace] meta-service group ID cannot be empty")
+		}
+		if !IsValidMetaServiceGroupID(id) {
+			return errors.New(fmt.Sprintf("[keyspace] meta-service group ID cannot contain '/': %s", id))
+		}
+		address := strings.TrimSpace(endpoint)
+		if address == "" {
+			return errors.New("[keyspace] meta-service group addresses cannot be empty")
+		}
+		if _, ok := dict[id]; ok {
+			return errors.New(fmt.Sprintf("[keyspace] meta-service group ID cannot be duplicated: %s", id))
+		}
+		dict[id] = address
+	}
+	// Clear the original map and copy the validated values back to it.
+	for groupID := range metaGroups {
+		delete(metaGroups, groupID)
+	}
+	maps.Copy(metaGroups, dict)
+
+	return nil
 }
 
 // Clone makes a deep copy of the keyspace config.
 func (c *KeyspaceConfig) Clone() *KeyspaceConfig {
-	preAlloc := append(c.PreAlloc[:0:0], c.PreAlloc...)
+	preAlloc := slices.Clone(c.PreAlloc)
 	cfg := *c
 	cfg.PreAlloc = preAlloc
+	if c.MetaServiceGroups != nil {
+		cfg.MetaServiceGroups = make(map[string]string, len(c.MetaServiceGroups))
+		maps.Copy(cfg.MetaServiceGroups, c.MetaServiceGroups)
+	}
 	return &cfg
 }
 
 // GetPreAlloc returns the keyspace to be allocated during keyspace manager initialization.
 func (c *KeyspaceConfig) GetPreAlloc() []string {
-	return c.PreAlloc
+	ret := make([]string, len(c.PreAlloc))
+	copy(ret, c.PreAlloc)
+	return ret
 }
 
 // ToWaitRegionSplit returns whether to wait for the region split to complete.
@@ -915,4 +1045,16 @@ func (c *KeyspaceConfig) GetWaitRegionSplitTimeout() time.Duration {
 // GetCheckRegionSplitInterval returns the interval to check whether the region split is complete.
 func (c *KeyspaceConfig) GetCheckRegionSplitInterval() time.Duration {
 	return c.CheckRegionSplitInterval.Duration
+}
+
+// GetMetaServiceGroups returns the current meta-service-group configuration.
+func (c *KeyspaceConfig) GetMetaServiceGroups() map[string]string {
+	ret := make(map[string]string, len(c.MetaServiceGroups))
+	maps.Copy(ret, c.MetaServiceGroups)
+	return ret
+}
+
+// SetMetaServiceGroups updates the current meta-service-group configuration.
+func (c *KeyspaceConfig) SetMetaServiceGroups(metaServiceGroups map[string]string) {
+	c.MetaServiceGroups = metaServiceGroups
 }

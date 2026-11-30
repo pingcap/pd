@@ -60,7 +60,7 @@ func main() {
 	flag.Parse()
 
 	simutil.InitLogger(*simLogLevel, *simLogFile)
-	statistics.Denoising = false
+	statistics.DisableDenoising()
 	schedulers.Register() // register schedulers, which is needed by simConfig.Adjust
 	simConfig := sc.NewSimConfig(*serverLogLevel)
 	if simConfig.EnableTransferRegionCounter {
@@ -102,10 +102,7 @@ func run(simCase string, simConfig *sc.SimConfig) {
 		if err != nil {
 			simutil.Logger.Fatal("run server error", zap.Error(err))
 		}
-		for {
-			if !local.IsClosed() && local.GetMember().IsLeader() {
-				break
-			}
+		for local.IsClosed() || !local.GetMember().IsServing() {
 			time.Sleep(100 * time.Millisecond)
 		}
 		simStart(local.GetAddr(), "", simCase, simConfig, clean)
@@ -156,7 +153,9 @@ func simStart(pdAddr, statusAddress string, simCase string, simConfig *sc.SimCon
 	defer tick.Stop()
 	sc := make(chan os.Signal, 1)
 	// halt scheduling
-	simulator.ChooseToHaltPDSchedule(true)
+	if err := simulator.ChooseToHaltPDSchedule(true); err != nil {
+		simutil.Logger.Fatal("halt PD scheduling failed", zap.Error(err))
+	}
 	signal.Notify(sc,
 		syscall.SIGHUP,
 		syscall.SIGINT,

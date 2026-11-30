@@ -34,6 +34,7 @@ const (
 	SpaceIDBase = 10
 	// spaceIDBitSizeMax is the max bitSize of spaceID.
 	// It's currently set to 24 (3bytes).
+	// In kv encode, the first byte is represented by r/x, which means txn kv/raw kv, so there are 24 bits left.
 	spaceIDBitSizeMax = 24
 )
 
@@ -41,8 +42,10 @@ const (
 type KeyspaceStorage interface {
 	SaveKeyspaceMeta(txn kv.Txn, meta *keyspacepb.KeyspaceMeta) error
 	LoadKeyspaceMeta(txn kv.Txn, id uint32) (*keyspacepb.KeyspaceMeta, error)
+	LoadKeyspaceMetaWithRevision(ctx context.Context, id uint32) (*keyspacepb.KeyspaceMeta, int64, error)
 	SaveKeyspaceID(txn kv.Txn, id uint32, name string) error
 	LoadKeyspaceID(txn kv.Txn, name string) (bool, uint32, error)
+	RemoveKeyspace(txn kv.Txn, id uint32, name string) error
 	// LoadRangeKeyspace loads no more than limit keyspaces starting at startID.
 	LoadRangeKeyspace(txn kv.Txn, startID uint32, limit int) ([]*keyspacepb.KeyspaceMeta, error)
 	RunInTxn(ctx context.Context, f func(txn kv.Txn) error) error
@@ -63,8 +66,7 @@ func (*StorageEndpoint) SaveKeyspaceMeta(txn kv.Txn, meta *keyspacepb.KeyspaceMe
 // LoadKeyspaceMeta load and return keyspace meta specified by id.
 // If keyspace does not exist or error occurs, returned meta will be nil.
 func (*StorageEndpoint) LoadKeyspaceMeta(txn kv.Txn, id uint32) (*keyspacepb.KeyspaceMeta, error) {
-	metaPath := keypath.KeyspaceMetaPath(id)
-	metaVal, err := txn.Load(metaPath)
+	metaVal, _, err := kv.LoadWithRevision(txn, keypath.KeyspaceMetaPath(id))
 	if err != nil || metaVal == "" {
 		return nil, err
 	}
@@ -76,11 +78,39 @@ func (*StorageEndpoint) LoadKeyspaceMeta(txn kv.Txn, id uint32) (*keyspacepb.Key
 	return meta, nil
 }
 
+// LoadKeyspaceMetaWithRevision loads metadata and its modification revision in one linearizable read.
+// Missing or empty metadata returns nil, matching LoadKeyspaceMeta.
+func (se *StorageEndpoint) LoadKeyspaceMetaWithRevision(ctx context.Context, id uint32) (*keyspacepb.KeyspaceMeta, int64, error) {
+	value, revision, err := se.loadValueWithRevision(ctx, keypath.KeyspaceMetaPath(id))
+	if err != nil {
+		return nil, 0, err
+	}
+	if value == "" {
+		return nil, revision, nil
+	}
+	meta := &keyspacepb.KeyspaceMeta{}
+	if err := proto.Unmarshal([]byte(value), meta); err != nil {
+		return nil, 0, errs.ErrProtoUnmarshal.Wrap(err).GenWithStackByCause()
+	}
+	return meta, revision, nil
+}
+
 // SaveKeyspaceID saves keyspace ID to the path specified by keyspace name.
 func (*StorageEndpoint) SaveKeyspaceID(txn kv.Txn, id uint32, name string) error {
 	idPath := keypath.KeyspaceIDPath(name)
 	idVal := strconv.FormatUint(uint64(id), SpaceIDBase)
 	return txn.Save(idPath, idVal)
+}
+
+// RemoveKeyspace removes keyspace meta and keyspace ID mapping.
+func (*StorageEndpoint) RemoveKeyspace(txn kv.Txn, id uint32, name string) error {
+	idPath := keypath.KeyspaceMetaPath(id)
+	err := txn.Remove(idPath)
+	if err != nil {
+		return err
+	}
+	namePath := keypath.KeyspaceIDPath(name)
+	return txn.Remove(namePath)
 }
 
 // LoadKeyspaceID loads keyspace ID from the path specified by keyspace name.

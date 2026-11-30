@@ -46,6 +46,7 @@ var (
 type StoreConfig struct {
 	Coprocessor `json:"coprocessor"`
 	Storage     `json:"storage"`
+	ReadPool    ReadPool `json:"readpool"`
 
 	RegionMaxSizeMB    uint64 `json:"-"`
 	RegionSplitSizeMB  uint64 `json:"-"`
@@ -55,6 +56,16 @@ type StoreConfig struct {
 // Storage is the config for the tikv storage.
 type Storage struct {
 	Engine string `json:"engine"`
+}
+
+// ReadPool is the config for TiKV read pools.
+type ReadPool struct {
+	Unified UnifiedReadPool `json:"unified"`
+}
+
+// UnifiedReadPool is the config for TiKV unified read pool.
+type UnifiedReadPool struct {
+	MaxThreadCount uint64 `json:"max-thread-count"`
 }
 
 // Coprocessor is the config of coprocessor.
@@ -83,7 +94,9 @@ func (c *StoreConfig) Adjust() {
 
 // Equal returns true if the two configs are equal.
 func (c *StoreConfig) Equal(other *StoreConfig) bool {
-	return reflect.DeepEqual(c.Coprocessor, other.Coprocessor) && reflect.DeepEqual(c.Storage, other.Storage)
+	return reflect.DeepEqual(c.Coprocessor, other.Coprocessor) &&
+		reflect.DeepEqual(c.Storage, other.Storage) &&
+		reflect.DeepEqual(c.ReadPool, other.ReadPool)
 }
 
 // String implements fmt.Stringer interface.
@@ -116,7 +129,7 @@ func (c *StoreConfig) GetRegionSplitKeys() uint64 {
 	if c == nil || c.RegionSplitKeys == 0 {
 		return defaultRegionSplitKey
 	}
-	return uint64(c.Coprocessor.RegionSplitKeys)
+	return uint64(c.RegionSplitKeys)
 }
 
 // GetRegionMaxKeys returns the region split keys
@@ -132,7 +145,7 @@ func (c *StoreConfig) IsEnableRegionBucket() bool {
 	if c == nil {
 		return false
 	}
-	return c.Coprocessor.EnableRegionBucket
+	return c.EnableRegionBucket
 }
 
 // IsRaftKV2 returns true if the raft kv is v2.
@@ -140,7 +153,15 @@ func (c *StoreConfig) IsRaftKV2() bool {
 	if c == nil {
 		return false
 	}
-	return c.Storage.Engine == RaftstoreV2
+	return c.Engine == RaftstoreV2
+}
+
+// GetUnifiedReadPoolMaxThreadCount returns TiKV unified read pool max thread count.
+func (c *StoreConfig) GetUnifiedReadPoolMaxThreadCount() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.ReadPool.Unified.MaxThreadCount
 }
 
 // SetRegionBucketEnabled sets if the region bucket is enabled.
@@ -148,12 +169,12 @@ func (c *StoreConfig) SetRegionBucketEnabled(enabled bool) {
 	if c == nil {
 		return
 	}
-	c.Coprocessor.EnableRegionBucket = enabled
+	c.EnableRegionBucket = enabled
 }
 
 // GetRegionBucketSize returns region bucket size if enable region buckets.
 func (c *StoreConfig) GetRegionBucketSize() uint64 {
-	if c == nil || !c.Coprocessor.EnableRegionBucket {
+	if c == nil || !c.EnableRegionBucket {
 		return 0
 	}
 	if len(c.RegionBucketSize) == 0 {

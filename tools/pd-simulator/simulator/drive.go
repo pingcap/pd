@@ -16,7 +16,7 @@ package simulator
 
 import (
 	"context"
-	"math/rand"
+	"math/rand/v2"
 	"net/http"
 	"net/http/pprof"
 	"path"
@@ -173,7 +173,11 @@ func (d *Driver) updateNodesClient() error {
 	PDHTTPClient = pdHttp.NewClientWithServiceDiscovery("pd-simulator", SD)
 
 	for _, node := range d.conn.Nodes {
-		node.client = newRetryClient(node)
+		client, err := newRetryClient(node)
+		if err != nil {
+			return err
+		}
+		node.client = client
 	}
 	return nil
 }
@@ -241,7 +245,7 @@ func (d *Driver) RegionsHeartbeat(ctx context.Context) {
 	regionInterval := uint64(config.RaftStore.RegionHeartBeatInterval.Duration / config.SimTickInterval.Duration)
 	nodesChannel := make(map[uint64]chan *core.RegionInfo, len(d.conn.Nodes))
 	for _, n := range d.conn.Nodes {
-		nodesChannel[n.Store.GetId()] = make(chan *core.RegionInfo, d.simConfig.TotalRegion)
+		nodesChannel[n.GetId()] = make(chan *core.RegionInfo, d.simConfig.TotalRegion)
 		go func(storeID uint64, ch chan *core.RegionInfo) {
 			for {
 				select {
@@ -252,7 +256,7 @@ func (d *Driver) RegionsHeartbeat(ctx context.Context) {
 					return
 				}
 			}
-		}(n.Store.GetId(), nodesChannel[n.Store.GetId()])
+		}(n.GetId(), nodesChannel[n.GetId()])
 	}
 
 	for {
@@ -263,15 +267,15 @@ func (d *Driver) RegionsHeartbeat(ctx context.Context) {
 				healthyNodes := make(map[uint64]bool)
 				for _, n := range d.conn.Nodes {
 					if n.GetNodeState() != metapb.NodeState_Preparing && n.GetNodeState() != metapb.NodeState_Serving {
-						healthyNodes[n.Store.GetId()] = false
+						healthyNodes[n.GetId()] = false
 					} else {
-						healthyNodes[n.Store.GetId()] = true
+						healthyNodes[n.GetId()] = true
 					}
 				}
 				for _, region := range regions {
 					hibernatePercent := d.simConfig.HibernatePercent
 					// using rand(0,100) to meet hibernatePercent
-					if !firstReport && rand.Intn(100) < hibernatePercent {
+					if !firstReport && rand.IntN(100) < hibernatePercent {
 						continue
 					}
 
@@ -298,7 +302,10 @@ func (d *Driver) RegionsHeartbeat(ctx context.Context) {
 						}
 						// Add halt schedule check to avoid the situation that the leader count is always less than 80%.
 						if leaderCount > int64(float64(d.simConfig.TotalRegion)*0.8) || !haltSchedule.Load() {
-							ChooseToHaltPDSchedule(false)
+							if err := ChooseToHaltPDSchedule(false); err != nil {
+								simutil.Logger.Error("resume PD scheduling failed", zap.Error(err))
+								continue
+							}
 							firstReport = false
 							ticker.Stop()
 							simutil.Logger.Info("first region heartbeat done", zap.Int64("leaderCount", leaderCount), zap.Int("checkRegions", len(regions)))
@@ -345,8 +352,7 @@ func (d *Driver) Start() error {
 		}
 	}
 
-	PutPDConfig(d.pdConfig)
-	return nil
+	return PutPDConfig(d.pdConfig)
 }
 
 // Stop stops all nodes.
@@ -388,9 +394,9 @@ func (d *Driver) updateNodeAvailable() {
 	for storeID, n := range d.conn.Nodes {
 		n.statsMutex.Lock()
 		if n.hasExtraUsedSpace {
-			n.stats.StoreStats.Available = n.stats.StoreStats.Capacity - uint64(d.raftEngine.regionsInfo.GetStoreRegionSize(storeID)) - uint64(d.simConfig.RaftStore.ExtraUsedSpace)
+			n.stats.Available = n.stats.Capacity - uint64(d.raftEngine.regionsInfo.GetStoreRegionSize(storeID)) - uint64(d.simConfig.RaftStore.ExtraUsedSpace)
 		} else {
-			n.stats.StoreStats.Available = n.stats.StoreStats.Capacity - uint64(d.raftEngine.regionsInfo.GetStoreRegionSize(storeID))
+			n.stats.Available = n.stats.Capacity - uint64(d.raftEngine.regionsInfo.GetStoreRegionSize(storeID))
 		}
 		n.statsMutex.Unlock()
 	}

@@ -22,12 +22,16 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/coreos/go-semver/semver"
 	"github.com/docker/go-units"
+	"github.com/gogo/protobuf/proto"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -50,7 +54,6 @@ import (
 	"github.com/tikv/pd/pkg/statistics"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/syncer"
-	"github.com/tikv/pd/pkg/tso"
 	"github.com/tikv/pd/pkg/utils/tempurl"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/tsoutil"
@@ -59,21 +62,23 @@ import (
 	"github.com/tikv/pd/server/cluster"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
-	"github.com/tikv/pd/tests/server/api"
 )
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
+}
 
 const (
 	initEpochVersion uint64 = 1
 	initEpochConfVer uint64 = 1
 
-	testMetaStoreAddr = "127.0.0.1:12345"
-	testStoreAddr     = "127.0.0.1:0"
+	testMetaStoreAddr = "mock://tikv-1:12345"
+	testStoreAddr     = "mock://tikv-1:1"
 )
 
 func TestBootstrap(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	tc, err := tests.NewTestCluster(ctx, 1)
 	defer tc.Destroy()
 	re.NoError(err)
@@ -83,7 +88,8 @@ func TestBootstrap(t *testing.T) {
 
 	tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
-	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 
 	// IsBootstrapped returns false.
@@ -112,8 +118,7 @@ func TestBootstrap(t *testing.T) {
 
 func TestDamagedRegion(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	tc, err := tests.NewTestCluster(ctx, 1)
 	defer tc.Destroy()
 	re.NoError(err)
@@ -123,7 +128,8 @@ func TestDamagedRegion(t *testing.T) {
 
 	tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
-	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	bootstrapCluster(re, clusterID, grpcPDClient)
 	rc := leaderServer.GetRaftCluster()
@@ -149,7 +155,7 @@ func TestDamagedRegion(t *testing.T) {
 			Header: &pdpb.RequestHeader{ClusterId: leaderServer.GetClusterID()},
 			Store: &metapb.Store{
 				Id:      1,
-				Address: "mock-1",
+				Address: "mock://tikv-1:1",
 				Version: "2.0.1",
 			},
 		},
@@ -157,7 +163,7 @@ func TestDamagedRegion(t *testing.T) {
 			Header: &pdpb.RequestHeader{ClusterId: leaderServer.GetClusterID()},
 			Store: &metapb.Store{
 				Id:      2,
-				Address: "mock-4",
+				Address: "mock://tikv-2:2",
 				Version: "2.0.1",
 			},
 		},
@@ -165,7 +171,7 @@ func TestDamagedRegion(t *testing.T) {
 			Header: &pdpb.RequestHeader{ClusterId: leaderServer.GetClusterID()},
 			Store: &metapb.Store{
 				Id:      3,
-				Address: "mock-6",
+				Address: "mock://tikv-3:3",
 				Version: "2.0.1",
 			},
 		},
@@ -196,8 +202,7 @@ func TestRegionStatistics(t *testing.T) {
 	defer func() {
 		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/member/skipCampaignLeaderCheck"))
 	}()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	tc, err := tests.NewTestCluster(ctx, 3)
 	defer tc.Destroy()
 	re.NoError(err)
@@ -207,7 +212,8 @@ func TestRegionStatistics(t *testing.T) {
 
 	leaderName := tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
-	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	bootstrapCluster(re, clusterID, grpcPDClient)
 	rc := leaderServer.GetRaftCluster()
@@ -231,10 +237,20 @@ func TestRegionStatistics(t *testing.T) {
 	regions := rc.GetRegionStatsByType(statistics.LearnerPeer)
 	re.Len(regions, 1)
 
-	// wait for sync region
-	time.Sleep(1000 * time.Millisecond)
+	testutil.Eventually(re, func() bool {
+		for name, server := range tc.GetServers() {
+			if name == leaderName {
+				continue
+			}
+			synced := server.GetServer().GetBasicCluster().GetRegion(region.Id)
+			if synced == nil || !proto.Equal(synced.GetMeta(), region) {
+				return false
+			}
+		}
+		return true
+	})
 
-	leaderServer.ResignLeader()
+	re.NoError(leaderServer.ResignLeader())
 	re.NotEqual(tc.WaitLeader(), leaderName)
 	leaderServer = tc.GetLeaderServer()
 	leaderName = leaderServer.GetServer().Name()
@@ -249,7 +265,7 @@ func TestRegionStatistics(t *testing.T) {
 	regions = rc.GetRegionStatsByType(statistics.LearnerPeer)
 	re.Len(regions, 1)
 
-	leaderServer.ResignLeader()
+	re.NoError(leaderServer.ResignLeader())
 	re.NotEqual(leaderName, tc.WaitLeader())
 	leaderServer = tc.GetLeaderServer()
 	leaderName = leaderServer.GetServer().Name()
@@ -266,11 +282,13 @@ func TestRegionStatistics(t *testing.T) {
 	re.NotNil(r)
 	re.False(r.LoadedFromStorage() && r.LoadedFromSync())
 
-	leaderServer.ResignLeader()
+	err = leaderServer.ResignLeader()
+	re.NoError(err)
 	re.NotEqual(leaderName, tc.WaitLeader())
 	leaderServer = tc.GetLeaderServer()
 	leaderName = leaderServer.GetServer().Name()
-	leaderServer.ResignLeader()
+	err = leaderServer.ResignLeader()
+	re.NoError(err)
 	re.NotEqual(leaderName, tc.WaitLeader())
 	rc = tc.GetLeaderServer().GetRaftCluster()
 	r = rc.GetRegion(region.Id)
@@ -288,8 +306,7 @@ func TestRegionStatistics(t *testing.T) {
 
 func TestStaleRegion(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	tc, err := tests.NewTestCluster(ctx, 1)
 	defer tc.Destroy()
 	re.NoError(err)
@@ -299,7 +316,8 @@ func TestStaleRegion(t *testing.T) {
 
 	tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
-	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	bootstrapCluster(re, clusterID, grpcPDClient)
 
@@ -324,17 +342,64 @@ func TestStaleRegion(t *testing.T) {
 	re.NoError(err)
 	regionInfoA = regionInfoA.Clone(core.WithIncConfVer(), core.WithIncVersion())
 	re.NoError(failpoint.Enable("github.com/tikv/pd/server/cluster/decEpoch", `return(true)`))
-	tc.HandleRegionHeartbeat(regionInfoA)
+	err = tc.HandleRegionHeartbeat(regionInfoA)
+	re.ErrorContains(err, "region is stale")
 	re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/decEpoch"))
 	regionInfoA = regionInfoA.Clone(core.WithIncConfVer(), core.WithIncVersion())
 	err = tc.HandleRegionHeartbeat(regionInfoA)
 	re.NoError(err)
 }
 
+// Ref https://github.com/tikv/pd/issues/9221
+func TestConcurrencyGetPutConfig(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	tc, err := tests.NewTestCluster(ctx, 1)
+	defer tc.Destroy()
+	re.NoError(err)
+
+	err = tc.RunInitialServers()
+	re.NoError(err)
+
+	tc.WaitLeader()
+	leaderServer := tc.GetServer(tc.GetLeader())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
+	clusterID := leaderServer.GetClusterID()
+	bootstrapCluster(re, clusterID, grpcPDClient)
+	rc := leaderServer.GetRaftCluster()
+	re.NotNil(rc)
+	// Get region.
+	region := getRegion(re, clusterID, grpcPDClient, []byte("abc"))
+	re.Len(region.GetPeers(), 1)
+	peer := region.GetPeers()[0]
+
+	wg := sync.WaitGroup{}
+	for i := range 10 {
+		wg.Go(func() {
+			for j := range 100 {
+				storeID := peer.GetStoreId()
+				client, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+				defer conn.Close()
+				store := getStore(re, clusterID, client, storeID)
+				store.Address = "mock://tikv-1:1"
+				store.Labels = []*metapb.StoreLabel{
+					{
+						Key:   "testKey",
+						Value: "testValue_" + strconv.Itoa(i) + "_" + strconv.Itoa(j),
+					},
+				}
+				_, err := putStore(grpcPDClient, clusterID, store)
+				re.NoError(err)
+			}
+		})
+	}
+	wg.Wait()
+}
+
 func TestGetPutConfig(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	tc, err := tests.NewTestCluster(ctx, 1)
 	defer tc.Destroy()
 	re.NoError(err)
@@ -344,7 +409,8 @@ func TestGetPutConfig(t *testing.T) {
 
 	tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
-	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	bootstrapCluster(re, clusterID, grpcPDClient)
 	rc := leaderServer.GetRaftCluster()
@@ -367,7 +433,7 @@ func TestGetPutConfig(t *testing.T) {
 	store := getStore(re, clusterID, grpcPDClient, storeID)
 
 	// Update store.
-	store.Address = "127.0.0.1:1"
+	store.Address = "mock://tikv-1:1"
 	testPutStore(re, clusterID, rc, grpcPDClient, store)
 
 	// Remove store.
@@ -402,7 +468,8 @@ func testPutStore(re *require.Assertions, clusterID uint64, rc *cluster.RaftClus
 	re.NoError(err)
 	re.Equal(pdpb.ErrorType_OK, resp.GetHeader().GetError().GetType())
 
-	rc.AllocID(1)
+	_, _, err = rc.AllocID(1)
+	re.NoError(err)
 	id, _, err := rc.AllocID(1)
 	re.NoError(err)
 	// Put new store with a duplicated address when old store is up will fail.
@@ -459,17 +526,22 @@ func resetStoreState(re *require.Assertions, rc *cluster.RaftCluster, storeID ui
 	store := rc.GetStore(storeID)
 	re.NotNil(store)
 	newStore := store.Clone(core.SetStoreState(metapb.StoreState_Offline, false))
-	if state == metapb.StoreState_Up {
+	switch state {
+	case metapb.StoreState_Up:
 		newStore = newStore.Clone(core.SetStoreState(metapb.StoreState_Up))
-	} else if state == metapb.StoreState_Tombstone {
+	case metapb.StoreState_Tombstone:
 		newStore = newStore.Clone(core.SetStoreState(metapb.StoreState_Tombstone))
+	default:
 	}
 
 	rc.GetBasicCluster().PutStore(newStore)
-	if state == metapb.StoreState_Offline {
-		rc.SetStoreLimit(storeID, storelimit.RemovePeer, storelimit.Unlimited)
-	} else if state == metapb.StoreState_Tombstone {
-		rc.RemoveStoreLimit(storeID)
+	switch state {
+	case metapb.StoreState_Offline:
+		err := rc.SetStoreLimit(storeID, storelimit.RemovePeer, storelimit.Unlimited)
+		re.NoError(err)
+	case metapb.StoreState_Tombstone:
+		re.NoError(rc.RemoveStoreLimit(storeID))
+	default:
 	}
 }
 
@@ -477,8 +549,20 @@ func testStateAndLimit(re *require.Assertions, clusterID uint64, rc *cluster.Raf
 	// prepare
 	storeID := store.GetId()
 	oc := rc.GetOperatorController()
-	rc.SetStoreLimit(storeID, storelimit.AddPeer, 60)
-	rc.SetStoreLimit(storeID, storelimit.RemovePeer, 60)
+	// The store can be left tombstoned by a previous call to this helper (the
+	// tombstone beforeState block runs it twice on the same store). Production
+	// never un-tombstones a store, so don't fake that transition here either --
+	// these SetStoreLimit calls only exist to seed a limit before resetStoreState
+	// below establishes the state this specific case actually wants to test, and
+	// resetStoreState's own Tombstone branch clears any limit anyway, so seeding
+	// one is pointless (and rejected by SetStoreLimit) once the store is already
+	// tombstoned.
+	if store := rc.GetStore(storeID); store == nil || !store.IsRemoved() {
+		err := rc.SetStoreLimit(storeID, storelimit.AddPeer, 60)
+		re.NoError(err)
+		err = rc.SetStoreLimit(storeID, storelimit.RemovePeer, 60)
+		re.NoError(err)
+	}
 	op := operator.NewTestOperator(2, &metapb.RegionEpoch{}, operator.OpRegion, operator.AddPeer{ToStore: storeID, PeerID: 3})
 	oc.AddOperator(op)
 	op = operator.NewTestOperator(2, &metapb.RegionEpoch{}, operator.OpRegion, operator.RemovePeer{FromStore: storeID})
@@ -494,10 +578,12 @@ func testStateAndLimit(re *require.Assertions, clusterID uint64, rc *cluster.Raf
 		re.NoError(err)
 		expectState := expectStates[0]
 		re.Equal(expectState, getStore(re, clusterID, grpcPDClient, storeID).GetState())
-		if expectState == metapb.StoreState_Offline {
+		switch expectState {
+		case metapb.StoreState_Offline:
 			re.True(isOKAfter)
-		} else if expectState == metapb.StoreState_Tombstone {
+		case metapb.StoreState_Tombstone:
 			re.False(isOKAfter)
+		default:
 		}
 	} else {
 		re.Error(err)
@@ -562,8 +648,7 @@ func testRemoveStore(re *require.Assertions, clusterID uint64, rc *cluster.RaftC
 // Make sure PD will not panic if it start and stop again and again.
 func TestRaftClusterRestart(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	tc, err := tests.NewTestCluster(ctx, 1)
 	defer tc.Destroy()
 	re.NoError(err)
@@ -573,7 +658,8 @@ func TestRaftClusterRestart(t *testing.T) {
 
 	tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
-	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	bootstrapCluster(re, clusterID, grpcPDClient)
 
@@ -592,8 +678,7 @@ func TestRaftClusterRestart(t *testing.T) {
 // Make sure PD will not deadlock if it start and stop again and again.
 func TestRaftClusterMultipleRestart(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	tc, err := tests.NewTestCluster(ctx, 1, func(conf *config.Config, _ string) {
 		conf.LeaderLease = 300
 	})
@@ -605,13 +690,14 @@ func TestRaftClusterMultipleRestart(t *testing.T) {
 
 	tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
-	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	bootstrapCluster(re, clusterID, grpcPDClient)
 	// add an offline store
 	storeID, _, err := leaderServer.GetAllocator().Alloc(1)
 	re.NoError(err)
-	store := newMetaStore(storeID, "127.0.0.1:4", "2.1.0", metapb.StoreState_Offline, getTestDeployPath(storeID))
+	store := newMetaStore(storeID, "mock://tikv-1:1", "2.1.0", metapb.StoreState_Offline, getTestDeployPath(storeID))
 	rc := leaderServer.GetRaftCluster()
 	re.NotNil(rc)
 	err = rc.PutMetaStore(store)
@@ -650,7 +736,8 @@ func TestRaftClusterStartTSOJob(t *testing.T) {
 	re.NotEmpty(tc.WaitLeader())
 	leaderServer := tc.GetLeaderServer()
 	re.NotNil(leaderServer)
-	leaderServer.BootstrapCluster()
+	err = leaderServer.BootstrapCluster()
+	re.NoError(err)
 	testutil.Eventually(re, func() bool {
 		allocator := tc.GetServer(name).GetServer().GetTSOAllocator()
 		return allocator.IsInitialize()
@@ -704,19 +791,24 @@ func TestRaftClusterStartTSOJob(t *testing.T) {
 	name = leaderServer.GetLeader().GetName()
 	wg := sync.WaitGroup{}
 	for range 3 {
-		wg.Add(1)
-		go func() {
-			leaderServer.BootstrapCluster()
-			wg.Done()
-		}()
+		wg.Go(func() {
+			err := leaderServer.BootstrapCluster()
+			if err != nil {
+				// If the error is ErrEtcdTxnConflict, it means there is a temporary failure.
+				assert.ErrorContains(t, err, errs.ErrEtcdTxnConflict.GetMsg())
+			}
+		})
 	}
 	wg.Wait()
 	testutil.Eventually(re, func() bool {
 		allocator := leaderServer.GetServer().GetTSOAllocator()
 		return allocator.IsInitialize()
 	})
-	re.NoError(tc.ResignLeader())
-	re.NotEmpty(tc.WaitLeader())
+	// The campaign loop can transfer leadership to a different peer concurrently,
+	// causing this request to time out even though the old leader has stepped down.
+	// Check the completed leader change before checking the old TSO allocator.
+	err = leaderServer.ResignLeader()
+	re.NotEmpty(tc.WaitLeaderChange(name), "resign leader returned: %v", err)
 	testutil.Eventually(re, func() bool {
 		allocator := tc.GetServer(name).GetServer().GetTSOAllocator()
 		return !allocator.IsInitialize()
@@ -731,8 +823,7 @@ func newMetaStore(storeID uint64, addr, version string, state metapb.StoreState,
 
 func TestGetPDMembers(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	tc, err := tests.NewTestCluster(ctx, 1)
 	defer tc.Destroy()
 	re.NoError(err)
@@ -742,7 +833,8 @@ func TestGetPDMembers(t *testing.T) {
 
 	tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
-	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	req := &pdpb.GetMembersRequest{Header: testutil.NewRequestHeader(clusterID)}
 	resp, err := grpcPDClient.GetMembers(context.Background(), req)
@@ -754,15 +846,15 @@ func TestGetPDMembers(t *testing.T) {
 
 func TestNotLeader(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	tc, err := tests.NewTestCluster(ctx, 2)
 	defer tc.Destroy()
 	re.NoError(err)
 	re.NoError(tc.RunInitialServers())
 	tc.WaitLeader()
 	followerServer := tc.GetServer(tc.GetFollower())
-	grpcPDClient := testutil.MustNewGrpcClient(re, followerServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, followerServer.GetAddr())
+	defer conn.Close()
 	clusterID := followerServer.GetClusterID()
 	req := &pdpb.AllocIDRequest{Header: testutil.NewRequestHeader(clusterID)}
 	resp, err := grpcPDClient.AllocID(context.Background(), req)
@@ -775,8 +867,7 @@ func TestNotLeader(t *testing.T) {
 
 func TestStoreVersionChange(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	tc, err := tests.NewTestCluster(ctx, 1)
 	defer tc.Destroy()
 	re.NoError(err)
@@ -786,36 +877,57 @@ func TestStoreVersionChange(t *testing.T) {
 
 	tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
-	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	bootstrapCluster(re, clusterID, grpcPDClient)
 	svr := leaderServer.GetServer()
-	svr.SetClusterVersion("2.0.0")
+	err = svr.SetClusterVersion("2.0.0")
+	re.NoError(err)
 	storeID, _, err := leaderServer.GetAllocator().Alloc(1)
 	re.NoError(err)
-	store := newMetaStore(storeID, "127.0.0.1:4", "2.1.0", metapb.StoreState_Up, getTestDeployPath(storeID))
+	store := newMetaStore(storeID, "mock://tikv-1:1", "2.1.0", metapb.StoreState_Up, getTestDeployPath(storeID))
 	var wg sync.WaitGroup
-	re.NoError(failpoint.Enable("github.com/tikv/pd/server/versionChangeConcurrency", `return(true)`))
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		resp, err := putStore(grpcPDClient, clusterID, store)
-		re.NoError(err)
-		re.Equal(pdpb.ErrorType_OK, resp.GetHeader().GetError().GetType())
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	var blocked atomic.Bool
+	re.NoError(failpoint.EnableCall("github.com/tikv/pd/server/cluster/versionChangeConcurrency", func() {
+		if blocked.CompareAndSwap(false, true) {
+			close(entered)
+			<-unblock
+		}
+	}))
+	defer func() {
+		release()
+		wg.Wait()
+		re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/versionChangeConcurrency"))
 	}()
-	time.Sleep(100 * time.Millisecond)
-	svr.SetClusterVersion("1.0.0")
+	wg.Go(func() {
+		resp, err := putStore(grpcPDClient, clusterID, store)
+		if err != nil {
+			t.Errorf("put store: %v", err)
+			return
+		}
+		assert.Equal(t, pdpb.ErrorType_OK, resp.GetHeader().GetError().GetType())
+	})
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("store-version update did not reach the concurrent write boundary")
+	}
+	err = svr.SetClusterVersion("1.0.0")
+	re.NoError(err)
+	release()
 	wg.Wait()
 	v, err := semver.NewVersion("1.0.0")
 	re.NoError(err)
 	re.Equal(*v, svr.GetClusterVersion())
-	re.NoError(failpoint.Disable("github.com/tikv/pd/server/versionChangeConcurrency"))
 }
 
 func TestConcurrentHandleRegion(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	dashboard.SetCheckInterval(30 * time.Minute)
 	tc, err := tests.NewTestCluster(ctx, 1)
 	defer tc.Destroy()
@@ -824,10 +936,11 @@ func TestConcurrentHandleRegion(t *testing.T) {
 	re.NoError(err)
 	tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
-	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	bootstrapCluster(re, clusterID, grpcPDClient)
-	storeAddrs := []string{"127.0.1.1:0", "127.0.1.1:1", "127.0.1.1:2"}
+	storeAddrs := []string{"mock://tikv-1:0", "mock://tikv-1:1", "mock://tikv-1:2"}
 	rc := leaderServer.GetRaftCluster()
 	re.NotNil(rc)
 	stores := make([]*metapb.Store, 0, len(storeAddrs))
@@ -880,7 +993,10 @@ func TestConcurrentHandleRegion(t *testing.T) {
 		go func(isReceiver bool) {
 			if isReceiver {
 				_, err := stream.Recv()
-				re.NoError(err)
+				if !assert.NoError(t, err) {
+					wg.Done()
+					return
+				}
 				wg.Done()
 			}
 			for {
@@ -888,7 +1004,12 @@ func TestConcurrentHandleRegion(t *testing.T) {
 				case <-ctx.Done():
 					return
 				default:
-					stream.Recv()
+					_, err = stream.Recv()
+					if err != nil {
+						if !assert.ErrorContains(t, err, "code = Canceled") {
+							return
+						}
+					}
 				}
 			}
 		}(i == 0)
@@ -902,34 +1023,35 @@ func TestConcurrentHandleRegion(t *testing.T) {
 		re.NoError(err)
 		region := &metapb.Region{
 			Id:       regionID,
-			StartKey: []byte(fmt.Sprintf("%5d", i)),
-			EndKey:   []byte(fmt.Sprintf("%5d", i+1)),
+			StartKey: fmt.Appendf(nil, "%5d", i),
+			EndKey:   fmt.Appendf(nil, "%5d", i+1),
 			Peers:    []*metapb.Peer{{Id: peerID, StoreId: stores[0].GetId()}},
 			RegionEpoch: &metapb.RegionEpoch{
 				ConfVer: initEpochConfVer,
 				Version: initEpochVersion,
 			},
 		}
-		if i == 0 {
+		switch i {
+		case 0:
 			region.StartKey = []byte("")
-		} else if i == concurrent-1 {
+		case concurrent - 1:
 			region.EndKey = []byte("")
+		default:
 		}
 
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			err := rc.HandleRegionHeartbeat(core.NewRegionInfo(region, region.Peers[0]))
-			re.NoError(err)
-		}()
+			if err != nil {
+				t.Errorf("handle region heartbeat: %v", err)
+			}
+		})
 	}
 	wg.Wait()
 }
 
 func TestSetScheduleOpt(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	tc, err := tests.NewTestCluster(ctx, 1)
 	defer tc.Destroy()
 	re.NoError(err)
@@ -939,7 +1061,8 @@ func TestSetScheduleOpt(t *testing.T) {
 
 	tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
-	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	bootstrapCluster(re, clusterID, grpcPDClient)
 
@@ -999,8 +1122,7 @@ func TestSetScheduleOpt(t *testing.T) {
 
 func TestLoadClusterInfo(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	tc, err := tests.NewTestCluster(ctx, 1)
 	defer tc.Destroy()
 	re.NoError(err)
@@ -1014,7 +1136,8 @@ func TestLoadClusterInfo(t *testing.T) {
 	rc := cluster.NewRaftCluster(ctx, svr.GetMember(), svr.GetBasicCluster(), svr.GetStorage(), syncer.NewRegionSyncer(svr), svr.GetClient(), svr.GetHTTPClient(), svr.GetTSOAllocator())
 
 	// Cluster is not bootstrapped.
-	rc.InitCluster(svr.GetAllocator(), svr.GetPersistOptions(), svr.GetHBStreams(), svr.GetKeyspaceGroupManager())
+	err = rc.InitCluster(svr.GetAllocator(), svr.GetPersistOptions(), svr.GetHBStreams(), svr.GetKeyspaceGroupManager())
+	re.NoError(err)
 	raftCluster, err := rc.LoadClusterInfo()
 	re.NoError(err)
 	re.Nil(raftCluster)
@@ -1039,8 +1162,8 @@ func TestLoadClusterInfo(t *testing.T) {
 	for i := range uint64(n) {
 		region := &metapb.Region{
 			Id:          i,
-			StartKey:    []byte(fmt.Sprintf("%20d", i)),
-			EndKey:      []byte(fmt.Sprintf("%20d", i+1)),
+			StartKey:    fmt.Appendf(nil, "%20d", i),
+			EndKey:      fmt.Appendf(nil, "%20d", i+1),
 			RegionEpoch: &metapb.RegionEpoch{Version: 1, ConfVer: 1},
 		}
 		regions = append(regions, region)
@@ -1053,7 +1176,8 @@ func TestLoadClusterInfo(t *testing.T) {
 
 	raftCluster = cluster.NewRaftCluster(ctx, svr.GetMember(), basicCluster,
 		testStorage, syncer.NewRegionSyncer(svr), svr.GetClient(), svr.GetHTTPClient(), svr.GetTSOAllocator())
-	raftCluster.InitCluster(mockid.NewIDAllocator(), svr.GetPersistOptions(), svr.GetHBStreams(), svr.GetKeyspaceGroupManager())
+	err = raftCluster.InitCluster(mockid.NewIDAllocator(), svr.GetPersistOptions(), svr.GetHBStreams(), svr.GetKeyspaceGroupManager())
+	re.NoError(err)
 	raftCluster, err = raftCluster.LoadClusterInfo()
 	re.NoError(err)
 	re.NotNil(raftCluster)
@@ -1074,8 +1198,8 @@ func TestLoadClusterInfo(t *testing.T) {
 	for i := range uint64(m) {
 		region := &metapb.Region{
 			Id:          i,
-			StartKey:    []byte(fmt.Sprintf("%20d", i)),
-			EndKey:      []byte(fmt.Sprintf("%20d", i+1)),
+			StartKey:    fmt.Appendf(nil, "%20d", i),
+			EndKey:      fmt.Appendf(nil, "%20d", i+1),
 			RegionEpoch: &metapb.RegionEpoch{Version: 1, ConfVer: 1},
 		}
 		regions = append(regions, region)
@@ -1090,8 +1214,7 @@ func TestLoadClusterInfo(t *testing.T) {
 
 func TestTiFlashWithPlacementRules(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	tc, err := tests.NewTestCluster(ctx, 1, func(cfg *config.Config, _ string) { cfg.Replication.EnablePlacementRules = false })
 	defer tc.Destroy()
 	re.NoError(err)
@@ -1099,13 +1222,14 @@ func TestTiFlashWithPlacementRules(t *testing.T) {
 	re.NoError(err)
 	tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
-	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	bootstrapCluster(re, clusterID, grpcPDClient)
 
 	tiflashStore := &metapb.Store{
 		Id:      11,
-		Address: "127.0.0.1:1",
+		Address: "mock://tiflash-1:1",
 		Labels:  []*metapb.StoreLabel{{Key: "engine", Value: "tiflash"}},
 		Version: "v4.1.0",
 	}
@@ -1124,7 +1248,7 @@ func TestTiFlashWithPlacementRules(t *testing.T) {
 	re.NoError(err)
 	re.Equal(pdpb.ErrorType_OK, resp.GetHeader().GetError().GetType())
 	// test TiFlash store limit
-	expect := map[uint64]sc.StoreLimitConfig{11: {AddPeer: 30, RemovePeer: 30}}
+	expect := map[uint64]sc.StoreLimitConfig{11: {AddPeer: 30, RemovePeer: 30, TransferLeaderIn: storelimit.Unlimited}}
 	re.Equal(expect, svr.GetScheduleConfig().StoreLimit)
 
 	// cannot disable placement rules with TiFlash nodes
@@ -1140,8 +1264,7 @@ func TestTiFlashWithPlacementRules(t *testing.T) {
 
 func TestReplicationModeStatus(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	tc, err := tests.NewTestCluster(ctx, 1, func(conf *config.Config, _ string) {
 		conf.ReplicationMode.ReplicationMode = "dr-auto-sync"
 	})
@@ -1152,13 +1275,14 @@ func TestReplicationModeStatus(t *testing.T) {
 	re.NoError(err)
 	tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
-	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	req := newBootstrapRequest(clusterID)
 	res, err := grpcPDClient.Bootstrap(context.Background(), req)
 	re.NoError(err)
 	re.Equal(replication_modepb.ReplicationMode_DR_AUTO_SYNC, res.GetReplicationStatus().GetMode()) // check status in bootstrap response
-	store := &metapb.Store{Id: 11, Address: "127.0.0.1:1", Version: "v4.1.0"}
+	store := &metapb.Store{Id: 11, Address: "mock://tikv-11:11", Version: "v4.1.0"}
 	putRes, err := putStore(grpcPDClient, clusterID, store)
 	re.NoError(err)
 	re.Equal(replication_modepb.ReplicationMode_DR_AUTO_SYNC, putRes.GetReplicationStatus().GetMode()) // check status in putStore response
@@ -1211,6 +1335,233 @@ func getStore(re *require.Assertions, clusterID uint64, grpcPDClient pdpb.PDClie
 	return resp.GetStore()
 }
 
+func getAllStores(ctx context.Context, re *require.Assertions, clusterID uint64, grpcPDClient pdpb.PDClient) []*metapb.Store {
+	resp, err := grpcPDClient.GetAllStores(ctx, &pdpb.GetAllStoresRequest{
+		Header:                 testutil.NewRequestHeader(clusterID),
+		ExcludeTombstoneStores: true,
+	})
+	re.NoError(err)
+	re.Equal(pdpb.ErrorType_OK, resp.GetHeader().GetError().GetType())
+	return resp.GetStores()
+}
+
+// requireTxnProtocolVersionRange asserts the txn protocol version range returned
+// by the in-memory cache, GetStore and GetAllStores.
+func requireTxnProtocolVersionRange(
+	ctx context.Context,
+	re *require.Assertions,
+	rc *cluster.RaftCluster,
+	clusterID uint64,
+	grpcPDClient pdpb.PDClient,
+	storeID uint64,
+	expected *metapb.TxnProtocolVersionRange,
+) int {
+	re.NotNil(rc)
+	check := func(store *metapb.Store) {
+		actual := store.GetTxnProtocolVersionRange()
+		if expected == nil {
+			re.Nil(actual)
+			return
+		}
+		re.NotNil(actual)
+		re.Equal(expected.GetMin(), actual.GetMin())
+		re.Equal(expected.GetMax(), actual.GetMax())
+	}
+	// The in-memory cache of the PD leader.
+	store := rc.GetStore(storeID)
+	re.NotNil(store)
+	check(store.GetMeta())
+	// GetStore.
+	check(getStore(re, clusterID, grpcPDClient, storeID))
+	// GetAllStores. The range must be carried by the same entry which is returned
+	// for the store, so only one match is accepted.
+	stored := getAllStores(ctx, re, clusterID, grpcPDClient)
+	matches := 0
+	for _, s := range stored {
+		if s.GetId() != storeID {
+			continue
+		}
+		matches++
+		check(s)
+	}
+	re.Equal(1, matches)
+	return len(stored)
+}
+
+func newTxnProtocolVersionRangeStore(storeID uint64, addr string, versionRange *metapb.TxnProtocolVersionRange) *metapb.Store {
+	store := newMetaStore(storeID, addr, "6.5.0", metapb.StoreState_Up, getTestDeployPath(storeID))
+	store.TxnProtocolVersionRange = versionRange
+	return store
+}
+
+// TestStoreTxnProtocolVersionRange verifies that the txn protocol version range
+// reported through PutStore is persisted, returned by the query APIs and
+// restored after a PD restart.
+//
+// The stores use addresses which must not collide with the bootstrapped store
+// ("mock://tikv-1:1"), so all of them are derived from the store ID.
+func TestStoreTxnProtocolVersionRange(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	dashboard.SetCheckInterval(30 * time.Minute)
+	tc, err := tests.NewTestCluster(ctx, 1)
+	defer tc.Destroy()
+	re.NoError(err)
+
+	const (
+		// Pre-existing stores loaded through LoadStores.
+		nilRangeStoreID    uint64 = 2
+		emptyRangeStoreID  uint64 = 3
+		futureRangeStoreID uint64 = 4
+		// The store of which the range is updated through PutStore.
+		updateStoreID uint64 = 5
+		// The range is cleared on it, and it must stay cleared after the restart.
+		clearedStoreID uint64 = 6
+		// Stores which are registered through PutStore for the first time.
+		newNilRangeStoreID     uint64 = 7
+		newEmptyRangeStoreID   uint64 = 8
+		newNonZeroRangeStoreID uint64 = 9
+	)
+	storeAddr := func(storeID uint64) string {
+		return fmt.Sprintf("mock://tikv-txn-%d:1", storeID)
+	}
+	// A non-zero range which is beyond any protocol version known by PD must be
+	// stored as is.
+	futureRange := &metapb.TxnProtocolVersionRange{Min: 3, Max: 4}
+	seeded := map[uint64]*metapb.TxnProtocolVersionRange{
+		nilRangeStoreID:    nil,
+		emptyRangeStoreID:  {},
+		futureRangeStoreID: futureRange,
+	}
+	re.NoError(tc.RunInitialServers())
+	tc.WaitLeader()
+	leaderServer := tc.GetLeaderServer()
+	// The stores are seeded before the cluster is bootstrapped so that they are
+	// loaded through LoadStores when the leader starts the RaftCluster.
+	storage := leaderServer.GetServer().GetStorage()
+	for storeID, versionRange := range seeded {
+		re.NoError(storage.SaveStoreMeta(newTxnProtocolVersionRangeStore(storeID, storeAddr(storeID), versionRange)))
+	}
+
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
+	clusterID := leaderServer.GetClusterID()
+	bootstrapCluster(re, clusterID, grpcPDClient)
+	rc := leaderServer.GetRaftCluster()
+	re.NotNil(rc)
+
+	// The seeded stores are loaded from the storage.
+	for storeID, versionRange := range seeded {
+		requireTxnProtocolVersionRange(ctx, re, rc, clusterID, grpcPDClient, storeID, versionRange)
+	}
+
+	// Registering a store which does not exist yet must carry the reported range
+	// as well.
+	registerAndCheck := func(storeID uint64, versionRange *metapb.TxnProtocolVersionRange) {
+		resp, err := putStore(grpcPDClient, clusterID, newTxnProtocolVersionRangeStore(storeID, storeAddr(storeID), versionRange))
+		re.NoError(err)
+		re.Equal(pdpb.ErrorType_OK, resp.GetHeader().GetError().GetType())
+		requireTxnProtocolVersionRange(ctx, re, rc, clusterID, grpcPDClient, storeID, versionRange)
+	}
+	registerAndCheck(newNilRangeStoreID, nil)
+	registerAndCheck(newEmptyRangeStoreID, &metapb.TxnProtocolVersionRange{})
+	registerAndCheck(newNonZeroRangeStoreID, &metapb.TxnProtocolVersionRange{Min: 1, Max: 2})
+
+	// The range of an existing store follows the last successful PutStore
+	// registration. The binary version and the other fields stay unchanged, so
+	// the updates below cannot be attributed to a semver change.
+	// The ranges which are expected after the updates below, keyed by the store ID.
+	expected := make(map[uint64]*metapb.TxnProtocolVersionRange)
+	putAndCheck := func(storeID uint64, versionRange *metapb.TxnProtocolVersionRange) {
+		store := newTxnProtocolVersionRangeStore(storeID, storeAddr(storeID), versionRange)
+		resp, err := putStore(grpcPDClient, clusterID, store)
+		re.NoError(err)
+		re.Equal(pdpb.ErrorType_OK, resp.GetHeader().GetError().GetType())
+		expected[storeID] = versionRange
+		requireTxnProtocolVersionRange(ctx, re, rc, clusterID, grpcPDClient, storeID, versionRange)
+	}
+	putAndCheck(updateStoreID, &metapb.TxnProtocolVersionRange{Min: 0, Max: 1})
+	putAndCheck(updateStoreID, &metapb.TxnProtocolVersionRange{Min: 0, Max: 2})
+	// The upper bound is allowed to be lowered to reflect a rollback.
+	putAndCheck(updateStoreID, &metapb.TxnProtocolVersionRange{Min: 0, Max: 1})
+	// Reporting the same value again is idempotent.
+	putAndCheck(updateStoreID, &metapb.TxnProtocolVersionRange{Min: 0, Max: 1})
+	// An explicit empty range keeps its presence.
+	putAndCheck(updateStoreID, &metapb.TxnProtocolVersionRange{})
+	// A missing range clears the previously stored value.
+	putAndCheck(updateStoreID, nil)
+	// A malformed range is stored as is instead of being normalized.
+	putAndCheck(updateStoreID, &metapb.TxnProtocolVersionRange{Min: 2, Max: 1})
+
+	// Cleared ranges must stay cleared, so keep one store untouched afterwards.
+	putAndCheck(clearedStoreID, &metapb.TxnProtocolVersionRange{Min: 0, Max: 2})
+	putAndCheck(clearedStoreID, nil)
+
+	// The label APIs, which do not carry the range in their own data, must keep
+	// the stored range because they clone the whole old metadata.
+	putAndCheck(updateStoreID, &metapb.TxnProtocolVersionRange{Min: 0, Max: 2})
+	labeledStore := newTxnProtocolVersionRangeStore(updateStoreID, storeAddr(updateStoreID), &metapb.TxnProtocolVersionRange{Min: 0, Max: 2})
+	labeledStore.Labels = []*metapb.StoreLabel{{Key: "zone", Value: "z2"}, {Key: "host", Value: "h1"}}
+	resp, err := putStore(grpcPDClient, clusterID, labeledStore)
+	re.NoError(err)
+	re.Equal(pdpb.ErrorType_OK, resp.GetHeader().GetError().GetType())
+
+	// The labels are merged with the existing ones, so "host" is kept.
+	re.NoError(rc.UpdateStoreLabels(updateStoreID, []*metapb.StoreLabel{{Key: "zone", Value: "z3"}}, false))
+	got := getStore(re, clusterID, grpcPDClient, updateStoreID)
+	re.Len(got.GetLabels(), 2)
+	re.Equal("z3", got.GetLabels()[0].GetValue())
+	re.Equal("h1", got.GetLabels()[1].GetValue())
+	requireTxnProtocolVersionRange(ctx, re, rc, clusterID, grpcPDClient, updateStoreID, &metapb.TxnProtocolVersionRange{Min: 0, Max: 2})
+
+	re.NoError(rc.DeleteStoreLabel(updateStoreID, "zone"))
+	got = getStore(re, clusterID, grpcPDClient, updateStoreID)
+	re.Len(got.GetLabels(), 1)
+	re.Equal("h1", got.GetLabels()[0].GetValue())
+	// All the stores of this test are registered by now, so the count reported by
+	// GetAllStores can be captured for the restart check below.
+	storeCount := requireTxnProtocolVersionRange(ctx, re, rc, clusterID, grpcPDClient, updateStoreID, &metapb.TxnProtocolVersionRange{Min: 0, Max: 2})
+	// The bootstrapped store plus the eight stores created above.
+	re.Equal(9, storeCount)
+
+	// Restart the same PD server with its data directory kept.
+	re.NoError(leaderServer.Stop())
+	re.NoError(leaderServer.Run())
+	re.NotEmpty(tc.WaitLeader())
+	leaderServer = tc.GetLeaderServer()
+	grpcPDClient, conn = testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
+	clusterID = leaderServer.GetClusterID()
+	// The RaftCluster is rebuilt asynchronously once the server becomes leader.
+	var restartedRC *cluster.RaftCluster
+	testutil.Eventually(re, func() bool {
+		restartedRC = leaderServer.GetRaftCluster()
+		return restartedRC != nil && restartedRC.GetStore(clearedStoreID) != nil
+	})
+	// Check the store of which the range was cleared first, so that a failed
+	// persistence is reported on the missing range instead of on the map lookup.
+	// The loop below covers it as well, because its last accepted range was nil.
+	requireTxnProtocolVersionRange(ctx, re, restartedRC, clusterID, grpcPDClient, clearedStoreID, nil)
+	// The updated store keeps its range.
+	for storeID, versionRange := range expected {
+		requireTxnProtocolVersionRange(ctx, re, restartedRC, clusterID, grpcPDClient, storeID, versionRange)
+	}
+	// The stores which are not in the expected map are restored as they were.
+	for storeID, versionRange := range seeded {
+		if _, ok := expected[storeID]; ok {
+			continue
+		}
+		requireTxnProtocolVersionRange(ctx, re, restartedRC, clusterID, grpcPDClient, storeID, versionRange)
+	}
+	// The stores which have been registered through PutStore keep the presence
+	// and the value which were accepted before the restart.
+	requireTxnProtocolVersionRange(ctx, re, restartedRC, clusterID, grpcPDClient, newNilRangeStoreID, nil)
+	lastCount := requireTxnProtocolVersionRange(ctx, re, restartedRC, clusterID, grpcPDClient, newEmptyRangeStoreID, &metapb.TxnProtocolVersionRange{})
+	requireTxnProtocolVersionRange(ctx, re, restartedRC, clusterID, grpcPDClient, newNonZeroRangeStoreID, &metapb.TxnProtocolVersionRange{Min: 1, Max: 2})
+	// No store is lost by the restart.
+	re.Equal(storeCount, lastCount)
+}
+
 func getRegion(re *require.Assertions, clusterID uint64, grpcPDClient pdpb.PDClient, regionKey []byte) *metapb.Region {
 	resp, err := grpcPDClient.GetRegion(context.Background(), &pdpb.GetRegionRequest{
 		Header:    testutil.NewRequestHeader(clusterID),
@@ -1242,8 +1593,7 @@ func getClusterConfig(re *require.Assertions, clusterID uint64, grpcPDClient pdp
 
 func TestOfflineStoreLimit(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	dashboard.SetCheckInterval(30 * time.Minute)
 	tc, err := tests.NewTestCluster(ctx, 1)
 	defer tc.Destroy()
@@ -1252,7 +1602,9 @@ func TestOfflineStoreLimit(t *testing.T) {
 	re.NoError(err)
 	tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
-	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	leaderServer.GetPersistOptions().SetMaxReplicas(1) // ensure it is successful to offline store
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	bootstrapCluster(re, clusterID, grpcPDClient)
 	storeAddrs := []string{"127.0.1.1:0", "127.0.1.1:1"}
@@ -1321,8 +1673,10 @@ func TestOfflineStoreLimit(t *testing.T) {
 	re.False(oc.RemoveOperator(op))
 
 	// offline store 1
-	rc.SetStoreLimit(1, storelimit.RemovePeer, storelimit.Unlimited)
-	rc.RemoveStore(1, false)
+	err = rc.SetStoreLimit(1, storelimit.RemovePeer, storelimit.Unlimited)
+	re.NoError(err)
+	err = rc.RemoveStore(1, false)
+	re.NoError(err)
 
 	// can add unlimited remove peer operators on store 1
 	for i := uint64(1); i <= 30; i++ {
@@ -1334,8 +1688,7 @@ func TestOfflineStoreLimit(t *testing.T) {
 
 func TestUpgradeStoreLimit(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	dashboard.SetCheckInterval(30 * time.Minute)
 	tc, err := tests.NewTestCluster(ctx, 1)
 	defer tc.Destroy()
@@ -1344,7 +1697,8 @@ func TestUpgradeStoreLimit(t *testing.T) {
 	re.NoError(err)
 	tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
-	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	bootstrapCluster(re, clusterID, grpcPDClient)
 	rc := leaderServer.GetRaftCluster()
@@ -1392,8 +1746,7 @@ func TestUpgradeStoreLimit(t *testing.T) {
 
 func TestStaleTermHeartbeat(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	dashboard.SetCheckInterval(30 * time.Minute)
 	tc, err := tests.NewTestCluster(ctx, 1)
 	re.NoError(err)
@@ -1402,7 +1755,8 @@ func TestStaleTermHeartbeat(t *testing.T) {
 	re.NoError(err)
 	tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
-	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	bootstrapCluster(re, clusterID, grpcPDClient)
 	storeAddrs := []string{"127.0.1.1:0", "127.0.1.1:1", "127.0.1.1:2"}
@@ -1441,7 +1795,7 @@ func TestStaleTermHeartbeat(t *testing.T) {
 		Term:            5,
 		ApproximateSize: 10,
 	}
-	flowRoundDivisor := leaderServer.GetConfig().PDServerCfg.FlowRoundByDigit
+	flowRoundDivisor := core.GetFlowRoundDivisorByDigit(leaderServer.GetConfig().PDServerCfg.FlowRoundByDigit)
 	region := core.RegionFromHeartbeat(regionReq, flowRoundDivisor)
 	err = rc.HandleRegionHeartbeat(region)
 	re.NoError(err)
@@ -1479,15 +1833,25 @@ func TestStaleTermHeartbeat(t *testing.T) {
 
 func TestTransferLeaderForScheduler(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
+	// Repeated transfers can trigger the campaign frequency check and an extra
+	// etcd leader transfer while this test is transferring leadership back.
+	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/member/skipCampaignLeaderCheck", `return(true)`))
+	defer func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/member/skipCampaignLeaderCheck"))
+	}()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/changeCoordinatorTicker", `return(true)`))
+	defer func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/changeCoordinatorTicker"))
+	}()
 	tc, err := tests.NewTestCluster(ctx, 2)
 	defer tc.Destroy()
 	re.NoError(err)
 	err = tc.RunInitialServers()
 	re.NoError(err)
-	tc.WaitLeader()
+	leader := tc.WaitLeader()
+	re.NotEmpty(leader)
+
 	// start
 	leaderServer := tc.GetLeaderServer()
 	re.NoError(leaderServer.BootstrapCluster())
@@ -1495,11 +1859,12 @@ func TestTransferLeaderForScheduler(t *testing.T) {
 	re.NotNil(rc)
 
 	storesNum := 2
-	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
 	for i := 1; i <= storesNum; i++ {
 		store := &metapb.Store{
 			Id:      uint64(i),
-			Address: "127.0.0.1:" + strconv.Itoa(i),
+			Address: fmt.Sprintf("mock://tikv-%d:%d", i, i),
 		}
 		resp, err := putStore(grpcPDClient, leaderServer.GetClusterID(), store)
 		re.NoError(err)
@@ -1509,63 +1874,69 @@ func TestTransferLeaderForScheduler(t *testing.T) {
 	id := leaderServer.GetAllocator()
 	putRegionWithLeader(re, rc, id, 1)
 
-	time.Sleep(time.Second)
+	schedulersNum := len(sc.DefaultSchedulers)
+	testutil.Eventually(re, func() bool {
+		return len(rc.GetCoordinator().GetSchedulersController().GetSchedulerNames()) == schedulersNum
+	})
 	re.True(leaderServer.GetRaftCluster().IsPrepared())
-	schedsNum := len(rc.GetCoordinator().GetSchedulersController().GetSchedulerNames())
 	// Add evict leader scheduler
-	api.MustAddScheduler(re, leaderServer.GetAddr(), types.EvictLeaderScheduler.String(), map[string]any{
+	tests.MustAddScheduler(re, leaderServer.GetAddr(), types.EvictLeaderScheduler.String(), map[string]any{
 		"store_id": 1,
 	})
-	api.MustAddScheduler(re, leaderServer.GetAddr(), types.EvictLeaderScheduler.String(), map[string]any{
+	tests.MustAddScheduler(re, leaderServer.GetAddr(), types.EvictLeaderScheduler.String(), map[string]any{
 		"store_id": 2,
 	})
 	// Check scheduler updated.
-	schedsNum += 1
+	schedulersNum += 1
 	schedulersController := rc.GetCoordinator().GetSchedulersController()
-	re.Len(schedulersController.GetSchedulerNames(), schedsNum)
+	testutil.Eventually(re, func() bool {
+		return len(schedulersController.GetSchedulerNames()) == schedulersNum
+	})
 	checkEvictLeaderSchedulerExist(re, schedulersController, true)
 	checkEvictLeaderStoreIDs(re, schedulersController, []uint64{1, 2})
 
 	// transfer PD leader to another PD
-	tc.ResignLeader()
-	rc.Stop()
-	tc.WaitLeader()
-	leaderServer = tc.GetLeaderServer()
-	rc1 := leaderServer.GetServer().GetRaftCluster()
-	rc1.Start(leaderServer.GetServer(), false)
-	re.NoError(err)
+	err = leaderServer.ResignLeader()
+	leader = tc.WaitLeaderChange(leader)
+	re.NotEmpty(leader, "resign leader returned: %v", err)
+	leaderServer = tc.GetServer(leader)
+	rc1 := leaderServer.GetRaftCluster()
 	re.NotNil(rc1)
+
 	// region heartbeat
 	id = leaderServer.GetAllocator()
 	putRegionWithLeader(re, rc1, id, 1)
-	time.Sleep(time.Second)
-	re.True(leaderServer.GetRaftCluster().IsPrepared())
+	testutil.Eventually(re, func() bool {
+		return rc1.GetCoordinator().AreSchedulersInitialized()
+	})
 	// Check scheduler updated.
 	schedulersController = rc1.GetCoordinator().GetSchedulersController()
-	re.Len(schedulersController.GetSchedulerNames(), schedsNum)
+	testutil.Eventually(re, func() bool {
+		return len(schedulersController.GetSchedulerNames()) == schedulersNum
+	})
 	checkEvictLeaderSchedulerExist(re, schedulersController, true)
 	checkEvictLeaderStoreIDs(re, schedulersController, []uint64{1, 2})
 
 	// transfer PD leader back to the previous PD
-	tc.ResignLeader()
-	rc1.Stop()
-	tc.WaitLeader()
-	leaderServer = tc.GetLeaderServer()
-	rc = leaderServer.GetServer().GetRaftCluster()
-	rc.Start(leaderServer.GetServer(), false)
+	err = leaderServer.ResignLeader()
+	leader = tc.WaitLeaderChange(leader)
+	re.NotEmpty(leader, "resign leader returned: %v", err)
+	leaderServer = tc.GetServer(leader)
+	rc = leaderServer.GetRaftCluster()
 	re.NotNil(rc)
 	// region heartbeat
 	id = leaderServer.GetAllocator()
 	putRegionWithLeader(re, rc, id, 1)
-	time.Sleep(time.Second)
-	re.True(leaderServer.GetRaftCluster().IsPrepared())
+	testutil.Eventually(re, func() bool {
+		return rc.GetCoordinator().AreSchedulersInitialized()
+	})
 	// Check scheduler updated
 	schedulersController = rc.GetCoordinator().GetSchedulersController()
-	re.Len(schedulersController.GetSchedulerNames(), schedsNum)
+	testutil.Eventually(re, func() bool {
+		return len(schedulersController.GetSchedulerNames()) == schedulersNum
+	})
 	checkEvictLeaderSchedulerExist(re, schedulersController, true)
 	checkEvictLeaderStoreIDs(re, schedulersController, []uint64{1, 2})
-
-	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/changeCoordinatorTicker"))
 }
 
 func checkEvictLeaderSchedulerExist(re *require.Assertions, sc *schedulers.Controller, exist bool) {
@@ -1604,10 +1975,13 @@ func putRegionWithLeader(re *require.Assertions, rc *cluster.RaftCluster, id id.
 			StartKey: []byte{byte(i)},
 			EndKey:   []byte{byte(i + 1)},
 		}
-		rc.HandleRegionHeartbeat(core.NewRegionInfo(region, region.Peers[0], core.SetSource(core.Heartbeat)))
+		err = rc.HandleRegionHeartbeat(core.NewRegionInfo(region, region.Peers[0], core.SetSource(core.Heartbeat)))
+		re.NoError(err)
 	}
 
-	time.Sleep(50 * time.Millisecond)
+	testutil.Eventually(re, func() bool {
+		return rc.GetStore(storeID).GetLeaderCount() == 3
+	})
 	re.Equal(3, rc.GetStore(storeID).GetLeaderCount())
 }
 
@@ -1642,8 +2016,7 @@ func setMinResolvedTSPersistenceInterval(re *require.Assertions, rc *cluster.Raf
 
 func TestMinResolvedTS(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster.DefaultMinResolvedTSPersistenceInterval = time.Millisecond
 	tc, err := tests.NewTestCluster(ctx, 1)
 	defer tc.Destroy()
@@ -1653,7 +2026,8 @@ func TestMinResolvedTS(t *testing.T) {
 	tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
 	id := leaderServer.GetAllocator()
-	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	bootstrapCluster(re, clusterID, grpcPDClient)
 	rc := leaderServer.GetRaftCluster()
@@ -1665,7 +2039,7 @@ func TestMinResolvedTS(t *testing.T) {
 		store := &metapb.Store{
 			Id:      storeID,
 			Version: "v6.0.0",
-			Address: "127.0.0.1:" + strconv.Itoa(int(storeID)),
+			Address: "mock://tikv-1:" + strconv.Itoa(int(storeID)),
 		}
 		if isTiflash {
 			store.Labels = []*metapb.StoreLabel{{Key: "engine", Value: "tiflash"}}
@@ -1756,8 +2130,7 @@ func TestTransferLeaderBack(t *testing.T) {
 	defer func() {
 		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/member/skipCampaignLeaderCheck"))
 	}()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	tc, err := tests.NewTestCluster(ctx, 2)
 	defer tc.Destroy()
 	re.NoError(err)
@@ -1769,7 +2142,8 @@ func TestTransferLeaderBack(t *testing.T) {
 	rc := cluster.NewRaftCluster(ctx, svr.GetMember(), svr.GetBasicCluster(),
 		svr.GetStorage(), syncer.NewRegionSyncer(svr), svr.GetClient(),
 		svr.GetHTTPClient(), svr.GetTSOAllocator())
-	rc.InitCluster(svr.GetAllocator(), svr.GetPersistOptions(), svr.GetHBStreams(), svr.GetKeyspaceGroupManager())
+	err = rc.InitCluster(svr.GetAllocator(), svr.GetPersistOptions(), svr.GetHBStreams(), svr.GetKeyspaceGroupManager())
+	re.NoError(err)
 	storage := rc.GetStorage()
 	meta := &metapb.Cluster{Id: 123}
 	re.NoError(storage.SaveMeta(meta))
@@ -1791,8 +2165,10 @@ func TestTransferLeaderBack(t *testing.T) {
 	re.Equal(metapb.StoreState_Offline, rc.GetStore(1).GetState())
 
 	// transfer PD leader to another PD
-	tc.ResignLeader()
-	tc.WaitLeader()
+	err = tc.ResignLeader()
+	re.NoError(err)
+	leader := tc.WaitLeader()
+	re.NotEmpty(leader)
 	leaderServer = tc.GetLeaderServer()
 	svr1 := leaderServer.GetServer()
 	rc1 := svr1.GetRaftCluster()
@@ -1804,8 +2180,10 @@ func TestTransferLeaderBack(t *testing.T) {
 	re.NoError(rc1.RemoveTombStoneRecords())
 
 	// transfer PD leader back to the previous PD
-	tc.ResignLeader()
-	tc.WaitLeader()
+	err = tc.ResignLeader()
+	re.NoError(err)
+	leader = tc.WaitLeader()
+	re.NotEmpty(leader)
 	leaderServer = tc.GetLeaderServer()
 	svr = leaderServer.GetServer()
 	rc = svr.GetRaftCluster()
@@ -1818,8 +2196,7 @@ func TestTransferLeaderBack(t *testing.T) {
 
 func TestExternalTimestamp(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	tc, err := tests.NewTestCluster(ctx, 1)
 	defer tc.Destroy()
 	re.NoError(err)
@@ -1827,21 +2204,21 @@ func TestExternalTimestamp(t *testing.T) {
 	re.NoError(err)
 	tc.WaitLeader()
 	leaderServer := tc.GetLeaderServer()
-	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
 	clusterID := leaderServer.GetClusterID()
 	bootstrapCluster(re, clusterID, grpcPDClient)
 	rc := leaderServer.GetRaftCluster()
 	store := &metapb.Store{
 		Id:      1,
 		Version: "v6.0.0",
-		Address: "127.0.0.1:" + strconv.Itoa(int(1)),
+		Address: "mock://tikv-1:" + strconv.Itoa(int(1)),
 	}
 	resp, err := putStore(grpcPDClient, clusterID, store)
 	re.NoError(err)
 	re.Equal(pdpb.ErrorType_OK, resp.GetHeader().GetError().GetType())
 	id := leaderServer.GetAllocator()
 	putRegionWithLeader(re, rc, id, 1)
-	time.Sleep(100 * time.Millisecond)
 
 	ts := uint64(233)
 	{ // case1: set external timestamp
@@ -1879,7 +2256,10 @@ func TestExternalTimestamp(t *testing.T) {
 	{ // case3: set external timestamp larger than global ts
 		tsoClient, err := grpcPDClient.Tso(ctx)
 		re.NoError(err)
-		defer tsoClient.CloseSend()
+		defer func() {
+			err = tsoClient.CloseSend()
+			re.NoError(err)
+		}()
 		// get external ts
 		req := &pdpb.GetExternalTimestampRequest{
 			Header: testutil.NewRequestHeader(clusterID),
@@ -1889,9 +2269,8 @@ func TestExternalTimestamp(t *testing.T) {
 		ts = resp.GetTimestamp()
 		// get global ts
 		req2 := &pdpb.TsoRequest{
-			Header:     testutil.NewRequestHeader(clusterID),
-			Count:      1,
-			DcLocation: tso.GlobalDCLocation,
+			Header: testutil.NewRequestHeader(clusterID),
+			Count:  1,
 		}
 		re.NoError(tsoClient.Send(req2))
 		resp2, err := tsoClient.Recv()
@@ -1913,9 +2292,8 @@ func TestExternalTimestamp(t *testing.T) {
 		re.NoError(err)
 		// get global ts again
 		req5 := &pdpb.TsoRequest{
-			Header:     testutil.NewRequestHeader(clusterID),
-			Count:      1,
-			DcLocation: tso.GlobalDCLocation,
+			Header: testutil.NewRequestHeader(clusterID),
+			Count:  1,
 		}
 		re.NoError(tsoClient.Send(req5))
 		resp5, err := tsoClient.Recv()
@@ -1929,11 +2307,11 @@ func TestExternalTimestamp(t *testing.T) {
 
 func TestPatrolRegionConfigChange(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	tc, err := tests.NewTestCluster(ctx, 1)
 	defer tc.Destroy()
 	re.NoError(err)
+	fname := testutil.InitTempFileLogger(t, "debug")
 	err = tc.RunInitialServers()
 	re.NoError(err)
 	tc.WaitLeader()
@@ -1949,46 +2327,48 @@ func TestPatrolRegionConfigChange(t *testing.T) {
 		tests.MustPutStore(re, tc, store)
 	}
 	for i := 1; i <= 200; i++ {
-		startKey := []byte(strconv.Itoa(i*2 - 1))
-		endKey := []byte(strconv.Itoa(i * 2))
+		startKey := fmt.Appendf(nil, "%04d", i*2-1)
+		endKey := fmt.Appendf(nil, "%04d", i*2)
 		tests.MustPutRegion(re, tc, uint64(i), uint64(i%3+1), startKey, endKey)
 	}
-	fname := testutil.InitTempFileLogger("debug")
-	defer os.RemoveAll(fname)
 	checkLog(re, fname, "coordinator starts patrol regions")
 
 	// test change patrol region interval
 	schedule := leaderServer.GetConfig().Schedule
 	schedule.PatrolRegionInterval = typeutil.NewDuration(99 * time.Millisecond)
-	leaderServer.GetServer().SetScheduleConfig(schedule)
+	err = leaderServer.GetServer().SetScheduleConfig(schedule)
+	re.NoError(err)
 	checkLog(re, fname, "starts patrol regions with new interval")
 
 	// test change patrol region worker count
 	schedule = leaderServer.GetConfig().Schedule
 	schedule.PatrolRegionWorkerCount = 8
-	leaderServer.GetServer().SetScheduleConfig(schedule)
+	err = leaderServer.GetServer().SetScheduleConfig(schedule)
+	re.NoError(err)
 	checkLog(re, fname, "starts patrol regions with new workers count")
 
 	// test change schedule halt
 	schedule = leaderServer.GetConfig().Schedule
 	schedule.HaltScheduling = true
-	leaderServer.GetServer().SetScheduleConfig(schedule)
+	err = leaderServer.GetServer().SetScheduleConfig(schedule)
+	re.NoError(err)
 	checkLog(re, fname, "skip patrol regions due to scheduling is halted")
 }
 
 func checkLog(re *require.Assertions, fname, expect string) {
 	testutil.Eventually(re, func() bool {
-		b, _ := os.ReadFile(fname)
+		b, err := os.ReadFile(fname)
+		re.NoError(err)
 		l := string(b)
 		return strings.Contains(l, expect)
 	})
-	os.Truncate(fname, 0)
+	err := os.Truncate(fname, 0)
+	re.NoError(err)
 }
 
 func TestFollowerExitSyncTime(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	tc, err := tests.NewTestCluster(ctx, 1)
 	defer tc.Destroy()
 	re.NoError(err)
@@ -1999,11 +2379,12 @@ func TestFollowerExitSyncTime(t *testing.T) {
 	re.NoError(leaderServer.BootstrapCluster())
 
 	tempDir := t.TempDir()
-	rs, err := storage.NewRegionStorageWithLevelDBBackend(context.Background(), tempDir, nil)
+	rs, err := storage.NewRegionStorageWithLevelDBBackend(ctx, tempDir, nil)
 	re.NoError(err)
+	defer re.NoError(rs.Close())
 
 	server := mockserver.NewMockServer(
-		context.Background(),
+		ctx,
 		&pdpb.Member{MemberId: 1, Name: "test", ClientUrls: []string{tempurl.Alloc()}},
 		nil,
 		storage.NewCoreStorage(storage.NewStorageWithMemoryBackend(), rs),
@@ -2011,7 +2392,7 @@ func TestFollowerExitSyncTime(t *testing.T) {
 	)
 	s := syncer.NewRegionSyncer(server)
 	s.StartSyncWithLeader(leaderServer.GetAddr())
-	time.Sleep(time.Second)
+	testutil.Eventually(re, s.IsRunning)
 
 	// Record the time when exiting sync
 	startTime := time.Now()
@@ -2025,4 +2406,61 @@ func TestFollowerExitSyncTime(t *testing.T) {
 
 	// Assert that the sync exit time is within expected range
 	re.Less(elapsedTime, time.Second)
+}
+
+func TestPutStoreInvalidEngineLabel(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	tc, err := tests.NewTestCluster(ctx, 1)
+	re.NoError(err)
+	defer tc.Destroy()
+
+	err = tc.RunInitialServers()
+	re.NoError(err)
+	tc.WaitLeader()
+	leaderServer := tc.GetLeaderServer()
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	defer conn.Close()
+	clusterID := leaderServer.GetClusterID()
+
+	// Bootstrap cluster first
+	bootstrapCluster(re, clusterID, grpcPDClient)
+
+	testCases := []struct {
+		name        string
+		engineValue string
+		expectError bool
+	}{
+		{"empty engine label", "", false},
+		{"tikv engine", core.EngineTiKV, false},
+		{"tiflash engine", core.EngineTiFlash, false},
+		{"tiflash_compute engine", core.EngineTiFlashCompute, false},
+		{"invalid engine value", "invalid_engine", true},
+		{"case sensitive TiKV", "TiKV", true},
+		{"case sensitive TiFlash", "TiFlash", true},
+	}
+
+	for i, tc := range testCases {
+		t.Run(tc.name, func(_ *testing.T) {
+			store := &metapb.Store{
+				Id:      uint64(100 + i),
+				Address: fmt.Sprintf("mock://tikv-%d:%d", 100+i, 100+i),
+				Version: "2.0.1",
+			}
+			if tc.engineValue != "" {
+				store.Labels = []*metapb.StoreLabel{
+					{Key: core.EngineKey, Value: tc.engineValue},
+				}
+			}
+
+			resp, err := putStore(grpcPDClient, clusterID, store)
+			re.NoError(err)
+			if tc.expectError {
+				re.NotNil(resp.GetHeader().GetError())
+				re.Contains(resp.GetHeader().GetError().GetMessage(), "invalid store engine label value")
+			} else {
+				re.Nil(resp.GetHeader().GetError())
+			}
+		})
+	}
 }

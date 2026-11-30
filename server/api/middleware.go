@@ -17,18 +17,19 @@ package api
 import (
 	"context"
 	"net/http"
-	"time"
 
 	"github.com/unrolled/render"
-	"github.com/urfave/negroni"
+	"github.com/urfave/negroni/v3"
 
 	"github.com/pingcap/failpoint"
 
 	"github.com/tikv/pd/pkg/audit"
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/pkg/utils/requestutil"
 	"github.com/tikv/pd/server"
 	"github.com/tikv/pd/server/cluster"
+	"github.com/tikv/pd/server/config"
 )
 
 // serviceMiddlewareBuilder is used to build service middleware for HTTP api
@@ -58,12 +59,13 @@ func newRequestInfoMiddleware(s *server.Server) negroni.Handler {
 }
 
 func (rm *requestInfoMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
-	if !rm.svr.GetServiceMiddlewarePersistOptions().IsAuditEnabled() && !rm.svr.GetServiceMiddlewarePersistOptions().IsRateLimitEnabled() {
+	if !rm.svr.GetServiceMiddlewarePersistOptions().IsAuditEnabled() &&
+		!rm.svr.GetServiceMiddlewarePersistOptions().IsRateLimitEnabled() {
 		next(w, r)
 		return
 	}
 
-	requestInfo := requestutil.GetRequestInfo(r)
+	requestInfo := requestutil.GetRequestInfoWithoutBody(r)
 	r = r.WithContext(requestutil.WithRequestInfo(r.Context(), requestInfo))
 
 	failpoint.Inject("addRequestInfoMiddleware", func() {
@@ -79,37 +81,102 @@ func (rm *requestInfoMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Reques
 }
 
 type clusterMiddleware struct {
-	s  *server.Server
-	rd *render.Render
+	s                         *server.Server
+	rd                        *render.Render
+	allowFollowerSyncedRegion bool
+	allowFollowerRegionReset  bool
 }
 
-func newClusterMiddleware(s *server.Server) clusterMiddleware {
-	return clusterMiddleware{
+type clusterMiddlewareOption func(*clusterMiddleware)
+
+func withFollowerSyncedRegion() clusterMiddlewareOption {
+	return func(m *clusterMiddleware) {
+		m.allowFollowerSyncedRegion = true
+	}
+}
+
+func withFollowerRegionReset() clusterMiddlewareOption {
+	return func(m *clusterMiddleware) {
+		m.allowFollowerRegionReset = true
+	}
+}
+
+func newClusterMiddleware(s *server.Server, opts ...clusterMiddlewareOption) clusterMiddleware {
+	m := clusterMiddleware{
 		s:  s,
 		rd: render.New(render.Options{IndentJSON: true}),
 	}
+	for _, opt := range opts {
+		opt(&m)
+	}
+	return m
 }
 
 func (m clusterMiddleware) middleware(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rc := m.s.GetRaftCluster()
+		isFollowerSyncedCluster := false
+		if rc == nil {
+			rc = m.getFollowerSyncedCluster(r)
+			isFollowerSyncedCluster = rc != nil
+		}
 		if rc == nil {
 			m.rd.JSON(w, http.StatusInternalServerError, errs.ErrNotBootstrapped.FastGenByArgs().Error())
 			return
 		}
 		ctx := context.WithValue(r.Context(), clusterCtxKey{}, rc)
+		ctx = context.WithValue(ctx, followerSyncedClusterCtxKey{}, isFollowerSyncedCluster)
 		h.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
+func (m clusterMiddleware) getFollowerSyncedCluster(r *http.Request) *cluster.RaftCluster {
+	if r.Header.Get(apiutil.PDAllowFollowerHandleHeader) == "" ||
+		m.s.GetMember().IsServing() {
+		return nil
+	}
+	switch r.Method {
+	case http.MethodGet:
+		if !m.allowFollowerSyncedRegion {
+			return nil
+		}
+	case http.MethodDelete:
+		if !m.allowFollowerRegionReset {
+			return nil
+		}
+	default:
+		return nil
+	}
+	rc := m.s.DirectlyGetRaftCluster()
+	if rc == nil {
+		return nil
+	}
+	if r.Method == http.MethodGet && !rc.GetRegionSyncer().IsRunning() {
+		return nil
+	}
+	return rc
+}
+
 type clusterCtxKey struct{}
+type followerSyncedClusterCtxKey struct{}
 
 func getCluster(r *http.Request) *cluster.RaftCluster {
 	return r.Context().Value(clusterCtxKey{}).(*cluster.RaftCluster)
 }
 
+func isFollowerSyncedClusterRequest(r *http.Request) bool {
+	v, _ := r.Context().Value(followerSyncedClusterCtxKey{}).(bool)
+	return v
+}
+
+type auditServer interface {
+	GetAuditBackend() []audit.Backend
+	GetServiceMiddlewarePersistOptions() *config.ServiceMiddlewarePersistOptions
+	GetServiceAuditBackendLabels(string) *audit.BackendLabels
+}
+
 type auditMiddleware struct {
-	svr *server.Server
+	svr auditServer
 }
 
 func newAuditMiddleware(s *server.Server) negroni.Handler {
@@ -125,37 +192,17 @@ func (s *auditMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next
 
 	requestInfo, ok := requestutil.RequestInfoFrom(r.Context())
 	if !ok {
-		requestInfo = requestutil.GetRequestInfo(r)
+		requestInfo = requestutil.GetRequestInfoWithoutBody(r)
 	}
-
 	labels := s.svr.GetServiceAuditBackendLabels(requestInfo.ServiceLabel)
 	if labels == nil {
 		next(w, r)
 		return
 	}
-
-	beforeNextBackends := make([]audit.Backend, 0)
-	afterNextBackends := make([]audit.Backend, 0)
-	for _, backend := range s.svr.GetAuditBackend() {
-		if backend.Match(labels) {
-			if backend.ProcessBeforeHandler() {
-				beforeNextBackends = append(beforeNextBackends, backend)
-			} else {
-				afterNextBackends = append(afterNextBackends, backend)
-			}
-		}
+	if !ok {
+		r = r.WithContext(requestutil.WithRequestInfo(r.Context(), requestInfo))
 	}
-	for _, backend := range beforeNextBackends {
-		backend.ProcessHTTPRequest(r)
-	}
-
-	next(w, r)
-
-	endTime := time.Now().Unix()
-	r = r.WithContext(requestutil.WithEndTime(r.Context(), endTime))
-	for _, backend := range afterNextBackends {
-		backend.ProcessHTTPRequest(r)
-	}
+	audit.ProcessHTTPRequest(w, r, labels, s.svr.GetAuditBackend(), next)
 }
 
 type rateLimitMiddleware struct {
@@ -174,7 +221,7 @@ func (s *rateLimitMiddleware) ServeHTTP(w http.ResponseWriter, r *http.Request, 
 	}
 	requestInfo, ok := requestutil.RequestInfoFrom(r.Context())
 	if !ok {
-		requestInfo = requestutil.GetRequestInfo(r)
+		requestInfo = requestutil.GetRequestInfoWithoutBody(r)
 	}
 
 	// There is no need to check whether rateLimiter is nil. CreateServer ensures that it is created

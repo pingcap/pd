@@ -16,7 +16,7 @@ package schedulers
 
 import (
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -62,15 +62,15 @@ func checkScatterRangeBalance(re *require.Assertions, enablePlacementRules bool)
 		regions = append(regions, &metapb.Region{
 			Id:       id + 4,
 			Peers:    peers,
-			StartKey: []byte(fmt.Sprintf("s_%02d", i)),
-			EndKey:   []byte(fmt.Sprintf("s_%02d", i+1)),
+			StartKey: fmt.Appendf(nil, "s_%02d", i),
+			EndKey:   fmt.Appendf(nil, "s_%02d", i+1),
 		})
 		id += 4
 	}
 	// empty region case
 	regions[49].EndKey = []byte("")
 	for _, meta := range regions {
-		leader := rand.Intn(4) % 3
+		leader := rand.IntN(4) % 3
 		regionInfo := core.NewRegionInfo(
 			meta,
 			meta.Peers[leader],

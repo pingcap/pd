@@ -16,16 +16,22 @@ package memory
 
 import (
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func BenchmarkMemTotal(b *testing.B) {
-	for range b.N {
-		_, _ = MemTotal()
+	re := require.New(b)
+	for b.Loop() {
+		_, err := MemTotal()
+		re.NoError(err)
 	}
 }
 
 func BenchmarkMemUsed(b *testing.B) {
-	for range b.N {
-		_, _ = MemUsed()
+	re := require.New(b)
+	for b.Loop() {
+		_, err := MemUsed()
+		re.NoError(err)
 	}
 }

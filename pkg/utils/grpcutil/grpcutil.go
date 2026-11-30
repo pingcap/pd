@@ -56,6 +56,9 @@ type TLSConfig struct {
 	KeyPath string `toml:"key-path" json:"key-path"`
 	// CertAllowedCNs is the list of CN which must be provided by a client
 	CertAllowedCNs []string `toml:"cert-allowed-cn" json:"cert-allowed-cn"`
+	// ClientCertAuth requires a trusted client certificate on MCS listeners.
+	// The default preserves the existing client certificate policy.
+	ClientCertAuth bool `toml:"client-cert-auth,omitempty" json:"client-cert-auth,omitempty"`
 
 	SSLCABytes   []byte
 	SSLCertBytes []byte
@@ -76,8 +79,8 @@ func (s TLSConfig) ToTLSInfo() (*transport.TLSInfo, error) {
 	}, nil
 }
 
-// ToTLSConfig generates tls config.
-func (s TLSConfig) ToTLSConfig() (*tls.Config, error) {
+// ToClientTLSConfig generates tls config.
+func (s TLSConfig) ToClientTLSConfig() (*tls.Config, error) {
 	if len(s.SSLCABytes) != 0 || len(s.SSLCertBytes) != 0 || len(s.SSLKEYBytes) != 0 {
 		cert, err := tls.X509KeyPair(s.SSLCertBytes, s.SSLKEYBytes)
 		if err != nil {
@@ -102,13 +105,42 @@ func (s TLSConfig) ToTLSConfig() (*tls.Config, error) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, errs.ErrEtcdTLSConfig.Wrap(err).GenWithStackByCause()
+		return nil, errs.ErrTLSConfig.Wrap(err).GenWithStackByCause()
 	}
 
 	tlsConfig, err := tlsInfo.ClientConfig()
 	if err != nil {
-		return nil, errs.ErrEtcdTLSConfig.Wrap(err).GenWithStackByCause()
+		return nil, errs.ErrTLSConfig.Wrap(err).GenWithStackByCause()
 	}
+	return tlsConfig, nil
+}
+
+// ToServerTLSConfig generates tls config.
+func (s TLSConfig) ToServerTLSConfig() (*tls.Config, error) {
+	if s.ClientCertAuth && (s.CAPath == "" || s.CertPath == "" || s.KeyPath == "") {
+		return nil, errs.ErrSecurityConfig.FastGenByArgs("client-cert-auth requires cacert-path, cert-path and key-path")
+	}
+	if len(s.CertPath) == 0 && len(s.KeyPath) == 0 {
+		return nil, nil
+	}
+
+	tlsInfo := transport.TLSInfo{
+		CertFile:       s.CertPath,
+		KeyFile:        s.KeyPath,
+		TrustedCAFile:  s.CAPath,
+		AllowedCNs:     s.CertAllowedCNs,
+		ClientCertAuth: s.ClientCertAuth,
+	}
+
+	tlsConfig, err := tlsInfo.ServerConfig()
+	if err != nil {
+		return nil, errs.ErrTLSConfig.Wrap(err).GenWithStackByCause()
+	}
+	tlsConfig.NextProtos = []string{"http/1.1", "h2"}
+	if !s.ClientCertAuth {
+		tlsConfig.ClientAuth = tls.VerifyClientCertIfGiven
+	}
+
 	return tlsConfig, nil
 }
 
@@ -146,6 +178,8 @@ func GetClientConn(ctx context.Context, addr string, tlsCfg *tls.Config, do ...g
 		},
 	})
 	do = append(do, opt, backoffOpts)
+	// TODO: use grpc.NewClient instead of grpc.DialContext.
+	//nolint:staticcheck
 	cc, err := grpc.DialContext(ctx, u.Host, do...)
 	if err != nil {
 		return nil, errs.ErrGRPCDial.Wrap(err).GenWithStackByCause()
@@ -191,7 +225,7 @@ func IsFollowerHandleEnabled(ctx context.Context) bool {
 }
 
 func establish(ctx context.Context, addr string, tlsConfig *TLSConfig, do ...grpc.DialOption) (*grpc.ClientConn, error) {
-	tlsCfg, err := tlsConfig.ToTLSConfig()
+	tlsCfg, err := tlsConfig.ToClientTLSConfig()
 	if err != nil {
 		return nil, err
 	}
@@ -221,7 +255,7 @@ func CreateClientConn(ctx context.Context, addr string, tlsConfig *TLSConfig, do
 		}
 		conn, err = establish(ctx, addr, tlsConfig, do...)
 		if err != nil {
-			log.Error("cannot establish connection", zap.String("addr", addr), errs.ZapError(err))
+			log.Warn("cannot establish connection", zap.String("addr", addr), errs.ZapError(err))
 			continue
 		}
 		break

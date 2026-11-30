@@ -16,25 +16,31 @@ package storage
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"math"
-	"math/rand"
+	"math/rand/v2"
 	"sort"
-	"strings"
 	"testing"
-	"time"
 
+	"github.com/sasha-s/go-deadlock"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.uber.org/goleak"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
+	"github.com/tikv/pd/pkg/utils/testutil"
 )
+
+func TestMain(m *testing.M) {
+	// Pooled timers cannot cross synctest bubble boundaries.
+	deadlock.Opts.TimerPool = deadlock.TimerPoolDisabled
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
+}
 
 func TestBasic(t *testing.T) {
 	re := require.New(t)
@@ -129,93 +135,9 @@ func TestStoreWeight(t *testing.T) {
 	}
 }
 
-func TestLoadGCSafePoint(t *testing.T) {
-	re := require.New(t)
-	storage := NewStorageWithMemoryBackend()
-	testData := []uint64{0, 1, 2, 233, 2333, 23333333333, math.MaxUint64}
-
-	r, e := storage.LoadGCSafePoint()
-	re.Equal(uint64(0), r)
-	re.NoError(e)
-	for _, safePoint := range testData {
-		err := storage.SaveGCSafePoint(safePoint)
-		re.NoError(err)
-		safePoint1, err := storage.LoadGCSafePoint()
-		re.NoError(err)
-		re.Equal(safePoint1, safePoint)
-	}
-}
-
-func TestSaveServiceGCSafePoint(t *testing.T) {
-	re := require.New(t)
-	storage := NewStorageWithMemoryBackend()
-	expireAt := time.Now().Add(100 * time.Second).Unix()
-	serviceSafePoints := []*endpoint.ServiceSafePoint{
-		{ServiceID: "1", ExpiredAt: expireAt, SafePoint: 1},
-		{ServiceID: "2", ExpiredAt: expireAt, SafePoint: 2},
-		{ServiceID: "3", ExpiredAt: expireAt, SafePoint: 3},
-	}
-
-	for _, ssp := range serviceSafePoints {
-		re.NoError(storage.SaveServiceGCSafePoint(ssp))
-	}
-
-	prefix := keypath.ServiceGCSafePointPrefix()
-	prefixEnd := clientv3.GetPrefixRangeEnd(prefix)
-	keys, values, err := storage.LoadRange(prefix, prefixEnd, len(serviceSafePoints))
-	re.NoError(err)
-	re.Len(keys, 3)
-	re.Len(values, 3)
-
-	ssp := &endpoint.ServiceSafePoint{}
-	for i, key := range keys {
-		re.True(strings.HasSuffix(key, serviceSafePoints[i].ServiceID))
-
-		re.NoError(json.Unmarshal([]byte(values[i]), ssp))
-		re.Equal(serviceSafePoints[i].ServiceID, ssp.ServiceID)
-		re.Equal(serviceSafePoints[i].ExpiredAt, ssp.ExpiredAt)
-		re.Equal(serviceSafePoints[i].SafePoint, ssp.SafePoint)
-	}
-}
-
-func TestLoadMinServiceGCSafePoint(t *testing.T) {
-	re := require.New(t)
-	storage := NewStorageWithMemoryBackend()
-	expireAt := time.Now().Add(1000 * time.Second).Unix()
-	serviceSafePoints := []*endpoint.ServiceSafePoint{
-		{ServiceID: "1", ExpiredAt: 0, SafePoint: 1},
-		{ServiceID: "2", ExpiredAt: expireAt, SafePoint: 2},
-		{ServiceID: "3", ExpiredAt: expireAt, SafePoint: 3},
-	}
-
-	for _, ssp := range serviceSafePoints {
-		re.NoError(storage.SaveServiceGCSafePoint(ssp))
-	}
-
-	// gc_worker's safepoint will be automatically inserted when loading service safepoints. Here the returned
-	// safepoint can be either of "gc_worker" or "2".
-	ssp, err := storage.LoadMinServiceGCSafePoint(time.Now())
-	re.NoError(err)
-	re.Equal(uint64(2), ssp.SafePoint)
-
-	// Advance gc_worker's safepoint
-	re.NoError(storage.SaveServiceGCSafePoint(&endpoint.ServiceSafePoint{
-		ServiceID: "gc_worker",
-		ExpiredAt: math.MaxInt64,
-		SafePoint: 10,
-	}))
-
-	ssp, err = storage.LoadMinServiceGCSafePoint(time.Now())
-	re.NoError(err)
-	re.Equal("2", ssp.ServiceID)
-	re.Equal(expireAt, ssp.ExpiredAt)
-	re.Equal(uint64(2), ssp.SafePoint)
-}
-
 func TestTryGetLocalRegionStorage(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	// Memory backend integrated into core storage.
 	defaultStorage := NewStorageWithMemoryBackend()
 	var regionStorage endpoint.RegionStorage = NewStorageWithMemoryBackend()
@@ -231,6 +153,7 @@ func TestTryGetLocalRegionStorage(t *testing.T) {
 	storage = RetrieveRegionStorage(coreStorage)
 	re.NotNil(storage)
 	re.Equal(regionStorage, storage)
+	re.NoError(regionStorage.Close())
 	// Raw LevelDB backend integrated into core storage.
 	defaultStorage = NewStorageWithMemoryBackend()
 	regionStorage, err = newLevelDBBackend(ctx, t.TempDir(), nil)
@@ -239,6 +162,7 @@ func TestTryGetLocalRegionStorage(t *testing.T) {
 	storage = RetrieveRegionStorage(coreStorage)
 	re.NotNil(storage)
 	re.Equal(regionStorage, storage)
+	re.NoError(regionStorage.Close())
 	defaultStorage = NewStorageWithMemoryBackend()
 	regionStorage, err = newLevelDBBackend(ctx, t.TempDir(), nil)
 	re.NoError(err)
@@ -246,6 +170,7 @@ func TestTryGetLocalRegionStorage(t *testing.T) {
 	storage = RetrieveRegionStorage(coreStorage)
 	re.NotNil(storage)
 	re.Equal(regionStorage, storage)
+	re.NoError(regionStorage.Close())
 	// Without core storage.
 	defaultStorage = NewStorageWithMemoryBackend()
 	storage = RetrieveRegionStorage(defaultStorage)
@@ -256,11 +181,13 @@ func TestTryGetLocalRegionStorage(t *testing.T) {
 	storage = RetrieveRegionStorage(defaultStorage)
 	re.NotNil(storage)
 	re.Equal(defaultStorage, storage)
+	re.NoError(defaultStorage.Close())
 	defaultStorage, err = newLevelDBBackend(ctx, t.TempDir(), nil)
 	re.NoError(err)
 	storage = RetrieveRegionStorage(defaultStorage)
 	re.NotNil(storage)
 	re.Equal(defaultStorage, storage)
+	re.NoError(defaultStorage.Close())
 }
 
 func TestLoadRegions(t *testing.T) {
@@ -295,8 +222,8 @@ func mustSaveRegions(re *require.Assertions, s endpoint.RegionStorage, n int) []
 func newTestRegionMeta(regionID uint64) *metapb.Region {
 	return &metapb.Region{
 		Id:       regionID,
-		StartKey: []byte(fmt.Sprintf("%20d", regionID)),
-		EndKey:   []byte(fmt.Sprintf("%20d", regionID+1)),
+		StartKey: fmt.Appendf(nil, "%20d", regionID),
+		EndKey:   fmt.Appendf(nil, "%20d", regionID+1),
 	}
 }
 
@@ -378,7 +305,7 @@ func generateKeys(size int) []string {
 	for len(m) < size {
 		k := make([]byte, keyLen)
 		for i := range k {
-			k[i] = keyChars[rand.Intn(len(keyChars))]
+			k[i] = keyChars[rand.IntN(len(keyChars))]
 		}
 		m[string(k)] = struct{}{}
 	}
@@ -392,15 +319,14 @@ func generateKeys(size int) []string {
 }
 
 func randomMerge(regions []*metapb.Region, n int, ratio int) {
-	rand.New(rand.NewSource(6))
 	note := make(map[int]bool)
 	for range n * ratio / 100 {
-		pos := rand.Intn(n - 1)
+		pos := rand.IntN(n - 1)
 		for {
 			if _, ok := note[pos]; !ok {
 				break
 			}
-			pos = rand.Intn(n - 1)
+			pos = rand.IntN(n - 1)
 		}
 		note[pos] = true
 
@@ -465,19 +391,13 @@ func benchmarkLoadRegions(b *testing.B, n int, ratio int) {
 	ctx := context.Background()
 	dir := b.TempDir()
 	regionStorage, err := NewRegionStorageWithLevelDBBackend(ctx, dir, nil)
-	if err != nil {
-		b.Fatal(err)
-	}
+	re.NoError(err)
 	cluster := core.NewBasicCluster()
 	err = saveRegions(regionStorage, n, ratio)
-	if err != nil {
-		b.Fatal(err)
-	}
+	re.NoError(err)
 	defer func() {
 		err = regionStorage.Close()
-		if err != nil {
-			b.Fatal(err)
-		}
+		re.NoError(err)
 	}()
 
 	b.ResetTimer()
@@ -515,6 +435,52 @@ func BenchmarkLoadRegionsByRandomMerge(b *testing.B) {
 	for _, r := range ratios {
 		b.Run(fmt.Sprintf("merge ratio %d", r.ratio), func(b *testing.B) {
 			benchmarkLoadRegions(b, 1000000, r.ratio)
+		})
+	}
+}
+
+func TestLoadRegionsTermFence(t *testing.T) {
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	for _, tc := range []struct {
+		local bool
+		valid bool
+	}{
+		{local: false, valid: false},
+		{local: false, valid: true},
+		{local: true, valid: false},
+	} {
+		t.Run(fmt.Sprintf("local=%t/valid=%t", tc.local, tc.valid), func(t *testing.T) {
+			re := require.New(t)
+			shared := NewStorageWithEtcdBackend(client)
+			localStorage := NewStorageWithMemoryBackend()
+			s := NewCoreStorage(shared, localStorage)
+			TrySwitchRegionStorage(s, tc.local)
+			parent := &metapb.Region{Id: 100, StartKey: []byte("a"), EndKey: []byte("z"), RegionEpoch: &metapb.RegionEpoch{Version: 1}}
+			child := &metapb.Region{Id: 101, StartKey: []byte("a"), EndKey: []byte("m"), RegionEpoch: &metapb.RegionEpoch{Version: 2}}
+			// Seed both backends to detect accidental redirection of local cleanup.
+			for _, backend := range []Storage{shared, localStorage} {
+				re.NoError(backend.SaveRegion(parent))
+				re.NoError(backend.SaveRegion(child))
+			}
+			expectedRevision := int64(1)
+			if tc.valid {
+				expectedRevision = 0
+			}
+			cache := core.NewBasicCluster()
+			err := TryLoadRegionsOnceWithConditions(t.Context(), s, cache.CheckAndPutRegion, clientv3.Compare(clientv3.CreateRevision("/test-region-leader"), "=", expectedRevision))
+			if !tc.local && !tc.valid {
+				re.Error(err)
+			} else {
+				re.NoError(err)
+			}
+			region := &metapb.Region{}
+			exists, err := shared.LoadRegion(parent.GetId(), region)
+			re.NoError(err)
+			re.Equal(tc.local || !tc.valid, exists)
+			exists, err = localStorage.LoadRegion(parent.GetId(), region)
+			re.NoError(err)
+			re.Equal(!tc.local, exists)
 		})
 	}
 }

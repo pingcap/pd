@@ -32,7 +32,9 @@ import (
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mock/mockid"
+	"github.com/tikv/pd/pkg/schedule/affinity"
 	sc "github.com/tikv/pd/pkg/schedule/config"
+	"github.com/tikv/pd/pkg/schedule/keyrange"
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/statistics"
@@ -55,7 +57,9 @@ type Cluster struct {
 	*core.BasicCluster
 	*mockid.IDAllocator
 	*placement.RuleManager
+	KeyRangeManager *keyrange.Manager
 	*labeler.RegionLabeler
+	AffinityManager *affinity.Manager
 	*statistics.HotStat
 	*config.PersistOptions
 	pendingProcessedRegions map[uint64]struct{}
@@ -73,6 +77,7 @@ func NewCluster(ctx context.Context, opts *config.PersistOptions) *Cluster {
 		HotStat:                 statistics.NewHotStat(ctx, bc),
 		HotBucketCache:          buckets.NewBucketsCache(ctx),
 		PersistOptions:          opts,
+		KeyRangeManager:         keyrange.NewManager(),
 		pendingProcessedRegions: map[uint64]struct{}{},
 		Storage:                 storage.NewStorageWithMemoryBackend(),
 	}
@@ -80,8 +85,9 @@ func NewCluster(ctx context.Context, opts *config.PersistOptions) *Cluster {
 		c.initRuleManager()
 	}
 	// It should be updated to the latest feature version.
-	c.PersistOptions.SetClusterVersion(versioninfo.MinSupportedVersion(versioninfo.HotScheduleWithQuery))
+	c.SetClusterVersion(versioninfo.MinSupportedVersion(versioninfo.HotScheduleWithQuery))
 	c.RegionLabeler, _ = labeler.NewRegionLabeler(ctx, c.Storage, time.Second*5)
+	c.AffinityManager, _ = affinity.NewManager(c.ctx, c.GetStorage(), c, c.GetSharedConfig(), c.RegionLabeler)
 	return c
 }
 
@@ -96,7 +102,7 @@ func (mc *Cluster) SetRegionBucketEnabled(enabled bool) {
 	if !ok || cfg == nil {
 		return
 	}
-	cfg.Coprocessor.EnableRegionBucket = enabled
+	cfg.EnableRegionBucket = enabled
 	mc.SetStoreConfig(cfg)
 }
 
@@ -122,8 +128,11 @@ func (mc *Cluster) GetStorage() storage.Storage {
 
 // AllocID returns a new unique ID.
 func (mc *Cluster) AllocID(uint32) (uint64, uint32, error) {
-	return mc.IDAllocator.Alloc(1)
+	return mc.Alloc(1)
 }
+
+// GetPrepareRegionCount returns the count of regions that are in prepare state.
+func (*Cluster) GetPrepareRegionCount() (int, error) { return 0, nil }
 
 // UpdateRegionsLabelLevelStats updates the label level stats for the regions.
 func (*Cluster) UpdateRegionsLabelLevelStats(_ []*core.RegionInfo) {}
@@ -136,9 +145,14 @@ func (mc *Cluster) LoadRegion(regionID uint64, peerStoreIDs ...uint64) {
 }
 
 // GetStoresLoads gets stores load statistics.
-func (mc *Cluster) GetStoresLoads() map[uint64][]float64 {
-	mc.HotStat.FilterUnhealthyStore(mc)
+func (mc *Cluster) GetStoresLoads() map[uint64]statistics.StoreKindLoads {
+	mc.FilterUnhealthyStore(mc)
 	return mc.HotStat.GetStoresLoads()
+}
+
+// GetStoreReadCPURecentMax returns the recent max read CPU usage of a store.
+func (mc *Cluster) GetStoreReadCPURecentMax(storeID uint64) float64 {
+	return mc.HotStat.GetStoreReadCPURecentMax(storeID)
 }
 
 // IsRegionHot checks if the region is hot.
@@ -154,7 +168,7 @@ func (mc *Cluster) GetHotPeerStat(rw utils.RWType, regionID, storeID uint64) *st
 // BucketsStats returns hot region's buckets stats.
 func (mc *Cluster) BucketsStats(degree int, regions ...uint64) map[uint64][]*buckets.BucketStat {
 	task := buckets.NewCollectBucketStatsTask(degree, regions...)
-	if !mc.HotBucketCache.CheckAsync(task) {
+	if !mc.CheckAsync(task) {
 		return nil
 	}
 	return task.WaitRet(mc.ctx)
@@ -205,7 +219,10 @@ func (mc *Cluster) AllocPeer(storeID uint64) (*metapb.Peer, error) {
 func (mc *Cluster) initRuleManager() {
 	if mc.RuleManager == nil {
 		mc.RuleManager = placement.NewRuleManager(mc.ctx, mc.GetStorage(), mc, mc.GetSharedConfig())
-		mc.RuleManager.Initialize(int(mc.GetReplicationConfig().MaxReplicas), mc.GetReplicationConfig().LocationLabels, mc.GetReplicationConfig().IsolationLevel, false)
+		err := mc.Initialize(int(mc.GetReplicationConfig().MaxReplicas), mc.GetReplicationConfig().LocationLabels, mc.GetReplicationConfig().IsolationLevel, false)
+		if err != nil {
+			log.Info("failed to initialize rule manager", errs.ZapError(err))
+		}
 	}
 }
 
@@ -214,9 +231,19 @@ func (mc *Cluster) GetRuleManager() *placement.RuleManager {
 	return mc.RuleManager
 }
 
+// GetKeyRangeManager returns the key range manager of the cluster.
+func (mc *Cluster) GetKeyRangeManager() *keyrange.Manager {
+	return mc.KeyRangeManager
+}
+
 // GetRegionLabeler returns the region labeler of the cluster.
 func (mc *Cluster) GetRegionLabeler() *labeler.RegionLabeler {
 	return mc.RegionLabeler
+}
+
+// GetAffinityManager returns the affinity manager of the cluster.
+func (mc *Cluster) GetAffinityManager() *affinity.Manager {
+	return mc.AffinityManager
 }
 
 // SetStoreUp sets store state to be up.
@@ -469,7 +496,7 @@ func (mc *Cluster) AddRegionWithReadInfo(
 	for range filledNum {
 		items = mc.CheckRegionRead(r)
 		for _, item := range items {
-			mc.HotCache.Update(item, utils.Read)
+			mc.Update(item, utils.Read)
 		}
 	}
 	mc.PutRegion(r)
@@ -490,7 +517,7 @@ func (mc *Cluster) AddRegionWithPeerReadInfo(regionID, leaderStoreID, targetStor
 		items = mc.CheckRegionRead(r)
 		for _, item := range items {
 			if item.StoreID == targetStoreID {
-				mc.HotCache.Update(item, utils.Read)
+				mc.Update(item, utils.Read)
 			}
 		}
 	}
@@ -518,7 +545,7 @@ func (mc *Cluster) AddRegionLeaderWithReadInfo(
 	for range filledNum {
 		items = mc.CheckRegionLeaderRead(r)
 		for _, item := range items {
-			mc.HotCache.Update(item, utils.Read)
+			mc.Update(item, utils.Read)
 		}
 	}
 	mc.PutRegion(r)
@@ -546,7 +573,7 @@ func (mc *Cluster) AddLeaderRegionWithWriteInfo(
 	for range filledNum {
 		items = mc.CheckRegionWrite(r)
 		for _, item := range items {
-			mc.HotCache.Update(item, utils.Write)
+			mc.Update(item, utils.Write)
 		}
 	}
 	mc.PutRegion(r)
@@ -760,9 +787,13 @@ func (mc *Cluster) newMockRegionInfo(regionID uint64, leaderStoreID uint64, othe
 	var followerStoreIDs []uint64
 	var learnerStoreIDs []uint64
 	for _, storeID := range otherPeerStoreIDs {
-		if store := mc.GetStore(storeID); store != nil && store.IsTiFlash() {
+		store := mc.GetStore(storeID)
+		if store == nil {
+			continue
+		}
+		if store.IsTiFlashWrite() {
 			learnerStoreIDs = append(learnerStoreIDs, storeID)
-		} else {
+		} else if store.IsTiKV() {
 			followerStoreIDs = append(followerStoreIDs, storeID)
 		}
 	}
@@ -809,8 +840,8 @@ func (mc *Cluster) MockRegionInfo(regionID uint64, leaderStoreID uint64,
 	followerStoreIDs, learnerStoreIDs []uint64, epoch *metapb.RegionEpoch) *core.RegionInfo {
 	region := &metapb.Region{
 		Id:          regionID,
-		StartKey:    []byte(fmt.Sprintf("%20d0", regionID)),
-		EndKey:      []byte(fmt.Sprintf("%20d0", regionID+1)),
+		StartKey:    fmt.Appendf(nil, "%20d0", regionID),
+		EndKey:      fmt.Appendf(nil, "%20d0", regionID+1),
 		RegionEpoch: epoch,
 	}
 	var leader *metapb.Peer
@@ -879,35 +910,35 @@ func (mc *Cluster) SetStoreLastHeartbeatInterval(storeID uint64, interval time.D
 // CheckRegionRead checks region read info with all peers
 func (mc *Cluster) CheckRegionRead(region *core.RegionInfo) []*statistics.HotPeerStat {
 	items := make([]*statistics.HotPeerStat, 0)
-	expiredItems := mc.HotCache.ExpiredReadItems(region)
+	expiredItems := mc.ExpiredReadItems(region)
 	items = append(items, expiredItems...)
 	reportInterval := region.GetInterval()
 	interval := reportInterval.GetEndTimestamp() - reportInterval.GetStartTimestamp()
-	return append(items, mc.HotCache.CheckReadPeerSync(region, region.GetPeers(), region.GetLoads(), interval)...)
+	return append(items, mc.CheckReadPeerSync(region, region.GetPeers(), region.GetLoads(), interval)...)
 }
 
 // CheckRegionWrite checks region write info with all peers
 func (mc *Cluster) CheckRegionWrite(region *core.RegionInfo) []*statistics.HotPeerStat {
 	items := make([]*statistics.HotPeerStat, 0)
-	expiredItems := mc.HotCache.ExpiredWriteItems(region)
+	expiredItems := mc.ExpiredWriteItems(region)
 	items = append(items, expiredItems...)
 	reportInterval := region.GetInterval()
 	interval := reportInterval.GetEndTimestamp() - reportInterval.GetStartTimestamp()
-	return append(items, mc.HotCache.CheckWritePeerSync(region, region.GetPeers(), region.GetLoads(), interval)...)
+	return append(items, mc.CheckWritePeerSync(region, region.GetPeers(), region.GetLoads(), interval)...)
 }
 
 // CheckRegionLeaderRead checks region read info with leader peer
 func (mc *Cluster) CheckRegionLeaderRead(region *core.RegionInfo) []*statistics.HotPeerStat {
 	items := make([]*statistics.HotPeerStat, 0)
-	expiredItems := mc.HotCache.ExpiredReadItems(region)
+	expiredItems := mc.ExpiredReadItems(region)
 	items = append(items, expiredItems...)
 	reportInterval := region.GetInterval()
 	interval := reportInterval.GetEndTimestamp() - reportInterval.GetStartTimestamp()
-	return append(items, mc.HotCache.CheckReadPeerSync(region, []*metapb.Peer{region.GetLeader()}, region.GetLoads(), interval)...)
+	return append(items, mc.CheckReadPeerSync(region, []*metapb.Peer{region.GetLeader()}, region.GetLoads(), interval)...)
 }
 
 // ObserveRegionsStats records the current stores stats from region stats.
 func (mc *Cluster) ObserveRegionsStats() {
-	storeIDs, writeBytesRates, writeKeysRates := mc.BasicCluster.GetStoresWriteRate()
+	storeIDs, writeBytesRates, writeKeysRates := mc.GetStoresWriteRate()
 	mc.HotStat.ObserveRegionsStats(storeIDs, writeBytesRates, writeKeysRates)
 }

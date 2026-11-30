@@ -16,13 +16,18 @@ package syncer_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync/atomic"
 	"testing"
-	"time"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/metapb"
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/utils/testutil"
@@ -31,13 +36,12 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m, testutil.LeakOptions...)
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
 }
 
 func TestRegionSyncer(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/storage/levelDBStorageFastFlush", `return(true)`))
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/syncer/noFastExitSync", `return(true)`))
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/syncer/disableClientStreaming", `return(true)`))
@@ -80,21 +84,50 @@ func TestRegionSyncer(t *testing.T) {
 		err = rc.HandleRegionHeartbeat(region)
 		re.NoError(err)
 	}
-	time.Sleep(time.Second)
+	testutil.Eventually(re, func() bool {
+		return len(rc.GetRegions()) == regionLen
+	})
 	close(mockSyncFull)
 
-	checkRegions := func() {
-		// ensure flush to region storage, we use a duration larger than the
-		// region storage flush rate limit (3s).
-		time.Sleep(4 * time.Second)
+	checkRegions := func(expectedRegions []*core.RegionInfo) {
+		waitRegionsPersisted(re, leaderServer, expectedRegions)
+		waitRegionsPersisted(re, followerServer, expectedRegions)
 
 		// test All regions have been synchronized to the cache of followerServer
 		re.NotNil(followerServer)
-		cacheRegions := leaderServer.GetServer().GetBasicCluster().GetRegions()
-		re.Len(cacheRegions, regionLen)
 		testutil.Eventually(re, func() bool {
-			for _, region := range cacheRegions {
+			leaderRegions := leaderServer.GetServer().GetBasicCluster().GetRegions()
+			followerRegions := followerServer.GetServer().GetBasicCluster().GetRegions()
+			if len(leaderRegions) != len(expectedRegions) || len(followerRegions) != len(expectedRegions) {
+				return false
+			}
+			for _, region := range expectedRegions {
+				leaderRegion := leaderServer.GetServer().GetBasicCluster().GetRegion(region.GetID())
+				if leaderRegion == nil {
+					t.Logf("leader region %d is nil", region.GetID())
+					return false
+				}
+				if region.GetMeta().String() != leaderRegion.GetMeta().String() {
+					t.Logf("region.Meta: %v, leaderRegion.Meta: %v", region.GetMeta().String(), leaderRegion.GetMeta().String())
+					return false
+				}
+				if region.GetStat().String() != leaderRegion.GetStat().String() {
+					t.Logf("region.Stat: %v, leaderRegion.Stat: %v", region.GetStat().String(), leaderRegion.GetStat().String())
+					return false
+				}
+				if region.GetLeader().String() != leaderRegion.GetLeader().String() {
+					t.Logf("region.Leader: %v, leaderRegion.Leader: %v", region.GetLeader().String(), leaderRegion.GetLeader().String())
+					return false
+				}
+				if region.GetBuckets().String() != leaderRegion.GetBuckets().String() {
+					t.Logf("region.Buckets: %v, leaderRegion.Buckets: %v", region.GetBuckets().String(), leaderRegion.GetBuckets().String())
+					return false
+				}
 				r := followerServer.GetServer().GetBasicCluster().GetRegion(region.GetID())
+				if r == nil {
+					t.Logf("follower region %d is nil", region.GetID())
+					return false
+				}
 				if region.GetMeta().String() != r.GetMeta().String() {
 					t.Logf("region.Meta: %v, r.Meta: %v", region.GetMeta().String(), r.GetMeta().String())
 					return false
@@ -115,7 +148,7 @@ func TestRegionSyncer(t *testing.T) {
 			return true
 		})
 	}
-	checkRegions()
+	checkRegions(regions)
 
 	// merge case
 	// region2 -> region1 -> region0
@@ -144,7 +177,7 @@ func TestRegionSyncer(t *testing.T) {
 	regionLen = len(regions)
 
 	// change the statistics of regions
-	for i := 0; i < len(regions); i++ {
+	for i := range regions {
 		idx := uint64(i)
 		regions[i] = regions[i].Clone(
 			core.SetWrittenBytes(idx+10),
@@ -156,13 +189,13 @@ func TestRegionSyncer(t *testing.T) {
 	}
 
 	// change the leader of region
-	for i := 0; i < len(regions); i++ {
+	for i := range regions {
 		regions[i] = regions[i].Clone(core.WithLeader(regions[i].GetPeers()[1]))
 		err = rc.HandleRegionHeartbeat(regions[i])
 		re.NoError(err)
 	}
 
-	checkRegions()
+	checkRegions(regions)
 
 	err = leaderServer.Stop()
 	re.NoError(err)
@@ -172,7 +205,7 @@ func TestRegionSyncer(t *testing.T) {
 		return !leaderServer.GetServer().GetRaftCluster().GetRegionSyncer().IsRunning()
 	})
 	re.NotNil(leaderServer)
-	loadRegions := leaderServer.GetServer().GetRaftCluster().GetRegions()
+	loadRegions := leaderServer.GetServer().GetRegions()
 	re.Len(loadRegions, regionLen)
 	for _, region := range regions {
 		r := leaderServer.GetRegionInfoByID(region.GetID())
@@ -187,10 +220,81 @@ func TestRegionSyncer(t *testing.T) {
 	re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/syncRegionChannelFull"))
 }
 
+func TestRegionSyncerReconnectsAfterLeaderSendFailure(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/storage/levelDBStorageFastFlush", `return(true)`))
+	defer func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/storage/levelDBStorageFastFlush"))
+	}()
+
+	cluster, err := tests.NewTestCluster(ctx, 3, func(conf *config.Config, _ string) {
+		conf.PDServerCfg.UseRegionStorage = true
+	})
+	defer cluster.Destroy()
+	re.NoError(err)
+
+	re.NoError(cluster.RunInitialServers())
+	re.NotEmpty(cluster.WaitLeader())
+	leaderServer := cluster.GetLeaderServer()
+	re.NoError(leaderServer.BootstrapCluster())
+	re.True(cluster.WaitRegionSyncerClientsReady(2))
+
+	followerName := cluster.GetFollower()
+	re.NotEmpty(followerName)
+	followerServer := cluster.GetServer(followerName)
+	re.NotNil(followerServer)
+	followerSyncer := followerServer.GetServer().DirectlyGetRaftCluster().GetRegionSyncer()
+	testutil.Eventually(re, followerSyncer.IsRunning)
+
+	rc := leaderServer.GetServer().GetRaftCluster()
+	region := tests.InitRegions(1)[0]
+	re.NoError(rc.HandleRegionHeartbeat(region))
+	waitRegionSynced(re, followerServer, region)
+
+	var sendFailInjected atomic.Bool
+	re.NoError(failpoint.EnableCall("github.com/tikv/pd/pkg/syncer/regionSyncerSendFail",
+		func(name string, err *error) {
+			if name == followerName && sendFailInjected.CompareAndSwap(false, true) {
+				*err = errors.New("injected region sync send failure")
+			}
+		},
+	))
+	defer func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/syncer/regionSyncerSendFail"))
+	}()
+	failedRegion := region.Clone(core.WithIncVersion(), core.SetWrittenBytes(100))
+	re.NoError(rc.HandleRegionHeartbeat(failedRegion))
+	testutil.Eventually(re, sendFailInjected.Load)
+
+	testutil.Eventually(re, func() bool {
+		return !slices.Contains(rc.GetRegionSyncer().GetAllDownstreamNames(), followerName)
+	})
+
+	re.True(cluster.WaitRegionSyncerClientsReady(2))
+	testutil.Eventually(re, followerSyncer.IsRunning)
+	waitRegionSynced(re, followerServer, failedRegion)
+
+	nextRegion := failedRegion.Clone(core.WithIncVersion(), core.SetWrittenBytes(200))
+	re.NoError(rc.HandleRegionHeartbeat(nextRegion))
+	waitRegionSynced(re, followerServer, nextRegion)
+}
+
+func waitRegionSynced(re *require.Assertions, followerServer *tests.TestServer, region *core.RegionInfo) {
+	testutil.Eventually(re, func() bool {
+		r := followerServer.GetServer().GetBasicCluster().GetRegion(region.GetID())
+		if r == nil {
+			return false
+		}
+		return region.GetMeta().String() == r.GetMeta().String() &&
+			region.GetStat().String() == r.GetStat().String() &&
+			region.GetLeader().String() == r.GetLeader().String()
+	})
+}
+
 func TestFullSyncWithAddMember(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 1, func(conf *config.Config, _ string) { conf.PDServerCfg.UseRegionStorage = true })
 	defer cluster.Destroy()
 	re.NoError(err)
@@ -208,8 +312,7 @@ func TestFullSyncWithAddMember(t *testing.T) {
 		err = rc.HandleRegionHeartbeat(region)
 		re.NoError(err)
 	}
-	// ensure flush to region storage
-	time.Sleep(3 * time.Second)
+	waitRegionsPersisted(re, leaderServer, regions)
 	// restart pd1
 	err = leaderServer.Stop()
 	re.NoError(err)
@@ -223,17 +326,114 @@ func TestFullSyncWithAddMember(t *testing.T) {
 	re.NoError(pd2.Run())
 	re.Equal("pd1", cluster.WaitLeader())
 	// waiting for synchronization to complete
-	time.Sleep(3 * time.Second)
+	var loadRegionLen int
+	testutil.Eventually(re, func() bool {
+		loadRegionLen = len(pd2.GetServer().GetBasicCluster().GetRegions())
+		return loadRegionLen == regionLen
+	})
+	// The restarted leader only has persisted metadata. Full sync must not
+	// make the follower ready while those regions still have no leaders.
+	testutil.Eventually(re, func() bool {
+		bc := pd2.GetServer().GetBasicCluster()
+		return bc.GetNotFromStorageRegionsCnt() == regionLen && bc.GetStoreLeaderCount(1) == 0
+	})
 	re.NoError(cluster.ResignLeader())
-	re.Equal("pd2", cluster.WaitLeader())
-	loadRegions := pd2.GetServer().GetRaftCluster().GetRegions()
-	re.Len(loadRegions, regionLen)
+	re.Equal("pd2", cluster.WaitLeaderChange(leaderServer.GetServer().Name()))
+	loadRegionLen = len(pd2.GetServer().GetRegions())
+	re.Equal(regionLen, loadRegionLen)
+	rc = pd2.GetServer().GetRaftCluster()
+	re.False(rc.GetCoordinator().ShouldRun())
+	re.False(rc.IsPrepared())
+	for _, region := range regions[:regionLen-1] {
+		re.NoError(rc.HandleRegionHeartbeat(region))
+	}
+	testutil.Eventually(re, func() bool {
+		return rc.GetStoreLeaderCount(1) == regionLen-1
+	})
+	re.False(rc.GetCoordinator().ShouldRun())
+	re.NoError(rc.HandleRegionHeartbeat(regions[regionLen-1]))
+	testutil.Eventually(re, rc.IsPrepared)
+}
+
+func TestRemovingStoreAfterLeaderTransfer(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	// Accelerate store checks without speeding up unrelated cluster jobs.
+	re.NoError(failpoint.Enable("github.com/tikv/pd/server/cluster/highFrequencyNodeStateCheck", `return(true)`))
+	t.Cleanup(func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/highFrequencyNodeStateCheck"))
+	})
+	var stateChecks atomic.Uint64
+	re.NoError(failpoint.EnableCall("github.com/tikv/pd/server/cluster/blockCheckStores", func() {
+		stateChecks.Add(1)
+	}))
+	t.Cleanup(func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/blockCheckStores"))
+	})
+	cluster, err := tests.NewTestCluster(ctx, 3, func(conf *config.Config, _ string) {
+		conf.PDServerCfg.UseRegionStorage = true
+		conf.Schedule.EnableHeartbeatConcurrentRunner = false
+	})
+	re.NoError(err)
+	defer cluster.Destroy()
+	re.NoError(cluster.RunInitialServers())
+	re.NotEmpty(cluster.WaitLeader())
+	leader := cluster.GetLeaderServer()
+	re.NoError(leader.BootstrapCluster())
+	rc := leader.GetRaftCluster()
+	for storeID := uint64(1); storeID <= 4; storeID++ {
+		re.NoError(rc.PutMetaStore(&metapb.Store{
+			Id:        storeID,
+			Address:   fmt.Sprintf("mock://tikv-%d:%d", storeID, storeID),
+			NodeState: metapb.NodeState_Serving,
+		}))
+	}
+	regions := tests.InitRegions(21)
+	for i, region := range regions {
+		regions[i] = region.Clone(core.SetApproximateSize(10))
+		re.NoError(rc.HandleRegionHeartbeat(regions[i]))
+	}
+	testutil.Eventually(re, func() bool {
+		return rc.GetStore(1).GetRegionCount() == len(regions) && rc.GetStore(1).GetRegionSize() > 0
+	})
+	re.True(cluster.WaitRegionSyncerClientsReady(2))
+	for _, follower := range cluster.GetServers() {
+		if follower == leader {
+			continue
+		}
+		waitRegionsPersisted(re, follower, regions)
+		testutil.Eventually(re, func() bool {
+			bc := follower.GetServer().GetBasicCluster()
+			region := bc.GetRegion(regions[0].GetID())
+			return bc.GetStoreRegionCount(1) == len(regions) && region != nil && region.GetApproximateSize() == 0
+		})
+	}
+	re.NoError(rc.RemoveStore(1, false))
+	re.NoError(cluster.ResignLeader())
+	re.NotEqual(leader.GetServer().Name(), cluster.WaitLeader())
+	rc = cluster.GetLeaderServer().GetRaftCluster()
+	re.Equal(len(regions), rc.GetStoreRegionCount(1))
+	re.Zero(rc.GetStore(1).GetRegionSize())
+	re.Equal(len(regions), rc.GetStoreLeaderCount(1))
+
+	// Observe completed state checks before any fresh TiKV Region heartbeat arrives.
+	checksBefore := stateChecks.Load()
+	testutil.Eventually(re, func() bool { return stateChecks.Load() >= checksBefore+3 })
+	re.True(rc.GetStore(1).IsRemoving())
+
+	for _, region := range regions {
+		drained := region.Clone(core.WithRemoveStorePeer(1), core.WithAddPeer(&metapb.Peer{
+			Id: region.GetID() + 1000, StoreId: 4,
+		}), core.WithLeader(region.GetStorePeer(2)), core.WithIncConfVer())
+		re.NoError(rc.HandleRegionHeartbeat(drained))
+	}
+	testutil.Eventually(re, func() bool { return rc.GetStore(1).IsRemoved() })
+	re.Zero(rc.GetStoreRegionCount(1))
 }
 
 func TestPrepareChecker(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/changeCoordinatorTicker", `return(true)`))
 	cluster, err := tests.NewTestCluster(ctx, 1, func(conf *config.Config, _ string) { conf.PDServerCfg.UseRegionStorage = true })
 	defer cluster.Destroy()
@@ -253,8 +453,8 @@ func TestPrepareChecker(t *testing.T) {
 		re.NoError(err)
 	}
 
-	// ensure flush to region storage
-	time.Sleep(3 * time.Second)
+	waitRegionsPersisted(re, leaderServer, regions)
+	testutil.Eventually(re, leaderServer.GetRaftCluster().IsPrepared)
 	re.True(leaderServer.GetRaftCluster().IsPrepared())
 
 	// join new PD
@@ -264,19 +464,22 @@ func TestPrepareChecker(t *testing.T) {
 	re.NoError(err)
 	re.NotEmpty(cluster.WaitLeader())
 	// waiting for synchronization to complete
-	time.Sleep(3 * time.Second)
+	testutil.Eventually(re, func() bool {
+		return len(pd2.GetServer().GetBasicCluster().GetRegions()) == regionLen
+	})
 	leaderServer = cluster.GetLeaderServer()
 	err = cluster.ResignLeader()
 	re.NoError(err)
-	re.NotEqual(leaderServer.GetServer().Name(), cluster.WaitLeader())
+	re.NotEmpty(cluster.WaitLeaderChange(leaderServer.GetServer().Name()))
 	leaderServer = cluster.GetLeaderServer()
 	rc = leaderServer.GetServer().GetRaftCluster()
 	for _, region := range regions {
 		err = rc.HandleRegionHeartbeat(region)
 		re.NoError(err)
 	}
-	time.Sleep(time.Second)
-	re.True(rc.IsPrepared())
+	testutil.Eventually(re, func() bool {
+		return rc.IsPrepared()
+	})
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/changeCoordinatorTicker"))
 }
 
@@ -288,10 +491,14 @@ func TestPrepareCheckerWithTransferLeader(t *testing.T) {
 		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/member/skipCampaignLeaderCheck"))
 	}()
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/changeCoordinatorTicker", `return(true)`))
 	cluster, err := tests.NewTestCluster(ctx, 1, func(conf *config.Config, _ string) { conf.PDServerCfg.UseRegionStorage = true })
-	defer cluster.Destroy()
+	defer func() {
+		cancel()
+		if cluster != nil {
+			cluster.Destroy()
+		}
+	}()
 	re.NoError(err)
 
 	err = cluster.RunInitialServers()
@@ -307,8 +514,8 @@ func TestPrepareCheckerWithTransferLeader(t *testing.T) {
 		err = rc.HandleRegionHeartbeat(region)
 		re.NoError(err)
 	}
-	// ensure flush to region storage
-	time.Sleep(3 * time.Second)
+	waitRegionsPersisted(re, leaderServer, regions)
+	testutil.Eventually(re, leaderServer.GetRaftCluster().IsPrepared)
 	re.True(leaderServer.GetRaftCluster().IsPrepared())
 
 	// join new PD
@@ -318,11 +525,13 @@ func TestPrepareCheckerWithTransferLeader(t *testing.T) {
 	re.NoError(err)
 	re.NotEmpty(cluster.WaitLeader())
 	// waiting for synchronization to complete
-	time.Sleep(3 * time.Second)
+	testutil.Eventually(re, func() bool {
+		return len(pd2.GetServer().GetBasicCluster().GetRegions()) == regionLen
+	})
 	leaderServer = cluster.GetLeaderServer()
 	err = cluster.ResignLeader()
 	re.NoError(err)
-	re.NotEqual(leaderServer.GetServer().Name(), cluster.WaitLeader())
+	re.NotEmpty(cluster.WaitLeaderChange(leaderServer.GetServer().Name()))
 	rc = cluster.GetLeaderServer().GetRaftCluster()
 	re.True(rc.IsPrepared())
 
@@ -330,8 +539,21 @@ func TestPrepareCheckerWithTransferLeader(t *testing.T) {
 	leaderServer = cluster.GetLeaderServer()
 	err = cluster.ResignLeader()
 	re.NoError(err)
-	re.NotEqual(leaderServer.GetServer().Name(), cluster.WaitLeader())
+	re.NotEmpty(cluster.WaitLeaderChange(leaderServer.GetServer().Name()))
 	rc = cluster.GetLeaderServer().GetServer().GetRaftCluster()
 	re.True(rc.IsPrepared())
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/changeCoordinatorTicker"))
+}
+
+func waitRegionsPersisted(re *require.Assertions, server *tests.TestServer, regions []*core.RegionInfo) {
+	testutil.Eventually(re, func() bool {
+		for _, region := range regions {
+			var stored metapb.Region
+			ok, err := server.GetServer().GetStorage().LoadRegion(region.GetID(), &stored)
+			if err != nil || !ok || !proto.Equal(&stored, region.GetMeta()) {
+				return false
+			}
+		}
+		return true
+	})
 }

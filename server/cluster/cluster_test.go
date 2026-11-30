@@ -19,16 +19,24 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"math/rand"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/docker/go-units"
+	"github.com/sasha-s/go-deadlock"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
+	"go.uber.org/zap"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -43,9 +51,12 @@ import (
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/id"
+	mcsconstant "github.com/tikv/pd/pkg/mcs/utils/constant"
+	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/mock/mockhbstream"
 	"github.com/tikv/pd/pkg/mock/mockid"
 	"github.com/tikv/pd/pkg/progress"
+	"github.com/tikv/pd/pkg/ratelimit"
 	"github.com/tikv/pd/pkg/schedule"
 	"github.com/tikv/pd/pkg/schedule/checker"
 	sc "github.com/tikv/pd/pkg/schedule/config"
@@ -57,159 +68,354 @@ import (
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/schedule/schedulers"
 	"github.com/tikv/pd/pkg/schedule/types"
-	"github.com/tikv/pd/pkg/slice"
 	"github.com/tikv/pd/pkg/statistics"
 	"github.com/tikv/pd/pkg/statistics/utils"
 	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/operatorutil"
+	"github.com/tikv/pd/pkg/utils/syncutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 	"github.com/tikv/pd/pkg/versioninfo"
 	"github.com/tikv/pd/server/config"
 )
 
+func TestMain(m *testing.M) {
+	// Pooled timers cannot cross synctest bubble boundaries.
+	deadlock.Opts.TimerPool = deadlock.TimerPoolDisabled
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
+}
+
 func TestStoreHeartbeat(t *testing.T) {
-	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
 
-	_, opt, err := newTestScheduleConfig()
-	opt.GetScheduleConfig().StoreLimitVersion = "v2"
-	re.NoError(err)
-	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
-
-	n, np := uint64(3), uint64(3)
-	stores := newTestStores(n, "2.0.0")
-	storeMetasAfterHeartbeat := make([]*metapb.Store, 0, n)
-	regions := newTestRegions(n, n, np)
-
-	for _, region := range regions {
-		re.NoError(cluster.putRegion(region))
-	}
-	re.Equal(int(n), cluster.GetTotalRegionCount())
-
-	for i, store := range stores {
-		req := &pdpb.StoreHeartbeatRequest{}
-		resp := &pdpb.StoreHeartbeatResponse{}
-		req.Stats = &pdpb.StoreStats{
-			StoreId:     store.GetID(),
-			Capacity:    100,
-			Available:   50,
-			RegionCount: 1,
-		}
-		re.Error(cluster.HandleStoreHeartbeat(req, resp))
-
-		re.NoError(cluster.setStore(store))
-		re.Equal(i+1, cluster.GetStoreCount())
-
-		re.Equal(int64(0), store.GetLastHeartbeatTS().UnixNano())
-
-		re.NoError(cluster.HandleStoreHeartbeat(req, resp))
-
-		s := cluster.GetStore(store.GetID())
-		re.NotEqual(int64(0), s.GetLastHeartbeatTS().UnixNano())
-		re.Equal(req.GetStats(), s.GetStoreStats())
-		re.Equal("v2", cluster.GetStore(1).GetStoreLimit().Version())
-		re.Equal(s.GetMeta().GetNodeState(), resp.GetState())
-
-		storeMetasAfterHeartbeat = append(storeMetasAfterHeartbeat, s.GetMeta())
-	}
-
-	re.Equal(int(n), cluster.GetStoreCount())
-
-	for i, store := range stores {
-		tmp := &metapb.Store{}
-		ok, err := cluster.storage.LoadStoreMeta(store.GetID(), tmp)
-		re.True(ok)
+		_, opt, err := newTestScheduleConfig()
+		opt.GetScheduleConfig().StoreLimitVersion = "v2"
 		re.NoError(err)
-		re.Equal(storeMetasAfterHeartbeat[i], tmp)
-	}
-	hotReq := &pdpb.StoreHeartbeatRequest{}
-	hotResp := &pdpb.StoreHeartbeatResponse{}
-	hotReq.Stats = &pdpb.StoreStats{
-		StoreId:     1,
-		RegionCount: 1,
-		Interval: &pdpb.TimeInterval{
-			StartTimestamp: 0,
-			EndTimestamp:   10,
-		},
-		PeerStats: []*pdpb.PeerStat{
-			{
-				RegionId:  1,
-				ReadKeys:  9999999,
-				ReadBytes: 9999998,
-				QueryStats: &pdpb.QueryStats{
-					Get: 9999997,
+		cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+
+		n, np := uint64(3), uint64(3)
+		stores := newTestStores(n, "2.0.0")
+		storeMetasAfterHeartbeat := make([]*metapb.Store, 0, n)
+		regions := newTestRegions(n, n, np)
+
+		for _, region := range regions {
+			re.NoError(cluster.putRegion(region))
+		}
+		re.Equal(int(n), cluster.GetTotalRegionCount())
+
+		for i, store := range stores {
+			req := &pdpb.StoreHeartbeatRequest{}
+			resp := &pdpb.StoreHeartbeatResponse{}
+			req.Stats = &pdpb.StoreStats{
+				StoreId:     store.GetID(),
+				Capacity:    100,
+				Available:   50,
+				RegionCount: 1,
+			}
+			re.Error(cluster.HandleStoreHeartbeat(req, resp))
+
+			re.NoError(cluster.setStore(store))
+			re.Equal(i+1, cluster.GetStoreCount())
+
+			re.Equal(int64(0), store.GetLastHeartbeatTS().UnixNano())
+
+			re.NoError(cluster.HandleStoreHeartbeat(req, resp))
+
+			s := cluster.GetStore(store.GetID())
+			re.NotEqual(int64(0), s.GetLastHeartbeatTS().UnixNano())
+			re.Equal(req.GetStats(), s.GetStoreStats())
+			re.Equal("v2", cluster.GetStore(1).GetStoreLimit().Version())
+			re.Equal(s.GetMeta().GetNodeState(), resp.GetState())
+
+			storeMetasAfterHeartbeat = append(storeMetasAfterHeartbeat, s.GetMeta())
+		}
+
+		re.Equal(int(n), cluster.GetStoreCount())
+
+		for i, store := range stores {
+			tmp := &metapb.Store{}
+			ok, err := cluster.storage.LoadStoreMeta(store.GetID(), tmp)
+			re.True(ok)
+			re.NoError(err)
+			re.Equal(storeMetasAfterHeartbeat[i], tmp)
+		}
+		hotReq := &pdpb.StoreHeartbeatRequest{}
+		hotResp := &pdpb.StoreHeartbeatResponse{}
+		hotReq.Stats = &pdpb.StoreStats{
+			StoreId:     1,
+			RegionCount: 1,
+			Interval: &pdpb.TimeInterval{
+				StartTimestamp: 0,
+				EndTimestamp:   10,
+			},
+			PeerStats: []*pdpb.PeerStat{
+				{
+					RegionId:  1,
+					ReadKeys:  9999999,
+					ReadBytes: 9999998,
+					QueryStats: &pdpb.QueryStats{
+						Get: 9999997,
+					},
 				},
 			},
-		},
+		}
+		hotHeartBeat := hotReq.GetStats()
+		coldReq := &pdpb.StoreHeartbeatRequest{}
+		coldResp := &pdpb.StoreHeartbeatResponse{}
+		coldReq.Stats = &pdpb.StoreStats{
+			StoreId:     1,
+			RegionCount: 1,
+			Interval: &pdpb.TimeInterval{
+				StartTimestamp: 0,
+				EndTimestamp:   10,
+			},
+			PeerStats: []*pdpb.PeerStat{},
+		}
+		scheCfg := cluster.opt.GetScheduleConfig().Clone()
+		scheCfg.StoreLimitVersion = "v1"
+		cluster.opt.SetScheduleConfig(scheCfg)
+		re.NoError(cluster.HandleStoreHeartbeat(hotReq, hotResp))
+		re.NoError(cluster.HandleStoreHeartbeat(hotReq, hotResp))
+		re.NoError(cluster.HandleStoreHeartbeat(hotReq, hotResp))
+		re.Equal("v1", cluster.GetStore(1).GetStoreLimit().Version())
+		synctest.Sleep(20 * time.Millisecond)
+		storeStats := cluster.hotStat.GetHotPeerStats(utils.Read, 3)
+		re.Len(storeStats[1], 1)
+		re.Equal(uint64(1), storeStats[1][0].RegionID)
+		interval := float64(hotHeartBeat.Interval.EndTimestamp - hotHeartBeat.Interval.StartTimestamp)
+		re.Len(storeStats[1][0].Loads, utils.DimLen)
+		re.Equal(float64(hotHeartBeat.PeerStats[0].ReadBytes)/interval, storeStats[1][0].Loads[utils.ByteDim])
+		re.Equal(float64(hotHeartBeat.PeerStats[0].ReadKeys)/interval, storeStats[1][0].Loads[utils.KeyDim])
+		re.Equal(float64(hotHeartBeat.PeerStats[0].QueryStats.Get)/interval, storeStats[1][0].Loads[utils.QueryDim])
+		// After cold heartbeat, we won't find region 1 peer in HotPeerStats
+		re.NoError(cluster.HandleStoreHeartbeat(coldReq, coldResp))
+		synctest.Sleep(20 * time.Millisecond)
+		storeStats = cluster.hotStat.GetHotPeerStats(utils.Read, 1)
+		re.Empty(storeStats[1])
+		// After hot heartbeat, we can find region 1 peer again
+		re.NoError(cluster.HandleStoreHeartbeat(hotReq, hotResp))
+		synctest.Sleep(20 * time.Millisecond)
+		storeStats = cluster.hotStat.GetHotPeerStats(utils.Read, 3)
+		re.Len(storeStats[1], 1)
+		re.Equal(uint64(1), storeStats[1][0].RegionID)
+		//  after several cold heartbeats, and one hot heartbeat, we also can't find region 1 peer
+		re.NoError(cluster.HandleStoreHeartbeat(coldReq, coldResp))
+		re.NoError(cluster.HandleStoreHeartbeat(coldReq, coldResp))
+		re.NoError(cluster.HandleStoreHeartbeat(coldReq, coldResp))
+		synctest.Sleep(20 * time.Millisecond)
+		storeStats = cluster.hotStat.GetHotPeerStats(utils.Read, 0)
+		re.Empty(storeStats[1])
+		re.NoError(cluster.HandleStoreHeartbeat(hotReq, hotResp))
+		synctest.Sleep(20 * time.Millisecond)
+		storeStats = cluster.hotStat.GetHotPeerStats(utils.Read, 1)
+		re.Empty(storeStats[1])
+		storeStats = cluster.hotStat.GetHotPeerStats(utils.Read, 3)
+		re.Empty(storeStats[1])
+		// after 2 hot heartbeats, wo can find region 1 peer again
+		re.NoError(cluster.HandleStoreHeartbeat(hotReq, hotResp))
+		re.NoError(cluster.HandleStoreHeartbeat(hotReq, hotResp))
+		synctest.Sleep(20 * time.Millisecond)
+		storeStats = cluster.hotStat.GetHotPeerStats(utils.Read, 3)
+		re.Len(storeStats[1], 1)
+		re.Equal(uint64(1), storeStats[1][0].RegionID)
+	})
+}
+
+func TestStoreHeartbeatPreserveConcurrentTxnProtocolVersionRange(t *testing.T) {
+	for _, versionRange := range []struct {
+		name  string
+		value *metapb.TxnProtocolVersionRange
+	}{
+		{name: "lower", value: &metapb.TxnProtocolVersionRange{Max: 1}},
+		{name: "clear"},
+		{name: "empty", value: &metapb.TxnProtocolVersionRange{}},
+	} {
+		t.Run(versionRange.name, func(t *testing.T) {
+			re := require.New(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+			defer clean()
+			_, opt, err := newTestScheduleConfig()
+			re.NoError(err)
+			cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithEtcdBackend(client))
+			stores := newTestStores(2, "2.0.0")
+			meta := stores[0].GetMeta()
+			meta.TxnProtocolVersionRange = &metapb.TxnProtocolVersionRange{Max: 2}
+			re.NoError(cluster.PutMetaStore(meta))
+			stores[1].GetMeta().NodeState = metapb.NodeState_Preparing
+			re.NoError(cluster.PutMetaStore(stores[1].GetMeta()))
+
+			// Stop the heartbeat after its transaction reads the persisted record.
+			// Registration, resolved-TS reports and the entire store scan must
+			// complete while persistence is still blocked.
+			reached := make(chan struct{})
+			resume := make(chan struct{})
+			resumeHeartbeat := sync.OnceFunc(func() { close(resume) })
+			const name = "github.com/tikv/pd/server/cluster/beforePersistStoreHeartbeat"
+			re.NoError(failpoint.EnableCall(name, func() {
+				close(reached)
+				select {
+				case <-resume:
+				case <-ctx.Done():
+				}
+			}))
+			t.Cleanup(func() { re.NoError(failpoint.Disable(name)) })
+
+			wg := &sync.WaitGroup{}
+			defer wg.Wait()
+			defer resumeHeartbeat()
+			wait := func(done <-chan error) {
+				t.Helper()
+				select {
+				case err := <-done:
+					re.NoError(err)
+				case <-ctx.Done():
+					t.Fatal("store operation blocked on heartbeat persistence")
+				}
+				re.NoError(ctx.Err())
+			}
+			heartbeat := func() error {
+				return cluster.HandleStoreHeartbeat(&pdpb.StoreHeartbeatRequest{
+					Stats: &pdpb.StoreStats{StoreId: 1, Capacity: 100, Available: 50},
+				}, &pdpb.StoreHeartbeatResponse{})
+			}
+			heartbeatDone := make(chan error, 1)
+			wg.Go(func() { heartbeatDone <- heartbeat() })
+			select {
+			case <-reached:
+			case <-ctx.Done():
+				t.Fatal("heartbeat did not reach persistence")
+			}
+
+			progressDone := make(chan error, 1)
+			wg.Go(func() {
+				if err := cluster.SetMinResolvedTS(1, 123); err != nil {
+					progressDone <- err
+					return
+				}
+				cluster.checkStores()
+				registration := typeutil.DeepClone(meta, core.StoreFactory)
+				registration.TxnProtocolVersionRange = versionRange.value
+				progressDone <- cluster.PutMetaStore(registration)
+			})
+			wait(progressDone)
+			re.Equal(uint64(123), cluster.GetStore(1).GetMinResolvedTS())
+			re.True(cluster.GetStore(2).IsServing())
+
+			resumeHeartbeat()
+			wait(heartbeatDone)
+
+			persisted := &metapb.Store{}
+			ok, err := cluster.storage.LoadStoreMeta(1, persisted)
+			re.NoError(err)
+			re.True(ok)
+			for _, store := range []*metapb.Store{cluster.GetStore(1).GetMeta(), persisted} {
+				re.Equal(versionRange.value, store.GetTxnProtocolVersionRange())
+				re.Positive(store.GetLastHeartbeat())
+			}
+		})
 	}
-	hotHeartBeat := hotReq.GetStats()
-	coldReq := &pdpb.StoreHeartbeatRequest{}
-	coldResp := &pdpb.StoreHeartbeatResponse{}
-	coldReq.Stats = &pdpb.StoreStats{
-		StoreId:     1,
-		RegionCount: 1,
-		Interval: &pdpb.TimeInterval{
-			StartTimestamp: 0,
-			EndTimestamp:   10,
-		},
-		PeerStats: []*pdpb.PeerStat{},
+}
+
+func TestStoreHeartbeatPersistenceProgress(t *testing.T) {
+	re := require.New(t)
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	cluster := newTestRaftCluster(t.Context(), mockid.NewIDAllocator(), opt, storage.NewStorageWithEtcdBackend(client))
+	re.NoError(cluster.PutMetaStore(newTestStores(1, "2.0.0")[0].GetMeta()))
+
+	var firstHeartbeat, newerHeartbeat time.Time
+	const name = "github.com/tikv/pd/server/cluster/beforePersistStoreHeartbeat"
+	re.NoError(failpoint.EnableCall(name, sync.OnceFunc(func() {
+		// Simulate a newer heartbeat reaching the cache before the first
+		// heartbeat's transaction commits, without changing the stored record.
+		cluster.storeStateLock.Lock(1)
+		defer cluster.storeStateLock.Unlock(1)
+		store := cluster.GetStore(1)
+		firstHeartbeat = store.GetLastHeartbeatTS()
+		newerHeartbeat = firstHeartbeat.Add(time.Second)
+		cluster.PutStore(store, core.SetLastHeartbeatTS(newerHeartbeat))
+	})))
+	t.Cleanup(func() { re.NoError(failpoint.Disable(name)) })
+	re.NoError(cluster.HandleStoreHeartbeat(&pdpb.StoreHeartbeatRequest{
+		Stats: &pdpb.StoreStats{StoreId: 1, Capacity: 100, Available: 50},
+	}, &pdpb.StoreHeartbeatResponse{}))
+
+	persisted := &metapb.Store{}
+	ok, err := cluster.storage.LoadStoreMeta(1, persisted)
+	re.NoError(err)
+	re.True(ok)
+	re.Equal(firstHeartbeat.UnixNano(), persisted.GetLastHeartbeat())
+	store := cluster.GetStore(1)
+	re.Equal(newerHeartbeat, store.GetLastHeartbeatTS())
+	re.False(store.NeedPersist(), "a successful commit must advance the persistence interval")
+	// Only the first heartbeat was persisted, so the interval starts there.
+	re.True(store.Clone(core.SetLastHeartbeatTS(firstHeartbeat.Add(5*time.Minute + time.Nanosecond))).NeedPersist())
+
+	// A successful older attempt must not undo a newer attempt's progress.
+	cluster.persistStoreHeartbeat(1, newerHeartbeat)
+	cluster.persistStoreHeartbeat(1, firstHeartbeat)
+	store = cluster.GetStore(1)
+	re.False(store.Clone(core.SetLastHeartbeatTS(newerHeartbeat.Add(5 * time.Minute))).NeedPersist())
+	re.True(store.Clone(core.SetLastHeartbeatTS(newerHeartbeat.Add(5*time.Minute + time.Nanosecond))).NeedPersist())
+}
+
+func TestStoreHeartbeatDoesNotRestoreDeletedStore(t *testing.T) {
+	re := require.New(t)
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	cluster := newTestRaftCluster(t.Context(), mockid.NewIDAllocator(), opt, storage.NewStorageWithEtcdBackend(client))
+	re.NoError(cluster.PutMetaStore(newTestStores(1, "2.0.0")[0].GetMeta()))
+	const name = "github.com/tikv/pd/server/cluster/beforePersistStoreHeartbeat"
+	re.NoError(failpoint.EnableCall(name, func() {
+		re.NoError(cluster.RemoveStore(1, true))
+		re.NoError(cluster.BuryStore(1, false))
+		re.NoError(cluster.RemoveTombStoneRecords())
+	}))
+	t.Cleanup(func() { re.NoError(failpoint.Disable(name)) })
+	re.NoError(cluster.HandleStoreHeartbeat(&pdpb.StoreHeartbeatRequest{
+		Stats: &pdpb.StoreStats{StoreId: 1, Capacity: 100, Available: 50},
+	}, &pdpb.StoreHeartbeatResponse{}))
+	re.Nil(cluster.GetStore(1))
+	ok, err := cluster.storage.LoadStoreMeta(1, &metapb.Store{})
+	re.NoError(err)
+	re.False(ok)
+}
+
+func TestStoreMutationsRejectTombstoneStore(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	rc := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	store := newTestStores(1, "2.0.0")[0].Clone(core.SetStoreState(metapb.StoreState_Tombstone))
+	rc.PutStore(store)
+
+	// Unlike the mutation methods below, a heartbeat isn't a request a caller
+	// can retry or react to an error from -- TiKV just keeps sending them.
+	// Matching master's long-standing contract, it's treated as routine and
+	// silently no-op'd rather than rejected (see TestFilterUnhealthyStore).
+	request := &pdpb.StoreHeartbeatRequest{
+		Stats: &pdpb.StoreStats{StoreId: store.GetID()},
 	}
-	scheCfg := cluster.opt.GetScheduleConfig().Clone()
-	scheCfg.StoreLimitVersion = "v1"
-	cluster.opt.SetScheduleConfig(scheCfg)
-	re.NoError(cluster.HandleStoreHeartbeat(hotReq, hotResp))
-	re.NoError(cluster.HandleStoreHeartbeat(hotReq, hotResp))
-	re.NoError(cluster.HandleStoreHeartbeat(hotReq, hotResp))
-	re.Equal("v1", cluster.GetStore(1).GetStoreLimit().Version())
-	time.Sleep(20 * time.Millisecond)
-	storeStats := cluster.hotStat.GetHotPeerStats(utils.Read, 3)
-	re.Len(storeStats[1], 1)
-	re.Equal(uint64(1), storeStats[1][0].RegionID)
-	interval := float64(hotHeartBeat.Interval.EndTimestamp - hotHeartBeat.Interval.StartTimestamp)
-	re.Len(storeStats[1][0].Loads, utils.DimLen)
-	re.Equal(float64(hotHeartBeat.PeerStats[0].ReadBytes)/interval, storeStats[1][0].Loads[utils.ByteDim])
-	re.Equal(float64(hotHeartBeat.PeerStats[0].ReadKeys)/interval, storeStats[1][0].Loads[utils.KeyDim])
-	re.Equal(float64(hotHeartBeat.PeerStats[0].QueryStats.Get)/interval, storeStats[1][0].Loads[utils.QueryDim])
-	// After cold heartbeat, we won't find region 1 peer in HotPeerStats
-	re.NoError(cluster.HandleStoreHeartbeat(coldReq, coldResp))
-	time.Sleep(20 * time.Millisecond)
-	storeStats = cluster.hotStat.GetHotPeerStats(utils.Read, 1)
-	re.Empty(storeStats[1])
-	// After hot heartbeat, we can find region 1 peer again
-	re.NoError(cluster.HandleStoreHeartbeat(hotReq, hotResp))
-	time.Sleep(20 * time.Millisecond)
-	storeStats = cluster.hotStat.GetHotPeerStats(utils.Read, 3)
-	re.Len(storeStats[1], 1)
-	re.Equal(uint64(1), storeStats[1][0].RegionID)
-	//  after several cold heartbeats, and one hot heartbeat, we also can't find region 1 peer
-	re.NoError(cluster.HandleStoreHeartbeat(coldReq, coldResp))
-	re.NoError(cluster.HandleStoreHeartbeat(coldReq, coldResp))
-	re.NoError(cluster.HandleStoreHeartbeat(coldReq, coldResp))
-	time.Sleep(20 * time.Millisecond)
-	storeStats = cluster.hotStat.GetHotPeerStats(utils.Read, 0)
-	re.Empty(storeStats[1])
-	re.NoError(cluster.HandleStoreHeartbeat(hotReq, hotResp))
-	time.Sleep(20 * time.Millisecond)
-	storeStats = cluster.hotStat.GetHotPeerStats(utils.Read, 1)
-	re.Empty(storeStats[1])
-	storeStats = cluster.hotStat.GetHotPeerStats(utils.Read, 3)
-	re.Empty(storeStats[1])
-	// after 2 hot heartbeats, wo can find region 1 peer again
-	re.NoError(cluster.HandleStoreHeartbeat(hotReq, hotResp))
-	re.NoError(cluster.HandleStoreHeartbeat(hotReq, hotResp))
-	time.Sleep(20 * time.Millisecond)
-	storeStats = cluster.hotStat.GetHotPeerStats(utils.Read, 3)
-	re.Len(storeStats[1], 1)
-	re.Equal(uint64(1), storeStats[1][0].RegionID)
+	re.NoError(rc.HandleStoreHeartbeat(request, &pdpb.StoreHeartbeatResponse{}))
+	re.Error(rc.SetMinResolvedTS(store.GetID(), 1))
 }
 
 func TestFilterUnhealthyStore(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -246,8 +452,7 @@ func TestFilterUnhealthyStore(t *testing.T) {
 
 func TestSetOfflineStore(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -305,15 +510,87 @@ func TestSetOfflineStore(t *testing.T) {
 	// test clean up tombstone store
 	toCleanStore := cluster.GetStore(1).Clone().GetMeta()
 	toCleanStore.LastHeartbeat = time.Now().Add(-40 * 24 * time.Hour).UnixNano()
-	cluster.PutMetaStore(toCleanStore)
+	err = cluster.PutMetaStore(toCleanStore)
+	re.NoError(err)
 	cluster.checkStores()
 	re.Nil(cluster.GetStore(1))
 }
 
+func TestRemovingStoreWithZeroRegionSize(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		source      core.RegionSource
+		leaderStore uint64
+		role        metapb.PeerRole
+	}{
+		{name: "storage", source: core.Storage},
+		{name: "synced leader", source: core.Sync, leaderStore: 1},
+		{name: "synced follower", source: core.Sync, leaderStore: 2},
+		{name: "synced learner", source: core.Sync, leaderStore: 2, role: metapb.PeerRole_Learner},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			ctx := t.Context()
+			_, opt, err := newTestScheduleConfig()
+			re.NoError(err)
+			cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+			cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
+			for _, store := range newTestStores(4, "5.0.0") {
+				re.NoError(cluster.PutMetaStore(store.GetMeta()))
+			}
+			meta := &metapb.Region{
+				Id:          1,
+				RegionEpoch: &metapb.RegionEpoch{Version: 1, ConfVer: 1},
+				Peers: []*metapb.Peer{
+					{Id: 1, StoreId: 1, Role: tc.role},
+					{Id: 2, StoreId: 2},
+					{Id: 3, StoreId: 3},
+				},
+			}
+			if tc.source == core.Storage {
+				re.NoError(cluster.storage.SaveRegion(meta))
+				re.NoError(cluster.storage.LoadRegions(ctx, cluster.CheckAndPutRegion))
+			} else {
+				cluster.PutRegion(core.NewRegionInfo(meta, meta.Peers[tc.leaderStore-1], core.SetSource(tc.source)))
+			}
+			re.NoError(cluster.RemoveStore(1, false))
+
+			// The Region index is populated before the asynchronous store statistics refresh.
+			re.Equal(1, cluster.GetStoreRegionCount(1))
+			re.Zero(cluster.GetStore(1).GetRegionCount())
+			cluster.checkStores()
+			re.True(cluster.GetStore(1).IsRemoving())
+
+			cluster.UpdateAllStoreStatus()
+			re.Equal(1, cluster.GetStore(1).GetRegionCount())
+			re.Zero(cluster.GetStore(1).GetRegionSize())
+			cluster.checkStores()
+			re.True(cluster.GetStore(1).IsRemoving())
+
+			// Preparation can finish while synced Regions still have no size statistics.
+			cluster.SetPrepared()
+			cluster.checkStores()
+			re.True(cluster.GetStore(1).IsRemoving())
+
+			region := cluster.GetRegion(1).Clone(core.WithRemoveStorePeer(1), core.WithLeader(meta.Peers[1]), core.WithIncConfVer())
+			cluster.PutRegion(region)
+			re.Zero(cluster.GetStoreRegionCount(1))
+			re.Equal(1, cluster.GetStore(1).GetRegionCount())
+			cluster.checkStores()
+			re.True(cluster.GetStore(1).IsRemoving())
+
+			cluster.UpdateAllStoreStatus()
+			cluster.checkStores()
+			re.True(cluster.GetStore(1).IsRemoved())
+			re.Zero(cluster.GetStore(1).GetRegionCount())
+			re.Zero(cluster.GetStore(1).GetRegionSize())
+		})
+	}
+}
+
 func TestSetOfflineWithReplica(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -350,8 +627,7 @@ func addEvictLeaderScheduler(cluster *RaftCluster, storeID uint64) (evictSchedul
 
 func TestSetOfflineStoreWithEvictLeader(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -376,10 +652,187 @@ func TestSetOfflineStoreWithEvictLeader(t *testing.T) {
 	re.NoError(cluster.RemoveStore(3, false))
 }
 
+type evictLeaderWithBlockedLoop struct {
+	schedulers.Scheduler
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *evictLeaderWithBlockedLoop) IsScheduleAllowed(sche.SchedulerCluster) bool {
+	s.once.Do(func() { close(s.entered) })
+	<-s.release
+	return false
+}
+
+func (s *evictLeaderWithBlockedLoop) EvictStoreIDs() []uint64 {
+	return s.Scheduler.(interface{ EvictStoreIDs() []uint64 }).EvictStoreIDs()
+}
+
+func TestOfflineStoreDuringEvictLeaderRemoval(t *testing.T) {
+	newCluster := func(t *testing.T) (*RaftCluster, *schedulers.Controller) {
+		t.Helper()
+		ctx := t.Context()
+		_, opt, err := newTestScheduleConfig()
+		require.NoError(t, err)
+		opt.SetMaxReplicas(1)
+		cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+		cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
+		controller := cluster.GetCoordinator().GetSchedulersController()
+		t.Cleanup(func() {
+			controller.Wait()
+			controller.WaitForRemovals()
+		})
+		for _, store := range newTestStores(2, "2.0.0") {
+			require.NoError(t, cluster.PutMetaStore(store.GetMeta()))
+		}
+		return cluster, controller
+	}
+
+	t.Run("running scheduler", func(t *testing.T) {
+		re := require.New(t)
+		cluster, controller := newCluster(t)
+		args := []string{"1"}
+		evict, err := schedulers.CreateScheduler(types.EvictLeaderScheduler, cluster.GetOperatorController(), cluster.storage,
+			schedulers.ConfigSliceDecoder(types.EvictLeaderScheduler, args), controller.RemoveScheduler)
+		re.NoError(err)
+		scheduler := &evictLeaderWithBlockedLoop{Scheduler: evict, entered: make(chan struct{}), release: make(chan struct{})}
+		release := sync.OnceFunc(func() { close(scheduler.release) })
+		t.Cleanup(release)
+		re.NoError(cluster.AddScheduler(scheduler, args...))
+		name := scheduler.GetName()
+		instance := controller.GetScheduler(name)
+		re.NotNil(instance)
+		select {
+		case <-scheduler.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("scheduler loop did not start")
+		}
+		re.ErrorIs(cluster.RemoveStore(2, false), errs.ErrNoStoreForRegionLeader)
+
+		removed := make(chan error, 1)
+		go func() { removed <- cluster.RemoveScheduler(name) }()
+		select {
+		case <-instance.Ctx().Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("scheduler did not stop")
+		}
+		re.NotContains(controller.GetSchedulerHandlers(), name)
+		re.False(cluster.GetStore(1).AllowLeaderTransferIn())
+		re.ErrorIs(cluster.RemoveStore(2, false), errs.ErrNoStoreForRegionLeader)
+
+		release()
+		select {
+		case err := <-removed:
+			re.NoError(err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("scheduler removal did not finish")
+		}
+		re.True(cluster.GetStore(1).AllowLeaderTransferIn())
+		re.NoError(cluster.RemoveStore(2, false))
+	})
+
+	t.Run("handler only", func(t *testing.T) {
+		re := require.New(t)
+		cluster, controller := newCluster(t)
+		args := []string{"1"}
+		evict, err := schedulers.CreateScheduler(types.EvictLeaderScheduler, cluster.GetOperatorController(), cluster.storage,
+			schedulers.ConfigSliceDecoder(types.EvictLeaderScheduler, args), controller.RemoveSchedulerHandler)
+		re.NoError(err)
+		re.NoError(cluster.AddSchedulerHandler(evict, args...))
+		re.Nil(controller.GetScheduler(evict.GetName()))
+		re.ErrorIs(cluster.RemoveStore(2, false), errs.ErrNoStoreForRegionLeader)
+		re.NoError(cluster.RemoveSchedulerHandler(evict.GetName()))
+		re.NoError(cluster.RemoveStore(2, false))
+	})
+}
+
+func TestRemoveTiFlashStore(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
+
+	// Put 3 TiKV stores (minimum for max-replicas=3)
+	for i := uint64(1); i <= 3; i++ {
+		store := &metapb.Store{
+			Id:            i,
+			Address:       fmt.Sprintf("mock://tikv-%d:%d", i, i),
+			StatusAddress: fmt.Sprintf("mock://tikv-%d:%d", i, i+1),
+			State:         metapb.StoreState_Up,
+			Version:       "5.0.0",
+			DeployPath:    getTestDeployPath(i),
+			NodeState:     metapb.NodeState_Serving,
+		}
+		re.NoError(cluster.PutMetaStore(store))
+	}
+
+	// Add 2 TiFlash write stores and 1 TiFlash compute store
+	tiflashStores := []*metapb.Store{
+		{
+			Id:            100,
+			Address:       "mock://tiflash-1:3930",
+			StatusAddress: "mock://tiflash-1:20292",
+			State:         metapb.StoreState_Up,
+			Version:       "5.0.0",
+			DeployPath:    "/tiflash",
+			NodeState:     metapb.NodeState_Serving,
+			Labels: []*metapb.StoreLabel{
+				{Key: "engine", Value: "tiflash"},
+			},
+		},
+		{
+			Id:            101,
+			Address:       "mock://tiflash-2:3930",
+			StatusAddress: "mock://tiflash-2:20292",
+			State:         metapb.StoreState_Up,
+			Version:       "5.0.0",
+			DeployPath:    "/tiflash",
+			NodeState:     metapb.NodeState_Serving,
+			Labels: []*metapb.StoreLabel{
+				{Key: "engine", Value: "tiflash"},
+			},
+		},
+		{
+			Id:            102,
+			Address:       "mock://tiflash-compute-1:3930",
+			StatusAddress: "mock://tiflash-compute-1:20292",
+			State:         metapb.StoreState_Up,
+			Version:       "5.0.0",
+			DeployPath:    "/tiflash_compute",
+			NodeState:     metapb.NodeState_Serving,
+			Labels: []*metapb.StoreLabel{
+				{Key: "engine", Value: "tiflash_compute"},
+			},
+		},
+	}
+
+	for _, store := range tiflashStores {
+		re.NoError(cluster.PutMetaStore(store))
+	}
+
+	// Should be able to remove TiFlash write store 100 even with only 3 TiKV stores
+	// (which equals max-replicas=3)
+	err = cluster.RemoveStore(100, false)
+	re.NoError(err, "should be able to remove TiFlash write store with 3 TiKV stores")
+
+	store := cluster.GetStore(100)
+	re.True(store.IsRemoving(), "TiFlash write store should be in removing state")
+
+	// Should also be able to remove TiFlash compute store 102
+	err = cluster.RemoveStore(102, false)
+	re.NoError(err, "should be able to remove TiFlash compute store with 3 TiKV stores")
+
+	store = cluster.GetStore(102)
+	re.True(store.IsRemoving(), "TiFlash compute store should be in removing state")
+}
+
 func TestForceBuryStore(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -395,10 +848,181 @@ func TestForceBuryStore(t *testing.T) {
 	re.True(errors.ErrorEqual(cluster.BuryStore(uint64(3), true), errs.ErrStoreNotFound.FastGenByArgs(uint64(3))))
 }
 
+func TestPutMetaStoreInvalidStore(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	for _, store := range []*metapb.Store{nil, {}} {
+		re.ErrorContains(cluster.PutMetaStore(store), "invalid put store")
+	}
+	re.Zero(cluster.GetStoreCount())
+}
+
+func TestStoreLabelsPreserveConcurrentTxnProtocolVersionRange(t *testing.T) {
+	for _, operation := range []struct {
+		name   string
+		update func(*RaftCluster) error
+		labels []*metapb.StoreLabel
+	}{
+		{
+			name: "merge",
+			update: func(c *RaftCluster) error {
+				return c.UpdateStoreLabels(1, []*metapb.StoreLabel{{Key: "zone", Value: "z2"}}, false)
+			},
+			labels: []*metapb.StoreLabel{{Key: "zone", Value: "z2"}, {Key: "host", Value: "h1"}},
+		},
+		{
+			name: "replace",
+			update: func(c *RaftCluster) error {
+				return c.UpdateStoreLabels(1, []*metapb.StoreLabel{{Key: "zone", Value: "z2"}}, true)
+			},
+			labels: []*metapb.StoreLabel{{Key: "zone", Value: "z2"}},
+		},
+		{
+			name: "delete",
+			update: func(c *RaftCluster) error {
+				return c.DeleteStoreLabel(1, "zone")
+			},
+			labels: []*metapb.StoreLabel{{Key: "host", Value: "h1"}},
+		},
+	} {
+		for _, versionRange := range []struct {
+			name  string
+			value *metapb.TxnProtocolVersionRange
+		}{
+			{name: "lower", value: &metapb.TxnProtocolVersionRange{Max: 1}},
+			{name: "clear"},
+			{name: "empty", value: &metapb.TxnProtocolVersionRange{}},
+		} {
+			t.Run(operation.name+"/"+versionRange.name, func(t *testing.T) {
+				re := require.New(t)
+				ctx := t.Context()
+				_, opt, err := newTestScheduleConfig()
+				re.NoError(err)
+				cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+				meta := newTestStores(1, "2.0.0")[0].GetMeta()
+				meta.Labels = []*metapb.StoreLabel{{Key: "zone", Value: "z1"}, {Key: "host", Value: "h1"}}
+				meta.TxnProtocolVersionRange = &metapb.TxnProtocolVersionRange{Max: 2}
+				re.NoError(cluster.PutMetaStore(meta))
+
+				// Complete a registration while the label operation is pending,
+				// before it takes the store lock. The label snapshot must be read
+				// under that lock so it includes the latest reported range.
+				injected := false
+				const name = "github.com/tikv/pd/server/cluster/beforeStoreLabelsUpdate"
+				re.NoError(failpoint.EnableCall(name, func() {
+					injected = true
+					registration := typeutil.DeepClone(meta, core.StoreFactory)
+					registration.TxnProtocolVersionRange = versionRange.value
+					re.NoError(cluster.PutMetaStore(registration))
+				}))
+				t.Cleanup(func() { re.NoError(failpoint.Disable(name)) })
+				re.NoError(operation.update(cluster))
+				re.True(injected, "the test must exercise the registration interleaving")
+
+				persisted := &metapb.Store{}
+				ok, err := cluster.storage.LoadStoreMeta(1, persisted)
+				re.NoError(err)
+				re.True(ok)
+				for _, store := range []*metapb.Store{cluster.GetStore(1).GetMeta(), persisted} {
+					re.Equal(versionRange.value, store.GetTxnProtocolVersionRange())
+					re.Equal(operation.labels, store.GetLabels())
+				}
+			})
+		}
+	}
+}
+
+func TestStoreLabelsSerializeRegistration(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	meta := newTestStores(1, "2.0.0")[0].GetMeta()
+	meta.TxnProtocolVersionRange = &metapb.TxnProtocolVersionRange{Max: 2}
+	re.NoError(cluster.PutMetaStore(meta))
+
+	// Pause the label update after it has read the current range, but before
+	// persistence. A registration must wait until both storage and cache have
+	// been updated; otherwise the label update could persist the old range.
+	reached := make(chan struct{})
+	resume := make(chan struct{})
+	var pauseOnce, resumeOnce sync.Once
+	resumeLabelUpdate := func() { resumeOnce.Do(func() { close(resume) }) }
+	const persistName = "github.com/tikv/pd/server/cluster/beforePersistStore"
+	re.NoError(failpoint.EnableCall(persistName, func() {
+		pause := false
+		pauseOnce.Do(func() { pause = true })
+		if pause {
+			close(reached)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+			}
+		}
+	}))
+	t.Cleanup(func() { re.NoError(failpoint.Disable(persistName)) })
+
+	wg := &sync.WaitGroup{}
+	defer wg.Wait()
+	defer resumeLabelUpdate()
+	labelDone := make(chan error, 1)
+	wg.Go(func() {
+		labelDone <- cluster.UpdateStoreLabels(1, []*metapb.StoreLabel{{Key: "zone", Value: "z2"}}, false)
+	})
+	select {
+	case <-reached:
+	case <-ctx.Done():
+		t.Fatal("label update did not reach persistence")
+	}
+
+	started := make(chan struct{})
+	const putName = "github.com/tikv/pd/server/cluster/beforePutStore"
+	re.NoError(failpoint.EnableCall(putName, func() { close(started) }))
+	t.Cleanup(func() { re.NoError(failpoint.Disable(putName)) })
+	registrationDone := make(chan error, 1)
+	wg.Go(func() {
+		registration := typeutil.DeepClone(meta, core.StoreFactory)
+		registration.TxnProtocolVersionRange = nil
+		registrationDone <- cluster.PutMetaStore(registration)
+	})
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("registration did not start")
+	}
+	select {
+	case err := <-registrationDone:
+		t.Fatalf("registration completed before the label update was released: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	resumeLabelUpdate()
+	for _, done := range []<-chan error{labelDone, registrationDone} {
+		select {
+		case err := <-done:
+			re.NoError(err)
+		case <-ctx.Done():
+			t.Fatal("store update did not finish")
+		}
+	}
+
+	persisted := &metapb.Store{}
+	ok, err := cluster.storage.LoadStoreMeta(1, persisted)
+	re.NoError(err)
+	re.True(ok)
+	for _, store := range []*metapb.Store{cluster.GetStore(1).GetMeta(), persisted} {
+		re.Nil(store.GetTxnProtocolVersionRange())
+		re.Equal([]*metapb.StoreLabel{{Key: "zone", Value: "z2"}}, store.GetLabels())
+	}
+}
+
 func TestReuseAddress(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -441,10 +1065,146 @@ func getTestDeployPath(storeID uint64) string {
 	return fmt.Sprintf("test/store%d", storeID)
 }
 
+func TestReusePeerAddress(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
+
+	// Put 4 stores with unique main addresses but the same non-empty peer address pattern per store.
+	for _, store := range newTestStores(4, "2.0.0") {
+		meta := store.GetMeta()
+		meta.PeerAddress = fmt.Sprintf("mock://tiflash-peer-%d:20170", store.GetID())
+		re.NoError(cluster.PutMetaStore(meta))
+	}
+
+	// Empty peer addresses should not conflict with each other.
+	re.NoError(cluster.PutMetaStore(&metapb.Store{
+		Id:         100,
+		Address:    "mock://tikv-1:20160",
+		State:      metapb.StoreState_Up,
+		Version:    "2.0.0",
+		DeployPath: getTestDeployPath(100),
+	}))
+	re.NoError(cluster.PutMetaStore(&metapb.Store{
+		Id:         101,
+		Address:    "mock://tikv-2:20160",
+		State:      metapb.StoreState_Up,
+		Version:    "2.0.0",
+		DeployPath: getTestDeployPath(101),
+	}))
+
+	// Same store ID updating with the same peer address should succeed.
+	store1 := cluster.GetStore(1).GetMeta()
+	re.NoError(cluster.PutMetaStore(&metapb.Store{
+		Id:          store1.GetId(),
+		Address:     store1.GetAddress(),
+		PeerAddress: store1.GetPeerAddress(),
+		State:       metapb.StoreState_Up,
+		Version:     store1.GetVersion(),
+		DeployPath:  getTestDeployPath(store1.GetId()),
+	}))
+
+	// Different main address with a duplicated peer address should fail when old store is up.
+	re.Error(cluster.PutMetaStore(&metapb.Store{
+		Id:          2001,
+		Address:     "mock://tikv-new-1:20160",
+		PeerAddress: cluster.GetStore(1).GetMeta().GetPeerAddress(),
+		State:       metapb.StoreState_Up,
+		Version:     "2.0.0",
+		DeployPath:  getTestDeployPath(2001),
+	}))
+
+	// store 2: offline — duplicated peer address should still fail.
+	re.NoError(cluster.RemoveStore(2, false))
+	re.Error(cluster.PutMetaStore(&metapb.Store{
+		Id:          2002,
+		Address:     "mock://tikv-new-2:20160",
+		PeerAddress: cluster.GetStore(2).GetMeta().GetPeerAddress(),
+		State:       metapb.StoreState_Up,
+		Version:     "2.0.0",
+		DeployPath:  getTestDeployPath(2002),
+	}))
+
+	// store 3: offline and physically destroyed — reuse peer address should succeed.
+	re.NoError(cluster.RemoveStore(3, true))
+	re.NoError(cluster.PutMetaStore(&metapb.Store{
+		Id:          2003,
+		Address:     "mock://tikv-new-3:20160",
+		PeerAddress: cluster.GetStore(3).GetMeta().GetPeerAddress(),
+		State:       metapb.StoreState_Up,
+		Version:     "2.0.0",
+		DeployPath:  getTestDeployPath(2003),
+	}))
+
+	// store 4: tombstone — reuse peer address should succeed.
+	re.NoError(cluster.RemoveStore(4, true))
+	re.NoError(cluster.BuryStore(4, false))
+	re.NoError(cluster.PutMetaStore(&metapb.Store{
+		Id:          2004,
+		Address:     "mock://tikv-new-4:20160",
+		PeerAddress: cluster.GetStore(4).GetMeta().GetPeerAddress(),
+		State:       metapb.StoreState_Up,
+		Version:     "2.0.0",
+		DeployPath:  getTestDeployPath(2004),
+	}))
+
+	// Two stores with different main addresses but the same non-empty peer address.
+	const peerAddress = "mock://tiflash-peer:20170"
+	re.NoError(cluster.PutMetaStore(&metapb.Store{
+		Id:          3001,
+		Address:     "mock://tiflash-a:3930",
+		PeerAddress: peerAddress,
+		State:       metapb.StoreState_Up,
+		Version:     "2.0.0",
+		DeployPath:  getTestDeployPath(3001),
+	}))
+	re.Error(cluster.PutMetaStore(&metapb.Store{
+		Id:          3002,
+		Address:     "mock://tiflash-b:3930",
+		PeerAddress: peerAddress,
+		State:       metapb.StoreState_Up,
+		Version:     "2.0.0",
+		DeployPath:  getTestDeployPath(3002),
+	}))
+
+	// Cross collision: new peer address equals an existing store address.
+	re.Error(cluster.PutMetaStore(&metapb.Store{
+		Id:          4001,
+		Address:     "mock://tiflash-c:3930",
+		PeerAddress: cluster.GetStore(100).GetAddress(),
+		State:       metapb.StoreState_Up,
+		Version:     "2.0.0",
+		DeployPath:  getTestDeployPath(4001),
+	}))
+
+	// Cross collision: new address equals an existing non-empty peer address.
+	re.Error(cluster.PutMetaStore(&metapb.Store{
+		Id:         4002,
+		Address:    cluster.GetStore(1).GetMeta().GetPeerAddress(),
+		State:      metapb.StoreState_Up,
+		Version:    "2.0.0",
+		DeployPath: getTestDeployPath(4002),
+	}))
+
+	// Cross reuse is allowed after the conflicting store is physically destroyed.
+	re.NoError(cluster.RemoveStore(100, true))
+	re.NoError(cluster.PutMetaStore(&metapb.Store{
+		Id:          4003,
+		Address:     "mock://tiflash-d:3930",
+		PeerAddress: "mock://tikv-1:20160",
+		State:       metapb.StoreState_Up,
+		Version:     "2.0.0",
+		DeployPath:  getTestDeployPath(4003),
+	}))
+}
+
 func TestUpStore(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -488,8 +1248,7 @@ func TestUpStore(t *testing.T) {
 
 func TestRemovingProcess(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -512,16 +1271,19 @@ func TestRemovingProcess(t *testing.T) {
 		re.NoError(cluster.putRegion(region))
 	}
 	re.Len(regionInStore1, 20)
-	cluster.progressManager = progress.NewManager()
-	cluster.RemoveStore(1, false)
-	cluster.checkStores()
-	process := "removing-1"
-	// no region moving
-	p, l, cs, err := cluster.progressManager.Status(process)
+	cluster.progressManager = progress.NewManager(cluster.GetCoordinator().GetCheckerController(),
+		nodeStateCheckJobInterval)
+	err = cluster.RemoveStore(1, false)
 	re.NoError(err)
-	re.Equal(0.0, p)
-	re.Equal(math.MaxFloat64, l)
-	re.Equal(0.0, cs)
+	cluster.UpdateAllStoreStatus()
+	cluster.checkStores()
+	storeID := uint64(1)
+	// no region moving
+	p := cluster.progressManager.GetProgressByStoreID(storeID)
+	re.NotNil(p)
+	re.Equal(0.0, p.ProgressPercent)
+	re.Equal(math.MaxFloat64, p.LeftSecond)
+	re.Equal(0.0, p.CurrentSpeed)
 	i := 0
 	// simulate region moving by deleting region from store 1
 	for _, region := range regionInStore1 {
@@ -531,23 +1293,39 @@ func TestRemovingProcess(t *testing.T) {
 		cluster.RemoveRegionIfExist(region.GetID())
 		i++
 	}
+	cluster.UpdateAllStoreStatus()
 	cluster.checkStores()
-	p, l, cs, err = cluster.progressManager.Status(process)
-	re.NoError(err)
+	p = cluster.progressManager.GetProgressByStoreID(storeID)
+	re.NotNil(p)
 	// In above we delete 5 region from store 1, the total count of region in store 1 is 20.
 	// process = 5 / 20 = 0.25
-	re.Equal(0.25, p)
+	re.Equal(0.25, p.ProgressPercent)
 	// Each region is 100MB, we use more than 1s to move 5 region.
-	// speed = 5 * 100MB / 20s = 25MB/s
-	re.Equal(25.0, cs)
-	// left second = 15 * 100MB / 25s = 60s
-	re.Equal(60.0, l)
+	// speed = 5 * 100MB / 10s = 50MB/s
+	re.Equal(50.0, p.CurrentSpeed)
+	// left second = 15 * 100 / 50 = 60s
+	re.Equal(30.0, p.LeftSecond)
+
+	// The Region index can become empty before cached store statistics are refreshed.
+	for _, region := range regionInStore1[5:] {
+		cluster.RemoveRegionIfExist(region.GetID())
+	}
+	re.Zero(cluster.GetStoreRegionCount(storeID))
+	re.Positive(cluster.GetStore(storeID).GetRegionCount())
+	re.Positive(cluster.GetStore(storeID).GetRegionSize())
+	cluster.checkStores()
+	re.True(cluster.GetStore(storeID).IsRemoving())
+
+	cluster.UpdateAllStoreStatus()
+	cluster.checkStores()
+	re.True(cluster.GetStore(storeID).IsRemoved())
+	re.Zero(cluster.GetStore(storeID).GetRegionCount())
+	re.Zero(cluster.GetStore(storeID).GetRegionSize())
 }
 
 func TestDeleteStoreUpdatesClusterVersion(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -575,14 +1353,14 @@ func TestDeleteStoreUpdatesClusterVersion(t *testing.T) {
 
 	// Bury the other store.
 	re.NoError(cluster.RemoveStore(3, true))
+	cluster.UpdateAllStoreStatus()
 	cluster.checkStores()
 	re.Equal("5.0.0", cluster.GetClusterVersion())
 }
 
 func TestStoreClusterVersion(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -604,75 +1382,177 @@ func TestStoreClusterVersion(t *testing.T) {
 	re.Equal(s1.Version, cluster.GetClusterVersion())
 }
 
-func TestRegionHeartbeatHotStat(t *testing.T) {
+func TestBucketCompatibility(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
+	opt.SetRegionBucketEnabled(true)
+	defer func() {
+		opt.SetRegionBucketEnabled(false)
+	}()
 	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
 	cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
-	stores := newTestStores(4, "2.0.0")
-	for _, store := range stores {
-		cluster.PutStore(store)
+
+	// tikv carry bucket meta first, pd update region's bucket by region heartbeat
+	region := core.NewTestRegionInfo(1, 1, []byte{'a'}, []byte{'d'})
+	bucket1 := &metapb.Buckets{
+		RegionId: 1,
+		Version:  2,
+		Keys:     [][]byte{{'a'}, {'d'}},
 	}
-	peers := []*metapb.Peer{
-		{
+	region1 := region.Clone()
+	re.True(region1.UpdateBuckets(bucket1, nil))
+	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region1))
+	re.Equal(bucket1, cluster.GetRegion(1).GetBuckets())
+
+	// tikv downgrade, send region heartbeat without bucket meta, pd should keep region's bucket with report buckets.
+	region2 := region.Clone(core.WithIncVersion())
+	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region2))
+	re.Equal(bucket1, cluster.GetRegion(1).GetBuckets())
+	bucket2 := &metapb.Buckets{
+		RegionId: 1,
+		Version:  3,
+		Keys:     [][]byte{{'a'}, {'d'}},
+	}
+	_, err = cluster.processRegionBuckets(bucket2)
+	re.NoError(err)
+	re.Equal(bucket2, cluster.GetRegion(1).GetBuckets())
+
+	region3 := region2.Clone(core.WithIncVersion())
+	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region3))
+	re.Equal(bucket2, cluster.GetRegion(1).GetBuckets())
+
+	// tikv upgrade, send region heartbeat with bucket meta and report bucket stream enabled
+	bucket3 := &metapb.Buckets{
+		RegionId: 1,
+		Version:  4,
+		Keys:     [][]byte{{'a'}, {'e'}},
+	}
+	region4 := region3.Clone(core.WithIncVersion(), core.SetBuckets(bucket3))
+	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region4))
+	re.Equal(bucket3, cluster.GetRegion(1).GetBuckets())
+	bucket4 := &metapb.Buckets{
+		RegionId: 1,
+		Version:  5,
+		Keys:     [][]byte{{'a'}, {'e'}},
+	}
+	_, err = cluster.processRegionBuckets(bucket4)
+	re.NoError(err)
+	re.Equal(bucket3, cluster.GetRegion(1).GetBuckets())
+	re.Equal(bucket4, cluster.GetRegion(1).GetReportBuckets())
+}
+
+func TestStaleBucketMeta(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	opt.SetRegionBucketEnabled(true)
+	defer func() {
+		opt.SetRegionBucketEnabled(false)
+	}()
+	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
+
+	region := core.NewTestRegionInfo(1, 1, []byte{'a'}, []byte{'d'})
+	bucket1 := &metapb.Buckets{
+		RegionId: 1,
+		Version:  2,
+		Keys:     [][]byte{{'a'}, {'d'}},
+	}
+	re.True(region.UpdateBuckets(bucket1, nil))
+	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+	re.Equal(bucket1, cluster.GetRegion(1).GetBuckets())
+
+	// region split
+	newRegion := region.Clone(core.WithIncVersion(), core.WithStartKey([]byte{'c'}), core.WithEndKey([]byte{'d'}))
+	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), newRegion))
+	re.Equal(bucket1, cluster.GetRegion(1).GetBuckets())
+
+	// region heartbeat with bucket meta
+	bucket2 := &metapb.Buckets{
+		RegionId: 1,
+		Version:  3,
+		Keys:     [][]byte{{'c'}, {'d'}},
+	}
+	region2 := newRegion.Clone(core.WithIncVersion(), core.SetBuckets(bucket2))
+	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region2))
+	region1 := cluster.GetRegion(1)
+	re.Equal(bucket2, region1.GetBuckets())
+}
+
+func TestRegionHeartbeatHotStat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+
+		_, opt, err := newTestScheduleConfig()
+		re.NoError(err)
+		cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+		cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
+		stores := newTestStores(4, "2.0.0")
+		for _, store := range stores {
+			cluster.PutStore(store)
+		}
+		peers := []*metapb.Peer{
+			{
+				Id:      1,
+				StoreId: 1,
+			},
+			{
+				Id:      2,
+				StoreId: 2,
+			},
+			{
+				Id:      3,
+				StoreId: 3,
+			},
+		}
+		leader := &metapb.Peer{
 			Id:      1,
 			StoreId: 1,
-		},
-		{
-			Id:      2,
-			StoreId: 2,
-		},
-		{
-			Id:      3,
-			StoreId: 3,
-		},
-	}
-	leader := &metapb.Peer{
-		Id:      1,
-		StoreId: 1,
-	}
-	regionMeta := &metapb.Region{
-		Id:          1,
-		Peers:       peers,
-		StartKey:    []byte{byte(1)},
-		EndKey:      []byte{byte(1 + 1)},
-		RegionEpoch: &metapb.RegionEpoch{ConfVer: 2, Version: 2},
-	}
-	region := core.NewRegionInfo(regionMeta, leader, core.WithInterval(&pdpb.TimeInterval{StartTimestamp: 0, EndTimestamp: utils.RegionHeartBeatReportInterval}),
-		core.SetWrittenBytes(30000*10),
-		core.SetWrittenKeys(300000*10))
-	err = cluster.processRegionHeartbeat(core.ContextTODO(), region)
-	re.NoError(err)
-	// wait HotStat to update items
-	time.Sleep(time.Second)
-	stats := cluster.hotStat.GetHotPeerStats(utils.Write, 0)
-	re.Len(stats[1], 1)
-	re.Len(stats[2], 1)
-	re.Len(stats[3], 1)
-	newPeer := &metapb.Peer{
-		Id:      4,
-		StoreId: 4,
-	}
-	region = region.Clone(core.WithRemoveStorePeer(2), core.WithAddPeer(newPeer))
-	err = cluster.processRegionHeartbeat(core.ContextTODO(), region)
-	re.NoError(err)
-	// wait HotStat to update items
-	time.Sleep(time.Second)
-	stats = cluster.hotStat.GetHotPeerStats(utils.Write, 0)
-	re.Len(stats[1], 1)
-	re.Empty(stats[2])
-	re.Len(stats[3], 1)
-	re.Len(stats[4], 1)
+		}
+		regionMeta := &metapb.Region{
+			Id:          1,
+			Peers:       peers,
+			StartKey:    []byte{byte(1)},
+			EndKey:      []byte{byte(1 + 1)},
+			RegionEpoch: &metapb.RegionEpoch{ConfVer: 2, Version: 2},
+		}
+		region := core.NewRegionInfo(regionMeta, leader, core.WithInterval(&pdpb.TimeInterval{StartTimestamp: 0, EndTimestamp: utils.RegionHeartBeatReportInterval}),
+			core.SetWrittenBytes(30000*10),
+			core.SetWrittenKeys(300000*10))
+		err = cluster.processRegionHeartbeat(core.ContextTODO(), region)
+		re.NoError(err)
+		// wait HotStat to update items
+		synctest.Sleep(time.Second)
+		stats := cluster.hotStat.GetHotPeerStats(utils.Write, 0)
+		re.Len(stats[1], 1)
+		re.Len(stats[2], 1)
+		re.Len(stats[3], 1)
+		newPeer := &metapb.Peer{
+			Id:      4,
+			StoreId: 4,
+		}
+		region = region.Clone(core.WithRemoveStorePeer(2), core.WithAddPeer(newPeer))
+		err = cluster.processRegionHeartbeat(core.ContextTODO(), region)
+		re.NoError(err)
+		// wait HotStat to update items
+		synctest.Sleep(time.Second)
+		stats = cluster.hotStat.GetHotPeerStats(utils.Write, 0)
+		re.Len(stats[1], 1)
+		re.Empty(stats[2])
+		re.Len(stats[3], 1)
+		re.Len(stats[4], 1)
+	})
 }
 
 func TestBucketHeartbeat(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -685,7 +1565,8 @@ func TestBucketHeartbeat(t *testing.T) {
 		Version:  1,
 		Keys:     [][]byte{{'1'}, {'2'}},
 	}
-	re.Error(cluster.processReportBuckets(buckets))
+	_, err = cluster.processRegionBuckets(buckets)
+	re.Error(err)
 
 	// case2: bucket can be processed after the region update.
 	stores := newTestStores(3, "2.0.0")
@@ -695,21 +1576,24 @@ func TestBucketHeartbeat(t *testing.T) {
 		re.NoError(cluster.setStore(store))
 	}
 
-	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), regions[0]))
-	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), regions[1]))
+	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), regions[0].Clone()))
+	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), regions[1].Clone()))
 	re.Nil(cluster.GetRegion(uint64(1)).GetBuckets())
-	re.NoError(cluster.processReportBuckets(buckets))
+	_, err = cluster.processRegionBuckets(buckets)
+	re.NoError(err)
 	re.Equal(buckets, cluster.GetRegion(uint64(1)).GetBuckets())
 
 	// case3: the bucket version is same.
-	re.NoError(cluster.processReportBuckets(buckets))
+	_, err = cluster.processRegionBuckets(buckets)
+	re.NoError(err)
 	// case4: the bucket version is changed.
 	newBuckets := &metapb.Buckets{
 		RegionId: 1,
 		Version:  3,
 		Keys:     [][]byte{{'1'}, {'2'}},
 	}
-	re.NoError(cluster.processReportBuckets(newBuckets))
+	_, err = cluster.processRegionBuckets(newBuckets)
+	re.NoError(err)
 	re.Equal(newBuckets, cluster.GetRegion(uint64(1)).GetBuckets())
 
 	// case5: region update should inherit buckets.
@@ -718,7 +1602,7 @@ func TestBucketHeartbeat(t *testing.T) {
 	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), newRegion))
 	re.Len(cluster.GetRegion(uint64(1)).GetBuckets().GetKeys(), 2)
 
-	// case6: disable region bucket in
+	// case6: disable region bucket
 	opt.SetRegionBucketEnabled(false)
 	newRegion2 := regions[1].Clone(core.WithIncConfVer(), core.SetBuckets(nil))
 	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), newRegion2))
@@ -727,263 +1611,266 @@ func TestBucketHeartbeat(t *testing.T) {
 }
 
 func TestRegionHeartbeat(t *testing.T) {
-	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
 
-	_, opt, err := newTestScheduleConfig()
-	re.NoError(err)
-	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
-	cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
-	n, np := uint64(3), uint64(3)
-	cluster.wg.Add(1)
-	go cluster.runUpdateStoreStats()
-	stores := newTestStores(3, "2.0.0")
-	regions := newTestRegions(n, n, np)
+		_, opt, err := newTestScheduleConfig()
+		re.NoError(err)
+		cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+		cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
+		n, np := uint64(3), uint64(3)
+		cluster.wg.Add(1)
+		go cluster.runUpdateStoreStats()
+		stores := newTestStores(3, "2.0.0")
+		regions := newTestRegions(n, n, np)
 
-	for _, store := range stores {
-		re.NoError(cluster.setStore(store))
-	}
-
-	for i, region := range regions {
-		// region does not exist.
-		re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-		checkRegionsKV(re, cluster.storage, regions[:i+1])
-
-		// region is the same, not updated.
-		re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-		checkRegionsKV(re, cluster.storage, regions[:i+1])
-		origin := region
-		// region is updated.
-		region = origin.Clone(core.WithIncVersion())
-		regions[i] = region
-		re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-		checkRegionsKV(re, cluster.storage, regions[:i+1])
-
-		// region is stale (Version).
-		stale := origin.Clone(core.WithIncConfVer())
-		re.Error(cluster.processRegionHeartbeat(core.ContextTODO(), stale))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-		checkRegionsKV(re, cluster.storage, regions[:i+1])
-
-		// region is updated
-		region = origin.Clone(
-			core.WithIncVersion(),
-			core.WithIncConfVer(),
-		)
-		regions[i] = region
-		re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-		checkRegionsKV(re, cluster.storage, regions[:i+1])
-
-		// region is stale (ConfVer).
-		stale = origin.Clone(core.WithIncConfVer())
-		re.Error(cluster.processRegionHeartbeat(core.ContextTODO(), stale))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-		checkRegionsKV(re, cluster.storage, regions[:i+1])
-
-		// Add a down peer.
-		region = region.Clone(core.WithDownPeers([]*pdpb.PeerStats{
-			{
-				Peer:        region.GetPeers()[rand.Intn(len(region.GetPeers()))],
-				DownSeconds: 42,
-			},
-		}))
-		regions[i] = region
-		re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-
-		// Add a pending peer.
-		region = region.Clone(core.WithPendingPeers([]*metapb.Peer{region.GetPeers()[rand.Intn(len(region.GetPeers()))]}))
-		regions[i] = region
-		re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-
-		// Clear down peers.
-		region = region.Clone(core.WithDownPeers(nil))
-		regions[i] = region
-		re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-
-		// Clear pending peers.
-		region = region.Clone(core.WithPendingPeers(nil))
-		regions[i] = region
-		re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-
-		// Remove peers.
-		origin = region
-		region = origin.Clone(core.SetPeers(region.GetPeers()[:1]))
-		regions[i] = region
-		re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-		checkRegionsKV(re, cluster.storage, regions[:i+1])
-		// Add peers.
-		region = origin
-		regions[i] = region
-		re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-		checkRegionsKV(re, cluster.storage, regions[:i+1])
-
-		// Change one peer to witness
-		region = region.Clone(
-			core.WithWitnesses([]*metapb.Peer{region.GetPeers()[rand.Intn(len(region.GetPeers()))]}),
-			core.WithIncConfVer(),
-		)
-		regions[i] = region
-		re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-
-		// Change leader.
-		region = region.Clone(core.WithLeader(region.GetPeers()[1]))
-		regions[i] = region
-		re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-
-		// Change ApproximateSize.
-		region = region.Clone(core.SetApproximateSize(144))
-		regions[i] = region
-		re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-
-		// Change ApproximateKeys.
-		region = region.Clone(core.SetApproximateKeys(144000))
-		regions[i] = region
-		re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-
-		// Change bytes written.
-		region = region.Clone(core.SetWrittenBytes(24000))
-		regions[i] = region
-		re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-
-		// Change bytes read.
-		region = region.Clone(core.SetReadBytes(1080000))
-		regions[i] = region
-		re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-
-		// Flashback
-		region = region.Clone(core.WithFlashback(true, 1))
-		regions[i] = region
-		re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-		region = region.Clone(core.WithFlashback(false, 0))
-		regions[i] = region
-		re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
-		checkRegions(re, cluster.BasicCluster, regions[:i+1])
-	}
-
-	regionCounts := make(map[uint64]int)
-	for _, region := range regions {
-		for _, peer := range region.GetPeers() {
-			regionCounts[peer.GetStoreId()]++
+		for _, store := range stores {
+			re.NoError(cluster.setStore(store))
 		}
-	}
-	for id, count := range regionCounts {
-		re.Equal(count, cluster.GetStoreRegionCount(id))
-	}
 
-	for _, region := range cluster.GetRegions() {
-		checkRegion(re, region, regions[region.GetID()])
-	}
-	for _, region := range cluster.GetMetaRegions() {
-		re.Equal(regions[region.GetId()].GetMeta(), region)
-	}
+		for i, region := range regions {
+			// region does not exist.
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+			checkRegionsKV(re, cluster.storage, regions[:i+1])
 
-	for _, region := range regions {
-		for _, store := range cluster.GetRegionStores(region) {
-			re.NotNil(region.GetStorePeer(store.GetID()))
+			// region is the same, not updated.
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+			checkRegionsKV(re, cluster.storage, regions[:i+1])
+			origin := region
+			// region is updated.
+			region = origin.Clone(core.WithIncVersion())
+			regions[i] = region
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+			checkRegionsKV(re, cluster.storage, regions[:i+1])
+
+			// region is stale (Version).
+			stale := origin.Clone(core.WithIncConfVer())
+			re.Error(cluster.processRegionHeartbeat(core.ContextTODO(), stale))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+			checkRegionsKV(re, cluster.storage, regions[:i+1])
+
+			// region is updated
+			region = origin.Clone(
+				core.WithIncVersion(),
+				core.WithIncConfVer(),
+			)
+			regions[i] = region
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+			checkRegionsKV(re, cluster.storage, regions[:i+1])
+
+			// region is stale (ConfVer).
+			stale = origin.Clone(core.WithIncConfVer())
+			re.Error(cluster.processRegionHeartbeat(core.ContextTODO(), stale))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+			checkRegionsKV(re, cluster.storage, regions[:i+1])
+
+			// Add a down peer.
+			region = region.Clone(core.WithDownPeers([]*pdpb.PeerStats{
+				{
+					Peer:        region.GetPeers()[rand.IntN(len(region.GetPeers()))],
+					DownSeconds: 42,
+				},
+			}))
+			regions[i] = region
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+
+			// Add a pending peer.
+			region = region.Clone(core.WithPendingPeers([]*metapb.Peer{region.GetPeers()[rand.IntN(len(region.GetPeers()))]}))
+			regions[i] = region
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+
+			// Clear down peers.
+			region = region.Clone(core.WithDownPeers(nil))
+			regions[i] = region
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+
+			// Clear pending peers.
+			region = region.Clone(core.WithPendingPeers(nil))
+			regions[i] = region
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+
+			// Remove peers.
+			origin = region
+			region = origin.Clone(core.SetPeers(region.GetPeers()[:1]))
+			regions[i] = region
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+			checkRegionsKV(re, cluster.storage, regions[:i+1])
+			// Add peers.
+			region = origin
+			regions[i] = region
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+			checkRegionsKV(re, cluster.storage, regions[:i+1])
+
+			// Change one peer to witness
+			region = region.Clone(
+				core.WithWitnesses([]*metapb.Peer{region.GetPeers()[rand.IntN(len(region.GetPeers()))]}),
+				core.WithIncConfVer(),
+			)
+			regions[i] = region
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+
+			// Change leader.
+			region = region.Clone(core.WithLeader(region.GetPeers()[1]))
+			regions[i] = region
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+
+			// Change ApproximateSize.
+			region = region.Clone(core.SetApproximateSize(144))
+			regions[i] = region
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+
+			// Change ApproximateKeys.
+			region = region.Clone(core.SetApproximateKeys(144000))
+			regions[i] = region
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+
+			// Change only the IA row-based logical storage size.
+			region = region.Clone(core.SetApproximateIAKvSize(40))
+			regions[i] = region
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			re.Equal(int64(40), cluster.GetRegion(region.GetID()).GetApproximateIAKvSize())
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+
+			// Change bytes written.
+			region = region.Clone(core.SetWrittenBytes(24000))
+			regions[i] = region
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+
+			// Change bytes read.
+			region = region.Clone(core.SetReadBytes(1080000))
+			regions[i] = region
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+
+			// Flashback
+			region = region.Clone(core.WithFlashback(true, 1))
+			regions[i] = region
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
+			region = region.Clone(core.WithFlashback(false, 0))
+			regions[i] = region
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			checkRegions(re, cluster.BasicCluster, regions[:i+1])
 		}
-		for _, store := range cluster.GetFollowerStores(region) {
-			peer := region.GetStorePeer(store.GetID())
-			re.NotEqual(region.GetLeader().GetId(), peer.GetId())
-		}
-	}
 
-	time.Sleep(50 * time.Millisecond)
-	for _, store := range cluster.GetStores() {
-		re.Equal(cluster.GetStoreLeaderCount(store.GetID()), store.GetLeaderCount())
-		re.Equal(cluster.GetStoreRegionCount(store.GetID()), store.GetRegionCount())
-		re.Equal(cluster.GetStoreLeaderRegionSize(store.GetID()), store.GetLeaderSize())
-		re.Equal(cluster.GetStoreRegionSize(store.GetID()), store.GetRegionSize())
-	}
-
-	// Test with storage.
-	if storage := cluster.storage; storage != nil {
+		regionCounts := make(map[uint64]int)
 		for _, region := range regions {
-			tmp := &metapb.Region{}
-			ok, err := storage.LoadRegion(region.GetID(), tmp)
+			for _, peer := range region.GetPeers() {
+				regionCounts[peer.GetStoreId()]++
+			}
+		}
+		for id, count := range regionCounts {
+			re.Equal(count, cluster.GetStoreRegionCount(id))
+		}
+
+		for _, region := range cluster.GetRegions() {
+			checkRegion(re, region, regions[region.GetID()])
+		}
+		for _, region := range cluster.GetMetaRegions() {
+			re.Equal(regions[region.GetId()].GetMeta(), region)
+		}
+
+		for _, region := range regions {
+			for _, store := range cluster.GetRegionStores(region) {
+				re.NotNil(region.GetStorePeer(store.GetID()))
+			}
+			for _, store := range cluster.GetFollowerStores(region) {
+				peer := region.GetStorePeer(store.GetID())
+				re.NotEqual(region.GetLeader().GetId(), peer.GetId())
+			}
+		}
+
+		synctest.Sleep(50 * time.Millisecond)
+		for _, store := range cluster.GetStores() {
+			re.Equal(cluster.GetStoreLeaderCount(store.GetID()), store.GetLeaderCount())
+			re.Equal(cluster.GetStoreRegionCount(store.GetID()), store.GetRegionCount())
+			re.Equal(cluster.GetStoreLeaderRegionSize(store.GetID()), store.GetLeaderSize())
+			re.Equal(cluster.GetStoreRegionSize(store.GetID()), store.GetRegionSize())
+		}
+
+		// Test with storage.
+		if storage := cluster.storage; storage != nil {
+			for _, region := range regions {
+				tmp := &metapb.Region{}
+				ok, err := storage.LoadRegion(region.GetID(), tmp)
+				re.True(ok)
+				re.NoError(err)
+				re.Equal(region.GetMeta(), tmp)
+			}
+
+			// Check overlap with stale version
+			overlapRegion := regions[n-1].Clone(
+				core.WithStartKey([]byte("")),
+				core.WithEndKey([]byte("")),
+				core.WithNewRegionID(10000),
+				core.WithDecVersion(),
+			)
+			re.Error(cluster.processRegionHeartbeat(core.ContextTODO(), overlapRegion))
+			region := &metapb.Region{}
+			ok, err := storage.LoadRegion(regions[n-1].GetID(), region)
 			re.True(ok)
 			re.NoError(err)
-			re.Equal(region.GetMeta(), tmp)
+			re.Equal(regions[n-1].GetMeta(), region)
+			ok, err = storage.LoadRegion(regions[n-2].GetID(), region)
+			re.True(ok)
+			re.NoError(err)
+			re.Equal(regions[n-2].GetMeta(), region)
+			ok, err = storage.LoadRegion(overlapRegion.GetID(), region)
+			re.False(ok)
+			re.NoError(err)
+
+			// Check overlap
+			rm := cluster.GetRuleManager()
+			rm.SetPlaceholderRegionFitCache(regions[n-1])
+			rm.SetPlaceholderRegionFitCache(regions[n-2])
+			re.True(rm.CheckIsCachedDirectly(regions[n-1].GetID()))
+			re.True(rm.CheckIsCachedDirectly(regions[n-2].GetID()))
+			overlapRegion = regions[n-1].Clone(
+				core.WithStartKey(regions[n-2].GetStartKey()),
+				core.WithNewRegionID(regions[n-1].GetID()+1),
+			)
+			tracer := core.NewHeartbeatProcessTracer()
+			tracer.Begin()
+			ctx := core.ContextTODO()
+			ctx.Tracer = tracer
+			re.NoError(cluster.processRegionHeartbeat(ctx, overlapRegion))
+			tracer.OnAllStageFinished()
+			region = &metapb.Region{}
+			ok, err = storage.LoadRegion(regions[n-1].GetID(), region)
+			re.False(ok)
+			re.NoError(err)
+			re.False(rm.CheckIsCachedDirectly(regions[n-1].GetID()))
+			ok, err = storage.LoadRegion(regions[n-2].GetID(), region)
+			re.False(ok)
+			re.NoError(err)
+			re.False(rm.CheckIsCachedDirectly(regions[n-2].GetID()))
+			ok, err = storage.LoadRegion(overlapRegion.GetID(), region)
+			re.True(ok)
+			re.NoError(err)
+			re.Equal(overlapRegion.GetMeta(), region)
 		}
-
-		// Check overlap with stale version
-		overlapRegion := regions[n-1].Clone(
-			core.WithStartKey([]byte("")),
-			core.WithEndKey([]byte("")),
-			core.WithNewRegionID(10000),
-			core.WithDecVersion(),
-		)
-		re.Error(cluster.processRegionHeartbeat(core.ContextTODO(), overlapRegion))
-		region := &metapb.Region{}
-		ok, err := storage.LoadRegion(regions[n-1].GetID(), region)
-		re.True(ok)
-		re.NoError(err)
-		re.Equal(regions[n-1].GetMeta(), region)
-		ok, err = storage.LoadRegion(regions[n-2].GetID(), region)
-		re.True(ok)
-		re.NoError(err)
-		re.Equal(regions[n-2].GetMeta(), region)
-		ok, err = storage.LoadRegion(overlapRegion.GetID(), region)
-		re.False(ok)
-		re.NoError(err)
-
-		// Check overlap
-		rm := cluster.GetRuleManager()
-		rm.SetPlaceholderRegionFitCache(regions[n-1])
-		rm.SetPlaceholderRegionFitCache(regions[n-2])
-		re.True(rm.CheckIsCachedDirectly(regions[n-1].GetID()))
-		re.True(rm.CheckIsCachedDirectly(regions[n-2].GetID()))
-		overlapRegion = regions[n-1].Clone(
-			core.WithStartKey(regions[n-2].GetStartKey()),
-			core.WithNewRegionID(regions[n-1].GetID()+1),
-		)
-		tracer := core.NewHeartbeatProcessTracer()
-		tracer.Begin()
-		ctx := core.ContextTODO()
-		ctx.Tracer = tracer
-		re.NoError(cluster.processRegionHeartbeat(ctx, overlapRegion))
-		tracer.OnAllStageFinished()
-		re.Condition(func() bool {
-			fields := tracer.LogFields()
-			return slice.AllOf(fields, func(i int) bool { return fields[i].Integer > 0 })
-		}, "should have stats")
-		region = &metapb.Region{}
-		ok, err = storage.LoadRegion(regions[n-1].GetID(), region)
-		re.False(ok)
-		re.NoError(err)
-		re.False(rm.CheckIsCachedDirectly(regions[n-1].GetID()))
-		ok, err = storage.LoadRegion(regions[n-2].GetID(), region)
-		re.False(ok)
-		re.NoError(err)
-		re.False(rm.CheckIsCachedDirectly(regions[n-2].GetID()))
-		ok, err = storage.LoadRegion(overlapRegion.GetID(), region)
-		re.True(ok)
-		re.NoError(err)
-		re.Equal(overlapRegion.GetMeta(), region)
-	}
+	})
 }
 
 func TestRegionFlowChanged(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -994,7 +1881,8 @@ func TestRegionFlowChanged(t *testing.T) {
 		for _, r := range regions {
 			mctx := core.ContextTODO()
 			mctx.Context = ctx
-			cluster.processRegionHeartbeat(mctx, r)
+			err = cluster.processRegionHeartbeat(mctx, r)
+			re.NoError(err)
 		}
 	}
 	regions = core.SplitRegions(regions)
@@ -1009,8 +1897,7 @@ func TestRegionFlowChanged(t *testing.T) {
 
 func TestRegionSizeChanged(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -1030,7 +1917,8 @@ func TestRegionSizeChanged(t *testing.T) {
 		core.SetApproximateKeys(curMaxMergeKeys-1),
 		core.SetSource(core.Heartbeat),
 	)
-	cluster.processRegionHeartbeat(core.ContextTODO(), region)
+	err = cluster.processRegionHeartbeat(core.ContextTODO(), region)
+	re.NoError(err)
 	regionID := region.GetID()
 	re.True(cluster.regionStats.IsRegionStatsType(regionID, statistics.UndersizedRegion))
 	// Test ApproximateSize and ApproximateKeys change.
@@ -1040,23 +1928,25 @@ func TestRegionSizeChanged(t *testing.T) {
 		core.SetApproximateKeys(curMaxMergeKeys+1),
 		core.SetSource(core.Heartbeat),
 	)
-	cluster.processRegionHeartbeat(core.ContextTODO(), region)
+	err = cluster.processRegionHeartbeat(core.ContextTODO(), region)
+	re.NoError(err)
 	re.False(cluster.regionStats.IsRegionStatsType(regionID, statistics.UndersizedRegion))
 	// Test MaxMergeRegionSize and MaxMergeRegionKeys change.
 	cluster.opt.SetMaxMergeRegionSize(uint64(curMaxMergeSize + 2))
 	cluster.opt.SetMaxMergeRegionKeys(uint64(curMaxMergeKeys + 2))
-	cluster.processRegionHeartbeat(core.ContextTODO(), region)
+	err = cluster.processRegionHeartbeat(core.ContextTODO(), region)
+	re.NoError(err)
 	re.True(cluster.regionStats.IsRegionStatsType(regionID, statistics.UndersizedRegion))
 	cluster.opt.SetMaxMergeRegionSize(uint64(curMaxMergeSize))
 	cluster.opt.SetMaxMergeRegionKeys(uint64(curMaxMergeKeys))
-	cluster.processRegionHeartbeat(core.ContextTODO(), region)
+	err = cluster.processRegionHeartbeat(core.ContextTODO(), region)
+	re.NoError(err)
 	re.False(cluster.regionStats.IsRegionStatsType(regionID, statistics.UndersizedRegion))
 }
 
 func TestConcurrentReportBucket(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -1071,22 +1961,41 @@ func TestConcurrentReportBucket(t *testing.T) {
 	bucket2 := &metapb.Buckets{RegionId: 1, Version: 2}
 	var wg sync.WaitGroup
 	wg.Add(1)
-	re.NoError(failpoint.Enable("github.com/tikv/pd/server/cluster/concurrentBucketHeartbeat", "return(true)"))
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	var blocked atomic.Bool
+	re.NoError(failpoint.EnableCall("github.com/tikv/pd/pkg/core/concurrentBucketHeartbeat", func() {
+		if blocked.CompareAndSwap(false, true) {
+			close(entered)
+			<-unblock
+		}
+	}))
 	go func() {
 		defer wg.Done()
-		cluster.processReportBuckets(bucket1)
+		_, err := cluster.processRegionBuckets(bucket1)
+		assert.NoError(t, err)
 	}()
-	time.Sleep(100 * time.Millisecond)
-	re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/concurrentBucketHeartbeat"))
-	re.NoError(cluster.processReportBuckets(bucket2))
+	t.Cleanup(func() {
+		release()
+		wg.Wait()
+		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/core/concurrentBucketHeartbeat"))
+	})
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("heartbeat did not reach the concurrent update hook")
+	}
+	_, err = cluster.processRegionBuckets(bucket2)
+	re.NoError(err)
+	release()
 	wg.Wait()
 	re.Equal(bucket1, cluster.GetRegion(1).GetBuckets())
 }
 
 func TestConcurrentRegionHeartbeat(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -1097,8 +2006,8 @@ func TestConcurrentRegionHeartbeat(t *testing.T) {
 	regions = core.SplitRegions(regions)
 	heartbeatRegions(re, cluster, regions)
 
-	// Merge regions manually
-	source, target := regions[0], regions[1]
+	// Clone incoming updates so changing their epochs does not also change the cache.
+	source, target := regions[0].Clone(), regions[1].Clone()
 	target.GetMeta().StartKey = []byte{}
 	target.GetMeta().EndKey = []byte{}
 	source.GetMeta().GetRegionEpoch().Version++
@@ -1109,22 +2018,41 @@ func TestConcurrentRegionHeartbeat(t *testing.T) {
 
 	var wg sync.WaitGroup
 	wg.Add(1)
-	re.NoError(failpoint.Enable("github.com/tikv/pd/server/cluster/concurrentRegionHeartbeat", "return(true)"))
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	var blocked atomic.Bool
+	re.NoError(failpoint.EnableCall("github.com/tikv/pd/server/cluster/concurrentRegionHeartbeat", func() {
+		if blocked.CompareAndSwap(false, true) {
+			close(entered)
+			<-unblock
+		}
+	}))
 	go func() {
 		defer wg.Done()
-		cluster.processRegionHeartbeat(core.ContextTODO(), source)
+		err := cluster.processRegionHeartbeat(core.ContextTODO(), source)
+		// The newer overlapping heartbeat wins before this update resumes.
+		assert.ErrorContains(t, err, "region is stale")
 	}()
-	time.Sleep(100 * time.Millisecond)
-	re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/concurrentRegionHeartbeat"))
+	t.Cleanup(func() {
+		release()
+		wg.Wait()
+		re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/concurrentRegionHeartbeat"))
+	})
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("heartbeat did not reach the concurrent update hook")
+	}
 	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), target))
+	release()
 	wg.Wait()
 	checkRegion(re, cluster.GetRegionByKey([]byte{}), target)
 }
 
 func TestRegionLabelIsolationLevel(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	cfg := opt.GetReplicationConfig()
@@ -1143,7 +2071,7 @@ func TestRegionLabelIsolationLevel(t *testing.T) {
 		}
 		store := &metapb.Store{
 			Id:      i,
-			Address: fmt.Sprintf("127.0.0.1:%d", i),
+			Address: fmt.Sprintf("mock://tikv-%d:%d", i, i),
 			State:   metapb.StoreState_Up,
 			Labels:  labels,
 		}
@@ -1235,8 +2163,7 @@ func heartbeatRegions(re *require.Assertions, cluster *RaftCluster, regions []*c
 
 func TestHeartbeatSplit(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -1279,8 +2206,7 @@ func TestHeartbeatSplit(t *testing.T) {
 
 func TestRegionSplitAndMerge(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -1317,8 +2243,7 @@ func TestRegionSplitAndMerge(t *testing.T) {
 
 func TestOfflineAndMerge(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -1386,17 +2311,16 @@ func TestOfflineAndMerge(t *testing.T) {
 
 func TestStoreConfigUpdate(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
-	tc := newTestCluster(ctx, opt)
+	tc := newTestCluster(ctx, re, opt)
 	stores := newTestStores(5, "2.0.0")
 	for _, s := range stores {
 		re.NoError(tc.setStore(s))
 	}
-	re.Len(tc.getUpStores(), 5)
+	re.Len(tc.getUpTikvStores(), 5)
 	// Case1: big region.
 	{
 		body := `{ "coprocessor": {
@@ -1456,27 +2380,36 @@ func TestStoreConfigUpdate(t *testing.T) {
 
 func TestSyncConfigContext(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
-	tc := newTestCluster(ctx, opt)
+	tc := newTestCluster(ctx, re, opt)
 	tc.httpClient = &http.Client{}
 
-	server := httptest.NewServer(http.HandlerFunc(func(res http.ResponseWriter, _ *http.Request) {
-		time.Sleep(time.Second * 100)
+	server := httptest.NewServer(http.HandlerFunc(func(res http.ResponseWriter, req *http.Request) {
+		// Use the request context to handle cancellation
+		ctx := req.Context()
+		select {
+		case <-time.After(time.Second * 100):
+			// This should not happen in normal test execution
+		case <-ctx.Done():
+			// Client cancelled the request, return immediately
+			return
+		}
+
 		cfg := &sc.StoreConfig{}
 		b, err := json.Marshal(cfg)
 		if err != nil {
 			res.WriteHeader(http.StatusInternalServerError)
-			res.Write([]byte(fmt.Sprintf("failed setting up test server: %s", err)))
+			fmt.Fprintf(res, "failed setting up test server: %s", err)
 			return
 		}
 
 		res.WriteHeader(http.StatusOK)
 		res.Write(b)
 	}))
+	defer server.Close()
 	stores := newTestStores(1, "2.0.0")
 	for _, s := range stores {
 		re.NoError(tc.setStore(s))
@@ -1491,19 +2424,60 @@ func TestSyncConfigContext(t *testing.T) {
 	re.Less(time.Since(now), clientTimeout*2)
 }
 
+func TestStoreConfigSyncRetainsStoresAcrossFailures(t *testing.T) {
+	re := require.New(t)
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	tc := newTestCluster(t.Context(), re, opt)
+
+	unavailable := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "store unavailable", http.StatusServiceUnavailable)
+	}))
+	defer unavailable.Close()
+
+	var available atomic.Bool
+	available.Store(true)
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !available.Load() {
+			http.Error(w, "store unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Write([]byte("{}"))
+	}))
+	defer fallback.Close()
+	tc.httpClient = fallback.Client()
+
+	stores := newTestStores(2, "2.0.0")
+	stores[0].GetMeta().StatusAddress = unavailable.Listener.Addr().String()
+	stores[1].GetMeta().StatusAddress = fallback.Listener.Addr().String()
+
+	synced, _, _ := tc.syncStoreConfig(stores)
+	re.True(synced)
+
+	// The worker reuses this slice after a successful fallback.
+	available.Store(false)
+	re.NotPanics(func() {
+		synced, _, _ = tc.syncStoreConfig(stores)
+	})
+	re.False(synced)
+
+	available.Store(true)
+	synced, _, _ = tc.syncStoreConfig(stores)
+	re.True(synced)
+}
+
 func TestStoreConfigSync(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
-	tc := newTestCluster(ctx, opt)
+	tc := newTestCluster(ctx, re, opt)
 	stores := newTestStores(5, "2.0.0")
 	for _, s := range stores {
 		re.NoError(tc.setStore(s))
 	}
-	re.Len(tc.getUpStores(), 5)
+	re.Len(tc.getUpTikvStores(), 5)
 
 	re.Equal(uint64(144), tc.GetStoreConfig().GetRegionMaxSize())
 	re.NoError(failpoint.Enable("github.com/tikv/pd/server/cluster/mockFetchStoreConfigFromTiKV", `return("10MiB")`))
@@ -1536,154 +2510,52 @@ func TestStoreConfigSync(t *testing.T) {
 }
 
 func TestUpdateStorePendingPeerCount(t *testing.T) {
-	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
 
-	_, opt, err := newTestScheduleConfig()
-	re.NoError(err)
-	tc := newTestCluster(ctx, opt)
-	tc.RaftCluster.coordinator = schedule.NewCoordinator(ctx, tc.RaftCluster, nil)
-	stores := newTestStores(5, "2.0.0")
-	for _, s := range stores {
-		re.NoError(tc.setStore(s))
-	}
-	tc.RaftCluster.wg.Add(1)
-	go tc.RaftCluster.runUpdateStoreStats()
-	peers := []*metapb.Peer{
-		{
-			Id:      2,
-			StoreId: 1,
-		},
-		{
-			Id:      3,
-			StoreId: 2,
-		},
-		{
-			Id:      3,
-			StoreId: 3,
-		},
-		{
-			Id:      4,
-			StoreId: 4,
-		},
-	}
-	origin := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers[:3]}, peers[0], core.WithPendingPeers(peers[1:3]))
-	re.NoError(tc.processRegionHeartbeat(core.ContextTODO(), origin))
-	time.Sleep(50 * time.Millisecond)
-	checkPendingPeerCount([]int{0, 1, 1, 0}, tc.RaftCluster, re)
-	newRegion := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers[1:]}, peers[1], core.WithPendingPeers(peers[3:4]))
-	re.NoError(tc.processRegionHeartbeat(core.ContextTODO(), newRegion))
-	time.Sleep(50 * time.Millisecond)
-	checkPendingPeerCount([]int{0, 0, 0, 1}, tc.RaftCluster, re)
-}
-
-func TestTopologyWeight(t *testing.T) {
-	re := require.New(t)
-
-	labels := []string{"zone", "rack", "host"}
-	zones := []string{"z1", "z2", "z3"}
-	racks := []string{"r1", "r2", "r3"}
-	hosts := []string{"h1", "h2", "h3", "h4"}
-
-	var stores []*core.StoreInfo
-	var testStore *core.StoreInfo
-	for i, zone := range zones {
-		for j, rack := range racks {
-			for k, host := range hosts {
-				storeID := uint64(i*len(racks)*len(hosts) + j*len(hosts) + k)
-				storeLabels := map[string]string{
-					"zone": zone,
-					"rack": rack,
-					"host": host,
-				}
-				store := core.NewStoreInfoWithLabel(storeID, storeLabels)
-				if i == 0 && j == 0 && k == 0 {
-					testStore = store
-				}
-				stores = append(stores, store)
-			}
+		_, opt, err := newTestScheduleConfig()
+		re.NoError(err)
+		tc := newTestCluster(ctx, re, opt)
+		tc.coordinator = schedule.NewCoordinator(ctx, tc.RaftCluster, nil)
+		stores := newTestStores(5, "2.0.0")
+		for _, s := range stores {
+			re.NoError(tc.setStore(s))
 		}
-	}
-
-	re.Equal(1.0/3/3/4, getStoreTopoWeight(testStore, stores, labels, 3))
-}
-
-func TestTopologyWeight1(t *testing.T) {
-	re := require.New(t)
-
-	labels := []string{"dc", "zone", "host"}
-	store1 := core.NewStoreInfoWithLabel(1, map[string]string{"dc": "dc1", "zone": "zone1", "host": "host1"})
-	store2 := core.NewStoreInfoWithLabel(2, map[string]string{"dc": "dc2", "zone": "zone2", "host": "host2"})
-	store3 := core.NewStoreInfoWithLabel(3, map[string]string{"dc": "dc3", "zone": "zone3", "host": "host3"})
-	store4 := core.NewStoreInfoWithLabel(4, map[string]string{"dc": "dc1", "zone": "zone1", "host": "host1"})
-	store5 := core.NewStoreInfoWithLabel(5, map[string]string{"dc": "dc1", "zone": "zone2", "host": "host2"})
-	store6 := core.NewStoreInfoWithLabel(6, map[string]string{"dc": "dc1", "zone": "zone3", "host": "host3"})
-	stores := []*core.StoreInfo{store1, store2, store3, store4, store5, store6}
-
-	re.Equal(1.0/3, getStoreTopoWeight(store2, stores, labels, 3))
-	re.Equal(1.0/3/4, getStoreTopoWeight(store1, stores, labels, 3))
-	re.Equal(1.0/3/4, getStoreTopoWeight(store6, stores, labels, 3))
-}
-
-func TestTopologyWeight2(t *testing.T) {
-	re := require.New(t)
-
-	labels := []string{"dc", "zone", "host"}
-	store1 := core.NewStoreInfoWithLabel(1, map[string]string{"dc": "dc1", "zone": "zone1", "host": "host1"})
-	store2 := core.NewStoreInfoWithLabel(2, map[string]string{"dc": "dc2"})
-	store3 := core.NewStoreInfoWithLabel(3, map[string]string{"dc": "dc3"})
-	store4 := core.NewStoreInfoWithLabel(4, map[string]string{"dc": "dc1", "zone": "zone2", "host": "host1"})
-	store5 := core.NewStoreInfoWithLabel(5, map[string]string{"dc": "dc1", "zone": "zone3", "host": "host1"})
-	stores := []*core.StoreInfo{store1, store2, store3, store4, store5}
-
-	re.Equal(1.0/3, getStoreTopoWeight(store2, stores, labels, 3))
-	re.Equal(1.0/3/3, getStoreTopoWeight(store1, stores, labels, 3))
-}
-
-func TestTopologyWeight3(t *testing.T) {
-	re := require.New(t)
-
-	labels := []string{"dc", "zone", "host"}
-	store1 := core.NewStoreInfoWithLabel(1, map[string]string{"dc": "dc1", "zone": "zone1", "host": "host1"})
-	store2 := core.NewStoreInfoWithLabel(2, map[string]string{"dc": "dc1", "zone": "zone2", "host": "host2"})
-	store3 := core.NewStoreInfoWithLabel(3, map[string]string{"dc": "dc1", "zone": "zone3", "host": "host3"})
-	store4 := core.NewStoreInfoWithLabel(4, map[string]string{"dc": "dc2", "zone": "zone4", "host": "host4"})
-	store5 := core.NewStoreInfoWithLabel(5, map[string]string{"dc": "dc2", "zone": "zone4", "host": "host5"})
-	store6 := core.NewStoreInfoWithLabel(6, map[string]string{"dc": "dc2", "zone": "zone5", "host": "host6"})
-
-	store7 := core.NewStoreInfoWithLabel(7, map[string]string{"dc": "dc1", "zone": "zone1", "host": "host7"})
-	store8 := core.NewStoreInfoWithLabel(8, map[string]string{"dc": "dc2", "zone": "zone4", "host": "host8"})
-	store9 := core.NewStoreInfoWithLabel(9, map[string]string{"dc": "dc2", "zone": "zone4", "host": "host9"})
-	store10 := core.NewStoreInfoWithLabel(10, map[string]string{"dc": "dc2", "zone": "zone5", "host": "host10"})
-	stores := []*core.StoreInfo{store1, store2, store3, store4, store5, store6, store7, store8, store9, store10}
-
-	re.Equal(1.0/5/2, getStoreTopoWeight(store7, stores, labels, 5))
-	re.Equal(1.0/5/4, getStoreTopoWeight(store8, stores, labels, 5))
-	re.Equal(1.0/5/4, getStoreTopoWeight(store9, stores, labels, 5))
-	re.Equal(1.0/5/2, getStoreTopoWeight(store10, stores, labels, 5))
-}
-
-func TestTopologyWeight4(t *testing.T) {
-	re := require.New(t)
-
-	labels := []string{"dc", "zone", "host"}
-	store1 := core.NewStoreInfoWithLabel(1, map[string]string{"dc": "dc1", "zone": "zone1", "host": "host1"})
-	store2 := core.NewStoreInfoWithLabel(2, map[string]string{"dc": "dc1", "zone": "zone1", "host": "host2"})
-	store3 := core.NewStoreInfoWithLabel(3, map[string]string{"dc": "dc1", "zone": "zone2", "host": "host3"})
-	store4 := core.NewStoreInfoWithLabel(4, map[string]string{"dc": "dc2", "zone": "zone1", "host": "host4"})
-
-	stores := []*core.StoreInfo{store1, store2, store3, store4}
-
-	re.Equal(1.0/3/2, getStoreTopoWeight(store1, stores, labels, 3))
-	re.Equal(1.0/3, getStoreTopoWeight(store3, stores, labels, 3))
-	re.Equal(1.0/3, getStoreTopoWeight(store4, stores, labels, 3))
+		tc.wg.Add(1)
+		go tc.runUpdateStoreStats()
+		peers := []*metapb.Peer{
+			{
+				Id:      2,
+				StoreId: 1,
+			},
+			{
+				Id:      3,
+				StoreId: 2,
+			},
+			{
+				Id:      3,
+				StoreId: 3,
+			},
+			{
+				Id:      4,
+				StoreId: 4,
+			},
+		}
+		origin := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers[:3]}, peers[0], core.WithPendingPeers(peers[1:3]))
+		re.NoError(tc.processRegionHeartbeat(core.ContextTODO(), origin))
+		synctest.Sleep(50 * time.Millisecond)
+		checkPendingPeerCount([]int{0, 1, 1, 0}, tc.RaftCluster, re)
+		newRegion := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers[1:]}, peers[1], core.WithPendingPeers(peers[3:4]))
+		re.NoError(tc.processRegionHeartbeat(core.ContextTODO(), newRegion))
+		synctest.Sleep(50 * time.Millisecond)
+		checkPendingPeerCount([]int{0, 0, 0, 1}, tc.RaftCluster, re)
+	})
 }
 
 func TestCalculateStoreSize1(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -1700,13 +2572,14 @@ func TestCalculateStoreSize1(t *testing.T) {
 	// Put 10 stores.
 	for i, store := range newTestStores(10, "6.0.0") {
 		var labels []*metapb.StoreLabel
-		if i%3 == 0 {
+		switch i % 3 {
+		case 0:
 			// zone 1 has 1, 4, 7, 10
 			labels = append(labels, &metapb.StoreLabel{Key: "zone", Value: "zone1"})
-		} else if i%3 == 1 {
+		case 1:
 			// zone 2 has 2, 5, 8
 			labels = append(labels, &metapb.StoreLabel{Key: "zone", Value: "zone2"})
-		} else {
+		default:
 			// zone 3 has 3, 6, 9
 			labels = append(labels, &metapb.StoreLabel{Key: "zone", Value: "zone3"})
 		}
@@ -1724,30 +2597,34 @@ func TestCalculateStoreSize1(t *testing.T) {
 		re.NoError(cluster.PutMetaStore(s.GetMeta()))
 	}
 
-	cluster.ruleManager.SetRule(
+	err = cluster.ruleManager.SetRule(
 		&placement.Rule{GroupID: placement.DefaultGroupID, ID: "zone1", StartKey: []byte(""), EndKey: []byte(""), Role: placement.Voter, Count: 2,
 			LabelConstraints: []placement.LabelConstraint{
 				{Key: "zone", Op: "in", Values: []string{"zone1"}},
 			},
 			LocationLabels: []string{"rack", "host"}},
 	)
+	re.NoError(err)
 
-	cluster.ruleManager.SetRule(
+	err = cluster.ruleManager.SetRule(
 		&placement.Rule{GroupID: placement.DefaultGroupID, ID: "zone2", StartKey: []byte(""), EndKey: []byte(""), Role: placement.Voter, Count: 2,
 			LabelConstraints: []placement.LabelConstraint{
 				{Key: "zone", Op: "in", Values: []string{"zone2"}},
 			},
 			LocationLabels: []string{"rack", "host"}},
 	)
+	re.NoError(err)
 
-	cluster.ruleManager.SetRule(
+	err = cluster.ruleManager.SetRule(
 		&placement.Rule{GroupID: placement.DefaultGroupID, ID: "zone3", StartKey: []byte(""), EndKey: []byte(""), Role: placement.Follower, Count: 1,
 			LabelConstraints: []placement.LabelConstraint{
 				{Key: "zone", Op: "in", Values: []string{"zone3"}},
 			},
 			LocationLabels: []string{"rack", "host"}},
 	)
-	cluster.ruleManager.DeleteRule(placement.DefaultGroupID, placement.DefaultRuleID)
+	re.NoError(err)
+	err = cluster.ruleManager.DeleteRule(placement.DefaultGroupID, placement.DefaultRuleID)
+	re.NoError(err)
 
 	regions := newTestRegions(100, 10, 5)
 	for _, region := range regions {
@@ -1756,19 +2633,161 @@ func TestCalculateStoreSize1(t *testing.T) {
 
 	stores := cluster.GetStores()
 	store := cluster.GetStore(1)
+	kr := keyutil.NewKeyRange("", "")
+	regionSizes := newRegionSizeCache(cluster.GetRegionSizeByRange)
 	// 100 * 100 * 2 (placement rule) / 4 (host) * 0.9 = 4500
-	re.Equal(4500.0, cluster.getThreshold(stores, store))
+	re.Equal(4500.0, cluster.getThreshold(stores, store, &kr, regionSizes))
 
 	cluster.opt.SetPlacementRuleEnabled(false)
 	cluster.opt.SetLocationLabels([]string{"zone", "rack", "host"})
+	regionSizes = newRegionSizeCache(cluster.GetRegionSizeByRange)
 	// 30000 (total region size) / 3 (zone) / 4 (host) * 0.9 = 2250
-	re.Equal(2250.0, cluster.getThreshold(stores, store))
+	re.Equal(2250.0, cluster.getThreshold(stores, store, &kr, regionSizes))
+}
+
+func TestRegionSizeCacheAcrossStoresAndRules(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	cfg := opt.GetReplicationConfig()
+	cfg.EnablePlacementRules = true
+	opt.SetReplicationConfig(cfg)
+	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+
+	for _, store := range newTestStores(2, "6.0.0") {
+		re.NoError(cluster.PutMetaStore(store.GetMeta()))
+	}
+	re.NoError(cluster.ruleManager.SetRule(&placement.Rule{
+		GroupID: placement.DefaultGroupID,
+		ID:      "learner",
+		Role:    placement.Learner,
+		Count:   1,
+	}))
+
+	kr := keyutil.NewKeyRange("a", "m")
+	otherKR := keyutil.NewKeyRange("m", "z")
+	re.Len(cluster.ruleManager.GetRulesForApplyRange(kr.StartKey, kr.EndKey), 2)
+	loadCounts := make(map[regionSizeCacheKey]int)
+	loader := func(startKey, endKey []byte) int64 {
+		key := regionSizeCacheKey{startKey: string(startKey), endKey: string(endKey)}
+		loadCounts[key]++
+		switch key {
+		case regionSizeCacheKey{startKey: "a", endKey: "m"}:
+			return 100
+		case regionSizeCacheKey{startKey: "m", endKey: "z"}:
+			return 200
+		default:
+			re.FailNow("unexpected range", "start-key: %q, end-key: %q", startKey, endKey)
+			return 0
+		}
+	}
+	regionSizes := newRegionSizeCache(loader)
+
+	stores := cluster.GetStores()
+	threshold1 := cluster.getThreshold(stores, cluster.GetStore(1), &kr, regionSizes)
+	threshold2 := cluster.getThreshold(stores, cluster.GetStore(2), &kr, regionSizes)
+	// (100 * 3 replicas / 2 stores + 100 * 1 learner / 2 stores) * 0.9 = 180.
+	re.Equal(180.0, threshold1)
+	re.Equal(180.0, threshold2)
+	re.Equal(1, loadCounts[regionSizeCacheKey{startKey: "a", endKey: "m"}])
+
+	// A different range is loaded separately, then shared by all rules.
+	re.Equal(360.0, cluster.getThreshold(stores, cluster.GetStore(1), &otherKR, regionSizes))
+	re.Equal(1, loadCounts[regionSizeCacheKey{startKey: "m", endKey: "z"}])
+
+	nextRoundRegionSizes := newRegionSizeCache(loader)
+	re.Equal(threshold1, cluster.getThreshold(stores, cluster.GetStore(1), &kr, nextRoundRegionSizes))
+	re.Equal(2, loadCounts[regionSizeCacheKey{startKey: "a", endKey: "m"}])
+}
+
+func TestCalculateRangeLogRedact(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		typ  logutil.RedactInfoLogType
+	}{
+		{"off", logutil.RedactInfoLogOFF},
+		{"on", logutil.RedactInfoLogON},
+		{"marker", logutil.RedactInfoLogMarker},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			re := require.New(t)
+			manager := placement.NewRuleManager(context.Background(), storage.NewStorageWithMemoryBackend(), nil, mockconfig.NewTestOptions())
+			re.NoError(manager.Initialize(1, nil, "", false))
+			rule := &placement.Rule{
+				GroupID: placement.DefaultGroupID, ID: "range", Index: 1, Override: true,
+				StartKeyHex: "6161", EndKeyHex: "7a7a", Role: placement.Voter, Count: 1,
+			}
+			re.NoError(manager.SetRule(rule))
+			cluster := &RaftCluster{ruleManager: manager}
+			store := core.NewStoreInfo(&metapb.Store{Id: 1})
+			regionSizes := newRegionSizeCache(func(startKey, endKey []byte) int64 {
+				re.Equal([]byte("ab"), startKey)
+				re.Equal([]byte("zy"), endKey)
+				return 100
+			})
+
+			fname := testutil.InitTempFileLogger(t, "debug")
+			var (
+				lg    *zap.Logger
+				props *log.ZapProperties
+			)
+			re.NoError(logutil.SetupLogger(&log.Config{}, &lg, &props, mode.typ))
+			t.Cleanup(func() {
+				re.NoError(logutil.SetupLogger(&log.Config{}, &lg, &props, logutil.RedactInfoLogOFF))
+			})
+			// Use a subrange so unredacted rule boundaries cannot hide behind range fields.
+			re.Equal(100.0, cluster.calculateRange([]*core.StoreInfo{store}, store, []byte("ab"), []byte("zy"), regionSizes))
+
+			output, err := os.ReadFile(fname)
+			re.NoError(err)
+			re.Contains(string(output), "calculate range result")
+			if mode.typ == logutil.RedactInfoLogON {
+				re.Contains(string(output), "[rule=?]")
+				re.NotContains(string(output), rule.StartKeyHex)
+				re.NotContains(string(output), rule.EndKeyHex)
+			} else {
+				re.Contains(string(output), rule.StartKeyHex)
+				re.Contains(string(output), rule.EndKeyHex)
+				if mode.typ == logutil.RedactInfoLogMarker {
+					re.Contains(string(output), `[rule="‹{`)
+				}
+			}
+			re.Equal("6161", rule.StartKeyHex)
+			re.Equal("7a7a", rule.EndKeyHex)
+		})
+	}
+}
+
+func TestStatsRegions(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	tc := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	count := 10000
+	regions := newTestRegions(uint64(count), 3, 3)
+	for _, region := range regions {
+		err = tc.putRegion(region)
+		re.NoError(err)
+	}
+
+	stats := tc.GetRegionStatsByRange([]byte(""), []byte(""))
+	re.Equal(count, stats.Count)
+	stats = tc.GetHotRegionStatusByRange([]byte(""), []byte(""), "tikv")
+	re.Equal(count, stats.Count)
+
+	midKey := regions[count/2].GetStartKey()
+	stats = tc.GetRegionStatsByRange(midKey, []byte(""))
+	re.Equal(count/2, stats.Count)
+	stats = tc.GetHotRegionStatusByRange(midKey, []byte(""), "tikv")
+	re.Equal(count/2, stats.Count)
 }
 
 func TestCalculateStoreSize2(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -1808,30 +2827,34 @@ func TestCalculateStoreSize2(t *testing.T) {
 		re.NoError(cluster.PutMetaStore(s.GetMeta()))
 	}
 
-	cluster.ruleManager.SetRule(
+	err = cluster.ruleManager.SetRule(
 		&placement.Rule{GroupID: placement.DefaultGroupID, ID: "dc1", StartKey: []byte(""), EndKey: []byte(""), Role: placement.Voter, Count: 2,
 			LabelConstraints: []placement.LabelConstraint{
 				{Key: "dc", Op: "in", Values: []string{"dc1"}},
 			},
 			LocationLabels: []string{"dc", "logic", "rack", "host"}},
 	)
+	re.NoError(err)
 
-	cluster.ruleManager.SetRule(
+	err = cluster.ruleManager.SetRule(
 		&placement.Rule{GroupID: placement.DefaultGroupID, ID: "logic3", StartKey: []byte(""), EndKey: []byte(""), Role: placement.Voter, Count: 1,
 			LabelConstraints: []placement.LabelConstraint{
 				{Key: "logic", Op: "in", Values: []string{"logic3"}},
 			},
 			LocationLabels: []string{"dc", "logic", "rack", "host"}},
 	)
+	re.NoError(err)
 
-	cluster.ruleManager.SetRule(
+	err = cluster.ruleManager.SetRule(
 		&placement.Rule{GroupID: placement.DefaultGroupID, ID: "logic4", StartKey: []byte(""), EndKey: []byte(""), Role: placement.Learner, Count: 1,
 			LabelConstraints: []placement.LabelConstraint{
 				{Key: "logic", Op: "in", Values: []string{"logic4"}},
 			},
 			LocationLabels: []string{"dc", "logic", "rack", "host"}},
 	)
-	cluster.ruleManager.DeleteRule(placement.DefaultGroupID, placement.DefaultRuleID)
+	re.NoError(err)
+	err = cluster.ruleManager.DeleteRule(placement.DefaultGroupID, placement.DefaultRuleID)
+	re.NoError(err)
 
 	regions := newTestRegions(100, 10, 5)
 	for _, region := range regions {
@@ -1840,9 +2863,10 @@ func TestCalculateStoreSize2(t *testing.T) {
 
 	stores := cluster.GetStores()
 	store := cluster.GetStore(1)
-
+	kr := keyutil.NewKeyRange("", "")
+	regionSizes := newRegionSizeCache(cluster.GetRegionSizeByRange)
 	// 100 * 100 * 4 (total region size) / 2 (dc) / 2 (logic) / 3 (host) * 0.9 = 3000
-	re.Equal(3000.0, cluster.getThreshold(stores, store))
+	re.Equal(3000.0, cluster.getThreshold(stores, store, &kr, regionSizes))
 }
 
 func TestStores(t *testing.T) {
@@ -1860,7 +2884,6 @@ func TestStores(t *testing.T) {
 		re.Equal(i+1, cache.GetStoreCount())
 		re.NoError(cache.PauseLeaderTransfer(id, constant.In))
 		re.False(cache.GetStore(id).AllowLeaderTransferIn())
-		re.Error(cache.PauseLeaderTransfer(id, constant.In))
 		cache.ResumeLeaderTransfer(id, constant.In)
 		re.True(cache.GetStore(id).AllowLeaderTransferIn())
 	}
@@ -1878,8 +2901,7 @@ func TestStores(t *testing.T) {
 
 func Test(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	n, np := uint64(10), uint64(3)
 	regions := newTestRegions(n, n, np)
@@ -1890,7 +2912,7 @@ func Test(t *testing.T) {
 
 	for i := range n {
 		region := regions[i]
-		regionKey := []byte(fmt.Sprintf("a%20d", i+1))
+		regionKey := fmt.Appendf(nil, "a%20d", i+1)
 
 		re.Nil(cache.GetRegion(i))
 		re.Nil(cache.GetRegionByKey(regionKey))
@@ -1935,10 +2957,10 @@ func Test(t *testing.T) {
 	pendingFilter := filter.NewRegionPendingFilter()
 	downFilter := filter.NewRegionDownFilter()
 	for i := range n {
-		region := filter.SelectOneRegion(tc.RandLeaderRegions(i, []core.KeyRange{core.NewKeyRange("", "")}), nil, pendingFilter, downFilter)
+		region := filter.SelectOneRegion(tc.RandLeaderRegions(i, []keyutil.KeyRange{keyutil.NewKeyRange("", "")}), nil, pendingFilter, downFilter)
 		re.Equal(i, region.GetLeader().GetStoreId())
 
-		region = filter.SelectOneRegion(tc.RandFollowerRegions(i, []core.KeyRange{core.NewKeyRange("", "")}), nil, pendingFilter, downFilter)
+		region = filter.SelectOneRegion(tc.RandFollowerRegions(i, []keyutil.KeyRange{keyutil.NewKeyRange("", "")}), nil, pendingFilter, downFilter)
 		re.NotEqual(i, region.GetLeader().GetStoreId())
 
 		re.NotNil(region.GetStorePeer(i))
@@ -1955,15 +2977,15 @@ func Test(t *testing.T) {
 	// All regions will be filtered out if they have pending peers.
 	for i := range n {
 		for range cache.GetStoreLeaderCount(i) {
-			region := filter.SelectOneRegion(tc.RandLeaderRegions(i, []core.KeyRange{core.NewKeyRange("", "")}), nil, pendingFilter, downFilter)
+			region := filter.SelectOneRegion(tc.RandLeaderRegions(i, []keyutil.KeyRange{keyutil.NewKeyRange("", "")}), nil, pendingFilter, downFilter)
 			newRegion := region.Clone(core.WithPendingPeers(region.GetPeers()))
 			origin, overlaps, rangeChanged = cache.SetRegion(newRegion)
 			cache.UpdateSubTree(newRegion, origin, overlaps, rangeChanged)
 		}
-		re.Nil(filter.SelectOneRegion(tc.RandLeaderRegions(i, []core.KeyRange{core.NewKeyRange("", "")}), nil, pendingFilter, downFilter))
+		re.Nil(filter.SelectOneRegion(tc.RandLeaderRegions(i, []keyutil.KeyRange{keyutil.NewKeyRange("", "")}), nil, pendingFilter, downFilter))
 	}
 	for i := range n {
-		re.Nil(filter.SelectOneRegion(tc.RandFollowerRegions(i, []core.KeyRange{core.NewKeyRange("", "")}), nil, pendingFilter, downFilter))
+		re.Nil(filter.SelectOneRegion(tc.RandFollowerRegions(i, []keyutil.KeyRange{keyutil.NewKeyRange("", "")}), nil, pendingFilter, downFilter))
 	}
 }
 
@@ -1993,63 +3015,63 @@ func TestCheckStaleRegion(t *testing.T) {
 }
 
 func TestAwakenStore(t *testing.T) {
-	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
 
-	_, opt, err := newTestScheduleConfig()
-	re.NoError(err)
-	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
-	n := uint64(3)
-	stores := newTestStores(n, "6.5.0")
-	re.True(stores[0].NeedAwakenStore())
-	for _, store := range stores {
-		re.NoError(cluster.PutMetaStore(store.GetMeta()))
-	}
-	for i := uint64(1); i <= n; i++ {
-		re.False(cluster.slowStat.ExistsSlowStores())
-		needAwaken, _ := cluster.NeedAwakenAllRegionsInStore(i)
-		re.False(needAwaken)
-	}
+		_, opt, err := newTestScheduleConfig()
+		re.NoError(err)
+		cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+		n := uint64(3)
+		stores := newTestStores(n, "6.5.0")
+		re.True(stores[0].NeedAwakenStore())
+		for _, store := range stores {
+			re.NoError(cluster.PutMetaStore(store.GetMeta()))
+		}
+		for i := uint64(1); i <= n; i++ {
+			re.False(cluster.slowStat.ExistsSlowStores())
+			needAwaken, _ := cluster.NeedAwakenAllRegionsInStore(i)
+			re.False(needAwaken)
+		}
 
-	now := time.Now()
-	store4 := stores[0].Clone(core.SetLastHeartbeatTS(now), core.SetLastAwakenTime(now.Add(-11*time.Minute)))
-	re.NoError(cluster.setStore(store4))
-	store1 := cluster.GetStore(1)
-	re.True(store1.NeedAwakenStore())
+		now := time.Now()
+		store4 := stores[0].Clone(core.SetLastHeartbeatTS(now), core.SetLastAwakenTime(now.Add(-11*time.Minute)))
+		re.NoError(cluster.setStore(store4))
+		store1 := cluster.GetStore(1)
+		re.True(store1.NeedAwakenStore())
 
-	// Test slowStore heartbeat by marking Store-1 already slow.
-	slowStoreReq := &pdpb.StoreHeartbeatRequest{}
-	slowStoreResp := &pdpb.StoreHeartbeatResponse{}
-	slowStoreReq.Stats = &pdpb.StoreStats{
-		StoreId:     1,
-		RegionCount: 1,
-		Interval: &pdpb.TimeInterval{
-			StartTimestamp: 0,
-			EndTimestamp:   10,
-		},
-		PeerStats: []*pdpb.PeerStat{},
-		SlowScore: 80,
-	}
-	re.NoError(cluster.HandleStoreHeartbeat(slowStoreReq, slowStoreResp))
-	time.Sleep(20 * time.Millisecond)
-	re.True(cluster.slowStat.ExistsSlowStores())
-	{
-		// Store 1 cannot be awaken.
-		needAwaken, _ := cluster.NeedAwakenAllRegionsInStore(1)
-		re.False(needAwaken)
-	}
-	{
-		// Other stores can be awaken.
-		needAwaken, _ := cluster.NeedAwakenAllRegionsInStore(2)
-		re.True(needAwaken)
-	}
+		// Test slowStore heartbeat by marking Store-1 already slow.
+		slowStoreReq := &pdpb.StoreHeartbeatRequest{}
+		slowStoreResp := &pdpb.StoreHeartbeatResponse{}
+		slowStoreReq.Stats = &pdpb.StoreStats{
+			StoreId:     1,
+			RegionCount: 1,
+			Interval: &pdpb.TimeInterval{
+				StartTimestamp: 0,
+				EndTimestamp:   10,
+			},
+			PeerStats: []*pdpb.PeerStat{},
+			SlowScore: 80,
+		}
+		re.NoError(cluster.HandleStoreHeartbeat(slowStoreReq, slowStoreResp))
+		synctest.Sleep(20 * time.Millisecond)
+		re.True(cluster.slowStat.ExistsSlowStores())
+		{
+			// Store 1 cannot be awaken.
+			needAwaken, _ := cluster.NeedAwakenAllRegionsInStore(1)
+			re.False(needAwaken)
+		}
+		{
+			// Other stores can be awaken.
+			needAwaken, _ := cluster.NeedAwakenAllRegionsInStore(2)
+			re.True(needAwaken)
+		}
+	})
 }
 
 func TestUpdateAndDeleteLabel(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	_, opt, err := newTestScheduleConfig()
 	re.NoError(err)
@@ -2060,7 +3082,7 @@ func TestUpdateAndDeleteLabel(t *testing.T) {
 	}
 	re.Empty(cluster.GetStore(1).GetLabels())
 	// Update label.
-	cluster.UpdateStoreLabels(
+	err = cluster.UpdateStoreLabels(
 		1,
 		[]*metapb.StoreLabel{
 			{Key: "zone", Value: "zone1"},
@@ -2068,6 +3090,7 @@ func TestUpdateAndDeleteLabel(t *testing.T) {
 		},
 		false,
 	)
+	re.NoError(err)
 	re.Equal(
 		[]*metapb.StoreLabel{
 			{Key: "zone", Value: "zone1"},
@@ -2076,19 +3099,21 @@ func TestUpdateAndDeleteLabel(t *testing.T) {
 		cluster.GetStore(1).GetLabels(),
 	)
 	// Update label again.
-	cluster.UpdateStoreLabels(
+	err = cluster.UpdateStoreLabels(
 		1,
 		[]*metapb.StoreLabel{
 			{Key: "mode", Value: "readonly"},
 		},
 		false,
 	)
+	re.NoError(err)
 	// Update label with empty value.
-	cluster.UpdateStoreLabels(
+	err = cluster.UpdateStoreLabels(
 		1,
 		[]*metapb.StoreLabel{},
 		false,
 	)
+	re.NoError(err)
 	re.Equal(
 		[]*metapb.StoreLabel{
 			{Key: "zone", Value: "zone1"},
@@ -2118,11 +3143,12 @@ func TestUpdateAndDeleteLabel(t *testing.T) {
 		cluster.GetStore(1).GetLabels(),
 	)
 	// Update label without force.
-	cluster.UpdateStoreLabels(
+	err = cluster.UpdateStoreLabels(
 		1,
 		[]*metapb.StoreLabel{},
 		false,
 	)
+	re.NoError(err)
 	re.Equal(
 		[]*metapb.StoreLabel{
 			{Key: "zone", Value: "zone1"},
@@ -2131,18 +3157,20 @@ func TestUpdateAndDeleteLabel(t *testing.T) {
 		cluster.GetStore(1).GetLabels(),
 	)
 	// Update label with force.
-	cluster.UpdateStoreLabels(
+	err = cluster.UpdateStoreLabels(
 		1,
 		[]*metapb.StoreLabel{},
 		true,
 	)
+	re.NoError(err)
 	re.Empty(cluster.GetStore(1).GetLabels())
 	// Update label first and then reboot the store.
-	cluster.UpdateStoreLabels(
+	err = cluster.UpdateStoreLabels(
 		1,
 		[]*metapb.StoreLabel{{Key: "mode", Value: "readonly"}},
 		false,
 	)
+	re.NoError(err)
 	re.Equal([]*metapb.StoreLabel{{Key: "mode", Value: "readonly"}}, cluster.GetStore(1).GetLabels())
 	// Mock the store doesn't have any label configured.
 	newStore := typeutil.DeepClone(cluster.GetStore(1).GetMeta(), core.StoreFactory)
@@ -2170,10 +3198,12 @@ func newTestScheduleConfig() (*sc.ScheduleConfig, *config.PersistOptions, error)
 	return &cfg.Schedule, opt, nil
 }
 
-func newTestCluster(ctx context.Context, opt *config.PersistOptions) *testCluster {
+func newTestCluster(ctx context.Context, re *require.Assertions, opt *config.PersistOptions) *testCluster {
+	var err error
 	rc := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
 	storage := storage.NewStorageWithMemoryBackend()
-	rc.regionLabeler, _ = labeler.NewRegionLabeler(ctx, storage, time.Second*5)
+	rc.regionLabeler, err = labeler.NewRegionLabeler(ctx, storage, time.Second*5)
+	re.NoError(err)
 
 	return &testCluster{RaftCluster: rc}
 }
@@ -2185,8 +3215,16 @@ func newTestRaftCluster(
 	s storage.Storage,
 ) *RaftCluster {
 	opt.GetScheduleConfig().EnableHeartbeatConcurrentRunner = false
-	rc := &RaftCluster{serverCtx: ctx, BasicCluster: core.NewBasicCluster(), storage: s}
-	rc.InitCluster(id, opt, nil, nil)
+	rc := &RaftCluster{
+		serverCtx:      ctx,
+		BasicCluster:   core.NewBasicCluster(),
+		storage:        s,
+		storeStateLock: syncutil.NewLockGroup(syncutil.WithRemoveEntryOnUnlock(true)),
+	}
+	err := rc.InitCluster(id, opt, nil, nil)
+	if err != nil {
+		panic(err)
+	}
 	rc.ruleManager = placement.NewRuleManager(ctx, storage.NewStorageWithMemoryBackend(), rc, opt)
 	if opt.IsPlacementRulesEnabled() {
 		err := rc.ruleManager.Initialize(opt.GetMaxReplicas(), opt.GetLocationLabels(), opt.GetIsolationLevel(), false)
@@ -2204,8 +3242,8 @@ func newTestStores(n uint64, version string) []*core.StoreInfo {
 	for i := uint64(1); i <= n; i++ {
 		store := &metapb.Store{
 			Id:            i,
-			Address:       fmt.Sprintf("127.0.0.1:%d", i),
-			StatusAddress: fmt.Sprintf("127.0.0.1:%d", i),
+			Address:       fmt.Sprintf("mock://tikv-%d:%d", i, i),
+			StatusAddress: fmt.Sprintf("mock://tikv-%d:%d", i, i+1),
 			State:         metapb.StoreState_Up,
 			Version:       version,
 			DeployPath:    getTestDeployPath(i),
@@ -2232,8 +3270,8 @@ func newTestRegions(n, m, np uint64) []*core.RegionInfo {
 		region := &metapb.Region{
 			Id:          i,
 			Peers:       peers,
-			StartKey:    []byte(fmt.Sprintf("a%20d", i+1)),
-			EndKey:      []byte(fmt.Sprintf("a%20d", i+2)),
+			StartKey:    fmt.Appendf(nil, "a%20d", i+1),
+			EndKey:      fmt.Appendf(nil, "a%20d", i+2),
 			RegionEpoch: &metapb.RegionEpoch{ConfVer: 2, Version: 2},
 		}
 		regions = append(regions, core.NewRegionInfo(region, peers[0], core.SetApproximateSize(100), core.SetApproximateKeys(1000)))
@@ -2244,8 +3282,8 @@ func newTestRegions(n, m, np uint64) []*core.RegionInfo {
 func newTestRegionMeta(regionID uint64) *metapb.Region {
 	return &metapb.Region{
 		Id:          regionID,
-		StartKey:    []byte(fmt.Sprintf("%20d", regionID)),
-		EndKey:      []byte(fmt.Sprintf("%20d", regionID+1)),
+		StartKey:    fmt.Appendf(nil, "%20d", regionID),
+		EndKey:      fmt.Appendf(nil, "%20d", regionID+1),
 		RegionEpoch: &metapb.RegionEpoch{Version: 1, ConfVer: 1},
 	}
 }
@@ -2363,8 +3401,14 @@ func (c *testCluster) addRegionStore(storeID uint64, regionCount int, regionSize
 		core.SetLastHeartbeatTS(time.Now()),
 	)
 
-	c.SetStoreLimit(storeID, storelimit.AddPeer, 60)
-	c.SetStoreLimit(storeID, storelimit.RemovePeer, 60)
+	err := c.SetStoreLimit(storeID, storelimit.AddPeer, 60)
+	if err != nil {
+		return err
+	}
+	err = c.SetStoreLimit(storeID, storelimit.RemovePeer, 60)
+	if err != nil {
+		return err
+	}
 	c.Lock()
 	defer c.Unlock()
 	return c.setStore(newStore)
@@ -2372,10 +3416,16 @@ func (c *testCluster) addRegionStore(storeID uint64, regionCount int, regionSize
 
 func (c *testCluster) addLeaderRegion(regionID uint64, leaderStoreID uint64, followerStoreIDs ...uint64) error {
 	region := newTestRegionMeta(regionID)
-	leader, _ := c.AllocPeer(leaderStoreID)
+	leader, err := c.AllocPeer(leaderStoreID)
+	if err != nil {
+		return err
+	}
 	region.Peers = []*metapb.Peer{leader}
 	for _, followerStoreID := range followerStoreIDs {
-		peer, _ := c.AllocPeer(followerStoreID)
+		peer, err := c.AllocPeer(followerStoreID)
+		if err != nil {
+			return err
+		}
 		region.Peers = append(region.Peers, peer)
 	}
 	regionInfo := core.NewRegionInfo(region, leader, core.SetApproximateSize(10), core.SetApproximateKeys(10))
@@ -2402,8 +3452,34 @@ func (c *testCluster) addLeaderStore(storeID uint64, leaderCount int) error {
 		core.SetLastHeartbeatTS(time.Now()),
 	)
 
-	c.SetStoreLimit(storeID, storelimit.AddPeer, 60)
-	c.SetStoreLimit(storeID, storelimit.RemovePeer, 60)
+	err := c.SetStoreLimit(storeID, storelimit.AddPeer, 60)
+	if err != nil {
+		return err
+	}
+	err = c.SetStoreLimit(storeID, storelimit.RemovePeer, 60)
+	if err != nil {
+		return err
+	}
+	c.Lock()
+	defer c.Unlock()
+	return c.setStore(newStore)
+}
+
+func (c *testCluster) addLabelsStore(storeID uint64, labels map[string]string) error {
+	storeLabels := make([]*metapb.StoreLabel, 0, len(labels))
+	for k, v := range labels {
+		storeLabels = append(storeLabels, &metapb.StoreLabel{Key: k, Value: v})
+	}
+	newStore := core.NewStoreInfo(&metapb.Store{Id: storeID, Labels: storeLabels, NodeState: metapb.NodeState_Serving},
+		core.SetStoreStats(&pdpb.StoreStats{}),
+		core.SetLastHeartbeatTS(time.Now()),
+	)
+	if err := c.SetStoreLimit(storeID, storelimit.AddPeer, 60); err != nil {
+		return err
+	}
+	if err := c.SetStoreLimit(storeID, storelimit.RemovePeer, 60); err != nil {
+		return err
+	}
 	c.Lock()
 	defer c.Unlock()
 	return c.setStore(newStore)
@@ -2433,7 +3509,10 @@ func (c *testCluster) LoadRegion(regionID uint64, followerStoreIDs ...uint64) er
 	region := newTestRegionMeta(regionID)
 	region.Peers = []*metapb.Peer{}
 	for _, id := range followerStoreIDs {
-		peer, _ := c.AllocPeer(id)
+		peer, err := c.AllocPeer(id)
+		if err != nil {
+			return err
+		}
 		region.Peers = append(region.Peers, peer)
 	}
 	return c.putRegion(core.NewRegionInfo(region, nil, core.SetSource(core.Storage)))
@@ -2540,7 +3619,7 @@ func TestCollectMetricsConcurrent(t *testing.T) {
 	defer cleanup()
 	rc := co.GetCluster().(*RaftCluster)
 	rc.schedulingController = newSchedulingController(rc.serverCtx, rc.GetBasicCluster(), rc.GetOpts(), rc.GetRuleManager())
-	rc.schedulingController.coordinator = co
+	rc.coordinator = co
 	controller := co.GetSchedulersController()
 	// Make sure there are no problem when concurrent write and read
 	var wg sync.WaitGroup
@@ -2550,7 +3629,9 @@ func TestCollectMetricsConcurrent(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			for range 1000 {
-				re.NoError(tc.addRegionStore(uint64(i%5), rand.Intn(200)))
+				if !assert.NoError(t, tc.addRegionStore(uint64(i%5), rand.IntN(200))) {
+					return
+				}
 			}
 		}(i)
 	}
@@ -2578,7 +3659,7 @@ func TestCollectMetrics(t *testing.T) {
 
 	rc := co.GetCluster().(*RaftCluster)
 	rc.schedulingController = newSchedulingController(rc.serverCtx, rc.GetBasicCluster(), rc.GetOpts(), rc.GetRuleManager())
-	rc.schedulingController.coordinator = co
+	rc.coordinator = co
 	controller := co.GetSchedulersController()
 	count := 10
 	for i := 0; i <= count; i++ {
@@ -2586,11 +3667,11 @@ func TestCollectMetrics(t *testing.T) {
 			item := &statistics.HotPeerStat{
 				StoreID:   uint64(i % 5),
 				RegionID:  uint64(i*1000 + k),
-				Loads:     []float64{10, 20, 30},
+				Loads:     []float64{10, 20, 30, 0},
 				HotDegree: 10,
 				AntiCount: utils.HotRegionAntiCount, // for write
 			}
-			tc.hotStat.HotCache.Update(item, utils.Write)
+			tc.hotStat.Update(item, utils.Write)
 		}
 	}
 
@@ -2622,7 +3703,7 @@ func prepare(setCfg func(*sc.ScheduleConfig), setTc func(*testCluster), run func
 	if setCfg != nil {
 		setCfg(cfg)
 	}
-	tc := newTestCluster(ctx, opt)
+	tc := newTestCluster(ctx, re, opt)
 	hbStreams := hbstream.NewTestHeartbeatStreams(ctx, tc, true /* need to run */)
 	if setTc != nil {
 		setTc(tc)
@@ -2651,8 +3732,7 @@ func checkRegionAndOperator(re *require.Assertions, tc *testCluster, co *schedul
 
 func TestCheckRegion(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	tc, co, cleanup := prepare(nil, nil, nil, re)
 	hbStreams, opt := co.GetHeartbeatStreams(), tc.opt
@@ -2676,7 +3756,7 @@ func TestCheckRegion(t *testing.T) {
 	re.NoError(tc.putRegion(r))
 	checkRegionAndOperator(re, tc, co, 1, 0)
 
-	tc = newTestCluster(ctx, opt)
+	tc = newTestCluster(ctx, re, opt)
 	co = schedule.NewCoordinator(ctx, tc.RaftCluster, hbStreams)
 
 	re.NoError(tc.addRegionStore(4, 4))
@@ -2709,12 +3789,13 @@ func TestCheckRegionWithScheduleDeny(t *testing.T) {
 	re.NotNil(region)
 	// test with label schedule=deny
 	labelerManager := tc.GetRegionLabeler()
-	labelerManager.SetLabelRule(&labeler.LabelRule{
+	err := labelerManager.SetLabelRule(&labeler.LabelRule{
 		ID:       "schedulelabel",
 		Labels:   []labeler.RegionLabel{{Key: "schedule", Value: "deny"}},
 		RuleType: labeler.KeyRange,
 		Data:     []any{map[string]any{"start_key": "", "end_key": ""}},
 	})
+	re.NoError(err)
 
 	// should allow to do rule checker
 	re.True(labelerManager.ScheduleDisabled(region))
@@ -2728,7 +3809,8 @@ func TestCheckRegionWithScheduleDeny(t *testing.T) {
 	re.True(labelerManager.ScheduleDisabled(region))
 	checkRegionAndOperator(re, tc, co, 2, 0)
 	// delete label rule, should allow to do merge
-	labelerManager.DeleteLabelRule("schedulelabel")
+	err = labelerManager.DeleteLabelRule("schedulelabel")
+	re.NoError(err)
 	re.False(labelerManager.ScheduleDisabled(region))
 	checkRegionAndOperator(re, tc, co, 2, 2)
 }
@@ -2870,53 +3952,934 @@ func TestReplica(t *testing.T) {
 }
 
 func TestCheckCache(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+
+		tc, co, cleanup := prepare(func(cfg *sc.ScheduleConfig) {
+			// Turn off replica scheduling.
+			cfg.ReplicaScheduleLimit = 0
+		}, nil, nil, re)
+		defer cleanup()
+		oc := co.GetOperatorController()
+		checker := co.GetCheckerController()
+
+		re.NoError(tc.addRegionStore(1, 0))
+		re.NoError(tc.addRegionStore(2, 0))
+		re.NoError(tc.addRegionStore(3, 0))
+
+		// Add a peer with two replicas.
+		re.NoError(tc.addLeaderRegion(1, 2, 3))
+		re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/checker/breakPatrol", `return`))
+
+		// case 1: operator cannot be created due to replica-schedule-limit restriction
+		checker.PatrolRegions()
+		re.Empty(oc.GetOperators())
+		re.Len(checker.GetPendingProcessedRegions(), 1)
+
+		// cancel the replica-schedule-limit restriction
+		cfg := tc.GetScheduleConfig()
+		cfg.ReplicaScheduleLimit = 10
+		tc.SetScheduleConfig(cfg)
+		checker.PatrolRegions()
+		re.Len(oc.GetOperators(), 1)
+		re.Empty(checker.GetPendingProcessedRegions())
+
+		// case 2: operator cannot be created due to store limit restriction
+		oc.RemoveOperator(oc.GetOperator(1))
+		err := tc.SetStoreLimit(1, storelimit.AddPeer, 0.0001)
+		re.NoError(err)
+		// StoreRateLimit treats rate=0 as unlimited. To simulate a throttled store,
+		// we set a small positive rate and exhaust the initial tokens.
+		store := tc.GetStore(1)
+		re.NotNil(store)
+		re.True(store.GetStoreLimit().Take(storelimit.RegionInfluence[storelimit.AddPeer], storelimit.AddPeer, constant.Low))
+		re.False(store.IsAvailable(storelimit.AddPeer, constant.Low))
+		checker.PatrolRegions()
+		re.Len(checker.GetPendingProcessedRegions(), 1)
+
+		// cancel the store limit restriction
+		err = tc.SetStoreLimit(1, storelimit.AddPeer, 10)
+		re.NoError(err)
+		synctest.Sleep(time.Second)
+		checker.PatrolRegions()
+		re.Len(oc.GetOperators(), 1)
+		re.Empty(checker.GetPendingProcessedRegions())
+
+		co.GetSchedulersController().Wait()
+		co.GetWaitGroup().Wait()
+		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/checker/breakPatrol"))
+	})
+}
+
+func TestStoreLimitChangeRefreshLimiter(t *testing.T) {
+	for _, limitType := range []storelimit.Type{storelimit.AddPeer, storelimit.TransferLeaderIn} {
+		t.Run(limitType.String(), func(t *testing.T) {
+			re := require.New(t)
+			ctx := t.Context()
+
+			_, opt, err := newTestScheduleConfig()
+			re.NoError(err)
+			// StoreRateLimit (v1) participates in scheduler filters.
+			opt.GetScheduleConfig().StoreLimitVersion = storelimit.VersionV1
+
+			rc := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+			storeID := uint64(1)
+			store := core.NewStoreInfo(&metapb.Store{Id: storeID}, core.SetLastHeartbeatTS(time.Now()))
+			rc.PutStore(store)
+
+			// Simulate an exhausted limiter that would make scheduler filters throttle this store.
+			lowRatePerSec := float64(0.0001) / time.Minute.Seconds()
+			rc.ResetStoreLimit(storeID, limitType, lowRatePerSec)
+			store = rc.GetStore(storeID)
+			re.NotNil(store)
+			re.True(store.GetStoreLimit().Take(storelimit.RegionInfluence[limitType], limitType, constant.Low))
+			re.False(store.IsAvailable(limitType, constant.Low))
+
+			// Increasing the persisted limit must also refresh the in-memory limiter.
+			re.NoError(rc.SetStoreLimit(storeID, limitType, 30))
+			store = rc.GetStore(storeID)
+			re.NotNil(store)
+			re.True(store.IsAvailable(limitType, constant.Low))
+		})
+	}
+}
+
+func TestAddStoreLimitUsesPersistedDefaultStoreLimit(t *testing.T) {
 	re := require.New(t)
+	oldAddPeer := sc.DefaultStoreLimit.GetDefaultStoreLimit(storelimit.AddPeer)
+	oldRemovePeer := sc.DefaultStoreLimit.GetDefaultStoreLimit(storelimit.RemovePeer)
+	oldTransferLeaderIn := sc.DefaultStoreLimit.GetDefaultStoreLimit(storelimit.TransferLeaderIn)
+	defer func() {
+		sc.DefaultStoreLimit.SetDefaultStoreLimit(storelimit.AddPeer, oldAddPeer)
+		sc.DefaultStoreLimit.SetDefaultStoreLimit(storelimit.RemovePeer, oldRemovePeer)
+		sc.DefaultStoreLimit.SetDefaultStoreLimit(storelimit.TransferLeaderIn, oldTransferLeaderIn)
+	}()
 
-	tc, co, cleanup := prepare(func(cfg *sc.ScheduleConfig) {
-		// Turn off replica scheduling.
-		cfg.ReplicaScheduleLimit = 0
-	}, nil, nil, re)
+	sc.DefaultStoreLimit.SetDefaultStoreLimit(storelimit.AddPeer, 15)
+	sc.DefaultStoreLimit.SetDefaultStoreLimit(storelimit.RemovePeer, 15)
+	sc.DefaultStoreLimit.SetDefaultStoreLimit(storelimit.TransferLeaderIn, storelimit.Unlimited)
+
+	ctx := t.Context()
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	rc := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	opt.SetAllStoresLimit(storelimit.AddPeer, 60)
+	opt.SetAllStoresLimit(storelimit.TransferLeaderIn, 90)
+
+	// Simulate a restarted process whose package-level default goes back to the built-in value.
+	sc.DefaultStoreLimit.SetDefaultStoreLimit(storelimit.AddPeer, 15)
+	sc.DefaultStoreLimit.SetDefaultStoreLimit(storelimit.RemovePeer, 15)
+	sc.DefaultStoreLimit.SetDefaultStoreLimit(storelimit.TransferLeaderIn, storelimit.Unlimited)
+
+	rc.AddStoreLimit(&metapb.Store{Id: 1})
+	re.Equal(sc.StoreLimitConfig{AddPeer: 60, RemovePeer: 15, TransferLeaderIn: 90}, opt.GetScheduleConfig().StoreLimit[1])
+
+	opt.SetStoreLimit(2, storelimit.RemovePeer, 80)
+	rc.AddStoreLimit(&metapb.Store{Id: 2})
+	re.Equal(sc.StoreLimitConfig{AddPeer: 60, RemovePeer: 80, TransferLeaderIn: 90}, opt.GetScheduleConfig().StoreLimit[2])
+
+	rc.AddStoreLimit(&metapb.Store{
+		Id:     3,
+		Labels: []*metapb.StoreLabel{{Key: core.EngineKey, Value: core.EngineTiFlash}},
+	})
+	re.Equal(sc.StoreLimitConfig{AddPeer: 30, RemovePeer: 30, TransferLeaderIn: storelimit.Unlimited}, opt.GetScheduleConfig().StoreLimit[3])
+}
+
+func TestRemoveTombstoneRecordsKeepsStoreWhenLimitRemovalFails(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	storeStorage := storage.NewStorageWithMemoryBackend()
+	rc := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storeStorage)
+	store := newTestStores(1, "2.0.0")[0]
+	re.NoError(rc.setStore(store))
+	rc.AddStoreLimit(store.GetMeta())
+	tombstone := store.Clone(core.SetStoreState(metapb.StoreState_Tombstone))
+	re.NoError(rc.setStore(tombstone))
+
+	rc.storage = &failingSaveConfigStorage{Storage: storeStorage}
+
+	re.Error(rc.RemoveTombStoneRecords())
+	re.NotNil(rc.GetStore(store.GetID()))
+	_, ok := opt.GetScheduleConfig().StoreLimit[store.GetID()]
+	re.True(ok)
+	loaded := &metapb.Store{}
+	loadedOK, err := storeStorage.LoadStoreMeta(store.GetID(), loaded)
+	re.NoError(err)
+	re.True(loadedOK)
+	re.Equal(metapb.StoreState_Tombstone, loaded.GetState())
+
+	rc.storage = storeStorage
+	re.NoError(rc.RemoveTombStoneRecords())
+	re.Nil(rc.GetStore(store.GetID()))
+	_, ok = opt.GetScheduleConfig().StoreLimit[store.GetID()]
+	re.False(ok)
+	loadedOK, err = storeStorage.LoadStoreMeta(store.GetID(), loaded)
+	re.NoError(err)
+	re.False(loadedOK)
+}
+
+// TestSetStoreLimitCannotRaceStoreDeletion guards against SetStoreLimit
+// racing deleteStore for the same store: pins deleteStore right after the
+// store's durable metadata and config-limit entries are gone but before it's
+// removed from StoresInfo, the exact window in which SetStoreLimit's guard
+// (store != nil && store.IsRemoved()) can still correctly reject it. This
+// deliberately never lets the race reach full removal (GetStore returning
+// nil) -- that's a separate, already-documented gap (the guard can't tell
+// "never registered" from "already gone" once nil), not what storeStateLock
+// closes here. Racing all the way to nil would make this test flaky in
+// exactly the way it's meant to rule out: the outcome would depend on
+// whether SetStoreLimit's check happens to run before or after
+// c.DeleteStore(store) actually executes.
+func TestSetStoreLimitCannotRaceStoreDeletion(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	storeStorage := storage.NewStorageWithMemoryBackend()
+	rc := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storeStorage)
+	store := newTestStores(1, "2.0.0")[0]
+	re.NoError(rc.setStore(store))
+	rc.AddStoreLimit(store.GetMeta())
+	tombstone := store.Clone(core.SetStoreState(metapb.StoreState_Tombstone))
+	re.NoError(rc.setStore(tombstone))
+
+	storeID := store.GetID()
+	rc.storeStateLock.Lock(uint32(storeID))
+
+	beforeRemove := make(chan struct{})
+	releaseRemove := make(chan struct{})
+	const beforeRemoveFP = "github.com/tikv/pd/server/cluster/deleteStoreBeforeRemoveFromMap"
+	re.NoError(failpoint.EnableCall(beforeRemoveFP, func() {
+		close(beforeRemove)
+		<-releaseRemove
+	}))
+	defer func() { re.NoError(failpoint.Disable(beforeRemoveFP)) }()
+
+	deleteDone := make(chan error, 1)
+	go func() {
+		deleteDone <- rc.deleteStore(tombstone)
+	}()
+
+	select {
+	case <-beforeRemove:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deleteStore did not reach the pre-removal barrier")
+	}
+
+	// SetStoreLimit's own storeStateLock.Lock() is the very next statement
+	// after this failpoint, with no test-side setup code in between, so
+	// waiting for it first absorbs all scheduling uncertainty -- the
+	// subsequent short window only needs to rule out "blocked on the lock",
+	// not "not yet scheduled" (see assertBlockedThenReleased's doc comment
+	// for the same reasoning).
+	beforeLock := make(chan struct{})
+	const beforeLockFP = "github.com/tikv/pd/server/cluster/setStoreLimitBeforeStateLock"
+	re.NoError(failpoint.EnableCall(beforeLockFP, func() { close(beforeLock) }))
+	defer func() { re.NoError(failpoint.Disable(beforeLockFP)) }()
+
+	setLimitDone := make(chan error, 1)
+	go func() {
+		setLimitDone <- rc.SetStoreLimit(storeID, storelimit.AddPeer, 60)
+	}()
+
+	select {
+	case <-beforeLock:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SetStoreLimit did not reach its lock attempt")
+	}
+
+	select {
+	case err := <-setLimitDone:
+		t.Fatalf("setting a store limit completed before storeStateLock should have been available: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// deleteStore is still parked at the barrier here (releaseRemove isn't
+	// closed yet), so the store is guaranteed to still be tombstoned-but-
+	// present in StoresInfo when SetStoreLimit's guard runs below -- not a
+	// race against when c.DeleteStore(store) happens to execute.
+	rc.storeStateLock.Unlock(uint32(storeID))
+	re.Error(<-setLimitDone)
+
+	close(releaseRemove)
+	re.NoError(<-deleteDone)
+
+	_, ok := opt.GetScheduleConfig().StoreLimit[storeID]
+	re.False(ok)
+}
+
+type failingSaveConfigStorage struct {
+	storage.Storage
+}
+
+func (*failingSaveConfigStorage) SaveConfig(any) error {
+	return errors.New("save config failed")
+}
+
+type blockingSaveConfigStorage struct {
+	storage.Storage
+	saveStarted chan struct{}
+	releaseSave chan struct{}
+	mu          sync.Mutex
+	saveCount   int
+}
+
+type blockingSaveSchedulerConfigStorage struct {
+	storage.Storage
+	saveStarted chan struct{}
+	releaseSave chan struct{}
+	mu          sync.Mutex
+	saveCount   int
+}
+
+func (s *blockingSaveSchedulerConfigStorage) SaveSchedulerConfig(name string, data []byte) error {
+	s.mu.Lock()
+	s.saveCount++
+	isFirstSave := s.saveCount == 1
+	s.mu.Unlock()
+	if isFirstSave {
+		close(s.saveStarted)
+		<-s.releaseSave
+	}
+	return s.Storage.SaveSchedulerConfig(name, data)
+}
+
+func (s *blockingSaveConfigStorage) SaveConfig(cfg any) error {
+	s.mu.Lock()
+	s.saveCount++
+	isFirstSave := s.saveCount == 1
+	s.mu.Unlock()
+	if isFirstSave {
+		close(s.saveStarted)
+		<-s.releaseSave
+	}
+	return s.Storage.SaveConfig(cfg)
+}
+
+func TestScheduleConfigPersistenceIsSerialized(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	storage := &blockingSaveConfigStorage{
+		Storage:     storage.NewStorageWithMemoryBackend(),
+		saveStarted: make(chan struct{}),
+		releaseSave: make(chan struct{}),
+	}
+	rc := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage)
+
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(storage.releaseSave) })
+	}
+	t.Cleanup(release)
+
+	persistDone := make(chan error, 1)
+	go func() {
+		persistDone <- opt.Persist(storage)
+	}()
+
+	select {
+	case <-storage.saveStarted:
+	case <-time.After(time.Second):
+		t.Fatal("the initial config persistence did not start")
+	}
+
+	setAllDone := make(chan error, 1)
+	go func() {
+		setAllDone <- rc.SetAllStoresLimit(storelimit.AddPeer, 60)
+	}()
+
+	select {
+	case err := <-setAllDone:
+		re.NoError(err)
+		t.Fatal("SetAllStoresLimit was not serialized with an in-flight full-config persistence")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	release()
+	select {
+	case err := <-persistDone:
+		re.NoError(err)
+	case <-time.After(time.Second):
+		t.Fatal("the initial config persistence did not finish")
+	}
+	select {
+	case err := <-setAllDone:
+		re.NoError(err)
+	case <-time.After(time.Second):
+		t.Fatal("SetAllStoresLimit did not finish")
+	}
+
+	cfg := opt.GetScheduleConfig()
+	re.Equal(float64(60), cfg.DefaultStoreLimit.AddPeer)
+
+	_, reloadedOpt, err := newTestScheduleConfig()
+	re.NoError(err)
+	re.NoError(reloadedOpt.Reload(storage))
+	re.Equal(float64(60), reloadedOpt.GetScheduleConfig().DefaultStoreLimit.AddPeer)
+}
+
+func TestInitSchedulersRestoresLegacyFallback(t *testing.T) {
+	for _, needRun := range []bool{true, false} {
+		for _, test := range []struct {
+			name     string
+			typ      types.CheckerSchedulerType
+			config   string
+			disabled bool
+			batch    int
+		}{
+			{"malformed leader", types.BalanceLeaderScheduler, `{"batch":`, false, schedulers.BalanceLeaderBatchSize},
+			{"invalid leader field", types.BalanceLeaderScheduler, `{"batch":"invalid"}`, false, schedulers.BalanceLeaderBatchSize},
+			{"invalid region field", types.BalanceRegionScheduler, `{"ranges":false}`, false, 0},
+			{"valid leader tuning", types.BalanceLeaderScheduler, `{"batch":17}`, false, 17},
+			{"disabled leader", types.BalanceLeaderScheduler, `{"batch":"invalid"}`, true, 0},
+		} {
+			t.Run(fmt.Sprintf("run=%t/%s", needRun, test.name), func(t *testing.T) {
+				re := require.New(t)
+				tc, co, cleanup := prepare(func(cfg *sc.ScheduleConfig) {
+					for i := range cfg.Schedulers {
+						if cfg.Schedulers[i].Type == types.SchedulerTypeCompatibleMap[test.typ] {
+							cfg.Schedulers[i].Disable = test.disabled
+						}
+					}
+				}, nil, nil, re)
+				defer cleanup()
+				name := test.typ.String()
+				re.NoError(tc.storage.SaveSchedulerConfig(name, []byte(test.config)))
+				expectedSchedulers := tc.GetScheduleConfig().Clone().Schedulers
+				for range 2 {
+					co.InitSchedulers(needRun)
+					handlers := co.GetSchedulersController().GetSchedulerHandlers()
+					saved, err := tc.storage.LoadSchedulerConfig(name)
+					re.NoError(err)
+					re.Equal(expectedSchedulers, tc.GetScheduleConfig().Schedulers)
+					if test.disabled {
+						re.NotContains(handlers, name)
+						re.Nil(co.GetSchedulersController().GetScheduler(name))
+						re.Equal(test.config, saved)
+						continue
+					}
+					restored, ok := handlers[name].(schedulers.Scheduler)
+					re.True(ok, "scheduler must be registered after restoration")
+					if needRun {
+						re.NotNil(co.GetSchedulersController().GetScheduler(name))
+					}
+					active, err := restored.EncodeConfig()
+					re.NoError(err)
+					re.JSONEq(string(active), saved)
+					_, err = schedulers.CreateScheduler(test.typ, co.GetOperatorController(),
+						tc.storage, schedulers.ConfigJSONDecoder([]byte(saved)))
+					re.NoError(err)
+					if test.batch != 0 {
+						var config struct {
+							Batch int `json:"batch"`
+						}
+						re.NoError(json.Unmarshal([]byte(saved), &config))
+						re.Equal(test.batch, config.Batch)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestInitSchedulersNormalizesLegacyConfig(t *testing.T) {
+	for _, needRun := range []bool{true, false} {
+		for _, legacy := range []string{
+			`"history-sample-duration":"1h","history-sample-interval":"1s"`,
+			`"history-sample-duration":"-1m"`,
+			`"max-peer-number":0`,
+			`"max-peer-number":-1`,
+			`"max-zombie-rounds":-1`,
+			`"byte-rate-rank-step-ratio":0`,
+		} {
+			t.Run(fmt.Sprintf("run=%t/%s", needRun, legacy), func(t *testing.T) {
+				re := require.New(t)
+				tc, co, cleanup := prepare(nil, nil, nil, re)
+				defer cleanup()
+				name := types.BalanceHotRegionScheduler.String()
+				payload := []byte(`{"min-hot-byte-rate":321,"read-priorities":["key","byte"],` + legacy + `}`)
+				re.NoError(tc.storage.SaveSchedulerConfig(name, payload))
+				expectedSchedulers := tc.GetScheduleConfig().Clone().Schedulers
+				var normalized string
+				for range 2 {
+					co.InitSchedulers(needRun)
+					handlers := co.GetSchedulersController().GetSchedulerHandlers()
+					restored, ok := handlers[name].(schedulers.Scheduler)
+					re.True(ok)
+					if needRun {
+						re.NotNil(co.GetSchedulersController().GetScheduler(name))
+					}
+					active, err := restored.EncodeConfig()
+					re.NoError(err)
+					saved, err := tc.storage.LoadSchedulerConfig(name)
+					re.NoError(err)
+					re.JSONEq(string(active), saved)
+					if normalized != "" {
+						re.JSONEq(normalized, saved)
+					}
+					normalized = saved
+					// The saved result must also satisfy strict validation.
+					_, err = schedulers.CreateScheduler(types.BalanceHotRegionScheduler, co.GetOperatorController(),
+						tc.storage, schedulers.ConfigJSONDecoder([]byte(saved)))
+					re.NoError(err)
+					var config struct {
+						MaxPeerNum            int      `json:"max-peer-number"`
+						MinHotByteRate        float64  `json:"min-hot-byte-rate"`
+						ReadPriorities        []string `json:"read-priorities"`
+						HistorySampleDuration string   `json:"history-sample-duration"`
+						HistorySampleInterval string   `json:"history-sample-interval"`
+					}
+					re.NoError(json.Unmarshal([]byte(saved), &config))
+					re.Equal(float64(321), config.MinHotByteRate)
+					if strings.Contains(legacy, `"max-peer-number":0`) {
+						re.Equal(0, config.MaxPeerNum)
+					} else {
+						re.Equal(1000, config.MaxPeerNum)
+					}
+					re.Equal([]string{"key", "byte"}, config.ReadPriorities)
+					if strings.Contains(legacy, `"history-sample-interval":"1s"`) {
+						re.Equal("1h0m0s", config.HistorySampleDuration)
+						re.Equal("1s", config.HistorySampleInterval)
+					}
+					re.Equal(expectedSchedulers, tc.GetScheduleConfig().Schedulers)
+					_, reloadedOpt, err := newTestScheduleConfig()
+					re.NoError(err)
+					re.NoError(reloadedOpt.Reload(tc.storage))
+					re.Equal(expectedSchedulers, reloadedOpt.GetSchedulers())
+					re.Contains(handlers, types.BalanceRegionScheduler.String())
+				}
+			})
+		}
+	}
+}
+
+func TestInitSchedulersRestoresLegacyV2GreatDecRatio(t *testing.T) {
+	for _, needRun := range []bool{true, false} {
+		for _, ratio := range []float64{-1, 0, 2} {
+			t.Run(fmt.Sprintf("run=%t/ratio=%g", needRun, ratio), func(t *testing.T) {
+				re := require.New(t)
+				tc, co, cleanup := prepare(nil, nil, nil, re)
+				defer cleanup()
+				name := types.BalanceHotRegionScheduler.String()
+				payload := fmt.Appendf(nil,
+					`{"rank-formula-version":"v2","great-dec-ratio":%g,"min-hot-byte-rate":321,"read-priorities":["key","byte"]}`, ratio)
+				re.NoError(tc.storage.SaveSchedulerConfig(name, payload))
+				co.InitSchedulers(needRun)
+				handlers := co.GetSchedulersController().GetSchedulerHandlers()
+				re.Contains(handlers, name)
+				if needRun {
+					re.NotNil(co.GetSchedulersController().GetScheduler(name))
+				}
+				restored, ok := handlers[name].(schedulers.Scheduler)
+				re.True(ok)
+				active, err := restored.EncodeConfig()
+				re.NoError(err)
+				saved, err := tc.storage.LoadSchedulerConfig(name)
+				re.NoError(err)
+				for _, data := range [][]byte{active, []byte(saved)} {
+					var config struct {
+						GreatDecRatio  float64  `json:"great-dec-ratio"`
+						MinHotByteRate float64  `json:"min-hot-byte-rate"`
+						ReadPriorities []string `json:"read-priorities"`
+					}
+					re.NoError(json.Unmarshal(data, &config))
+					re.InDelta(ratio, config.GreatDecRatio, 1e-12)
+					re.Equal(float64(321), config.MinHotByteRate)
+					re.Equal([]string{"key", "byte"}, config.ReadPriorities)
+				}
+			})
+		}
+	}
+}
+
+func TestInitSchedulersPreservesConcurrentScheduleUpdate(t *testing.T) {
+	re := require.New(t)
+	oldAddPeer := sc.DefaultStoreLimit.GetDefaultStoreLimit(storelimit.AddPeer)
+	defer sc.DefaultStoreLimit.SetDefaultStoreLimit(storelimit.AddPeer, oldAddPeer)
+
+	blockingStorage := &blockingSaveSchedulerConfigStorage{
+		saveStarted: make(chan struct{}),
+		releaseSave: make(chan struct{}),
+	}
+	tc, co, cleanup := prepare(nil, func(tc *testCluster) {
+		blockingStorage.Storage = tc.storage
+		tc.storage = blockingStorage
+	}, nil, re)
 	defer cleanup()
-	oc := co.GetOperatorController()
-	checker := co.GetCheckerController()
 
-	re.NoError(tc.addRegionStore(1, 0))
-	re.NoError(tc.addRegionStore(2, 0))
-	re.NoError(tc.addRegionStore(3, 0))
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(blockingStorage.releaseSave) })
+	}
+	defer release()
 
-	// Add a peer with two replicas.
-	re.NoError(tc.addLeaderRegion(1, 2, 3))
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/checker/breakPatrol", `return`))
+	initDone := make(chan struct{})
+	go func() {
+		co.InitSchedulers(false)
+		close(initDone)
+	}()
 
-	// case 1: operator cannot be created due to replica-schedule-limit restriction
-	checker.PatrolRegions()
-	re.Empty(oc.GetOperators())
-	re.Len(checker.GetPendingProcessedRegions(), 1)
+	select {
+	case <-blockingStorage.saveStarted:
+	case <-time.After(time.Second):
+		t.Fatal("InitSchedulers did not start saving scheduler config")
+	}
 
-	// cancel the replica-schedule-limit restriction
-	cfg := tc.GetScheduleConfig()
-	cfg.ReplicaScheduleLimit = 10
-	tc.SetScheduleConfig(cfg)
-	checker.PatrolRegions()
-	re.Len(oc.GetOperators(), 1)
-	re.Empty(checker.GetPendingProcessedRegions())
+	re.NoError(tc.SetAllStoresLimit(storelimit.AddPeer, 60))
+	release()
+	select {
+	case <-initDone:
+	case <-time.After(time.Second):
+		t.Fatal("InitSchedulers did not finish")
+	}
 
-	// case 2: operator cannot be created due to store limit restriction
-	oc.RemoveOperator(oc.GetOperator(1))
-	tc.SetStoreLimit(1, storelimit.AddPeer, 0)
-	checker.PatrolRegions()
-	re.Len(checker.GetPendingProcessedRegions(), 1)
+	re.Equal(float64(60), tc.GetScheduleConfig().DefaultStoreLimit.AddPeer)
+	_, reloadedOpt, err := newTestScheduleConfig()
+	re.NoError(err)
+	re.NoError(reloadedOpt.Reload(tc.GetStorage()))
+	re.Equal(float64(60), reloadedOpt.GetScheduleConfig().DefaultStoreLimit.AddPeer)
+}
 
-	// cancel the store limit restriction
-	tc.SetStoreLimit(1, storelimit.AddPeer, 10)
-	time.Sleep(time.Second)
-	checker.PatrolRegions()
-	re.Len(oc.GetOperators(), 1)
-	re.Empty(checker.GetPendingProcessedRegions())
+// TestSetAllStoresLimitDoesNotRestoreRemovedStoreLimit guards against
+// PersistOptions.GetStoreLimit's create-on-miss side effect leaking into
+// SetAllStoresLimit's refreshStoreRateLimit loop. A tombstoned store stays in
+// GetStoreIDs() until its final removal, so that loop still visits it after
+// RemoveStoreLimit has deliberately deleted its config entry; a mutating
+// lookup there would resurrect the entry. No concurrency is needed to trigger
+// this -- it's deterministic within a single goroutine.
+func TestSetAllStoresLimitDoesNotRestoreRemovedStoreLimit(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
 
-	co.GetSchedulersController().Wait()
-	co.GetWaitGroup().Wait()
-	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/checker/breakPatrol"))
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	backend := storage.NewStorageWithMemoryBackend()
+	rc := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, backend)
+
+	const storeID = uint64(1)
+	store := core.NewStoreInfo(&metapb.Store{Id: storeID, State: metapb.StoreState_Up})
+	rc.PutStore(store)
+	rc.AddStoreLimit(store.GetMeta())
+
+	rc.PutStore(store.Clone(core.SetStoreState(metapb.StoreState_Tombstone)))
+	re.NoError(rc.RemoveStoreLimit(storeID))
+	_, ok := opt.GetScheduleConfig().StoreLimit[storeID]
+	re.False(ok)
+
+	re.NoError(rc.SetAllStoresLimit(storelimit.AddPeer, 60))
+	_, ok = opt.GetScheduleConfig().StoreLimit[storeID]
+	re.False(ok)
+
+	re.NoError(opt.Persist(backend))
+	_, reloaded, err := newTestScheduleConfig()
+	re.NoError(err)
+	re.NoError(reloaded.Reload(backend))
+	_, ok = reloaded.GetScheduleConfig().StoreLimit[storeID]
+	re.False(ok)
+}
+
+// TestPutMetaStoreDoesNotRestoreRemovedStoreLimit guards against
+// AddStoreLimit recreating a StoreLimit entry for an already-tombstoned
+// store. PutMetaStore calls AddStoreLimit unconditionally after
+// putStoreImpl, and putStoreImpl never resurrects an existing store's
+// State/NodeState -- so a PutStore whose gRPC preflight raced a concurrent
+// BuryStore still lands on a store that's tombstoned by the time
+// AddStoreLimit runs. AddStoreLimit's own `store` argument is the caller's
+// request payload, not the authoritative post-putStoreImpl state, so it
+// can't be used to detect this; the fix re-fetches instead.
+func TestPutMetaStoreDoesNotRestoreRemovedStoreLimit(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	backend := storage.NewStorageWithMemoryBackend()
+	rc := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, backend)
+
+	store := newTestStores(1, "2.0.0")[0]
+	rc.PutStore(store)
+	rc.AddStoreLimit(store.GetMeta())
+	rc.PutStore(store.Clone(core.SetStoreState(metapb.StoreState_Offline, true)))
+	re.NoError(rc.BuryStore(store.GetID(), false))
+	_, ok := opt.GetScheduleConfig().StoreLimit[store.GetID()]
+	re.False(ok)
+
+	re.NoError(rc.PutMetaStore(store.GetMeta()))
+	re.True(rc.GetStore(store.GetID()).IsRemoved())
+	_, ok = opt.GetScheduleConfig().StoreLimit[store.GetID()]
+	re.False(ok)
+
+	_, reloaded, err := newTestScheduleConfig()
+	re.NoError(err)
+	re.NoError(reloaded.Reload(backend))
+	_, ok = reloaded.GetScheduleConfig().StoreLimit[store.GetID()]
+	re.False(ok)
+}
+
+// assertBlockedThenReleased proves that contend (run in its own goroutine)
+// cannot pass the point instrumented by acquiredFP until release is closed,
+// using only channel ordering -- never wall-clock duration math, which a
+// slow or delayed CI worker can throw off in either direction (see the
+// PutMetaStore/BuryStore race test's history). An earlier version added an
+// intermediate "goroutine has started" signal before this check, but that
+// only proves the goroutine ran its first statement -- it can still be
+// descheduled immediately afterward, before reaching contend's actual lock
+// attempt, reintroducing the same "blocked vs. not-yet-scheduled" ambiguity
+// one step later. There's no channel-based way to prove a goroutine is
+// blocked rather than merely slow, so instead this ties the wait directly to
+// acquiredFP itself with a generous window, matching this package's own
+// established precedent for the same problem
+// (TestScheduleConfigPersistenceIsSerialized's saveStarted wait): any
+// goroutine+channel+timeout test on a preemptible scheduler has some
+// irreducible residual risk, and the accepted way to make it negligible is a
+// generous wait tied to the exact signal of interest, not more intermediate
+// proxy signals. Returns the channel contend's result will arrive on.
+// assertBlockedThenReleased proves that contend (run in its own goroutine)
+// cannot pass the point instrumented by acquiredFP until release is closed,
+// using only channel ordering -- never wall-clock duration math, which a
+// slow or delayed CI worker can throw off in either direction (see the
+// PutMetaStore/BuryStore race test's history). A prior version tied the
+// "is it blocked" check to a generous wait on acquiredFP alone: sound in
+// principle, but the wait had to cover contend's own setup code (e.g. this
+// package's PutStore calls before BuryStore is even entered) as well as
+// ordinary scheduling delay, leaving a wide window where "not yet acquired"
+// could mean "not yet scheduled" rather than "genuinely blocked".
+// beforeLockFP -- a failpoint placed in production code immediately before
+// the storeStateLock.Lock() call itself, with no test-side setup code
+// between the two -- absorbs all of that setup/scheduling uncertainty: once
+// it fires, the only thing separating the goroutine from attempting the lock
+// is the Lock() call itself, so the subsequent "acquiredFP hasn't fired"
+// check only needs a short window, not one sized to cover arbitrary contend
+// setup work. Returns the channel contend's result will arrive on.
+func assertBlockedThenReleased(t *testing.T, re *require.Assertions, beforeLockFP, acquiredFP string, release chan struct{}, contend func() error) <-chan error {
+	t.Helper()
+	beforeLock := make(chan struct{})
+	re.NoError(failpoint.EnableCall(beforeLockFP, func() { close(beforeLock) }))
+	t.Cleanup(func() { re.NoError(failpoint.Disable(beforeLockFP)) })
+
+	acquired := make(chan struct{})
+	re.NoError(failpoint.EnableCall(acquiredFP, func() { close(acquired) }))
+	t.Cleanup(func() { re.NoError(failpoint.Disable(acquiredFP)) })
+
+	done := make(chan error, 1)
+	go func() {
+		done <- contend()
+	}()
+
+	select {
+	case <-beforeLock:
+	case <-time.After(2 * time.Second):
+		t.Fatal(beforeLockFP + " did not fire -- contender did not reach its lock attempt")
+	}
+
+	select {
+	case <-acquired:
+		re.Fail(acquiredFP + " fired before storeStateLock should have been available")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case <-acquired:
+	case <-time.After(2 * time.Second):
+		t.Fatal(acquiredFP + " did not fire after release")
+	}
+
+	return done
+}
+
+// TestPutMetaStoreCannotRaceConcurrentRegistrationAndBury guards against
+// PutMetaStore's wasKnown snapshot going stale: a request that reads
+// wasKnown=false, then pauses before putStoreImpl runs, can't let a second,
+// fully-completed register-then-bury of the same store ID land in between --
+// storeStateLock must serialize the whole thing.
+func TestPutMetaStoreCannotRaceConcurrentRegistrationAndBury(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	backend := storage.NewStorageWithMemoryBackend()
+	rc := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, backend)
+
+	const storeID = uint64(1)
+	meta := &metapb.Store{
+		Id:      storeID,
+		Address: "mock://tikv-1:1",
+		State:   metapb.StoreState_Up,
+		Version: "2.0.0",
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	const putFP = "github.com/tikv/pd/server/cluster/putMetaStoreAfterWasKnownRead"
+	re.NoError(failpoint.EnableCall(putFP, func() {
+		close(entered)
+		<-release
+	}))
+	defer func() { re.NoError(failpoint.Disable(putFP)) }()
+
+	putDone := make(chan error, 1)
+	go func() {
+		putDone <- rc.PutMetaStore(meta)
+	}()
+
+	// Wait for PutMetaStore to reach the point right after reading wasKnown --
+	// proof it already holds storeStateLock.
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("PutMetaStore did not reach the wasKnown-read barrier")
+	}
+
+	// A full register-then-bury of the same ID must not be able to acquire
+	// storeStateLock while PutMetaStore holds it.
+	const buryBeforeLockFP = "github.com/tikv/pd/server/cluster/buryStoreBeforeStateLock"
+	const buryFP = "github.com/tikv/pd/server/cluster/buryStoreAfterStateLock"
+	buryDone := assertBlockedThenReleased(t, re, buryBeforeLockFP, buryFP, release, func() error {
+		store := core.NewStoreInfo(&metapb.Store{Id: storeID, State: metapb.StoreState_Up})
+		rc.PutStore(store)
+		rc.PutStore(store.Clone(core.SetStoreState(metapb.StoreState_Offline, true)))
+		return rc.BuryStore(storeID, false)
+	})
+
+	re.NoError(<-putDone)
+	re.NoError(<-buryDone)
+
+	re.True(rc.GetStore(storeID).IsRemoved())
+	_, ok := opt.GetScheduleConfig().StoreLimit[storeID]
+	re.False(ok, "the bury that ran after PutMetaStore released the lock must be the final word on this store's limit")
+}
+
+// TestPutMetaStoreCannotRaceConcurrentManualTombstoneRemoval guards against
+// RemoveTombStoneRecords' deleteStore call resurrecting a store PutMetaStore
+// is mid-flight on: PutMetaStore can correctly read wasKnown=true (the store
+// is still tombstoned at that instant), but if RemoveTombStoneRecords then
+// deletes it before PutMetaStore reaches putStoreImpl, putStoreImpl observes
+// nil and takes the brand-new-store path anyway, durably recreating both the
+// store and its limit despite wasKnown having been read correctly.
+// storeStateLock must serialize the whole thing.
+func TestPutMetaStoreCannotRaceConcurrentManualTombstoneRemoval(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	backend := storage.NewStorageWithMemoryBackend()
+	rc := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, backend)
+
+	store := newTestStores(1, "2.0.0")[0]
+	rc.PutStore(store)
+	rc.AddStoreLimit(store.GetMeta())
+	rc.PutStore(store.Clone(core.SetStoreState(metapb.StoreState_Offline, true)))
+	re.NoError(rc.BuryStore(store.GetID(), false))
+	_, ok := opt.GetScheduleConfig().StoreLimit[store.GetID()]
+	re.False(ok)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	const putFP = "github.com/tikv/pd/server/cluster/putMetaStoreAfterWasKnownRead"
+	re.NoError(failpoint.EnableCall(putFP, func() {
+		close(entered)
+		<-release
+	}))
+	defer func() { re.NoError(failpoint.Disable(putFP)) }()
+
+	// Models a request whose gRPC preflight saw this store as known (it still
+	// is -- tombstoned, but not yet manually removed).
+	putDone := make(chan error, 1)
+	go func() {
+		putDone <- rc.PutMetaStore(store.GetMeta())
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("PutMetaStore did not reach the wasKnown-read barrier")
+	}
+
+	// A manual remove-tombstone for the same store must not be able to
+	// acquire storeStateLock while PutMetaStore holds it.
+	const removeBeforeLockFP = "github.com/tikv/pd/server/cluster/removeTombStoneRecordsBeforeStateLock"
+	const removeFP = "github.com/tikv/pd/server/cluster/removeTombStoneRecordsAfterStateLock"
+	removeDone := assertBlockedThenReleased(t, re, removeBeforeLockFP, removeFP, release, rc.RemoveTombStoneRecords)
+
+	re.NoError(<-putDone)
+	re.NoError(<-removeDone)
+
+	// The manual removal that ran after PutMetaStore released the lock must
+	// be the final word: the store is gone for good, not resurrected.
+	re.Nil(rc.GetStore(store.GetID()))
+	_, ok = opt.GetScheduleConfig().StoreLimit[store.GetID()]
+	re.False(ok)
+}
+
+// TestAdjustNetworkSlowStoreCannotRepublishAfterBury guards against
+// adjustNetworkSlowStore's metric write resurrecting storeTriggerNetworkSlowEvict
+// after a bury that lands between the pre-write removed-store check and the
+// write. This must model a bury that is *not* followed by final deletion in
+// the same call: GetAvgNetworkSlowScore already happens to fall back to 0
+// (and so trips the pre-existing "recovering" branch's own cleanup a few
+// lines down) once a store is fully gone from StoresInfo, which would mask
+// this test from ever exercising the fix under test -- confirmed by running
+// this test with the fix reverted using a bury+delete scenario instead: it
+// still passed, because that unrelated branch cleaned up the series on its
+// own. A tombstoned-but-not-yet-deleted store keeps reporting its last
+// (frozen) score, which stays above the recovery threshold, so nothing else
+// cleans up the write; only the fix's own post-write recheck (which keys off
+// IsRemoved(), not mere absence) does.
+func TestAdjustNetworkSlowStoreCannotRepublishAfterBury(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	defer storeTriggerNetworkSlowEvict.Reset()
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	backend := storage.NewStorageWithMemoryBackend()
+	rc := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, backend)
+
+	stores := newTestStores(2, "2.0.0")
+	for _, s := range stores {
+		rc.PutStore(s)
+	}
+	targetID := stores[0].GetID()
+	// The only other store reports targetID's network as fully problematic,
+	// so its average score alone clears the evict threshold.
+	rc.PutStore(stores[0].Clone(func(s *core.StoreInfo) {
+		s.GetStoreStats().NetworkSlowScores = map[uint64]uint64{stores[1].GetID(): 100}
+	}))
+	re.GreaterOrEqual(rc.GetAvgNetworkSlowScore(targetID), uint64(networkSlowStoreEvictThreshold))
+	rc.PutStore(rc.GetStore(targetID).Clone(core.SetStoreState(metapb.StoreState_Offline, true)))
+
+	const fp = "github.com/tikv/pd/server/cluster/adjustNetworkSlowStoreBeforeWrite"
+	re.NoError(failpoint.EnableCall(fp, func() {
+		// Bury completes entirely within this window, between the pre-write
+		// removed-store check and the write, but final deletion does not --
+		// the store stays in StoresInfo, tombstoned, still reporting its
+		// frozen (high) score.
+		re.NoError(rc.BuryStore(targetID, false))
+	}))
+	defer func() { re.NoError(failpoint.Disable(fp)) }()
+
+	rc.adjustNetworkSlowStore(targetID)
+
+	re.True(rc.GetStore(targetID).IsRemoved())
+	re.GreaterOrEqual(rc.GetAvgNetworkSlowScore(targetID), uint64(networkSlowStoreEvictThreshold),
+		"the store's frozen score must still be high -- otherwise this test isn't exercising the fix, see the unrelated recovering-branch note above")
+	// DeleteLabelValues returns whether it found and removed a series, so a
+	// false return here proves no series exists -- unlike checking
+	// WithLabelValues' value, which would recreate a fresh (zero-valued)
+	// series regardless of whether the old one was ever cleaned up.
+	re.False(storeTriggerNetworkSlowEvict.DeleteLabelValues(strconv.FormatUint(targetID, 10)))
 }
 
 func TestPatrolRegionConcurrency(t *testing.T) {
@@ -3075,7 +5038,7 @@ func TestShouldRun(t *testing.T) {
 	re := require.New(t)
 
 	tc, co, cleanup := prepare(nil, nil, nil, re)
-	tc.RaftCluster.coordinator = co
+	tc.coordinator = co
 	defer cleanup()
 
 	re.NoError(tc.addLeaderStore(1, 5))
@@ -3110,19 +5073,20 @@ func TestShouldRun(t *testing.T) {
 		r := tc.GetRegion(testCase.regionID)
 		nr := r.Clone(core.WithLeader(r.GetPeers()[0]), core.SetSource(core.Heartbeat))
 		re.NoError(tc.processRegionHeartbeat(core.ContextTODO(), nr))
+		tc.UpdateAllStoreStatus()
 		re.Equal(testCase.ShouldRun, co.ShouldRun())
 	}
 	nr := &metapb.Region{Id: 6, Peers: []*metapb.Peer{}}
 	newRegion := core.NewRegionInfo(nr, nil, core.SetSource(core.Heartbeat))
 	re.Error(tc.processRegionHeartbeat(core.ContextTODO(), newRegion))
-	re.Equal(7, tc.GetClusterNotFromStorageRegionsCnt())
+	re.Equal(7, tc.GetNotFromStorageRegionsCnt())
 }
 
 func TestShouldRunWithNonLeaderRegions(t *testing.T) {
 	re := require.New(t)
 
 	tc, co, cleanup := prepare(nil, nil, nil, re)
-	tc.RaftCluster.coordinator = co
+	tc.coordinator = co
 	defer cleanup()
 
 	re.NoError(tc.addLeaderStore(1, 10))
@@ -3146,22 +5110,24 @@ func TestShouldRunWithNonLeaderRegions(t *testing.T) {
 		{6, false},
 		{7, false},
 		{8, false},
-		{9, true},
+		{9, false},
+		{10, true},
 	}
 
 	for _, testCase := range testCases {
 		r := tc.GetRegion(testCase.regionID)
 		nr := r.Clone(core.WithLeader(r.GetPeers()[0]), core.SetSource(core.Heartbeat))
 		re.NoError(tc.processRegionHeartbeat(core.ContextTODO(), nr))
+		tc.UpdateAllStoreStatus()
 		re.Equal(testCase.ShouldRun, co.ShouldRun())
 	}
 	nr := &metapb.Region{Id: 9, Peers: []*metapb.Peer{}}
 	newRegion := core.NewRegionInfo(nr, nil, core.SetSource(core.Heartbeat))
 	re.Error(tc.processRegionHeartbeat(core.ContextTODO(), newRegion))
-	re.Equal(9, tc.GetClusterNotFromStorageRegionsCnt())
+	re.Equal(10, tc.GetNotFromStorageRegionsCnt())
 
-	// Now, after server is prepared, there exist some regions with no leader.
-	re.Equal(uint64(0), tc.GetRegion(10).GetLeader().GetStoreId())
+	// Scheduling starts only after the last stored region has been collected.
+	re.Equal(uint64(1), tc.GetRegion(10).GetLeader().GetStoreId())
 }
 
 func TestAddScheduler(t *testing.T) {
@@ -3171,10 +5137,11 @@ func TestAddScheduler(t *testing.T) {
 	defer cleanup()
 	controller := co.GetSchedulersController()
 	re.Len(controller.GetSchedulerNames(), len(sc.DefaultSchedulers))
-	re.NoError(controller.RemoveScheduler(types.BalanceLeaderScheduler.String()))
-	re.NoError(controller.RemoveScheduler(types.BalanceRegionScheduler.String()))
-	re.NoError(controller.RemoveScheduler(types.BalanceHotRegionScheduler.String()))
-	re.NoError(controller.RemoveScheduler(types.EvictSlowStoreScheduler.String()))
+	// Remove all default schedulers (dynamically adjusts for NextGen vs Classic)
+	for _, schedulerConfig := range sc.DefaultSchedulers {
+		schedulerType := types.ConvertOldStrToType[schedulerConfig.Type]
+		re.NoError(controller.RemoveScheduler(schedulerType.String()))
+	}
 	re.Empty(controller.GetSchedulerNames())
 
 	stream := mockhbstream.NewHeartbeatStream()
@@ -3214,7 +5181,7 @@ func TestAddScheduler(t *testing.T) {
 	_, err = schedulers.CreateScheduler(types.BalanceRangeScheduler, oc, storage.NewStorageWithMemoryBackend(), schedulers.ConfigSliceDecoder(types.BalanceRangeScheduler, []string{}), controller.RemoveScheduler)
 	re.Error(err)
 
-	gls, err = schedulers.CreateScheduler(types.BalanceRangeScheduler, oc, storage.NewStorageWithMemoryBackend(), schedulers.ConfigSliceDecoder(types.BalanceRangeScheduler, []string{"learner", "tiflash", "1h", "test", "100", "200"}), controller.RemoveScheduler)
+	gls, err = schedulers.CreateScheduler(types.BalanceRangeScheduler, oc, storage.NewStorageWithMemoryBackend(), schedulers.ConfigSliceDecoder(types.BalanceRangeScheduler, []string{"learner-scatter", "tiflash", "1h", "test", "100", "200"}), controller.RemoveScheduler)
 	re.NoError(err)
 	re.NoError(controller.AddScheduler(gls))
 	conf, err = gls.EncodeConfig()
@@ -3222,7 +5189,7 @@ func TestAddScheduler(t *testing.T) {
 	var cfg []map[string]any
 
 	re.NoError(json.Unmarshal(conf, &cfg))
-	re.Equal("learner", cfg[0]["role"])
+	re.Equal("learner-scatter", cfg[0]["rule"])
 	re.Equal("tiflash", cfg[0]["engine"])
 	re.Equal("test", cfg[0]["alias"])
 	re.Equal(float64(time.Hour.Nanoseconds()), cfg[0]["timeout"])
@@ -3252,10 +5219,123 @@ func TestAddScheduler(t *testing.T) {
 	waitNoResponse(re, stream)
 }
 
+// updateSchedulerConfig reconfigures a running scheduler in place through its HTTP config
+// handler — the same path pd-ctl and the API use — and asserts the update was accepted.
+func updateSchedulerConfig(re *require.Assertions, controller *schedulers.Controller, name, config string) {
+	handler := controller.GetSchedulerHandlers()[name]
+	re.NotNil(handler)
+	req := httptest.NewRequest(http.MethodPost, "/config", strings.NewReader(config))
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, req)
+	re.Equal(http.StatusOK, recorder.Code)
+}
+
+// TestEvictSlowStoreGroupEviction is an end-to-end test driving the real coordinator:
+// when several stores in the same isolation domain (zone) report a high disk slow score and
+// the placement rules uniformly enforce zone isolation, the scheduler evicts leaders from all
+// of them, leaves other zones untouched, and releases the whole group on recovery.
+func TestEvictSlowStoreGroupEviction(t *testing.T) {
+	re := require.New(t)
+
+	tc, co, cleanup := prepare(nil, nil, func(co *schedule.Coordinator) { co.Run() }, re)
+	defer cleanup()
+	controller := co.GetSchedulersController()
+
+	// Reconfigure the already-running evict-slow-store scheduler in place with instant
+	// recovery (recovery-duration:0) so the test need not wait out the window. Group
+	// eviction stays at its disabled default, so the single-store behavior comes first.
+	updateSchedulerConfig(re, controller, types.EvictSlowStoreScheduler.String(),
+		`{"recovery-duration":0}`)
+
+	// Every rule enforces zone isolation, so a whole zone is a drainable domain.
+	re.NoError(tc.GetRuleManager().SetRule(&placement.Rule{
+		GroupID:        placement.DefaultGroupID,
+		ID:             placement.DefaultRuleID,
+		Role:           placement.Voter,
+		Count:          3,
+		LocationLabels: []string{"zone", "host"},
+		IsolationLevel: "zone",
+	}))
+
+	// Topology: zone z1 = {1,2,3}, z2 = {4,5}, z3 = {6}. Leaders on the z1 stores.
+	re.NoError(tc.addLabelsStore(1, map[string]string{"zone": "z1"}))
+	re.NoError(tc.addLabelsStore(2, map[string]string{"zone": "z1"}))
+	re.NoError(tc.addLabelsStore(3, map[string]string{"zone": "z1"}))
+	re.NoError(tc.addLabelsStore(10, map[string]string{"zone": "z2"}))
+	re.NoError(tc.addLabelsStore(20, map[string]string{"zone": "z2"}))
+	re.NoError(tc.addLabelsStore(100, map[string]string{"zone": "z3"}))
+
+	// markSlow feeds a disk slow score through the real store-heartbeat path.
+	var interval uint64
+	markSlow := func(storeID, score uint64) {
+		interval += 10
+		req := &pdpb.StoreHeartbeatRequest{Stats: &pdpb.StoreStats{
+			StoreId:     storeID,
+			Capacity:    100 * units.GiB,
+			Available:   50 * units.GiB,
+			RegionCount: 1,
+			PeerStats:   []*pdpb.PeerStat{},
+			Interval:    &pdpb.TimeInterval{StartTimestamp: interval - 10, EndTimestamp: interval},
+			SlowScore:   score,
+		}}
+		re.NoError(tc.HandleStoreHeartbeat(req, &pdpb.StoreHeartbeatResponse{}))
+	}
+
+	// one node in zone 1 becomes slow
+	markSlow(1, 100)
+	testutil.Eventually(re, func() bool {
+		return tc.GetStore(1).EvictedAsSlowStore()
+	})
+	// second node in zone 1 becomes slow
+	markSlow(2, 100)
+	re.Never(func() bool { // group eviction is disabled by default
+		return tc.GetStore(2).EvictedAsSlowStore()
+	}, time.Second, time.Millisecond*100)
+
+	// enabling group eviction
+	updateSchedulerConfig(re, controller, types.EvictSlowStoreScheduler.String(),
+		`{"enable-group-eviction":true, "recovery-duration":0}`)
+	// now second store gets evicted as well
+	testutil.Eventually(re, func() bool {
+		return tc.GetStore(1).EvictedAsSlowStore() && tc.GetStore(2).EvictedAsSlowStore()
+	})
+
+	// a node outside the first zone becomes slow
+	markSlow(10, 100)
+	// then node in the first zone becomes slow
+	markSlow(3, 100)
+	re.Never(func() bool { // default behavior
+		return tc.GetStore(10).EvictedAsSlowStore() || tc.GetStore(3).EvictedAsSlowStore()
+	}, time.Second, time.Millisecond*100)
+
+	// a node outside the first zone recovers
+	markSlow(10, 0)
+	// third node in the first zone is evicted
+	testutil.Eventually(re, func() bool {
+		return tc.GetStore(1).EvictedAsSlowStore() && tc.GetStore(2).EvictedAsSlowStore() && tc.GetStore(3).EvictedAsSlowStore()
+	})
+
+	// Stores in other zones are never evicted.
+	re.False(tc.GetStore(10).EvictedAsSlowStore())
+	re.False(tc.GetStore(20).EvictedAsSlowStore())
+	re.False(tc.GetStore(100).EvictedAsSlowStore())
+
+	// A full groups should recover before leaders are back
+	markSlow(1, 0)
+	re.Never(func() bool { // default behavior
+		return !tc.GetStore(1).EvictedAsSlowStore()
+	}, time.Second, time.Millisecond*100)
+	// the rest is recovered
+	markSlow(2, 0)
+	markSlow(3, 0)
+	testutil.Eventually(re, func() bool {
+		return !tc.GetStore(1).EvictedAsSlowStore() && !tc.GetStore(2).EvictedAsSlowStore() && !tc.GetStore(3).EvictedAsSlowStore()
+	})
+}
+
 func TestPersistScheduler(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	tc, co, cleanup := prepare(nil, nil, func(co *schedule.Coordinator) { co.Run() }, re)
 	hbStreams := co.GetHeartbeatStreams()
@@ -3268,7 +5348,7 @@ func TestPersistScheduler(t *testing.T) {
 	controller := co.GetSchedulersController()
 	re.Len(controller.GetSchedulerNames(), defaultCount)
 	oc := co.GetOperatorController()
-	storage := tc.RaftCluster.storage
+	storage := tc.storage
 
 	gls1, err := schedulers.CreateScheduler(types.GrantLeaderScheduler, oc, storage, schedulers.ConfigSliceDecoder(types.GrantLeaderScheduler, []string{"1"}), controller.RemoveScheduler)
 	re.NoError(err)
@@ -3282,10 +5362,10 @@ func TestPersistScheduler(t *testing.T) {
 	re.Len(sches, defaultCount+2)
 
 	// remove all default schedulers
-	re.NoError(controller.RemoveScheduler(types.BalanceLeaderScheduler.String()))
-	re.NoError(controller.RemoveScheduler(types.BalanceRegionScheduler.String()))
-	re.NoError(controller.RemoveScheduler(types.BalanceHotRegionScheduler.String()))
-	re.NoError(controller.RemoveScheduler(types.EvictSlowStoreScheduler.String()))
+	for _, schedulerConfig := range sc.DefaultSchedulers {
+		schedulerType := types.ConvertOldStrToType[schedulerConfig.Type]
+		re.NoError(controller.RemoveScheduler(schedulerType.String()))
+	}
 	// only remains 2 items with independent config.
 	re.Len(controller.GetSchedulerNames(), 2)
 	re.NoError(co.GetCluster().GetSchedulerConfig().Persist(storage))
@@ -3316,8 +5396,9 @@ func TestPersistScheduler(t *testing.T) {
 	// option have 9 items because the default scheduler do not remove.
 	re.Len(newOpt.GetSchedulers(), defaultCount+3)
 	re.NoError(newOpt.Persist(storage))
-	tc.RaftCluster.SetScheduleConfig(newOpt.GetScheduleConfig())
+	tc.SetScheduleConfig(newOpt.GetScheduleConfig())
 
+	tc.UpdateAllStoreStatus()
 	co = schedule.NewCoordinator(ctx, tc.RaftCluster, hbStreams)
 	co.Run()
 	controller = co.GetSchedulersController()
@@ -3329,7 +5410,7 @@ func TestPersistScheduler(t *testing.T) {
 	_, newOpt, err = newTestScheduleConfig()
 	re.NoError(err)
 	re.NoError(newOpt.Reload(storage))
-	tc.RaftCluster.SetScheduleConfig(newOpt.GetScheduleConfig())
+	tc.SetScheduleConfig(newOpt.GetScheduleConfig())
 	co = schedule.NewCoordinator(ctx, tc.RaftCluster, hbStreams)
 	co.Run()
 	controller = co.GetSchedulersController()
@@ -3356,7 +5437,7 @@ func TestPersistScheduler(t *testing.T) {
 	_, newOpt, err = newTestScheduleConfig()
 	re.NoError(err)
 	re.NoError(newOpt.Reload(co.GetCluster().GetStorage()))
-	tc.RaftCluster.SetScheduleConfig(newOpt.GetScheduleConfig())
+	tc.SetScheduleConfig(newOpt.GetScheduleConfig())
 	co = schedule.NewCoordinator(ctx, tc.RaftCluster, hbStreams)
 
 	co.Run()
@@ -3368,8 +5449,7 @@ func TestPersistScheduler(t *testing.T) {
 
 func TestRemoveScheduler(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	tc, co, cleanup := prepare(func(cfg *sc.ScheduleConfig) {
 		cfg.ReplicaScheduleLimit = 0
@@ -3384,7 +5464,7 @@ func TestRemoveScheduler(t *testing.T) {
 	controller := co.GetSchedulersController()
 	re.Len(controller.GetSchedulerNames(), defaultCount)
 	oc := co.GetOperatorController()
-	storage := tc.RaftCluster.storage
+	storage := tc.storage
 
 	gls1, err := schedulers.CreateScheduler(types.GrantLeaderScheduler, oc, storage, schedulers.ConfigSliceDecoder(types.GrantLeaderScheduler, []string{"1"}), controller.RemoveScheduler)
 	re.NoError(err)
@@ -3395,11 +5475,10 @@ func TestRemoveScheduler(t *testing.T) {
 	re.Len(sches, defaultCount+1)
 
 	// remove all schedulers
-	re.NoError(controller.RemoveScheduler(types.BalanceLeaderScheduler.String()))
-	re.NoError(controller.RemoveScheduler(types.BalanceRegionScheduler.String()))
-	re.NoError(controller.RemoveScheduler(types.BalanceHotRegionScheduler.String()))
 	re.NoError(controller.RemoveScheduler(types.GrantLeaderScheduler.String()))
-	re.NoError(controller.RemoveScheduler(types.EvictSlowStoreScheduler.String()))
+	for _, schedulerType := range types.DefaultSchedulers {
+		re.NoError(controller.RemoveScheduler(schedulerType.String()))
+	}
 	// all removed
 	sches, _, err = storage.LoadAllSchedulerConfigs()
 	re.NoError(err)
@@ -3414,7 +5493,8 @@ func TestRemoveScheduler(t *testing.T) {
 	_, newOpt, err := newTestScheduleConfig()
 	re.NoError(err)
 	re.NoError(newOpt.Reload(tc.storage))
-	tc.RaftCluster.SetScheduleConfig(newOpt.GetScheduleConfig())
+	tc.SetScheduleConfig(newOpt.GetScheduleConfig())
+	tc.UpdateAllStoreStatus()
 	co = schedule.NewCoordinator(ctx, tc.RaftCluster, hbStreams)
 	co.Run()
 	re.Empty(controller.GetSchedulerNames())
@@ -3427,8 +5507,7 @@ func TestRemoveScheduler(t *testing.T) {
 
 func TestRestart(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	tc, co, cleanup := prepare(func(cfg *sc.ScheduleConfig) {
 		// Turn off balance, we test add replica only.
@@ -3456,6 +5535,7 @@ func TestRestart(t *testing.T) {
 	co.GetWaitGroup().Wait()
 
 	// Recreate coordinator then add another replica on store 3.
+	tc.UpdateAllStoreStatus()
 	co = schedule.NewCoordinator(ctx, tc.RaftCluster, hbStreams)
 	co.Run()
 	re.NoError(dispatchHeartbeat(co, region, stream))
@@ -3472,15 +5552,18 @@ func TestPauseScheduler(t *testing.T) {
 	controller := co.GetSchedulersController()
 	_, err := controller.IsSchedulerAllowed("test")
 	re.Error(err)
-	controller.PauseOrResumeScheduler(types.BalanceLeaderScheduler.String(), 60)
-	paused, _ := controller.IsSchedulerPaused(types.BalanceLeaderScheduler.String())
+	err = controller.PauseOrResumeScheduler(types.BalanceLeaderScheduler.String(), 60)
+	re.NoError(err)
+	paused, err := controller.IsSchedulerPaused(types.BalanceLeaderScheduler.String())
+	re.NoError(err)
 	re.True(paused)
 	pausedAt, err := controller.GetPausedSchedulerDelayAt(types.BalanceLeaderScheduler.String())
 	re.NoError(err)
 	resumeAt, err := controller.GetPausedSchedulerDelayUntil(types.BalanceLeaderScheduler.String())
 	re.NoError(err)
 	re.Equal(int64(60), resumeAt-pausedAt)
-	allowed, _ := controller.IsSchedulerAllowed(types.BalanceLeaderScheduler.String())
+	allowed, err := controller.IsSchedulerAllowed(types.BalanceLeaderScheduler.String())
+	re.NoError(err)
 	re.False(allowed)
 }
 
@@ -3567,57 +5650,62 @@ func TestOperatorCount(t *testing.T) {
 }
 
 func TestStoreOverloaded(t *testing.T) {
-	re := require.New(t)
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
 
-	tc, co, cleanup := prepare(nil, nil, nil, re)
-	defer cleanup()
-	oc := co.GetOperatorController()
-	lb, err := schedulers.CreateScheduler(types.BalanceRegionScheduler, oc, tc.storage, schedulers.ConfigSliceDecoder(types.BalanceRegionScheduler, []string{"", ""}))
-	re.NoError(err)
-	opt := tc.GetOpts()
-	re.NoError(tc.addRegionStore(4, 100))
-	re.NoError(tc.addRegionStore(3, 100))
-	re.NoError(tc.addRegionStore(2, 100))
-	re.NoError(tc.addRegionStore(1, 10))
-	re.NoError(tc.addLeaderRegion(1, 2, 3, 4))
-	region := tc.GetRegion(1).Clone(core.SetApproximateSize(60))
-	tc.putRegion(region)
-	start := time.Now()
-	{
-		ops, _ := lb.Schedule(tc, false /* dryRun */)
-		re.Len(ops, 1)
-		op1 := ops[0]
-		re.NotNil(op1)
-		re.True(oc.AddOperator(op1))
-		re.True(oc.RemoveOperator(op1))
-	}
-	for {
-		time.Sleep(time.Millisecond * 10)
-		ops, _ := lb.Schedule(tc, false /* dryRun */)
-		if time.Since(start) > time.Second {
-			break
+		tc, co, cleanup := prepare(nil, nil, nil, re)
+		defer cleanup()
+		oc := co.GetOperatorController()
+		lb, err := schedulers.CreateScheduler(types.BalanceRegionScheduler, oc, tc.storage, schedulers.ConfigSliceDecoder(types.BalanceRegionScheduler, []string{"", ""}))
+		re.NoError(err)
+		opt := tc.GetOpts()
+		re.NoError(tc.addRegionStore(4, 100))
+		re.NoError(tc.addRegionStore(3, 100))
+		re.NoError(tc.addRegionStore(2, 100))
+		re.NoError(tc.addRegionStore(1, 10))
+		re.NoError(tc.addLeaderRegion(1, 2, 3, 4))
+		region := tc.GetRegion(1).Clone(core.SetApproximateSize(60))
+		err = tc.putRegion(region)
+		re.NoError(err)
+		start := time.Now()
+		{
+			ops, _ := lb.Schedule(tc, false /* dryRun */)
+			re.Len(ops, 1)
+			op1 := ops[0]
+			re.NotNil(op1)
+			re.True(oc.AddOperator(op1))
+			re.True(oc.RemoveOperator(op1))
 		}
-		re.Empty(ops)
-	}
+		// Sample just beyond each interval so the final sample is past the refill deadline.
+		synctest.Sleep(time.Nanosecond)
+		for {
+			synctest.Sleep(time.Millisecond * 10)
+			ops, _ := lb.Schedule(tc, false /* dryRun */)
+			if time.Since(start) > time.Second {
+				break
+			}
+			re.Empty(ops)
+		}
 
-	// reset all stores' limit
-	// scheduling one time needs 1/10 seconds
-	opt.SetAllStoresLimit(storelimit.AddPeer, 600)
-	opt.SetAllStoresLimit(storelimit.RemovePeer, 600)
-	time.Sleep(time.Second)
-	for range 10 {
-		ops, _ := lb.Schedule(tc, false /* dryRun */)
-		re.Len(ops, 1)
-		op := ops[0]
-		re.True(oc.AddOperator(op))
-		re.True(oc.RemoveOperator(op))
-	}
-	// sleep 1 seconds to make sure that the token is filled up
-	time.Sleep(time.Second)
-	for range 100 {
-		ops, _ := lb.Schedule(tc, false /* dryRun */)
-		re.NotEmpty(ops)
-	}
+		// reset all stores' limit
+		// scheduling one time needs 1/10 seconds
+		opt.SetAllStoresLimit(storelimit.AddPeer, 600)
+		opt.SetAllStoresLimit(storelimit.RemovePeer, 600)
+		synctest.Sleep(time.Second)
+		for range 10 {
+			ops, _ := lb.Schedule(tc, false /* dryRun */)
+			re.Len(ops, 1)
+			op := ops[0]
+			re.True(oc.AddOperator(op))
+			re.True(oc.RemoveOperator(op))
+		}
+		// sleep 1 seconds to make sure that the token is filled up
+		synctest.Sleep(time.Second)
+		for range 100 {
+			ops, _ := lb.Schedule(tc, false /* dryRun */)
+			re.NotEmpty(ops)
+		}
+	})
 }
 
 func TestStoreOverloadedWithReplace(t *testing.T) {
@@ -3636,9 +5724,11 @@ func TestStoreOverloadedWithReplace(t *testing.T) {
 	re.NoError(tc.addLeaderRegion(1, 2, 3, 4))
 	re.NoError(tc.addLeaderRegion(2, 1, 3, 4))
 	region := tc.GetRegion(1).Clone(core.SetApproximateSize(60))
-	tc.putRegion(region)
+	err = tc.putRegion(region)
+	re.NoError(err)
 	region = tc.GetRegion(2).Clone(core.SetApproximateSize(60))
-	tc.putRegion(region)
+	err = tc.putRegion(region)
+	re.NoError(err)
 	op1 := operator.NewTestOperator(1, tc.GetRegion(1).GetRegionEpoch(), operator.OpRegion, operator.AddPeer{ToStore: 1, PeerID: 1})
 	re.True(oc.AddOperator(op1))
 	op2 := operator.NewTestOperator(1, tc.GetRegion(1).GetRegionEpoch(), operator.OpRegion, operator.AddPeer{ToStore: 2, PeerID: 2})
@@ -3663,24 +5753,32 @@ func TestDownStoreLimit(t *testing.T) {
 	oc := co.GetOperatorController()
 	rc := co.GetCheckerController().GetRuleChecker()
 
-	tc.addRegionStore(1, 100)
-	tc.addRegionStore(2, 100)
-	tc.addRegionStore(3, 100)
-	tc.addLeaderRegion(1, 1, 2, 3)
+	err := tc.addRegionStore(1, 100)
+	re.NoError(err)
+	err = tc.addRegionStore(2, 100)
+	re.NoError(err)
+	err = tc.addRegionStore(3, 100)
+	re.NoError(err)
+	err = tc.addLeaderRegion(1, 1, 2, 3)
+	re.NoError(err)
 
 	region := tc.GetRegion(1)
-	tc.setStoreDown(1)
-	tc.SetStoreLimit(1, storelimit.RemovePeer, 1)
+	err = tc.setStoreDown(1)
+	re.NoError(err)
+	err = tc.SetStoreLimit(1, storelimit.RemovePeer, 1)
+	re.NoError(err)
 
 	region = region.Clone(core.WithDownPeers([]*pdpb.PeerStats{
 		{
 			Peer:        region.GetStorePeer(1),
 			DownSeconds: 24 * 60 * 60,
 		},
-	}), core.SetApproximateSize(1))
-	tc.putRegion(region)
+	}), core.SetApproximateSize(1), core.SetApproximateKeys(0))
+	err = tc.putRegion(region)
+	re.NoError(err)
 	for i := uint64(1); i < 20; i++ {
-		tc.addRegionStore(i+3, 100)
+		err = tc.addRegionStore(i+3, 100)
+		re.NoError(err)
 		op := rc.Check(region)
 		re.NotNil(op)
 		re.True(oc.AddOperator(op))
@@ -3688,9 +5786,11 @@ func TestDownStoreLimit(t *testing.T) {
 	}
 
 	region = region.Clone(core.SetApproximateSize(100))
-	tc.putRegion(region)
+	err = tc.putRegion(region)
+	re.NoError(err)
 	for i := uint64(20); i < 25; i++ {
-		tc.addRegionStore(i+3, 100)
+		err = tc.addRegionStore(i+3, 100)
+		re.NoError(err)
 		op := rc.Check(region)
 		re.NotNil(op)
 		re.True(oc.AddOperator(op))
@@ -3820,6 +5920,278 @@ func TestInterval(t *testing.T) {
 	}
 }
 
+func TestCheckStoresWithPartialRegionCollection(t *testing.T) {
+	for _, mode := range []struct {
+		name        string
+		independent bool
+	}{
+		{name: "integrated"},
+		{name: "independent", independent: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name              string
+				collected         int
+				reported          uint32
+				unassigned        int
+				schedulerPrepared bool
+				recheck           bool
+				integratedState   metapb.NodeState
+				independentState  metapb.NodeState
+			}{
+				{name: "89 percent", collected: 89},
+				{name: "90 percent", collected: 90, integratedState: metapb.NodeState_Serving, independentState: metapb.NodeState_Serving},
+				{name: "99 percent", collected: 99, integratedState: metapb.NodeState_Serving, independentState: metapb.NodeState_Serving},
+				{name: "all collected", collected: 100, integratedState: metapb.NodeState_Serving, independentState: metapb.NodeState_Serving},
+				{name: "reported count incomplete", collected: 90, reported: 101, independentState: metapb.NodeState_Serving},
+				{name: "global count incomplete", collected: 90, unassigned: 12, independentState: metapb.NodeState_Serving},
+				{name: "collection drops after preparation", collected: 90, recheck: true, integratedState: metapb.NodeState_Serving, independentState: metapb.NodeState_Serving},
+				{name: "scheduler already prepared", collected: 89, schedulerPrepared: true, integratedState: metapb.NodeState_Serving, independentState: metapb.NodeState_Serving},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					re := require.New(t)
+					ctx := t.Context()
+					_, opt, err := newTestScheduleConfig()
+					re.NoError(err)
+					cfg := opt.GetReplicationConfig()
+					cfg.EnablePlacementRules = false
+					cfg.MaxReplicas = 1
+					opt.SetReplicationConfig(cfg)
+					cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+					cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
+					if mode.independent {
+						cluster.SetServiceIndependent(mcsconstant.SchedulingServiceName)
+					}
+					if tc.schedulerPrepared {
+						cluster.SetPrepared()
+					}
+					now := time.Now()
+					for _, store := range newTestStores(2, "6.0.0") {
+						meta := store.GetMeta()
+						meta.StartTimestamp = now.Add(-time.Hour).Unix()
+						reported := uint32(100)
+						if meta.GetId() == 1 && tc.reported != 0 {
+							reported = tc.reported
+						}
+						if meta.GetId() == 2 {
+							meta.NodeState = metapb.NodeState_Preparing
+						}
+						cluster.PutStore(core.NewStoreInfo(meta,
+							core.SetLastHeartbeatTS(now), core.SetRegionSize(1000),
+							core.SetStoreStats(&pdpb.StoreStats{RegionCount: reported})))
+					}
+					for i := range 200 {
+						storeID := uint64(i/100 + 1)
+						peer := &metapb.Peer{Id: uint64(i + 1), StoreId: storeID}
+						meta := newTestRegionMeta(uint64(i + 1))
+						meta.Peers = []*metapb.Peer{peer}
+						source := core.Storage
+						if storeID == 2 || i < tc.collected {
+							source = core.Heartbeat
+						}
+						cluster.PutRegion(core.NewRegionInfo(meta, peer, core.SetSource(source), core.SetApproximateSize(10)))
+					}
+					for i := range tc.unassigned {
+						cluster.PutRegion(core.NewRegionInfo(newTestRegionMeta(uint64(201+i)), nil, core.SetSource(core.Storage)))
+					}
+
+					// Store preparation must retain its thresholds without lowering the scheduler's 100% gate.
+					re.Equal(100, cluster.GetStoreRegionCount(1))
+					re.Equal(tc.collected, cluster.GetNotFromStorageRegionsCntByStore(1))
+					schedulerPrepared := tc.schedulerPrepared || tc.collected == 100
+					cluster.UpdateAllStoreStatus()
+					re.Equal(schedulerPrepared, cluster.coordinator.ShouldRun())
+					re.Less(cluster.GetStore(2).GetUptime(), opt.GetMaxStorePreparingTime())
+					cluster.checkStores()
+					state := tc.integratedState
+					if mode.independent {
+						state = tc.independentState
+					}
+					re.Equal(state, cluster.GetStore(2).GetNodeState())
+					re.Equal(schedulerPrepared, cluster.IsPrepared())
+					if tc.recheck {
+						cluster.PutStore(cluster.GetStore(1).Clone(core.SetStoreStats(&pdpb.StoreStats{RegionCount: 200})))
+						for _, storeID := range []uint64{3, 4} {
+							if storeID == 4 {
+								// A new coordinator must collect its own preparation evidence.
+								cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
+							}
+							meta := newTestStores(storeID, "6.0.0")[storeID-1].GetMeta()
+							meta.NodeState = metapb.NodeState_Preparing
+							meta.StartTimestamp = now.Add(-time.Hour).Unix()
+							cluster.PutStore(core.NewStoreInfo(meta,
+								core.SetLastHeartbeatTS(now), core.SetRegionSize(1000),
+								core.SetStoreStats(&pdpb.StoreStats{RegionCount: 100})))
+							for i := range uint64(100) {
+								id := (storeID-1)*100 + i + 1
+								peer := &metapb.Peer{Id: id, StoreId: storeID}
+								region := newTestRegionMeta(id)
+								region.Peers = []*metapb.Peer{peer}
+								cluster.PutRegion(core.NewRegionInfo(region, peer, core.SetSource(core.Heartbeat), core.SetApproximateSize(10)))
+							}
+							re.False(cluster.coordinator.ShouldRun())
+							cluster.checkStores()
+							state := metapb.NodeState_Serving
+							if storeID == 4 && !mode.independent {
+								state = metapb.NodeState_Preparing
+							}
+							re.Equal(state, cluster.GetStore(storeID).GetNodeState())
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestConcurrentStoreStats(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
+	cluster.ruleManager = placement.NewRuleManager(ctx, storage.NewStorageWithMemoryBackend(), cluster, cluster.GetOpts())
+	if opt.IsPlacementRulesEnabled() {
+		err := cluster.ruleManager.Initialize(opt.GetMaxReplicas(), opt.GetLocationLabels(), opt.GetIsolationLevel(), false)
+		if err != nil {
+			panic(err)
+		}
+	}
+
+	storeCount := uint64(100)
+	replica := cluster.GetReplicationConfig().MaxReplicas
+
+	// Add regions to the cluster.
+	regions := newTestRegions(storeCount+1, storeCount+1, replica)
+	for _, region := range regions {
+		re.NoError(cluster.putRegion(region))
+	}
+	for i := range storeCount {
+		re.NotZero(cluster.GetStoreRegionCount(i + 1))
+	}
+
+	// Add stores to the cluster.
+	for i := uint64(1); i <= storeCount; i++ {
+		store := &metapb.Store{
+			Id:            i,
+			Address:       fmt.Sprintf("mock://tikv-%d:%d", i, i),
+			StatusAddress: fmt.Sprintf("mock://tikv-%d:%d", i, i+1),
+			Version:       "2.0.0",
+			DeployPath:    getTestDeployPath(i),
+			NodeState:     metapb.NodeState_Preparing,
+		}
+		err = cluster.PutMetaStore(store)
+		re.NoError(err)
+		// avoid store is buried
+		req := &pdpb.StoreHeartbeatRequest{}
+		resp := &pdpb.StoreHeartbeatResponse{}
+		req.Stats = &pdpb.StoreStats{
+			StoreId:     i,
+			Capacity:    100,
+			Available:   50,
+			RegionCount: 1,
+		}
+		re.NoError(cluster.HandleStoreHeartbeat(req, resp))
+	}
+	re.Equal(int(storeCount), cluster.GetStoreCount())
+
+	// Try to remove store and check store state at the same time.
+	// If we remove store first, the store state will be in removing state.
+	// If we check store state first, the store state will be changed to state serving and then removing.
+	wg := sync.WaitGroup{}
+	for i := range storeCount {
+		if len(cluster.getUpTikvStores()) == int(replica) {
+			// it means we can't remove store anymore
+			break
+		}
+		storeID := i + 1
+		wg.Go(func() {
+			cluster.UpdateAllStoreStatus()
+			cluster.checkStores()
+		})
+		re.NoError(cluster.RemoveStore(storeID, false))
+		testutil.Eventually(re, func() bool {
+			return metapb.NodeState_Removing == cluster.GetStore(storeID).GetNodeState()
+		})
+	}
+	wg.Wait()
+}
+
+func TestCheckStoresUpCountWithLowSpace(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	cluster.coordinator = schedule.NewCoordinator(ctx, cluster, nil)
+	cluster.ruleManager = placement.NewRuleManager(ctx, storage.NewStorageWithMemoryBackend(), cluster, cluster.GetOpts())
+	if opt.IsPlacementRulesEnabled() {
+		err := cluster.ruleManager.Initialize(opt.GetMaxReplicas(), opt.GetLocationLabels(), opt.GetIsolationLevel(), false)
+		if err != nil {
+			panic(err)
+		}
+	}
+
+	// Add stores with low space to the cluster.
+	storeCount := uint64(3)
+	for i := uint64(1); i <= storeCount; i++ {
+		store := &metapb.Store{
+			Id:            i,
+			Address:       fmt.Sprintf("mock://tikv-%d:%d", i, i),
+			StatusAddress: fmt.Sprintf("mock://tikv-%d:%d", i, i+1),
+			Version:       "2.0.0",
+			DeployPath:    getTestDeployPath(i),
+			NodeState:     metapb.NodeState_Preparing,
+		}
+		err = cluster.PutMetaStore(store)
+		re.NoError(err)
+		req := &pdpb.StoreHeartbeatRequest{}
+		resp := &pdpb.StoreHeartbeatResponse{}
+		req.Stats = &pdpb.StoreStats{
+			StoreId:     i,
+			Capacity:    100 * 1024, // 100 GiB
+			Available:   1 * 1024,   // 1 GiB
+			RegionCount: 1,
+		}
+		re.NoError(cluster.HandleStoreHeartbeat(req, resp))
+	}
+	re.Equal(int(storeCount), cluster.GetStoreCount())
+
+	upStoreCount := 0
+	regionSizes := newRegionSizeCache(cluster.GetRegionSizeByRange)
+	for _, s := range cluster.GetStores() {
+		isUp, _ := cluster.checkStore(s.GetID(), regionSizes)
+		if isUp {
+			upStoreCount++
+		}
+	}
+	re.Equal(0, upStoreCount, "upStoreCount should be 0 when store is low space")
+
+	// Add stores to the cluster.
+	for i := uint64(1); i <= storeCount; i++ {
+		req := &pdpb.StoreHeartbeatRequest{}
+		resp := &pdpb.StoreHeartbeatResponse{}
+		req.Stats = &pdpb.StoreStats{
+			StoreId:     i,
+			Capacity:    100 * 1024, // 100 GiB
+			Available:   50 * 1024,  // 50 GiB
+			RegionCount: 1,
+		}
+		re.NoError(cluster.HandleStoreHeartbeat(req, resp))
+	}
+	regionSizes = newRegionSizeCache(cluster.GetRegionSizeByRange)
+	for _, s := range cluster.GetStores() {
+		isUp, _ := cluster.checkStore(s.GetID(), regionSizes)
+		if isUp {
+			upStoreCount++
+		}
+	}
+	re.Equal(int(storeCount), upStoreCount, "upStoreCount should be 3 when store is not low space")
+}
+
 func waitAddLearner(re *require.Assertions, stream mockhbstream.HeartbeatStream, region *core.RegionInfo, storeID uint64) *core.RegionInfo {
 	var res *pdpb.RegionHeartbeatResponse
 	testutil.Eventually(re, func() bool {
@@ -3899,11 +6271,57 @@ func waitNoResponse(re *require.Assertions, stream mockhbstream.HeartbeatStream)
 	})
 }
 
+func TestStopDoesNotHoldClusterLockWhileWaitingSchedulingJobs(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+
+	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	cluster.heartbeatRunner = ratelimit.NewSyncRunner()
+	cluster.miscRunner = ratelimit.NewSyncRunner()
+	cluster.logRunner = ratelimit.NewSyncRunner()
+	cluster.syncRegionRunner = ratelimit.NewSyncRunner()
+	cluster.tsoAllocator = nil
+	cluster.running = true
+
+	cluster.coordinator = schedule.NewCoordinator(cluster.ctx, cluster, nil)
+	cluster.schedulingController.running = true
+
+	blockedOnClusterLock := make(chan struct{})
+	cluster.schedulingController.wg.Go(func() {
+		<-cluster.schedulingController.ctx.Done()
+		cluster.RLock()
+		close(blockedOnClusterLock)
+		cluster.RUnlock()
+	})
+
+	stopped := make(chan struct{})
+	go func() {
+		cluster.Stop()
+		close(stopped)
+	}()
+
+	select {
+	case <-blockedOnClusterLock:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for scheduling job shutdown")
+	}
+
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("raft cluster stop blocked on scheduling jobs while holding cluster lock")
+	}
+}
+
 func BenchmarkHandleStatsAsync(b *testing.B) {
+	re := require.New(b)
 	// Setup: create a new instance of Cluster
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	_, opt, _ := newTestScheduleConfig()
+	ctx := b.Context()
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
 	c := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
 	c.coordinator = schedule.NewCoordinator(ctx, c, nil)
 	c.SetPrepared()
@@ -3921,19 +6339,20 @@ func BenchmarkHandleStatsAsync(b *testing.B) {
 		core.SetReportInterval(0, 10),
 	)
 	// Reset timer after setup
-	b.ResetTimer()
+
 	// Run HandleStatsAsync b.N times
-	for range b.N {
+	for b.Loop() {
 		cluster.HandleStatsAsync(c, region)
 	}
 }
 
 func BenchmarkHandleRegionHeartbeat(b *testing.B) {
+	re := require.New(b)
 	// Setup: create a new instance of Cluster
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := b.Context()
 
-	_, opt, _ := newTestScheduleConfig()
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
 	c := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
 	c.coordinator = schedule.NewCoordinator(ctx, c, nil)
 	c.SetPrepared()
@@ -3979,13 +6398,14 @@ func BenchmarkHandleRegionHeartbeat(b *testing.B) {
 		}
 		requests = append(requests, request)
 	}
-	flowRoundDivisor := opt.GetPDServerConfig().FlowRoundByDigit
+	flowRoundDivisor := core.GetFlowRoundDivisorByDigit(opt.GetPDServerConfig().FlowRoundByDigit)
 
 	// Reset timer after setup
 	b.ResetTimer()
 	// Run HandleRegionHeartbeat b.N times
 	for i := range b.N {
 		region := core.RegionFromHeartbeat(requests[i], flowRoundDivisor)
-		c.HandleRegionHeartbeat(region)
+		err := c.HandleRegionHeartbeat(region)
+		re.NoError(err)
 	}
 }

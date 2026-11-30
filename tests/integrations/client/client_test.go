@@ -18,9 +18,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
+	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,10 +34,12 @@ import (
 	"time"
 
 	"github.com/docker/go-units"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -43,25 +49,32 @@ import (
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	pd "github.com/tikv/pd/client"
+	"github.com/tikv/pd/client/clients/gc"
 	"github.com/tikv/pd/client/clients/router"
+	"github.com/tikv/pd/client/constants"
+	clierrs "github.com/tikv/pd/client/errs"
+	pdHttp "github.com/tikv/pd/client/http"
 	"github.com/tikv/pd/client/opt"
 	"github.com/tikv/pd/client/pkg/caller"
 	cb "github.com/tikv/pd/client/pkg/circuitbreaker"
 	"github.com/tikv/pd/client/pkg/retry"
 	sd "github.com/tikv/pd/client/servicediscovery"
 	"github.com/tikv/pd/pkg/core"
-	"github.com/tikv/pd/pkg/mcs/utils/constant"
+	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/keyspace"
+	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/mock/mockid"
 	"github.com/tikv/pd/pkg/storage/endpoint"
-	"github.com/tikv/pd/pkg/utils/assertutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
+	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/tsoutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
+	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 	"github.com/tikv/pd/server"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
-	"github.com/tikv/pd/tests/integrations/mcs"
+	"github.com/tikv/pd/tests/integrations/mcs/utils"
 )
 
 const (
@@ -70,19 +83,18 @@ const (
 )
 
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m, testutil.LeakOptions...)
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
 }
 
 func TestClientLeaderChange(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 3)
 	re.NoError(err)
 	defer cluster.Destroy()
 
 	endpoints := runServer(re, cluster)
-	endpointsWithWrongURL := append([]string{}, endpoints...)
+	endpointsWithWrongURL := slices.Clone(endpoints)
 	// inject wrong http scheme
 	for i := range endpointsWithWrongURL {
 		endpointsWithWrongURL[i] = "https://" + strings.TrimPrefix(endpointsWithWrongURL[i], "http://")
@@ -136,13 +148,13 @@ func TestClientLeaderChange(t *testing.T) {
 }
 
 func TestLeaderTransferAndMoveCluster(t *testing.T) {
+	as := assert.New(t)
 	re := require.New(t)
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/member/skipCampaignLeaderCheck", "return(true)"))
 	defer func() {
 		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/member/skipCampaignLeaderCheck"))
 	}()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 3)
 	re.NoError(err)
 	defer cluster.Destroy()
@@ -166,9 +178,7 @@ func TestLeaderTransferAndMoveCluster(t *testing.T) {
 	// Start a goroutine the make sure TS won't fall back.
 	quit := make(chan struct{})
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for {
 			select {
 			case <-quit:
@@ -179,21 +189,22 @@ func TestLeaderTransferAndMoveCluster(t *testing.T) {
 			physical, logical, err := cli.GetTS(context.TODO())
 			if err == nil {
 				ts := tsoutil.ComposeTS(physical, logical)
-				re.True(cluster.CheckTSOUnique(ts))
-				re.Less(lastTS, ts)
+				if !as.True(cluster.CheckTSOUnique(ts)) || !as.Less(lastTS, ts) {
+					return
+				}
 				lastTS = ts
 			}
 			time.Sleep(time.Millisecond)
 		}
-	}()
+	})
 
 	// Transfer leader.
 	for range 3 {
 		oldLeaderName := cluster.WaitLeader()
-		err := cluster.GetServer(oldLeaderName).ResignLeader()
+		err := cluster.GetServer(oldLeaderName).ResignLeaderWithRetry()
 		re.NoError(err)
-		newLeaderName := cluster.WaitLeader()
-		re.NotEqual(oldLeaderName, newLeaderName)
+		newLeaderName := cluster.WaitLeaderChange(oldLeaderName)
+		re.NotEmpty(newLeaderName)
 	}
 
 	// ABC->ABCDEF
@@ -211,7 +222,8 @@ func TestLeaderTransferAndMoveCluster(t *testing.T) {
 	oldNames := make([]string, 0)
 	for _, s := range oldServers {
 		oldNames = append(oldNames, s.GetServer().GetMemberInfo().GetName())
-		s.Stop()
+		err = s.Stop()
+		re.NoError(err)
 	}
 	newLeaderName := cluster.WaitLeader()
 	re.NotEqual(oldLeaderName, newLeaderName)
@@ -223,8 +235,7 @@ func TestLeaderTransferAndMoveCluster(t *testing.T) {
 
 func TestGetTSAfterTransferLeader(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 2)
 	re.NoError(err)
 	defer cluster.Destroy()
@@ -240,11 +251,10 @@ func TestGetTSAfterTransferLeader(t *testing.T) {
 		leaderSwitched.Store(true)
 		return nil
 	})
-	err = cluster.GetServer(leader).ResignLeader()
+	err = cluster.GetServer(leader).ResignLeaderWithRetry()
 	re.NoError(err)
-	newLeader := cluster.WaitLeader()
+	newLeader := cluster.WaitLeaderChange(leader)
 	re.NotEmpty(newLeader)
-	re.NotEqual(leader, newLeader)
 	leader = cluster.WaitLeader()
 	re.NotEmpty(leader)
 	err = cli.GetServiceDiscovery().CheckMemberChanged()
@@ -257,9 +267,9 @@ func TestGetTSAfterTransferLeader(t *testing.T) {
 }
 
 func TestTSOFollowerProxy(t *testing.T) {
+	as := assert.New(t)
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 3)
 	re.NoError(err)
 	defer cluster.Destroy()
@@ -281,15 +291,23 @@ func TestTSOFollowerProxy(t *testing.T) {
 			var lastTS uint64
 			for range tsoRequestRound {
 				physical, logical, err := cli2.GetTS(context.Background())
-				re.NoError(err)
+				if !as.NoError(err) {
+					return
+				}
 				ts := tsoutil.ComposeTS(physical, logical)
-				re.Less(lastTS, ts)
+				if !as.Less(lastTS, ts) {
+					return
+				}
 				lastTS = ts
 				// After requesting with the follower proxy, request with the leader directly.
 				physical, logical, err = cli1.GetTS(context.Background())
-				re.NoError(err)
+				if !as.NoError(err) {
+					return
+				}
 				ts = tsoutil.ComposeTS(physical, logical)
-				re.Less(lastTS, ts)
+				if !as.Less(lastTS, ts) {
+					return
+				}
 				lastTS = ts
 			}
 		}()
@@ -304,11 +322,9 @@ func TestTSOFollowerProxy(t *testing.T) {
 		// error while create stream.
 		ch <- struct{}{}
 	}))
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		re.NoError(followerServer.Run())
-	}()
+	wg.Go(func() {
+		as.NoError(followerServer.Run())
+	})
 	re.Eventually(func() bool {
 		_, _, err := cli2.GetTS(context.Background())
 		if err == nil {
@@ -334,22 +350,32 @@ func TestTSOFollowerProxy(t *testing.T) {
 				physical, logical, err := cli2.GetTS(context.Background())
 				if err != nil {
 					// It can only be the context canceled error caused by the stale stream cleanup.
-					re.ErrorContains(err, "context canceled")
+					if !as.ErrorContains(err, "context canceled") {
+						return
+					}
 					continue
 				}
-				re.NoError(err)
+				if !as.NoError(err) {
+					return
+				}
 				ts := tsoutil.ComposeTS(physical, logical)
-				re.Less(lastTS, ts)
+				if !as.Less(lastTS, ts) {
+					return
+				}
 				lastTS = ts
 				// After requesting with the follower proxy, request with the leader directly.
 				physical, logical, err = cli1.GetTS(context.Background())
-				re.NoError(err)
+				if !as.NoError(err) {
+					return
+				}
 				ts = tsoutil.ComposeTS(physical, logical)
-				re.Less(lastTS, ts)
+				if !as.Less(lastTS, ts) {
+					return
+				}
 				lastTS = ts
 			}
 			// Ensure at least one request is successful.
-			re.NotEmpty(lastTS)
+			as.NotEmpty(lastTS)
 		}()
 	}
 	wg.Wait()
@@ -358,8 +384,7 @@ func TestTSOFollowerProxy(t *testing.T) {
 func TestTSOFollowerProxyWithTSOService(t *testing.T) {
 	re := require.New(t)
 	re.NoError(failpoint.Enable("github.com/tikv/pd/client/servicediscovery/fastUpdateServiceMode", `return(true)`))
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestClusterWithKeyspaceGroup(ctx, 1)
 	re.NoError(err)
 	defer cluster.Destroy()
@@ -372,8 +397,8 @@ func TestTSOFollowerProxyWithTSOService(t *testing.T) {
 	tsoCluster, err := tests.NewTestTSOCluster(ctx, 2, backendEndpoints)
 	re.NoError(err)
 	defer tsoCluster.Destroy()
-	time.Sleep(100 * time.Millisecond)
-	cli := mcs.SetupClientWithKeyspaceID(ctx, re, constant.DefaultKeyspaceID, strings.Split(backendEndpoints, ","))
+	tsoCluster.WaitForDefaultPrimaryServing(re)
+	cli := utils.SetupClientWithKeyspaceID(ctx, re, constants.DefaultKeyspaceID, strings.Split(backendEndpoints, ","))
 	re.NotNil(cli)
 	defer cli.Close()
 	// TSO service does not support the follower proxy, so enabling it should fail.
@@ -384,9 +409,9 @@ func TestTSOFollowerProxyWithTSOService(t *testing.T) {
 
 // TestUnavailableTimeAfterLeaderIsReady is used to test https://github.com/tikv/pd/issues/5207
 func TestUnavailableTimeAfterLeaderIsReady(t *testing.T) {
+	as := assert.New(t)
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 3)
 	re.NoError(err)
 	defer cluster.Destroy()
@@ -401,16 +426,15 @@ func TestUnavailableTimeAfterLeaderIsReady(t *testing.T) {
 		defer wg.Done()
 		var lastTS uint64
 		for range tsoRequestRound {
-			var physical, logical int64
-			var ts uint64
-			physical, logical, err = cli.GetTS(context.Background())
-			ts = tsoutil.ComposeTS(physical, logical)
+			physical, logical, err := cli.GetTS(context.Background())
+			ts := tsoutil.ComposeTS(physical, logical)
 			if err != nil {
 				maxUnavailableTime = time.Now()
 				continue
 			}
-			re.NoError(err)
-			re.Less(lastTS, ts)
+			if !as.Less(lastTS, ts) {
+				return
+			}
 			lastTS = ts
 		}
 	}
@@ -421,10 +445,13 @@ func TestUnavailableTimeAfterLeaderIsReady(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		leader := cluster.GetLeaderServer()
-		leader.Stop()
-		re.NotEmpty(cluster.WaitLeader())
+		err := leader.Stop()
+		if !as.NoError(err) || !as.NotEmpty(cluster.WaitLeader()) {
+			return
+		}
 		leaderReadyTime = time.Now()
-		tests.RunServers([]*tests.TestServer{leader})
+		err = tests.RunServers([]*tests.TestServer{leader})
+		as.NoError(err)
 	}()
 	wg.Wait()
 	re.Less(maxUnavailableTime.UnixMilli(), leaderReadyTime.Add(1*time.Second).UnixMilli())
@@ -436,10 +463,16 @@ func TestUnavailableTimeAfterLeaderIsReady(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		leader := cluster.GetLeaderServer()
-		re.NoError(failpoint.Enable("github.com/tikv/pd/client/clients/tso/unreachableNetwork", "return(true)"))
-		leader.Stop()
-		re.NotEmpty(cluster.WaitLeader())
-		re.NoError(failpoint.Disable("github.com/tikv/pd/client/clients/tso/unreachableNetwork"))
+		if !as.NoError(failpoint.Enable("github.com/tikv/pd/client/clients/tso/unreachableNetwork", "return(true)")) {
+			return
+		}
+		err := leader.Stop()
+		if !as.NoError(err) || !as.NotEmpty(cluster.WaitLeader()) {
+			return
+		}
+		if !as.NoError(failpoint.Disable("github.com/tikv/pd/client/clients/tso/unreachableNetwork")) {
+			return
+		}
 		leaderReadyTime = time.Now()
 	}()
 	wg.Wait()
@@ -448,8 +481,7 @@ func TestUnavailableTimeAfterLeaderIsReady(t *testing.T) {
 
 func TestCustomTimeout(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 1)
 	re.NoError(err)
 	defer cluster.Destroy()
@@ -491,11 +523,17 @@ func (suite *followerForwardAndHandleTestSuite) SetupSuite() {
 	suite.endpoints = runServer(re, cluster)
 	re.NotEmpty(cluster.WaitLeader())
 	leader := cluster.GetLeaderServer()
-	grpcPDClient := testutil.MustNewGrpcClient(re, leader.GetAddr())
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, leader.GetAddr())
+	defer conn.Close()
 	suite.regionID = regionIDAllocator.alloc()
 	testutil.Eventually(re, func() bool {
-		regionHeartbeat, err := grpcPDClient.RegionHeartbeat(suite.ctx)
-		re.NoError(err)
+		stream, err := grpcPDClient.RegionHeartbeat(suite.ctx)
+		if err != nil {
+			return false
+		}
+		defer func() {
+			_ = stream.CloseSend()
+		}()
 		region := &metapb.Region{
 			Id: suite.regionID,
 			RegionEpoch: &metapb.RegionEpoch{
@@ -509,16 +547,16 @@ func (suite *followerForwardAndHandleTestSuite) SetupSuite() {
 			Region: region,
 			Leader: peers[0],
 		}
-		err = regionHeartbeat.Send(req)
+		err = stream.Send(req)
 		re.NoError(err)
-		_, err = regionHeartbeat.Recv()
+		_, err = stream.Recv()
 		return err == nil
 	})
 }
 
 func (suite *followerForwardAndHandleTestSuite) TearDownSuite() {
-	suite.cluster.Destroy()
 	suite.clean()
+	suite.cluster.Destroy()
 }
 
 func (suite *followerForwardAndHandleTestSuite) TestGetRegionByFollowerForwarding() {
@@ -526,16 +564,16 @@ func (suite *followerForwardAndHandleTestSuite) TestGetRegionByFollowerForwardin
 	ctx, cancel := context.WithCancel(suite.ctx)
 	defer cancel()
 
-	cli := setupCli(ctx, re, suite.endpoints, opt.WithForwardingOption(true))
+	cli := setupCli(ctx, re, suite.endpoints, opt.WithForwardingOption(true), opt.WithEnableRouterClient(false))
 	defer cli.Close()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/client/servicediscovery/unreachableNetwork1", "return(true)"))
-	time.Sleep(200 * time.Millisecond)
+	waitServiceClientAvailability(re, cli.GetServiceDiscovery(), "", false)
 	r, err := cli.GetRegion(context.Background(), []byte("a"))
 	re.NoError(err)
 	re.NotNil(r)
 
 	re.NoError(failpoint.Disable("github.com/tikv/pd/client/servicediscovery/unreachableNetwork1"))
-	time.Sleep(200 * time.Millisecond)
+	waitServiceClientAvailability(re, cli.GetServiceDiscovery(), "", true)
 	r, err = cli.GetRegion(context.Background(), []byte("a"))
 	re.NoError(err)
 	re.NotNil(r)
@@ -546,10 +584,10 @@ func (suite *followerForwardAndHandleTestSuite) TestGetTsoByFollowerForwarding1(
 	re := suite.Require()
 	ctx, cancel := context.WithCancel(suite.ctx)
 	defer cancel()
-	cli := setupCli(ctx, re, suite.endpoints, opt.WithForwardingOption(true))
+	re.NoError(failpoint.Enable("github.com/tikv/pd/client/clients/tso/unreachableNetwork", "return(true)"))
+	cli := setupCli(ctx, re, suite.endpoints, opt.WithForwardingOption(true), opt.WithEnableRouterClient(false))
 	defer cli.Close()
 
-	re.NoError(failpoint.Enable("github.com/tikv/pd/client/clients/tso/unreachableNetwork", "return(true)"))
 	var lastTS uint64
 	testutil.Eventually(re, func() bool {
 		physical, logical, err := cli.GetTS(context.TODO())
@@ -562,8 +600,7 @@ func (suite *followerForwardAndHandleTestSuite) TestGetTsoByFollowerForwarding1(
 	})
 
 	lastTS = checkTS(re, cli, lastTS)
-	re.NoError(failpoint.Disable("github.com/tikv/pd/client/clients/tso/unreachableNetwork"))
-	time.Sleep(2 * time.Second)
+	waitForTSOLeaderStreamRecovery(re)
 	checkTS(re, cli, lastTS)
 
 	re.NoError(failpoint.Enable("github.com/tikv/pd/client/responseNil", "return(true)"))
@@ -581,10 +618,10 @@ func (suite *followerForwardAndHandleTestSuite) TestGetTsoByFollowerForwarding2(
 	re := suite.Require()
 	ctx, cancel := context.WithCancel(suite.ctx)
 	defer cancel()
+	re.NoError(failpoint.Enable("github.com/tikv/pd/client/clients/tso/unreachableNetwork", "return(true)"))
 	cli := setupCli(ctx, re, suite.endpoints, opt.WithForwardingOption(true))
 	defer cli.Close()
 
-	re.NoError(failpoint.Enable("github.com/tikv/pd/client/clients/tso/unreachableNetwork", "return(true)"))
 	var lastTS uint64
 	testutil.Eventually(re, func() bool {
 		physical, logical, err := cli.GetTS(context.TODO())
@@ -597,12 +634,12 @@ func (suite *followerForwardAndHandleTestSuite) TestGetTsoByFollowerForwarding2(
 	})
 
 	lastTS = checkTS(re, cli, lastTS)
-	re.NoError(suite.cluster.GetLeaderServer().ResignLeader())
-	re.NotEmpty(suite.cluster.WaitLeader())
+	oldLeaderName := suite.cluster.WaitLeader()
+	re.NoError(suite.cluster.GetServer(oldLeaderName).ResignLeaderWithRetry())
+	re.NotEmpty(suite.cluster.WaitLeaderChange(oldLeaderName))
 	lastTS = checkTS(re, cli, lastTS)
 
-	re.NoError(failpoint.Disable("github.com/tikv/pd/client/clients/tso/unreachableNetwork"))
-	time.Sleep(5 * time.Second)
+	waitForTSOLeaderStreamRecovery(re)
 	checkTS(re, cli, lastTS)
 }
 
@@ -618,7 +655,7 @@ func (suite *followerForwardAndHandleTestSuite) TestGetTsoAndRegionByFollowerFor
 	follower := cluster.GetServer(cluster.GetFollower())
 	re.NoError(failpoint.Enable("github.com/tikv/pd/client/pkg/utils/grpcutil/unreachableNetwork2", fmt.Sprintf("return(\"%s\")", follower.GetAddr())))
 
-	cli := setupCli(ctx, re, suite.endpoints, opt.WithForwardingOption(true))
+	cli := setupCli(ctx, re, suite.endpoints, opt.WithForwardingOption(true), opt.WithEnableRouterClient(false))
 	defer cli.Close()
 	var lastTS uint64
 	testutil.Eventually(re, func() bool {
@@ -634,8 +671,9 @@ func (suite *followerForwardAndHandleTestSuite) TestGetTsoAndRegionByFollowerFor
 	r, err := cli.GetRegion(context.Background(), []byte("a"))
 	re.NoError(err)
 	re.NotNil(r)
-	leader.GetServer().GetMember().ResignEtcdLeader(leader.GetServer().Context(),
+	err = leader.GetServer().GetMember().ResignEtcdLeader(leader.GetServer().Context(),
 		leader.GetServer().Name(), follower.GetServer().Name())
+	re.NoError(err)
 	re.NotEmpty(cluster.WaitLeader())
 	testutil.Eventually(re, func() bool {
 		physical, logical, err := cli.GetTS(context.TODO())
@@ -687,14 +725,17 @@ func (suite *followerForwardAndHandleTestSuite) TestGetRegionFromLeaderWhenNetwo
 	follower := cluster.GetServer(cluster.GetFollower())
 	re.NoError(failpoint.Enable("github.com/tikv/pd/client/pkg/utils/grpcutil/unreachableNetwork2", fmt.Sprintf("return(\"%s\")", follower.GetAddr())))
 
-	cli := setupCli(ctx, re, suite.endpoints)
+	// TODO: enable router client after fixing the issue that router client
+	cli := setupCli(ctx, re, suite.endpoints, opt.WithEnableRouterClient(false))
 	defer cli.Close()
 
-	cluster.GetLeaderServer().GetServer().GetMember().ResignEtcdLeader(ctx, leader.GetServer().Name(), follower.GetServer().Name())
+	err := cluster.GetLeaderServer().GetServer().GetMember().ResignEtcdLeader(ctx, leader.GetServer().Name(), follower.GetServer().Name())
+	re.NoError(err)
 	re.NotEmpty(cluster.WaitLeader())
 
 	// here is just for trigger the leader change.
-	cli.GetRegion(context.Background(), []byte("a"))
+	_, err = cli.GetRegion(context.Background(), []byte("a"))
+	re.Error(err)
 
 	testutil.Eventually(re, func() bool {
 		return cli.GetLeaderURL() == follower.GetAddr()
@@ -704,7 +745,8 @@ func (suite *followerForwardAndHandleTestSuite) TestGetRegionFromLeaderWhenNetwo
 	re.Nil(r)
 
 	re.NoError(failpoint.Disable("github.com/tikv/pd/client/pkg/utils/grpcutil/unreachableNetwork2"))
-	cli.GetServiceDiscovery().CheckMemberChanged()
+	err = cli.GetServiceDiscovery().CheckMemberChanged()
+	re.NoError(err)
 	testutil.Eventually(re, func() bool {
 		r, err = cli.GetRegion(context.Background(), []byte("a"))
 		if err == nil && r != nil {
@@ -722,7 +764,8 @@ func (suite *followerForwardAndHandleTestSuite) TestGetRegionFromFollower() {
 	cluster := suite.cluster
 	cli := setupCli(ctx, re, suite.endpoints)
 	defer cli.Close()
-	cli.UpdateOption(opt.EnableFollowerHandle, true)
+	err := cli.UpdateOption(opt.EnableFollowerHandle, true)
+	re.NoError(err)
 	re.NotEmpty(cluster.WaitLeader())
 	leader := cluster.GetLeaderServer()
 	testutil.Eventually(re, func() bool {
@@ -751,7 +794,7 @@ func (suite *followerForwardAndHandleTestSuite) TestGetRegionFromFollower() {
 	// because we can't check whether this request is processed by followers from response,
 	// we can disable forward and make network problem for leader.
 	re.NoError(failpoint.Enable("github.com/tikv/pd/client/servicediscovery/unreachableNetwork1", fmt.Sprintf("return(\"%s\")", leader.GetAddr())))
-	time.Sleep(150 * time.Millisecond)
+	waitServiceClientAvailability(re, cli.GetServiceDiscovery(), leader.GetAddr(), false)
 	cnt = 0
 	for range 100 {
 		resp, err := cli.GetRegion(ctx, []byte("a"), opt.WithAllowFollowerHandle())
@@ -766,7 +809,7 @@ func (suite *followerForwardAndHandleTestSuite) TestGetRegionFromFollower() {
 	// make network problem for follower.
 	follower := cluster.GetServer(cluster.GetFollower())
 	re.NoError(failpoint.Enable("github.com/tikv/pd/client/servicediscovery/unreachableNetwork1", fmt.Sprintf("return(\"%s\")", follower.GetAddr())))
-	time.Sleep(100 * time.Millisecond)
+	waitServiceClientAvailability(re, cli.GetServiceDiscovery(), follower.GetAddr(), false)
 	cnt = 0
 	for range 100 {
 		resp, err := cli.GetRegion(ctx, []byte("a"), opt.WithAllowFollowerHandle())
@@ -794,7 +837,7 @@ func (suite *followerForwardAndHandleTestSuite) TestGetRegionFromFollower() {
 	// test after being healthy
 	re.NoError(failpoint.Enable("github.com/tikv/pd/client/servicediscovery/unreachableNetwork1", fmt.Sprintf("return(\"%s\")", leader.GetAddr())))
 	re.NoError(failpoint.Enable("github.com/tikv/pd/client/servicediscovery/fastCheckAvailable", "return(true)"))
-	time.Sleep(100 * time.Millisecond)
+	waitServiceClientAvailability(re, cli.GetServiceDiscovery(), leader.GetAddr(), false)
 	cnt = 0
 	for range 100 {
 		resp, err := cli.GetRegion(ctx, []byte("a"), opt.WithAllowFollowerHandle())
@@ -826,26 +869,20 @@ func (suite *followerForwardAndHandleTestSuite) TestGetTSFuture() {
 	wg1 := sync.WaitGroup{}
 	wg2 := sync.WaitGroup{}
 	wg3 := sync.WaitGroup{}
-	wg1.Add(1)
-	go func() {
+	wg1.Go(func() {
 		<-time.After(time.Second)
 		for i := range 20 {
 			cancels[i]()
 		}
-		wg1.Done()
-	}()
-	wg2.Add(1)
-	go func() {
+	})
+	wg2.Go(func() {
 		cli.Close()
-		wg2.Done()
-	}()
-	wg3.Add(1)
-	go func() {
+	})
+	wg3.Go(func() {
 		for i := range 20 {
 			cli.GetTSAsync(ctxs[i])
 		}
-		wg3.Done()
-	}()
+	})
 	wg1.Wait()
 	wg2.Wait()
 	wg3.Wait()
@@ -897,16 +934,18 @@ func waitLeader(re *require.Assertions, cli sd.ServiceDiscovery, leader *tests.T
 
 func TestConfigTTLAfterTransferLeader(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 3)
 	re.NoError(err)
 	defer cluster.Destroy()
 	err = cluster.RunInitialServers()
 	re.NoError(err)
-	leader := cluster.GetServer(cluster.WaitLeader())
+	leaderName := cluster.WaitLeader()
+	re.NotEmpty(leaderName)
+	leader := cluster.GetServer(leaderName)
 	re.NoError(leader.BootstrapCluster())
-	addr := fmt.Sprintf("%s/pd/api/v1/config?ttlSecond=5", leader.GetAddr())
+	// Keep the temporary values alive through configuration writes and leader transfer.
+	addr := fmt.Sprintf("%s/pd/api/v1/config?ttlSecond=300", leader.GetAddr())
 	postData, err := json.Marshal(map[string]any{
 		"schedule.max-snapshot-count":             999,
 		"schedule.enable-location-replacement":    false,
@@ -921,38 +960,49 @@ func TestConfigTTLAfterTransferLeader(t *testing.T) {
 	})
 	re.NoError(err)
 	resp, err := leader.GetHTTPClient().Post(addr, "application/json", bytes.NewBuffer(postData))
-	resp.Body.Close()
 	re.NoError(err)
-	time.Sleep(2 * time.Second)
-	re.NoError(leader.Destroy())
-	time.Sleep(2 * time.Second)
-	leader = cluster.GetServer(cluster.WaitLeader())
+	defer func() {
+		re.NoError(resp.Body.Close())
+	}()
+	re.Equal(http.StatusOK, resp.StatusCode)
+	testutil.Eventually(re, func() bool {
+		options := leader.GetPersistOptions()
+		return options != nil &&
+			options.GetMaxSnapshotCount() == 999 &&
+			!options.IsLocationReplacementEnabled()
+	})
+	re.NoError(cluster.GetServer(leaderName).ResignLeaderWithRetry())
+	newLeaderName := cluster.WaitLeaderChange(leaderName)
+	re.NotEmpty(newLeaderName)
+	leader = cluster.GetServer(newLeaderName)
 	re.NotNil(leader)
-	options := leader.GetPersistOptions()
-	re.NotNil(options)
-	re.Equal(uint64(999), options.GetMaxSnapshotCount())
-	re.False(options.IsLocationReplacementEnabled())
-	re.Equal(uint64(999), options.GetMaxMergeRegionSize())
-	re.Equal(uint64(999), options.GetMaxMergeRegionKeys())
-	re.Equal(uint64(999), options.GetSchedulerMaxWaitingOperator())
-	re.Equal(uint64(999), options.GetLeaderScheduleLimit())
-	re.Equal(uint64(999), options.GetRegionScheduleLimit())
-	re.Equal(uint64(999), options.GetHotRegionScheduleLimit())
-	re.Equal(uint64(999), options.GetReplicaScheduleLimit())
-	re.Equal(uint64(999), options.GetMergeScheduleLimit())
+	testutil.Eventually(re, func() bool {
+		options := leader.GetPersistOptions()
+		if options == nil {
+			return false
+		}
+		return options.GetMaxSnapshotCount() == 999 &&
+			!options.IsLocationReplacementEnabled() &&
+			options.GetMaxMergeRegionSize() == 999 &&
+			options.GetMaxMergeRegionKeys() == 999 &&
+			options.GetSchedulerMaxWaitingOperator() == 999 &&
+			options.GetLeaderScheduleLimit() == 999 &&
+			options.GetRegionScheduleLimit() == 999 &&
+			options.GetHotRegionScheduleLimit() == 999 &&
+			options.GetReplicaScheduleLimit() == 999 &&
+			options.GetMergeScheduleLimit() == 999
+	})
 }
 
 func TestCloseClient(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 1)
 	re.NoError(err)
 	defer cluster.Destroy()
 	endpoints := runServer(re, cluster)
 	cli := setupCli(ctx, re, endpoints)
 	ts := cli.GetTSAsync(context.TODO())
-	time.Sleep(time.Second)
 	cli.Close()
 	physical, logical, err := ts.Wait()
 	if err == nil {
@@ -975,6 +1025,7 @@ type idAllocator struct {
 }
 
 func (i *idAllocator) alloc() uint64 {
+	// This error will be always nil.
 	id, _, _ := i.allocator.Alloc(1)
 	return id
 }
@@ -986,16 +1037,16 @@ var (
 	// If we alloc ID in client in the future, these IDs must be updated.
 	stores = []*metapb.Store{
 		{Id: 1,
-			Address: "localhost:1",
+			Address: "mock://tikv-1:1",
 		},
 		{Id: 2,
-			Address: "localhost:2",
+			Address: "mock://tikv-2:2",
 		},
 		{Id: 3,
-			Address: "localhost:3",
+			Address: "mock://tikv-3:3",
 		},
 		{Id: 4,
-			Address: "localhost:4",
+			Address: "mock://tikv-4:4",
 		},
 	}
 
@@ -1012,35 +1063,40 @@ var (
 	}
 )
 
-type clientTestSuite struct {
+type clientTestSuiteImpl struct {
 	suite.Suite
-	cleanup         testutil.CleanupFunc
 	ctx             context.Context
 	clean           context.CancelFunc
+	cluster         *tests.TestCluster
 	srv             *server.Server
 	grpcSvr         *server.GrpcServer
 	client          pd.Client
 	grpcPDClient    pdpb.PDClient
+	conn            *grpc.ClientConn
 	regionHeartbeat pdpb.PD_RegionHeartbeatClient
 	reportBucket    pdpb.PD_ReportBucketsClient
 }
 
-func TestClientTestSuite(t *testing.T) {
-	suite.Run(t, new(clientTestSuite))
-}
-
-func (suite *clientTestSuite) SetupSuite() {
+func (suite *clientTestSuiteImpl) setup() {
 	var err error
 	re := suite.Require()
-	suite.srv, suite.cleanup, err = server.NewTestServer(re, assertutil.CheckerWithNilAssert(re))
+	suite.ctx, suite.clean = context.WithCancel(context.Background())
+
+	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/keyspace/skipSplitRegion", "return(true)"))
+	suite.cluster, err = tests.NewTestCluster(suite.ctx, 1)
 	re.NoError(err)
-	suite.grpcPDClient = testutil.MustNewGrpcClient(re, suite.srv.GetAddr())
+	err = suite.cluster.RunInitialServers()
+	re.NoError(err)
+
+	leaderName := suite.cluster.WaitLeader()
+	re.NotEmpty(leaderName)
+	suite.srv = suite.cluster.GetLeaderServer().GetServer()
+	suite.grpcPDClient, suite.conn = testutil.MustNewGrpcClient(re, suite.srv.GetAddr())
 	suite.grpcSvr = &server.GrpcServer{Server: suite.srv}
 
-	server.MustWaitLeader(re, []*server.Server{suite.srv})
+	tests.MustWaitLeader(re, []*server.Server{suite.srv})
 	bootstrapServer(re, newHeader(), suite.grpcPDClient)
 
-	suite.ctx, suite.clean = context.WithCancel(context.Background())
 	suite.client = setupCli(suite.ctx, re, suite.srv.GetEndpoints())
 
 	suite.regionHeartbeat, err = suite.grpcPDClient.RegionHeartbeat(suite.ctx)
@@ -1051,7 +1107,7 @@ func (suite *clientTestSuite) SetupSuite() {
 	re.NotNil(cluster)
 	now := time.Now().UnixNano()
 	for _, store := range stores {
-		suite.grpcSvr.PutStore(context.Background(), &pdpb.PutStoreRequest{
+		_, err = suite.grpcSvr.PutStore(context.Background(), &pdpb.PutStoreRequest{
 			Header: newHeader(),
 			Store: &metapb.Store{
 				Id:            store.Id,
@@ -1059,8 +1115,9 @@ func (suite *clientTestSuite) SetupSuite() {
 				LastHeartbeat: now,
 			},
 		})
+		re.NoError(err)
 
-		suite.grpcSvr.StoreHeartbeat(context.Background(), &pdpb.StoreHeartbeatRequest{
+		_, err = suite.grpcSvr.StoreHeartbeat(context.Background(), &pdpb.StoreHeartbeatRequest{
 			Header: newHeader(),
 			Stats: &pdpb.StoreStats{
 				StoreId:   store.GetId(),
@@ -1069,16 +1126,23 @@ func (suite *clientTestSuite) SetupSuite() {
 				Available: uint64(1 * units.GiB),
 			},
 		})
+		re.NoError(err)
 	}
 	cluster.GetOpts().(*config.PersistOptions).SetRegionBucketEnabled(true)
 }
 
-func (suite *clientTestSuite) TearDownSuite() {
+func (suite *clientTestSuiteImpl) tearDown() {
+	re := suite.Require()
+	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/keyspace/skipSplitRegion"))
 	suite.client.Close()
+	_ = suite.regionHeartbeat.CloseSend()
+	_ = suite.reportBucket.CloseSend()
+	if suite.conn != nil {
+		_ = suite.conn.Close()
+	}
 	suite.clean()
-	suite.cleanup()
+	suite.cluster.Destroy()
 }
-
 func newHeader() *pdpb.RequestHeader {
 	return &pdpb.RequestHeader{
 		ClusterId: keypath.ClusterID(),
@@ -1105,11 +1169,27 @@ func bootstrapServer(re *require.Assertions, header *pdpb.RequestHeader, client 
 	re.Equal(pdpb.ErrorType_OK, resp.GetHeader().GetError().GetType())
 }
 
-func (suite *clientTestSuite) SetupTest() {
+type clientStatelessTestSuite struct {
+	clientTestSuiteImpl
+}
+
+func TestClientStatelessTestSuite(t *testing.T) {
+	suite.Run(t, new(clientStatelessTestSuite))
+}
+
+func (suite *clientStatelessTestSuite) SetupSuite() {
+	suite.setup()
+}
+
+func (suite *clientStatelessTestSuite) TearDownSuite() {
+	suite.tearDown()
+}
+
+func (suite *clientStatelessTestSuite) SetupTest() {
 	suite.grpcSvr.DirectlyGetRaftCluster().ResetRegionCache()
 }
 
-func (suite *clientTestSuite) TestScanRegions() {
+func (suite *clientStatelessTestSuite) TestScanRegions() {
 	re := suite.Require()
 	regionLen := 10
 	regions := make([]*metapb.Region, 0, regionLen)
@@ -1137,21 +1217,34 @@ func (suite *clientTestSuite) TestScanRegions() {
 
 	// Wait for region heartbeats.
 	testutil.Eventually(re, func() bool {
+		region1 := suite.srv.GetRaftCluster().GetRegion(regions[0].GetId())
+		if region1 != nil {
+			digit := suite.srv.GetPDServerConfig().FlowRoundByDigit
+			re.NotEqual(digit, region1.GetFlowRoundDivisor())
+			re.Equal(core.GetFlowRoundDivisorByDigit(digit), region1.GetFlowRoundDivisor())
+			return true
+		}
+		return false
+	})
+	testutil.Eventually(re, func() bool {
 		scanRegions, err := suite.client.BatchScanRegions(context.Background(), []router.KeyRange{{StartKey: []byte{0}, EndKey: nil}}, 10)
 		return err == nil && len(scanRegions) == 10
 	})
 
 	// Set leader of region3 to nil.
 	region3 := core.NewRegionInfo(regions[3], nil)
-	suite.srv.GetRaftCluster().HandleRegionHeartbeat(region3)
+	err := suite.srv.GetRaftCluster().HandleRegionHeartbeat(region3)
+	re.NoError(err)
 
 	// Add down peer for region4.
 	region4 := core.NewRegionInfo(regions[4], regions[4].Peers[0], core.WithDownPeers([]*pdpb.PeerStats{{Peer: regions[4].Peers[1]}}))
-	suite.srv.GetRaftCluster().HandleRegionHeartbeat(region4)
+	err = suite.srv.GetRaftCluster().HandleRegionHeartbeat(region4)
+	re.NoError(err)
 
 	// Add pending peers for region5.
 	region5 := core.NewRegionInfo(regions[5], regions[5].Peers[0], core.WithPendingPeers([]*metapb.Peer{regions[5].Peers[1], regions[5].Peers[2]}))
-	suite.srv.GetRaftCluster().HandleRegionHeartbeat(region5)
+	err = suite.srv.GetRaftCluster().HandleRegionHeartbeat(region5)
+	re.NoError(err)
 
 	t := suite.T()
 	check := func(start, end []byte, limit int, expect []*metapb.Region) {
@@ -1186,22 +1279,32 @@ func (suite *clientTestSuite) TestScanRegions() {
 	check([]byte{1}, []byte{6}, 2, regions[1:3])
 }
 
-func (suite *clientTestSuite) TestGetStore() {
+func (suite *clientStatelessTestSuite) TestGetStore() {
 	re := suite.Require()
 	cluster := suite.srv.GetRaftCluster()
 	re.NotNil(cluster)
-	store := stores[0]
+	storeCount := len(stores)
+	// Use stores[3]: this test destructively transitions it through
+	// offline -> tombstone, and stores[0..2] are the ones other tests in
+	// this suite heartbeat regions through (peers[0..2]) and expect to
+	// stay live for the rest of the suite.
+	store := stores[3]
 
 	// Get an up store should be OK.
+	// The background check may move it from preparing to serving during the RPC.
+	nodeStateBefore := cluster.GetStore(store.GetId()).GetNodeState()
 	n, err := suite.client.GetStore(context.Background(), store.GetId())
 	re.NoError(err)
+	nodeStateAfter := cluster.GetStore(store.GetId()).GetNodeState()
+	re.Contains([]metapb.NodeState{metapb.NodeState_Preparing, metapb.NodeState_Serving}, n.GetNodeState())
+	re.Contains([]metapb.NodeState{nodeStateBefore, nodeStateAfter}, n.GetNodeState())
 	store.LastHeartbeat = n.LastHeartbeat
+	store.NodeState = n.NodeState
 	re.Equal(store, n)
 
 	actualStores, err := suite.client.GetAllStores(context.Background())
 	re.NoError(err)
-	re.Len(actualStores, len(stores))
-	stores = actualStores
+	re.Len(actualStores, storeCount)
 
 	// Mark the store as offline.
 	err = cluster.RemoveStore(store.GetId(), false)
@@ -1217,9 +1320,9 @@ func (suite *clientTestSuite) TestGetStore() {
 
 	// Should return offline stores.
 	contains := false
-	stores, err = suite.client.GetAllStores(context.Background())
+	actualStores, err = suite.client.GetAllStores(context.Background())
 	re.NoError(err)
-	for _, store := range stores {
+	for _, store := range actualStores {
 		if store.GetId() == offlineStore.GetId() {
 			contains = true
 			re.Equal(offlineStore, store)
@@ -1242,9 +1345,9 @@ func (suite *clientTestSuite) TestGetStore() {
 	}
 	// Should return tombstone stores.
 	contains = false
-	stores, err = suite.client.GetAllStores(context.Background())
+	actualStores, err = suite.client.GetAllStores(context.Background())
 	re.NoError(err)
-	for _, store := range stores {
+	for _, store := range actualStores {
 		if store.GetId() == physicallyDestroyedStoreID {
 			contains = true
 			re.NotEqual(metapb.StoreState_Up, store.GetState())
@@ -1254,194 +1357,18 @@ func (suite *clientTestSuite) TestGetStore() {
 	re.True(contains)
 
 	// Should not return tombstone stores.
-	stores, err = suite.client.GetAllStores(context.Background(), opt.WithExcludeTombstone())
+	// Bury the store explicitly so this check does not depend on the background job.
+	re.NoError(cluster.BuryStore(physicallyDestroyedStoreID, false))
+	actualStores, err = suite.client.GetAllStores(context.Background(), opt.WithExcludeTombstone())
 	re.NoError(err)
-	for _, store := range stores {
-		if store.GetId() == physicallyDestroyedStoreID {
-			re.Equal(metapb.StoreState_Offline, store.GetState())
-			re.True(store.PhysicallyDestroyed)
-		}
+	re.Len(actualStores, storeCount-1)
+	for _, store := range actualStores {
+		re.NotEqual(physicallyDestroyedStoreID, store.GetId())
 	}
+	re.Len(stores, storeCount)
 }
 
-func (suite *clientTestSuite) checkGCSafePoint(re *require.Assertions, expectedSafePoint uint64) {
-	req := &pdpb.GetGCSafePointRequest{
-		Header: newHeader(),
-	}
-	resp, err := suite.grpcSvr.GetGCSafePoint(context.Background(), req)
-	re.NoError(err)
-	re.Equal(expectedSafePoint, resp.SafePoint)
-}
-
-func (suite *clientTestSuite) TestUpdateGCSafePoint() {
-	re := suite.Require()
-	suite.checkGCSafePoint(re, 0)
-	for _, safePoint := range []uint64{0, 1, 2, 3, 233, 23333, 233333333333, math.MaxUint64} {
-		newSafePoint, err := suite.client.UpdateGCSafePoint(context.Background(), safePoint)
-		re.NoError(err)
-		re.Equal(safePoint, newSafePoint)
-		suite.checkGCSafePoint(re, safePoint)
-	}
-	// If the new safe point is less than the old one, it should not be updated.
-	newSafePoint, err := suite.client.UpdateGCSafePoint(context.Background(), 1)
-	re.Equal(uint64(math.MaxUint64), newSafePoint)
-	re.NoError(err)
-	suite.checkGCSafePoint(re, math.MaxUint64)
-}
-
-func (suite *clientTestSuite) TestUpdateServiceGCSafePoint() {
-	re := suite.Require()
-	serviceSafePoints := []struct {
-		ServiceID string
-		TTL       int64
-		SafePoint uint64
-	}{
-		{"b", 1000, 2},
-		{"a", 1000, 1},
-		{"c", 1000, 3},
-	}
-	for _, ssp := range serviceSafePoints {
-		min, err := suite.client.UpdateServiceGCSafePoint(context.Background(),
-			ssp.ServiceID, 1000, ssp.SafePoint)
-		re.NoError(err)
-		// An service safepoint of ID "gc_worker" is automatically initialized as 0
-		re.Equal(uint64(0), min)
-	}
-
-	min, err := suite.client.UpdateServiceGCSafePoint(context.Background(),
-		"gc_worker", math.MaxInt64, 10)
-	re.NoError(err)
-	re.Equal(uint64(1), min)
-
-	min, err = suite.client.UpdateServiceGCSafePoint(context.Background(),
-		"a", 1000, 4)
-	re.NoError(err)
-	re.Equal(uint64(2), min)
-
-	min, err = suite.client.UpdateServiceGCSafePoint(context.Background(),
-		"b", -100, 2)
-	re.NoError(err)
-	re.Equal(uint64(3), min)
-
-	// Minimum safepoint does not regress
-	min, err = suite.client.UpdateServiceGCSafePoint(context.Background(),
-		"b", 1000, 2)
-	re.NoError(err)
-	re.Equal(uint64(3), min)
-
-	// Update only the TTL of the minimum safepoint
-	oldMinSsp, err := suite.srv.GetStorage().LoadMinServiceGCSafePoint(time.Now())
-	re.NoError(err)
-	re.Equal("c", oldMinSsp.ServiceID)
-	re.Equal(uint64(3), oldMinSsp.SafePoint)
-	min, err = suite.client.UpdateServiceGCSafePoint(context.Background(),
-		"c", 2000, 3)
-	re.NoError(err)
-	re.Equal(uint64(3), min)
-	minSsp, err := suite.srv.GetStorage().LoadMinServiceGCSafePoint(time.Now())
-	re.NoError(err)
-	re.Equal("c", minSsp.ServiceID)
-	re.Equal(uint64(3), oldMinSsp.SafePoint)
-	suite.GreaterOrEqual(minSsp.ExpiredAt-oldMinSsp.ExpiredAt, int64(1000))
-
-	// Shrinking TTL is also allowed
-	min, err = suite.client.UpdateServiceGCSafePoint(context.Background(),
-		"c", 1, 3)
-	re.NoError(err)
-	re.Equal(uint64(3), min)
-	minSsp, err = suite.srv.GetStorage().LoadMinServiceGCSafePoint(time.Now())
-	re.NoError(err)
-	re.Equal("c", minSsp.ServiceID)
-	re.Less(minSsp.ExpiredAt, oldMinSsp.ExpiredAt)
-
-	// TTL can be infinite (represented by math.MaxInt64)
-	min, err = suite.client.UpdateServiceGCSafePoint(context.Background(),
-		"c", math.MaxInt64, 3)
-	re.NoError(err)
-	re.Equal(uint64(3), min)
-	minSsp, err = suite.srv.GetStorage().LoadMinServiceGCSafePoint(time.Now())
-	re.NoError(err)
-	re.Equal("c", minSsp.ServiceID)
-	re.Equal(minSsp.ExpiredAt, int64(math.MaxInt64))
-
-	// Delete "a" and "c"
-	min, err = suite.client.UpdateServiceGCSafePoint(context.Background(),
-		"c", -1, 3)
-	re.NoError(err)
-	re.Equal(uint64(4), min)
-	min, err = suite.client.UpdateServiceGCSafePoint(context.Background(),
-		"a", -1, 4)
-	re.NoError(err)
-	// Now gc_worker is the only remaining service safe point.
-	re.Equal(uint64(10), min)
-
-	// gc_worker cannot be deleted.
-	_, err = suite.client.UpdateServiceGCSafePoint(context.Background(),
-		"gc_worker", -1, 10)
-	re.Error(err)
-
-	// Cannot set non-infinity TTL for gc_worker
-	_, err = suite.client.UpdateServiceGCSafePoint(context.Background(),
-		"gc_worker", 10000000, 10)
-	re.Error(err)
-
-	// Service safepoint must have a non-empty ID
-	_, err = suite.client.UpdateServiceGCSafePoint(context.Background(),
-		"", 1000, 15)
-	re.Error(err)
-
-	// Put some other safepoints to test fixing gc_worker's safepoint when there exists other safepoints.
-	_, err = suite.client.UpdateServiceGCSafePoint(context.Background(),
-		"a", 1000, 11)
-	re.NoError(err)
-	_, err = suite.client.UpdateServiceGCSafePoint(context.Background(),
-		"b", 1000, 12)
-	re.NoError(err)
-	_, err = suite.client.UpdateServiceGCSafePoint(context.Background(),
-		"c", 1000, 13)
-	re.NoError(err)
-
-	// Force set invalid ttl to gc_worker
-	gcWorkerKey := keypath.ServiceGCSafePointPath("gc_worker")
-	{
-		gcWorkerSsp := &endpoint.ServiceSafePoint{
-			ServiceID: "gc_worker",
-			ExpiredAt: -12345,
-			SafePoint: 10,
-		}
-		value, err := json.Marshal(gcWorkerSsp)
-		re.NoError(err)
-		err = suite.srv.GetStorage().Save(gcWorkerKey, string(value))
-		re.NoError(err)
-	}
-
-	minSsp, err = suite.srv.GetStorage().LoadMinServiceGCSafePoint(time.Now())
-	re.NoError(err)
-	re.Equal("gc_worker", minSsp.ServiceID)
-	re.Equal(uint64(10), minSsp.SafePoint)
-	re.Equal(int64(math.MaxInt64), minSsp.ExpiredAt)
-
-	// Force delete gc_worker, then the min service safepoint is 11 of "a".
-	err = suite.srv.GetStorage().Remove(gcWorkerKey)
-	re.NoError(err)
-	minSsp, err = suite.srv.GetStorage().LoadMinServiceGCSafePoint(time.Now())
-	re.NoError(err)
-	re.Equal(uint64(11), minSsp.SafePoint)
-	// After calling LoadMinServiceGCS when "gc_worker"'s service safepoint is missing, "gc_worker"'s service safepoint
-	// will be newly created.
-	// Increase "a" so that "gc_worker" is the only minimum that will be returned by LoadMinServiceGCSafePoint.
-	_, err = suite.client.UpdateServiceGCSafePoint(context.Background(),
-		"a", 1000, 14)
-	re.NoError(err)
-
-	minSsp, err = suite.srv.GetStorage().LoadMinServiceGCSafePoint(time.Now())
-	re.NoError(err)
-	re.Equal("gc_worker", minSsp.ServiceID)
-	re.Equal(uint64(11), minSsp.SafePoint)
-	re.Equal(int64(math.MaxInt64), minSsp.ExpiredAt)
-}
-
-func (suite *clientTestSuite) TestScatterRegion() {
+func (suite *clientStatelessTestSuite) TestScatterRegion() {
 	re := suite.Require()
 	regionID := regionIDAllocator.alloc()
 	testutil.Eventually(re, func() bool {
@@ -1467,8 +1394,10 @@ func (suite *clientTestSuite) TestScatterRegion() {
 			return false
 		}
 		if scatterResp.FinishedPercentage != uint64(100) {
+			re.Contains(scatterResp.FailedRegionsId, regionID)
 			return false
 		}
+		re.Empty(scatterResp.FailedRegionsId)
 		resp, err := suite.client.GetOperator(context.Background(), regionID)
 		if err != nil {
 			return false
@@ -1517,9 +1446,9 @@ func (suite *clientTestSuite) TestScatterRegion() {
 }
 
 func TestWatch(t *testing.T) {
+	as := assert.New(t)
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 1)
 	re.NoError(err)
 	defer cluster.Destroy()
@@ -1527,7 +1456,7 @@ func TestWatch(t *testing.T) {
 	client := setupCli(ctx, re, endpoints)
 	defer client.Close()
 
-	key := "test"
+	key := "resource_group/meta_storage_test"
 	resp, err := client.Get(ctx, []byte(key))
 	re.NoError(err)
 	rev := resp.GetHeader().GetRevision()
@@ -1537,32 +1466,38 @@ func TestWatch(t *testing.T) {
 	go func() {
 		var events []*meta_storagepb.Event
 		for e := range ch {
-			events = append(events, e...)
+			events = append(events, e.Events...)
 			if len(events) >= 3 {
 				break
 			}
 		}
-		re.Equal(meta_storagepb.Event_PUT, events[0].GetType())
-		re.Equal("1", string(events[0].GetKv().GetValue()))
-		re.Equal(meta_storagepb.Event_PUT, events[1].GetType())
-		re.Equal("2", string(events[1].GetKv().GetValue()))
-		re.Equal(meta_storagepb.Event_DELETE, events[2].GetType())
+		if !as.Len(events, 3) {
+			exit <- struct{}{}
+			return
+		}
+		as.Equal(meta_storagepb.Event_PUT, events[0].GetType())
+		as.Equal("1", string(events[0].GetKv().GetValue()))
+		as.Equal(meta_storagepb.Event_PUT, events[1].GetType())
+		as.Equal("2", string(events[1].GetKv().GetValue()))
+		as.Equal(meta_storagepb.Event_DELETE, events[2].GetType())
 		exit <- struct{}{}
 	}()
 
 	cli, err := clientv3.NewFromURLs(endpoints)
 	re.NoError(err)
 	defer cli.Close()
-	cli.Put(context.Background(), key, "1")
-	cli.Put(context.Background(), key, "2")
-	cli.Delete(context.Background(), key)
+	_, err = cli.Put(context.Background(), key, "1")
+	re.NoError(err)
+	_, err = cli.Put(context.Background(), key, "2")
+	re.NoError(err)
+	_, err = cli.Delete(context.Background(), key)
+	re.NoError(err)
 	<-exit
 }
 
 func TestPutGet(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 1)
 	re.NoError(err)
 	defer cluster.Destroy()
@@ -1570,7 +1505,7 @@ func TestPutGet(t *testing.T) {
 	client := setupCli(ctx, re, endpoints)
 	defer client.Close()
 
-	key := []byte("test")
+	key := []byte("/tidb/br-stream/meta_storage_test")
 	putResp, err := client.Put(context.Background(), key, []byte("1"))
 	re.NoError(err)
 	re.Empty(putResp.GetPrevKv())
@@ -1596,8 +1531,7 @@ func TestPutGet(t *testing.T) {
 // TestClientWatchWithRevision is the same as TestClientWatchWithRevision in global config.
 func TestClientWatchWithRevision(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 1)
 	re.NoError(err)
 	defer cluster.Destroy()
@@ -1605,7 +1539,7 @@ func TestClientWatchWithRevision(t *testing.T) {
 	client := setupCli(ctx, re, endpoints)
 	defer client.Close()
 	s := cluster.GetLeaderServer()
-	watchPrefix := "watch_test"
+	watchPrefix := "resource_group/meta_storage_watch_test"
 	defer func() {
 		_, err := s.GetEtcdClient().Delete(context.Background(), watchPrefix+"test")
 		re.NoError(err)
@@ -1648,7 +1582,7 @@ func TestClientWatchWithRevision(t *testing.T) {
 			re.Equal(13, watchCount)
 			return
 		case res := <-ch:
-			for _, r := range res {
+			for _, r := range res.Events {
 				watchCount++
 				if r.GetType() == meta_storagepb.Event_DELETE {
 					re.Equal(watchPrefix+string(r.PrevKv.Value), string(r.Kv.Key))
@@ -1660,7 +1594,7 @@ func TestClientWatchWithRevision(t *testing.T) {
 	}
 }
 
-func (suite *clientTestSuite) TestMemberUpdateBackOff() {
+func (suite *clientStatelessTestSuite) TestMemberUpdateBackOff() {
 	re := suite.Require()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1708,7 +1642,7 @@ func waitLeaderChange(re *require.Assertions, cluster *tests.TestCluster, old st
 	return leader
 }
 
-func (suite *clientTestSuite) TestBatchScanRegions() {
+func (suite *clientStatelessTestSuite) TestBatchScanRegions() {
 	var (
 		re        = suite.Require()
 		ctx       = context.Background()
@@ -1746,19 +1680,23 @@ func (suite *clientTestSuite) TestBatchScanRegions() {
 
 	// Set leader of region3 to nil.
 	region3 := core.NewRegionInfo(regions[3], nil)
-	suite.srv.GetRaftCluster().HandleRegionHeartbeat(region3)
+	err := suite.srv.GetRaftCluster().HandleRegionHeartbeat(region3)
+	re.NoError(err)
 
 	// Add down peer for region4.
 	region4 := core.NewRegionInfo(regions[4], regions[4].Peers[0], core.WithDownPeers([]*pdpb.PeerStats{{Peer: regions[4].Peers[1]}}))
-	suite.srv.GetRaftCluster().HandleRegionHeartbeat(region4)
+	err = suite.srv.GetRaftCluster().HandleRegionHeartbeat(region4)
+	re.NoError(err)
 
 	// Add pending peers for region5.
 	region5 := core.NewRegionInfo(regions[5], regions[5].Peers[0], core.WithPendingPeers([]*metapb.Peer{regions[5].Peers[1], regions[5].Peers[2]}))
-	suite.srv.GetRaftCluster().HandleRegionHeartbeat(region5)
+	err = suite.srv.GetRaftCluster().HandleRegionHeartbeat(region5)
+	re.NoError(err)
 
 	// Add buckets for region6.
 	region6 := core.NewRegionInfo(regions[6], regions[6].Peers[0], core.SetBuckets(&metapb.Buckets{RegionId: regions[6].Id, Version: 2}))
-	suite.srv.GetRaftCluster().HandleRegionHeartbeat(region6)
+	err = suite.srv.GetRaftCluster().HandleRegionHeartbeat(region6)
+	re.NoError(err)
 
 	t := suite.T()
 	var outputMustContainAllKeyRangeOptions []bool
@@ -1840,7 +1778,7 @@ func (suite *clientTestSuite) TestBatchScanRegions() {
 	}, 10, []*metapb.Region{regions[9]})
 
 	// invalid ranges
-	_, err := suite.client.BatchScanRegions(
+	_, err = suite.client.BatchScanRegions(
 		ctx,
 		[]router.KeyRange{{StartKey: []byte{1}, EndKey: []byte{0}}},
 		10,
@@ -1890,8 +1828,7 @@ func (suite *clientTestSuite) TestBatchScanRegions() {
 func TestGetRegionWithBackoff(t *testing.T) {
 	re := require.New(t)
 	re.NoError(failpoint.Enable("github.com/tikv/pd/server/rateLimit", "return(true)"))
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	cluster, err := tests.NewTestCluster(ctx, 1)
 	re.NoError(err)
@@ -1908,7 +1845,8 @@ func TestGetRegionWithBackoff(t *testing.T) {
 	bo.SetRetryableChecker(needRetry, true)
 
 	// Initialize the client with context and backoff
-	client, err := pd.NewClientWithContext(ctx, caller.TestComponent, endpoints, pd.SecurityOption{})
+	// Router client doesn't support the rateLimit failpoint injection yet, so disable it for this test
+	client, err := pd.NewClientWithContext(ctx, caller.TestComponent, endpoints, pd.SecurityOption{}, opt.WithEnableRouterClient(false))
 	re.NoError(err)
 	defer client.Close()
 
@@ -1941,8 +1879,7 @@ func needRetry(err error) bool {
 
 func TestCircuitBreaker(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	cluster, err := tests.NewTestCluster(ctx, 1)
 	re.NoError(err)
@@ -1957,7 +1894,8 @@ func TestCircuitBreaker(t *testing.T) {
 	}
 
 	endpoints := runServer(re, cluster)
-	cli := setupCli(ctx, re, endpoints)
+	// Router client doesn't support circuit breaker yet, so disable it for this test
+	cli := setupCli(ctx, re, endpoints, opt.WithEnableRouterClient(false))
 	defer cli.Close()
 
 	circuitBreaker := cb.NewCircuitBreaker("region_meta", circuitBreakerSettings)
@@ -1984,10 +1922,15 @@ func TestCircuitBreaker(t *testing.T) {
 	re.Error(err)
 	re.Contains(err.Error(), "circuit breaker is open")
 
-	// wait cooldown
-	time.Sleep(time.Second)
+	var region *router.Region
+	testutil.Eventually(re, func() bool {
+		region, err = cli.GetRegion(ctx, []byte("a"))
+		return !errors.Is(err, clierrs.ErrCircuitBreakerOpen)
+	})
+	re.NoError(err)
+	re.NotNil(region)
 
-	for range 10 {
+	for range 9 {
 		region, err := cli.GetRegion(ctx, []byte("a"))
 		re.NoError(err)
 		re.NotNil(region)
@@ -1996,8 +1939,7 @@ func TestCircuitBreaker(t *testing.T) {
 
 func TestCircuitBreakerOpenAndChangeSettings(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	cluster, err := tests.NewTestCluster(ctx, 1)
 	re.NoError(err)
@@ -2012,7 +1954,8 @@ func TestCircuitBreakerOpenAndChangeSettings(t *testing.T) {
 	}
 
 	endpoints := runServer(re, cluster)
-	cli := setupCli(ctx, re, endpoints)
+	// Router client doesn't support circuit breaker yet, so disable it for this test
+	cli := setupCli(ctx, re, endpoints, opt.WithEnableRouterClient(false))
 	defer cli.Close()
 
 	circuitBreaker := cb.NewCircuitBreaker("region_meta", circuitBreakerSettings)
@@ -2044,8 +1987,7 @@ func TestCircuitBreakerOpenAndChangeSettings(t *testing.T) {
 
 func TestCircuitBreakerHalfOpenAndChangeSettings(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	cluster, err := tests.NewTestCluster(ctx, 1)
 	re.NoError(err)
@@ -2060,8 +2002,8 @@ func TestCircuitBreakerHalfOpenAndChangeSettings(t *testing.T) {
 	}
 
 	endpoints := runServer(re, cluster)
-
-	cli := setupCli(ctx, re, endpoints)
+	// Router client doesn't support circuit breaker yet, so disable it for this test
+	cli := setupCli(ctx, re, endpoints, opt.WithEnableRouterClient(false))
 	defer cli.Close()
 
 	circuitBreaker := cb.NewCircuitBreaker("region_meta", circuitBreakerSettings)
@@ -2083,16 +2025,17 @@ func TestCircuitBreakerHalfOpenAndChangeSettings(t *testing.T) {
 	re.Error(err)
 	re.Contains(err.Error(), "circuit breaker is open")
 
-	fname := testutil.InitTempFileLogger("info")
-	defer os.RemoveAll(fname)
-	// wait for cooldown
-	time.Sleep(time.Second)
+	fname := testutil.InitTempFileLogger(t, "info")
 	re.NoError(failpoint.Disable("github.com/tikv/pd/client/pkg/utils/grpcutil/triggerCircuitBreaker"))
-	// trigger circuit breaker state to be half open
-	_, err = cli.GetRegion(ctx, []byte("a"))
+	// The first request admitted after cooldown enters the half-open state.
+	testutil.Eventually(re, func() bool {
+		_, err = cli.GetRegion(ctx, []byte("a"))
+		return !errors.Is(err, clierrs.ErrCircuitBreakerOpen)
+	})
 	re.NoError(err)
 	testutil.Eventually(re, func() bool {
-		b, _ := os.ReadFile(fname)
+		b, err := os.ReadFile(fname)
+		re.NoError(err)
 		l := string(b)
 		// We need to check the log to see if the circuit breaker is half open
 		return strings.Contains(l, "Transitioning to half-open state to test the service")
@@ -2110,4 +2053,1010 @@ func TestCircuitBreakerHalfOpenAndChangeSettings(t *testing.T) {
 		re.NoError(err)
 	}
 	re.NoError(failpoint.Disable("github.com/tikv/pd/client/pkg/utils/grpcutil/triggerCircuitBreaker"))
+}
+
+type clientStatefulTestSuite struct {
+	clientTestSuiteImpl
+}
+
+func TestClientStatefulTestSuite(t *testing.T) {
+	suite.Run(t, new(clientStatefulTestSuite))
+}
+
+func (s *clientStatefulTestSuite) SetupTest() {
+	s.setup()
+}
+
+func (s *clientStatefulTestSuite) TearDownTest() {
+	s.tearDown()
+}
+
+func (s *clientStatefulTestSuite) checkGCSafePoint(re *require.Assertions, keyspaceID uint32, expectedGCSafePoint uint64) {
+	gcState, err := s.client.GetGCStatesClient(keyspaceID).GetGCState(context.Background())
+	re.NoError(err)
+	re.Equal(expectedGCSafePoint, gcState.GCSafePoint)
+}
+
+func (s *clientStatefulTestSuite) checkTxnSafePoint(re *require.Assertions, keyspaceID uint32, expectedTxnSafePoint uint64) {
+	gcState, err := s.client.GetGCStatesClient(keyspaceID).GetGCState(context.Background())
+	re.NoError(err)
+	re.Equal(expectedTxnSafePoint, gcState.TxnSafePoint)
+}
+
+func (*clientStatefulTestSuite) waitForGCBarrierExpiring(re *require.Assertions, b *gc.GCBarrierInfo, maxWaitTime time.Duration) {
+	waitStartTime := time.Now()
+	for {
+		if b.IsExpired() {
+			return
+		}
+		if time.Since(waitStartTime) > maxWaitTime {
+			re.Failf("GC barrier not expired in expected time", "barrier: %+v, maxWaitTime: %v", *b, maxWaitTime)
+		}
+		time.Sleep(time.Millisecond * 50)
+	}
+}
+
+// checkGCBarrier checks whether the specified GC barrier has the specified barrier TS. This function assumes the
+// barrier TS is never 0, and passing 0 means asserting the GC barrier does not exist.
+func (s *clientStatefulTestSuite) checkGCBarrier(re *require.Assertions, keyspaceID uint32, barrierID string, expectedBarrierTS uint64) {
+	gcState, err := s.client.GetGCStatesClient(keyspaceID).GetGCState(context.Background(), gc.ExcludeGCBarriers(false))
+	re.NoError(err)
+	gcBarriers, err := gcState.GetGCBarriers()
+	re.NoError(err)
+	found := false
+	for _, b := range gcBarriers {
+		if b.BarrierID == barrierID {
+			if found {
+				re.Failf("duplicated barrier ID found in the GC states", "barrierID: %s, GC state: %+v", barrierID, gcState)
+				return
+			}
+			if expectedBarrierTS != 0 {
+				re.Equal(expectedBarrierTS, b.BarrierTS)
+			} else {
+				re.Failf("expected GC barrier not exist but found", "barrierID: %s, GC state: %+v", barrierID, gcState)
+				return
+			}
+			found = true
+		}
+	}
+	if expectedBarrierTS != 0 && !found {
+		re.Failf("GC barrier expected to exist but not found", "barrierID: %s, GC state: %+v", barrierID, gcState)
+	}
+}
+
+// checkGlobalGCBarrier checks whether the specified global GC barrier has the specified barrier TS.
+// This function assumes the barrier TS is never 0, and passing 0 means asserting the GC barrier does not exist.
+func (s *clientStatefulTestSuite) checkGlobalGCBarrier(re *require.Assertions, barrierID string, expectedBarrierTS uint64) {
+	gcStates, err := s.client.GetGCStatesClient(constants.NullKeyspaceID).GetAllKeyspacesGCStates(
+		context.Background(),
+		gc.ExcludeGlobalGCBarriers(false),
+	)
+	re.NoError(err)
+	globalGCBarriers, err := gcStates.GetGlobalGCBarriers()
+	re.NoError(err)
+	found := false
+	for _, b := range globalGCBarriers {
+		if b.BarrierID == barrierID {
+			if found {
+				re.Failf("duplicated barrier ID found in the global GC barriers", "barrierID: %s", barrierID)
+				return
+			}
+			if expectedBarrierTS != 0 {
+				re.Equal(expectedBarrierTS, b.BarrierTS)
+			} else {
+				re.Failf("expected global GC barrier not exist but found", "barrierID: %s", barrierID)
+				return
+			}
+			found = true
+		}
+	}
+	if expectedBarrierTS != 0 && !found {
+		re.Failf("global GC barrier expected to exist but not found", "barrierID: %s", barrierID)
+	}
+}
+
+func (s *clientStatefulTestSuite) testUpdateGCSafePointImpl(keyspaceID uint32) {
+	re := s.Require()
+	client := s.client
+	if keyspaceID != constants.NullKeyspaceID {
+		// UpdateGCSafePoint works according to the keyspace property set in the client.
+		client = utils.SetupClientWithKeyspaceID(context.Background(), re, keyspaceID, s.srv.GetEndpoints())
+		defer client.Close()
+	}
+
+	s.checkGCSafePoint(re, keyspaceID, 0)
+	for _, gcSafePoint := range []uint64{0, 1, 2, 3, 233, 23333, 233333333333, math.MaxUint64} {
+		// Now GC safe point is not allowed to be advanced before advancing the txn safe point. Advance txn safe point
+		// first.
+		_, err := s.client.GetGCInternalController(keyspaceID).AdvanceTxnSafePoint(context.Background(), gcSafePoint)
+		re.NoError(err)
+		newSafePoint, err := client.UpdateGCSafePoint(context.Background(), gcSafePoint) //nolint:staticcheck
+		re.NoError(err)
+		re.Equal(gcSafePoint, newSafePoint)
+		s.checkGCSafePoint(re, keyspaceID, gcSafePoint)
+	}
+	// If the new safe point is less than the old one, it should not be updated.
+	newSafePoint, err := client.UpdateGCSafePoint(context.Background(), 1) //nolint:staticcheck
+	re.Equal(uint64(math.MaxUint64), newSafePoint)
+	re.NoError(err)
+	s.checkGCSafePoint(re, keyspaceID, math.MaxUint64)
+}
+
+func (s *clientStatefulTestSuite) TestUpdateGCSafePoint() {
+	s.prepareKeyspacesForGCTest()
+	for _, keyspaceID := range []uint32{constants.NullKeyspaceID, 1, 2} {
+		s.testUpdateGCSafePointImpl(keyspaceID)
+	}
+}
+
+func (s *clientStatefulTestSuite) testUpdateServiceGCSafePointImpl(keyspaceID uint32) {
+	re := s.Require()
+
+	client := s.client
+	if keyspaceID != constants.NullKeyspaceID {
+		// UpdateServiceGCSafePoint works according to the keyspace property set in the client.
+		client = utils.SetupClientWithKeyspaceID(context.Background(), re, keyspaceID, s.srv.GetEndpoints())
+		defer client.Close()
+	}
+
+	loadMinServiceGCSafePoint := func() *endpoint.ServiceSafePoint {
+		res, _, err := s.srv.GetGCStateManager().CompatibleUpdateServiceGCSafePoint(keyspaceID, "_", 0, 0, time.Now())
+		re.NoError(err)
+		return res
+	}
+
+	// Suppress the unuseful lint warning.
+	//nolint:unparam
+	loadServiceGCSafePointByServiceID := func(serviceID string) *endpoint.ServiceSafePoint {
+		gcStates, err := s.srv.GetGCStateManager().GetGCState(keyspaceID, false)
+		re.NoError(err)
+		for _, b := range gcStates.GCBarriers {
+			if b.BarrierID == serviceID {
+				return b.ToServiceSafePoint(keyspaceID)
+			}
+		}
+		return nil
+	}
+
+	// Wrap in a function to avoid writing the nolint directive everywhere.
+	updateServiceGCSafePoint := func(serviceID string, ttl int64, safePoint uint64) (uint64, error) {
+		return client.UpdateServiceGCSafePoint(context.Background(), serviceID, ttl, safePoint) //nolint:staticcheck
+	}
+
+	serviceSafePoints := []struct {
+		ServiceID string
+		TTL       int64
+		SafePoint uint64
+	}{
+		{"b", 1000, 2},
+		{"a", 1000, 1},
+		{"c", 1000, 3},
+	}
+	for _, ssp := range serviceSafePoints {
+		min, err := updateServiceGCSafePoint(ssp.ServiceID, 1000, ssp.SafePoint)
+		re.NoError(err)
+		// An service safepoint of ID "gc_worker" is automatically initialized as 0
+		re.Equal(uint64(0), min)
+	}
+
+	min, err := updateServiceGCSafePoint("gc_worker", math.MaxInt64, 10)
+	re.NoError(err)
+	re.Equal(uint64(1), min)
+
+	// Note that as the service safe points became a compatibility layer over the GC barriers and the txn safe point,
+	// the (simulated) service safe point of "gc_worker" is no longer able to be advanced over the minimal existing
+	// GC barrier.
+
+	min, err = updateServiceGCSafePoint("a", 1000, 4)
+	re.NoError(err)
+	re.Equal(uint64(1), min)
+	min, err = updateServiceGCSafePoint("gc_worker", math.MaxInt64, 10)
+	re.NoError(err)
+	re.Equal(uint64(2), min)
+
+	min, err = updateServiceGCSafePoint("b", -100, 2)
+	re.NoError(err)
+	re.Equal(uint64(2), min)
+	min, err = updateServiceGCSafePoint("gc_worker", math.MaxInt64, 10)
+	re.NoError(err)
+	re.Equal(uint64(3), min)
+
+	// Minimum safepoint does not regress
+	min, err = updateServiceGCSafePoint("b", 1000, 2)
+	re.NoError(err)
+	re.Equal(uint64(3), min)
+
+	// Update only the TTL of the service safe point "c"
+	oldMinSsp := loadServiceGCSafePointByServiceID("c")
+	re.Equal("c", oldMinSsp.ServiceID)
+	re.Equal(uint64(3), oldMinSsp.SafePoint)
+	min, err = updateServiceGCSafePoint("c", 2000, 3)
+	re.NoError(err)
+	re.Equal(uint64(3), min)
+	minSsp := loadServiceGCSafePointByServiceID("c")
+	re.Equal("c", minSsp.ServiceID)
+	re.Equal(uint64(3), minSsp.SafePoint)
+	s.GreaterOrEqual(minSsp.ExpiredAt-oldMinSsp.ExpiredAt, int64(1000))
+
+	// Shrinking TTL is also allowed
+	min, err = updateServiceGCSafePoint("c", 1, 3)
+	re.NoError(err)
+	re.Equal(uint64(3), min)
+	minSsp = loadServiceGCSafePointByServiceID("c")
+	re.NoError(err)
+	re.Equal("c", minSsp.ServiceID)
+	re.Less(minSsp.ExpiredAt, oldMinSsp.ExpiredAt)
+
+	// TTL can be infinite (represented by math.MaxInt64)
+	min, err = updateServiceGCSafePoint("c", math.MaxInt64, 3)
+	re.NoError(err)
+	re.Equal(uint64(3), min)
+	minSsp = loadServiceGCSafePointByServiceID("c")
+	re.NoError(err)
+	re.Equal("c", minSsp.ServiceID)
+	re.Equal(minSsp.ExpiredAt, int64(math.MaxInt64))
+
+	// Delete "a" and "c"
+	_, err = updateServiceGCSafePoint("c", -1, 3)
+	re.NoError(err)
+	_, err = updateServiceGCSafePoint("a", -1, 4)
+	re.NoError(err)
+	// Now the service safe point of gc_worker can be advanced as other service safe points are all deleted.
+	min, err = updateServiceGCSafePoint("gc_worker", math.MaxInt64, 10)
+	re.NoError(err)
+	re.Equal(uint64(10), min)
+
+	// gc_worker cannot be deleted.
+	_, err = updateServiceGCSafePoint("gc_worker", -1, 10)
+	re.Error(err)
+
+	// Cannot set non-infinity TTL for gc_worker
+	_, err = updateServiceGCSafePoint("gc_worker", 10000000, 10)
+	re.Error(err)
+
+	// Service safepoint must have a non-empty ID
+	_, err = updateServiceGCSafePoint("", 1000, 15)
+	re.Error(err)
+
+	// Put some other safepoints to test fixing gc_worker's safepoint when there exists other safepoints.
+	_, err = updateServiceGCSafePoint("a", 1000, 11)
+	re.NoError(err)
+	_, err = updateServiceGCSafePoint("b", 1000, 12)
+	re.NoError(err)
+	_, err = updateServiceGCSafePoint("c", 1000, 13)
+	re.NoError(err)
+
+	// Force set invalid ttl to gc_worker
+	gcWorkerKey := keypath.ServiceGCSafePointPath("gc_worker")
+	{
+		gcWorkerSsp := &endpoint.ServiceSafePoint{
+			ServiceID:  "gc_worker",
+			ExpiredAt:  -12345,
+			SafePoint:  10,
+			KeyspaceID: keyspaceID,
+		}
+		value, err := json.Marshal(gcWorkerSsp)
+		re.NoError(err)
+		err = s.srv.GetStorage().Save(gcWorkerKey, string(value))
+		re.NoError(err)
+	}
+
+	minSsp = loadMinServiceGCSafePoint()
+	re.NoError(err)
+	re.Equal("gc_worker", minSsp.ServiceID)
+	re.Equal(uint64(10), minSsp.SafePoint)
+	re.Equal(int64(math.MaxInt64), minSsp.ExpiredAt)
+
+	// Advancing txn safe point also affects the gc_worker's service safe point.
+	_, err = client.GetGCInternalController(keyspaceID).AdvanceTxnSafePoint(context.Background(), 11)
+	re.NoError(err)
+	minSsp = loadMinServiceGCSafePoint()
+	re.NoError(err)
+	re.Equal(uint64(11), minSsp.SafePoint)
+}
+
+func (s *clientStatefulTestSuite) TestUpdateServiceGCSafePoint() {
+	s.prepareKeyspacesForGCTest()
+
+	for _, keyspaceID := range []uint32{constants.NullKeyspaceID, 1, 2} {
+		s.testUpdateServiceGCSafePointImpl(keyspaceID)
+	}
+}
+
+func (s *clientStatefulTestSuite) prepareKeyspacesForGCTest() {
+	re := s.Require()
+	ks1, err := tests.CreateKeyspaceWithHistoricalGCMode(s.ctx, s.srv, &keyspace.CreateKeyspaceRequest{
+		Name:       "ks1",
+		Config:     map[string]string{keyspace.GCManagementType: keyspace.KeyspaceLevelGC},
+		CreateTime: time.Now().Unix(),
+	})
+	re.NoError(err)
+	re.Equal(uint32(1), ks1.GetId())
+
+	ks2, err := tests.CreateKeyspaceWithHistoricalGCMode(s.ctx, s.srv, &keyspace.CreateKeyspaceRequest{
+		Name:       "ks2",
+		Config:     map[string]string{keyspace.GCManagementType: keyspace.KeyspaceLevelGC},
+		CreateTime: time.Now().Unix(),
+	})
+	re.NoError(err)
+	re.Equal(uint32(2), ks2.GetId())
+}
+
+func (s *clientStatefulTestSuite) TestAdvanceTxnSafePointBasic() {
+	s.prepareKeyspacesForGCTest()
+	re := s.Require()
+	ctx := context.Background()
+
+	for _, keyspaceID := range []uint32{constants.NullKeyspaceID, 1, 2} {
+		s.checkTxnSafePoint(re, keyspaceID, 0)
+		c := s.client.GetGCInternalController(keyspaceID)
+
+		res, err := c.AdvanceTxnSafePoint(ctx, 0)
+		re.NoError(err)
+		re.Equal(uint64(0), res.OldTxnSafePoint)
+		re.Equal(uint64(0), res.Target)
+		re.Equal(uint64(0), res.NewTxnSafePoint)
+		re.Empty(res.BlockerDescription)
+		s.checkTxnSafePoint(re, keyspaceID, 0)
+
+		res, err = c.AdvanceTxnSafePoint(ctx, 10)
+		re.NoError(err)
+		re.Equal(uint64(0), res.OldTxnSafePoint)
+		re.Equal(uint64(10), res.Target)
+		re.Equal(uint64(10), res.NewTxnSafePoint)
+		re.Empty(res.BlockerDescription)
+		s.checkTxnSafePoint(re, keyspaceID, 10)
+
+		// Disallow decreasing.
+		_, err = c.AdvanceTxnSafePoint(ctx, 9)
+		re.Error(err)
+		s.checkTxnSafePoint(re, keyspaceID, 10)
+		re.Contains(err.Error(), "ErrDecreasingTxnSafePoint")
+
+		// Allow remaining the same value.
+		res, err = c.AdvanceTxnSafePoint(ctx, 10)
+		re.NoError(err)
+		re.Equal(uint64(10), res.OldTxnSafePoint)
+		re.Equal(uint64(10), res.Target)
+		re.Equal(uint64(10), res.NewTxnSafePoint)
+		re.Empty(res.BlockerDescription)
+		s.checkTxnSafePoint(re, keyspaceID, 10)
+	}
+}
+
+func (s *clientStatefulTestSuite) TestAdvanceGCSafePoint() {
+	s.prepareKeyspacesForGCTest()
+	re := s.Require()
+	ctx := context.Background()
+
+	for _, keyspaceID := range []uint32{constants.NullKeyspaceID, 1, 2} {
+		s.checkGCSafePoint(re, keyspaceID, 0)
+		c := s.client.GetGCInternalController(keyspaceID)
+
+		res, err := c.AdvanceGCSafePoint(ctx, 0)
+		re.NoError(err)
+		re.Equal(uint64(0), res.OldGCSafePoint)
+		re.Equal(uint64(0), res.Target)
+		re.Equal(uint64(0), res.NewGCSafePoint)
+		s.checkGCSafePoint(re, keyspaceID, 0)
+
+		_, err = c.AdvanceTxnSafePoint(ctx, 10)
+		re.NoError(err)
+		s.checkTxnSafePoint(re, keyspaceID, 10)
+
+		// Allows advancing to a value below txn safe point.
+		res, err = c.AdvanceGCSafePoint(ctx, 5)
+		re.NoError(err)
+		re.Equal(uint64(0), res.OldGCSafePoint)
+		re.Equal(uint64(5), res.Target)
+		re.Equal(uint64(5), res.NewGCSafePoint)
+		s.checkGCSafePoint(re, keyspaceID, 5)
+
+		// Disallows going backward.
+		_, err = c.AdvanceGCSafePoint(ctx, 4)
+		re.Error(err)
+		re.Contains(err.Error(), "ErrDecreasingGCSafePoint")
+		s.checkGCSafePoint(re, keyspaceID, 5)
+
+		// Disallows exceeding txn safe point.
+		_, err = c.AdvanceGCSafePoint(ctx, 11)
+		re.Error(err)
+		re.Contains(err.Error(), "ErrGCSafePointExceedsTxnSafePoint")
+		// Do not change the current value in this case.
+		s.checkGCSafePoint(re, keyspaceID, 5)
+
+		// Allows advancing exactly to the txn safe point.
+		res, err = c.AdvanceGCSafePoint(ctx, 10)
+		re.NoError(err)
+		re.Equal(uint64(5), res.OldGCSafePoint)
+		re.Equal(uint64(10), res.Target)
+		re.Equal(uint64(10), res.NewGCSafePoint)
+		s.checkGCSafePoint(re, keyspaceID, 10)
+	}
+}
+
+func (s *clientStatefulTestSuite) TestGCBarriers() {
+	s.prepareKeyspacesForGCTest()
+	re := s.Require()
+	ctx := context.Background()
+
+	for _, keyspaceID := range []uint32{constants.NullKeyspaceID, 1, 2} {
+		cli := s.client.GetGCStatesClient(keyspaceID)
+		c := s.client.GetGCInternalController(keyspaceID)
+		s.checkGCBarrier(re, keyspaceID, "b1", 0)
+
+		b, err := cli.SetGCBarrier(ctx, "b1", 10, math.MaxInt64)
+		re.NoError(err)
+		re.Equal("b1", b.BarrierID)
+		re.Equal(uint64(10), b.BarrierTS)
+		re.Equal(int64(math.MaxInt64), int64(b.TTL))
+		// Test GetGCState's behavior of excluding GC barriers by default.
+		state, err := cli.GetGCState(ctx)
+		re.NoError(err)
+		re.False(state.HasGCBarriers())
+		_, err = state.GetGCBarriers()
+		re.Error(err)
+		s.checkGCBarrier(re, keyspaceID, "b1", 10)
+
+		// Allows advancing to a value below the GC barrier.
+		res, err := c.AdvanceTxnSafePoint(ctx, 5)
+		re.NoError(err)
+		re.Equal(uint64(5), res.NewTxnSafePoint)
+		re.Empty(res.BlockerDescription)
+		s.checkTxnSafePoint(re, keyspaceID, 5)
+
+		// Blocks on the GC barrier when trying to advance over it.
+		res, err = c.AdvanceTxnSafePoint(ctx, 11)
+		re.NoError(err)
+		re.Equal(uint64(5), res.OldTxnSafePoint)
+		re.Equal(uint64(11), res.Target)
+		re.Equal(uint64(10), res.NewTxnSafePoint)
+		re.Contains(res.BlockerDescription, "b1")
+		s.checkTxnSafePoint(re, keyspaceID, 10)
+
+		// After deleting the GC barrier, the txn safe point can be resumed to going forward.
+		b, err = cli.DeleteGCBarrier(ctx, "b1")
+		re.NoError(err)
+		re.Equal("b1", b.BarrierID)
+		re.Equal(uint64(10), b.BarrierTS)
+		re.Equal(int64(math.MaxInt64), int64(b.TTL))
+		s.checkGCBarrier(re, keyspaceID, "b1", 0)
+		res, err = c.AdvanceTxnSafePoint(ctx, 11)
+		re.NoError(err)
+		re.Equal(uint64(11), res.NewTxnSafePoint)
+		re.Empty(res.BlockerDescription)
+		s.checkTxnSafePoint(re, keyspaceID, 11)
+
+		b, err = cli.SetGCBarrier(ctx, "b1", 15, math.MaxInt64)
+		re.NoError(err)
+		re.Equal("b1", b.BarrierID)
+		re.Equal(uint64(15), b.BarrierTS)
+		re.Equal(int64(math.MaxInt64), int64(b.TTL))
+
+		// Allows advancing to exactly the same value as the GC barrier, without reporting the blocker.
+		res, err = c.AdvanceTxnSafePoint(ctx, 15)
+		re.NoError(err)
+		re.Equal(uint64(15), res.NewTxnSafePoint)
+		re.Empty(res.BlockerDescription)
+		s.checkTxnSafePoint(re, keyspaceID, 15)
+
+		// When multiple GC barrier exists, it blocks on the minimum one.
+		_, err = cli.SetGCBarrier(ctx, "b1", 22, math.MaxInt64)
+		re.NoError(err)
+		s.checkGCBarrier(re, keyspaceID, "b1", 22)
+		_, err = cli.SetGCBarrier(ctx, "b2", 20, math.MaxInt64)
+		re.NoError(err)
+		s.checkGCBarrier(re, keyspaceID, "b2", 20)
+		res, err = c.AdvanceTxnSafePoint(ctx, 25)
+		re.NoError(err)
+		re.Equal(uint64(15), res.OldTxnSafePoint)
+		re.Equal(uint64(25), res.Target)
+		re.Equal(uint64(20), res.NewTxnSafePoint)
+		re.Contains(res.BlockerDescription, "b2")
+		s.checkTxnSafePoint(re, keyspaceID, 20)
+
+		// Test expiring GC barrier.
+		b, err = cli.SetGCBarrier(ctx, "b2", 20, time.Second)
+		s.checkGCBarrier(re, keyspaceID, "b2", 20)
+		re.NoError(err)
+		re.False(b.IsExpired())
+		// Considering the rounding-up behaviors, the actual TTL might be slightly greater.
+		re.GreaterOrEqual(b.TTL, time.Second)
+		re.LessOrEqual(b.TTL, 3*time.Second)
+		s.waitForGCBarrierExpiring(re, b, b.TTL)
+		// Check the server's rounded expiration before attempting to advance the safe point.
+		testutil.Eventually(re, func() bool {
+			barrier, err := s.srv.GetStorage().GetGCStateProvider().LoadGCBarrier(keyspaceID, "b2")
+			return err == nil && (barrier == nil || barrier.IsExpired(time.Now()))
+		})
+
+		res, err = c.AdvanceTxnSafePoint(ctx, 25)
+		re.NoError(err)
+		re.Equal(uint64(20), res.OldTxnSafePoint)
+		re.Equal(uint64(25), res.Target)
+		re.Equal(uint64(22), res.NewTxnSafePoint)
+		re.Contains(res.BlockerDescription, "b1")
+		s.checkTxnSafePoint(re, keyspaceID, 22)
+		s.checkGCBarrier(re, keyspaceID, "b2", 0)
+
+		// Unable to set GC barrier to earlier ts than txn safe point.
+		_, err = cli.SetGCBarrier(ctx, "b2", 21, math.MaxInt64)
+		re.Error(err)
+		re.Contains(err.Error(), "ErrGCBarrierTSBehindTxnSafePoint")
+		s.checkGCBarrier(re, keyspaceID, "b2", 0)
+
+		// Unable to modify an existing GC barrier to earlier ts than txn safe point.
+		_, err = cli.SetGCBarrier(ctx, "b1", 21, math.MaxInt64)
+		re.Error(err)
+		re.Contains(err.Error(), "ErrGCBarrierTSBehindTxnSafePoint")
+		// The existing GC barrier remains unchanged.
+		s.checkGCBarrier(re, keyspaceID, "b1", 22)
+	}
+}
+
+func (s *clientStatefulTestSuite) TestGlobalGCBarriers() {
+	s.prepareKeyspacesForGCTest()
+	re := s.Require()
+	ctx := context.Background()
+	type barrierIDAndTS struct {
+		id string
+		ts uint64
+	}
+	sortedBarrierIDsAndTS := func(barriers []*gc.GlobalGCBarrierInfo) []barrierIDAndTS {
+		result := make([]barrierIDAndTS, 0, len(barriers))
+		for _, barrier := range barriers {
+			result = append(result, barrierIDAndTS{
+				id: barrier.BarrierID,
+				ts: barrier.BarrierTS,
+			})
+		}
+		sort.Slice(result, func(i, j int) bool {
+			return result[i].id < result[j].id
+		})
+		return result
+	}
+
+	var clients []gc.GCStatesClient
+	for _, keyspaceID := range []uint32{constants.NullKeyspaceID, 1, 2} {
+		cli := s.client.GetGCStatesClient(keyspaceID)
+		s.checkGlobalGCBarrier(re, "b1", 0)
+		clients = append(clients, cli)
+	}
+	for _, cli := range clients {
+		state, err := cli.GetGCState(ctx)
+		re.NoError(err)
+		re.False(state.HasGlobalGCBarriers())
+		_, err = state.GetGlobalGCBarriers()
+		re.Error(err)
+
+		state, err = cli.GetGCState(ctx, gc.ExcludeGlobalGCBarriers(false))
+		re.NoError(err)
+		re.True(state.HasGlobalGCBarriers())
+		barriers, err := state.GetGlobalGCBarriers()
+		re.NoError(err)
+		re.Empty(barriers)
+	}
+	expired, err := s.srv.GetGCStateManager().SetGlobalGCBarrier(
+		ctx,
+		"expired",
+		0,
+		time.Second,
+		time.Now().Add(-2*time.Second),
+	)
+	re.NoError(err)
+	expectedExpired := []barrierIDAndTS{{id: "expired", ts: expired.BarrierTS}}
+	for _, cli := range clients {
+		state, err := cli.GetGCState(ctx, gc.ExcludeGlobalGCBarriers(false))
+		re.NoError(err)
+		re.True(state.HasGlobalGCBarriers())
+		barriers, err := state.GetGlobalGCBarriers()
+		re.NoError(err)
+		re.Equal(expectedExpired, sortedBarrierIDsAndTS(barriers))
+		re.Zero(barriers[0].TTL)
+		re.True(barriers[0].IsExpired())
+	}
+	allStates, err := clients[0].GetAllKeyspacesGCStates(ctx, gc.ExcludeGlobalGCBarriers(false))
+	re.NoError(err)
+	allBarriers, err := allStates.GetGlobalGCBarriers()
+	re.NoError(err)
+	re.Equal(expectedExpired, sortedBarrierIDsAndTS(allBarriers))
+	// It doesn't matter what keyspace SetGlobalGCBarrier API is called on.
+	getCli := func() gc.GCStatesClient {
+		return clients[rand.IntN(len(clients))]
+	}
+	_, err = getCli().DeleteGlobalGCBarrier(ctx, "expired")
+	re.NoError(err)
+
+	b, err := getCli().SetGlobalGCBarrier(ctx, "b1", 0, math.MaxInt64)
+	re.NoError(err)
+	re.Equal("b1", b.BarrierID)
+	floor := b.BarrierTS
+	re.NotZero(floor)
+	re.Equal(int64(math.MaxInt64), int64(b.TTL))
+	s.checkGlobalGCBarrier(re, "b1", floor)
+
+	// Allows advancing to a value below the global GC barrier.
+	for _, keyspaceID := range []uint32{constants.NullKeyspaceID, 1, 2} {
+		c := s.client.GetGCInternalController(keyspaceID)
+		res, err := c.AdvanceTxnSafePoint(ctx, floor-1)
+		re.NoError(err)
+		re.Equal(floor-1, res.NewTxnSafePoint)
+		re.Empty(res.BlockerDescription)
+		s.checkTxnSafePoint(re, keyspaceID, floor-1)
+
+		// Blocks on the global GC barrier when trying to advance over it.
+		res, err = c.AdvanceTxnSafePoint(ctx, floor+1)
+		re.NoError(err)
+		re.Equal(floor-1, res.OldTxnSafePoint)
+		re.Equal(floor+1, res.Target)
+		re.Equal(floor, res.NewTxnSafePoint)
+		re.Contains(res.BlockerDescription, "b1")
+		s.checkTxnSafePoint(re, keyspaceID, floor)
+	}
+
+	// Delete returns the barrier that was protecting these scopes.
+	b, err = getCli().DeleteGlobalGCBarrier(ctx, "b1")
+	re.NoError(err)
+	re.Equal("b1", b.BarrierID)
+	re.Equal(floor, b.BarrierTS)
+	re.Equal(int64(math.MaxInt64), int64(b.TTL))
+	s.checkGlobalGCBarrier(re, "b1", 0)
+
+	// With the last barrier gone, create a new one from the current TSO windows.
+	b, err = getCli().SetGlobalGCBarrier(ctx, "b1", 0, math.MaxInt64)
+	re.NoError(err)
+	re.Equal("b1", b.BarrierID)
+	re.GreaterOrEqual(b.BarrierTS, floor)
+	floor = b.BarrierTS
+	re.Equal(int64(math.MaxInt64), int64(b.TTL))
+
+	// Allows advancing to exactly the same value as the global GC barrier, without reporting the blocker.
+	for _, keyspaceID := range []uint32{constants.NullKeyspaceID, 1, 2} {
+		c := s.client.GetGCInternalController(keyspaceID)
+		res, err := c.AdvanceTxnSafePoint(ctx, floor)
+		re.NoError(err)
+		re.Equal(floor, res.NewTxnSafePoint)
+		re.Empty(res.BlockerDescription)
+		s.checkTxnSafePoint(re, keyspaceID, floor)
+	}
+
+	// When multiple GC barrier exists, it blocks on the minimum one.
+	lower, higher := floor+1, floor+2
+	_, err = getCli().SetGlobalGCBarrier(ctx, "b2", lower, math.MaxInt64)
+	re.NoError(err)
+	s.checkGlobalGCBarrier(re, "b2", lower)
+	_, err = getCli().SetGlobalGCBarrier(ctx, "b1", higher, math.MaxInt64)
+	re.NoError(err)
+	s.checkGlobalGCBarrier(re, "b1", higher)
+	expectedBarriers := []barrierIDAndTS{
+		{id: "b1", ts: higher},
+		{id: "b2", ts: lower},
+	}
+	for _, cli := range clients {
+		state, err := cli.GetGCState(ctx, gc.ExcludeGlobalGCBarriers(false))
+		re.NoError(err)
+		re.True(state.HasGlobalGCBarriers())
+		barriers, err := state.GetGlobalGCBarriers()
+		re.NoError(err)
+		re.Equal(expectedBarriers, sortedBarrierIDsAndTS(barriers))
+	}
+
+	_, err = clients[1].SetGCBarrier(ctx, "local-observer", higher+2, math.MaxInt64)
+	re.NoError(err)
+	state, err := clients[1].GetGCState(
+		ctx,
+		gc.ExcludeGCBarriers(false),
+		gc.ExcludeGlobalGCBarriers(false),
+	)
+	re.NoError(err)
+	re.True(state.HasGCBarriers())
+	localBarriers, err := state.GetGCBarriers()
+	re.NoError(err)
+	re.Len(localBarriers, 1)
+	re.Equal("local-observer", localBarriers[0].BarrierID)
+	re.True(state.HasGlobalGCBarriers())
+	globalBarriers, err := state.GetGlobalGCBarriers()
+	re.NoError(err)
+	re.Equal(expectedBarriers, sortedBarrierIDsAndTS(globalBarriers))
+
+	state, err = clients[1].GetGCState(
+		ctx,
+		gc.ExcludeGCBarriers(true),
+		gc.ExcludeGlobalGCBarriers(false),
+	)
+	re.NoError(err)
+	re.False(state.HasGCBarriers())
+	_, err = state.GetGCBarriers()
+	re.Error(err)
+	re.True(state.HasGlobalGCBarriers())
+	globalBarriers, err = state.GetGlobalGCBarriers()
+	re.NoError(err)
+	re.Equal(expectedBarriers, sortedBarrierIDsAndTS(globalBarriers))
+
+	for _, keyspaceID := range []uint32{constants.NullKeyspaceID, 1, 2} {
+		c := s.client.GetGCInternalController(keyspaceID)
+		res, err := c.AdvanceTxnSafePoint(ctx, higher+1)
+		re.NoError(err)
+		re.Equal(floor, res.OldTxnSafePoint)
+		re.Equal(higher+1, res.Target)
+		re.Equal(lower, res.NewTxnSafePoint)
+		re.Contains(res.BlockerDescription, "b2")
+		s.checkTxnSafePoint(re, keyspaceID, lower)
+	}
+
+	// Test expiring GC barrier.
+	b, err = getCli().SetGlobalGCBarrier(ctx, "b2", lower, time.Second)
+	s.checkGlobalGCBarrier(re, "b2", lower)
+	re.NoError(err)
+	re.False(b.IsExpired())
+	// Considering the rounding-up behaviors, the actual TTL might be slightly greater.
+	re.GreaterOrEqual(b.TTL, time.Second)
+	re.LessOrEqual(b.TTL, 3*time.Second)
+	testutil.Eventually(re, b.IsExpired,
+		testutil.WithWaitFor(b.TTL+time.Second),
+		testutil.WithTickInterval(50*time.Millisecond))
+
+	// Check the server's rounded expiration before attempting to advance the safe point.
+	testutil.Eventually(re, func() bool {
+		barrier, err := s.srv.GetStorage().GetGCStateProvider().LoadGlobalGCBarrier("b2")
+		return err == nil && (barrier == nil || barrier.IsExpired(time.Now()))
+	})
+
+	for _, keyspaceID := range []uint32{constants.NullKeyspaceID, 1, 2} {
+		c := s.client.GetGCInternalController(keyspaceID)
+		res, err := c.AdvanceTxnSafePoint(ctx, higher+1)
+		re.NoError(err)
+		re.Equal(lower, res.OldTxnSafePoint)
+		re.Equal(higher+1, res.Target)
+		re.Equal(higher, res.NewTxnSafePoint)
+		re.Contains(res.BlockerDescription, "b1")
+		s.checkTxnSafePoint(re, keyspaceID, higher)
+	}
+
+	s.checkGlobalGCBarrier(re, "b2", 0)
+
+	// Reject a new ID below the remaining active minimum.
+	_, err = getCli().SetGlobalGCBarrier(ctx, "b2", higher-1, math.MaxInt64)
+	re.Error(err)
+	re.Contains(err.Error(), "ErrGlobalGCBarrierTSUnsafe")
+	s.checkGlobalGCBarrier(re, "b2", 0)
+
+	// The remaining ID also participates when checking its own update.
+	_, err = getCli().SetGlobalGCBarrier(ctx, "b1", higher-1, math.MaxInt64)
+	re.Error(err)
+	re.Contains(err.Error(), "ErrGlobalGCBarrierTSUnsafe")
+
+	// The existing global GC barrier remains unchanged.
+	s.checkGlobalGCBarrier(re, "b1", higher)
+
+	_, err = getCli().DeleteGlobalGCBarrier(ctx, "b1")
+	re.NoError(err)
+	for _, keyspaceID := range []uint32{constants.NullKeyspaceID, 1, 2} {
+		c := s.client.GetGCInternalController(keyspaceID)
+		res, err := c.AdvanceTxnSafePoint(ctx, higher+1)
+		re.NoError(err)
+		re.Equal(higher+1, res.NewTxnSafePoint)
+		re.Empty(res.BlockerDescription)
+	}
+}
+
+func (s *clientStatefulTestSuite) TestGetAllKeyspaceGCStates() {
+	re := s.Require()
+	ctx := context.Background()
+	s.prepareKeyspacesForGCTest()
+	ks3, err := tests.CreateKeyspaceWithHistoricalGCMode(s.ctx, s.srv, &keyspace.CreateKeyspaceRequest{
+		Name:       "ks3",
+		Config:     map[string]string{keyspace.GCManagementType: keyspace.UnifiedGC},
+		CreateTime: time.Now().Unix(),
+	})
+	re.NoError(err)
+	re.Equal(uint32(3), ks3.GetId())
+
+	// Modify some GC states and verify TestGetAllKeyspaceGCStates gets the correct result.
+	cli := s.client.GetGCStatesClient(constants.NullKeyspaceID)
+	first, err := cli.SetGlobalGCBarrier(ctx, "b1", 0, math.MaxInt64)
+	re.NoError(err)
+	res, err := cli.GetAllKeyspacesGCStates(ctx)
+	re.NoError(err)
+	re.False(res.HasGlobalGCBarriers())
+	_, err = res.GetGlobalGCBarriers()
+	re.Error(err)
+
+	res, err = cli.GetAllKeyspacesGCStates(ctx, gc.ExcludeGlobalGCBarriers(false))
+	re.NoError(err)
+	globalGCBarriers, err := res.GetGlobalGCBarriers()
+	re.NoError(err)
+	re.Len(globalGCBarriers, 1)
+	re.Equal("b1", globalGCBarriers[0].BarrierID)
+	re.Equal(first.BarrierTS, globalGCBarriers[0].BarrierTS)
+	re.Equal(time.Duration(math.MaxInt64), globalGCBarriers[0].TTL)
+
+	_, err = cli.SetGlobalGCBarrier(ctx, "b2", first.BarrierTS+1, 2*time.Second)
+	re.NoError(err)
+	res, err = cli.GetAllKeyspacesGCStates(ctx, gc.ExcludeGlobalGCBarriers(false))
+	re.NoError(err)
+	globalGCBarriers, err = res.GetGlobalGCBarriers()
+	re.NoError(err)
+	re.Len(globalGCBarriers, 2)
+	re.Equal("b2", globalGCBarriers[1].BarrierID)
+	re.Equal(first.BarrierTS+1, globalGCBarriers[1].BarrierTS)
+	// Returned TTL is rounded to seconds, so it can be exactly 1s here.
+	re.GreaterOrEqual(globalGCBarriers[1].TTL, time.Second)
+	re.LessOrEqual(globalGCBarriers[1].TTL, 2*time.Second)
+
+	cli1 := s.client.GetGCStatesClient(1)
+	_, err = cli1.SetGCBarrier(ctx, "b3", 13, math.MaxInt64)
+	re.NoError(err)
+	res, err = cli.GetAllKeyspacesGCStates(ctx)
+	re.NoError(err)
+	state, ok := res.GCStates[1]
+	re.True(ok)
+	re.False(state.HasGCBarriers())
+	_, err = state.GetGCBarriers()
+	re.Error(err)
+
+	res, err = cli.GetAllKeyspacesGCStates(ctx, gc.ExcludeGCBarriers(false), gc.ExcludeGlobalGCBarriers(false))
+	re.NoError(err)
+	state, ok = res.GCStates[1]
+	re.True(ok)
+	gcBarriers, err := state.GetGCBarriers()
+	re.NoError(err)
+	re.Equal("b3", gcBarriers[0].BarrierID)
+	re.Equal(uint64(13), gcBarriers[0].BarrierTS)
+	re.Equal(time.Duration(math.MaxInt64), gcBarriers[0].TTL)
+
+	cli2 := s.client.GetGCStatesClient(2)
+	_, err = cli2.SetGCBarrier(ctx, "b4", 14, 3*time.Second)
+	re.NoError(err)
+	res, err = cli.GetAllKeyspacesGCStates(ctx, gc.ExcludeGCBarriers(false), gc.ExcludeGlobalGCBarriers(false))
+	re.NoError(err)
+	state1, ok := res.GCStates[1]
+	re.True(ok)
+	re.True(state1.IsKeyspaceLevelGC)
+	state2, ok := res.GCStates[2]
+	re.True(ok)
+	re.True(state2.IsKeyspaceLevelGC)
+	state3, ok := res.GCStates[3]
+	re.True(ok)
+	re.False(state3.IsKeyspaceLevelGC)
+	gcBarriers, err = state2.GetGCBarriers()
+	re.NoError(err)
+	re.Equal("b4", gcBarriers[0].BarrierID)
+	re.Equal(uint64(14), gcBarriers[0].BarrierTS)
+	// Returned TTL is rounded to seconds, so it can be exactly 2s here.
+	re.GreaterOrEqual(gcBarriers[0].TTL, 2*time.Second)
+	re.LessOrEqual(gcBarriers[0].TTL, 3*time.Second)
+}
+
+func TestDecodeHttpKeyRange(t *testing.T) {
+	re := require.New(t)
+	input := make(map[string]any)
+	startStrs := make([]string, 0)
+	endStrs := make([]string, 0)
+	for _, kr := range []*pdHttp.KeyRange{
+		pdHttp.NewKeyRange([]byte("100"), []byte("200")),
+		pdHttp.NewKeyRange([]byte("300"), []byte("400")),
+	} {
+		startStr, endStr := kr.EscapeAsUTF8Str()
+		startStrs = append(startStrs, startStr)
+		endStrs = append(endStrs, endStr)
+	}
+	input["start-key"] = strings.Join(startStrs, ",")
+	input["end-key"] = strings.Join(endStrs, ",")
+	ret, err := keyutil.DecodeHTTPKeyRanges(input)
+	re.NoError(err)
+	re.Equal([]string{"100", "200", "300", "400"}, ret)
+}
+func TestCreateClientWithKeyspaceCheck(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	tc, err := tests.NewTestCluster(ctx, 1, func(conf *config.Config, _ string) {
+		conf.Keyspace.WaitRegionSplit = false
+	})
+	re.NoError(err)
+	defer tc.Destroy()
+	err = tc.RunInitialServers()
+	re.NoError(err)
+	leaderName := tc.WaitLeader()
+	pdLeaderServer := tc.GetServer(leaderName)
+	re.NoError(pdLeaderServer.BootstrapCluster())
+
+	// Case 1 :There is no region split for the system keyspace yet, so the client creation should fail.
+	pdAddr := pdLeaderServer.GetAddr()
+	apiCtx := pd.NewAPIContextV2(constant.SystemKeyspaceName)
+	cli, err := pd.NewClientWithAPIContext(ctx, apiCtx,
+		caller.TestComponent,
+		[]string{pdAddr}, pd.SecurityOption{}, opt.WithMaxErrorRetry(1))
+	re.Error(err)
+	re.ErrorContains(err, errs.ErrKeyspaceNotFound.Error())
+	re.Nil(cli)
+
+	// Case 2: After manually inserting region splits for the system keyspace, the client creation should succeed.
+	// System keyspace is created automatically in the next gen, so we need to skip that step.
+	id := constant.SystemKeyspaceID
+	if !kerneltype.IsNextGen() {
+		req := &keyspace.CreateKeyspaceRequest{
+			Name:       constant.SystemKeyspaceName,
+			CreateTime: time.Now().Unix(),
+		}
+		meta, err := pdLeaderServer.GetKeyspaceManager().CreateKeyspace(req)
+		re.NoError(err)
+		id = meta.GetId()
+	}
+
+	regionBound := keyspace.MakeRegionBound(id)
+	heartbeatRequests := []*pdpb.RegionHeartbeatRequest{
+		createHeartbeatRequest(regionBound.RawLeftBound, regionBound.RawRightBound),
+		createHeartbeatRequest(regionBound.RawRightBound, regionBound.TxnLeftBound),
+		createHeartbeatRequest(regionBound.TxnLeftBound, regionBound.TxnRightBound),
+		createHeartbeatRequest(regionBound.TxnRightBound, []byte{}),
+	}
+	raftCluster := pdLeaderServer.GetRaftCluster()
+	re.NotNil(raftCluster)
+	for _, req := range heartbeatRequests {
+		regionInfo := core.RegionFromHeartbeat(req, 1)
+		err := raftCluster.HandleRegionHeartbeat(regionInfo)
+		re.NoError(err)
+	}
+	re.Len(raftCluster.GetRegions(), 4)
+
+	cli, err = pd.NewClientWithAPIContext(ctx, apiCtx,
+		caller.TestComponent,
+		[]string{pdAddr}, pd.SecurityOption{}, opt.WithMaxErrorRetry(1))
+	re.NoError(err)
+	re.NotNil(cli)
+	cli.Close()
+}
+
+func createHeartbeatRequest(startKey []byte, endKey []byte) *pdpb.RegionHeartbeatRequest {
+	regionID := regionIDAllocator.alloc()
+	region := &metapb.Region{
+		Id:          regionID,
+		StartKey:    startKey,
+		EndKey:      endKey,
+		RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+		Peers:       peers,
+	}
+	return &pdpb.RegionHeartbeatRequest{
+		Header: newHeader(),
+		Region: region,
+		Leader: peers[0],
+	}
+}
+
+func waitServiceClientAvailability(re *require.Assertions, discovery sd.ServiceDiscovery, addr string, available bool) {
+	testutil.Eventually(re, func() bool {
+		clients := discovery.GetAllServiceClients()
+		if len(clients) == 0 {
+			return false
+		}
+		found := false
+		for _, client := range clients {
+			if addr != "" && client.GetURL() != addr {
+				continue
+			}
+			found = true
+			if client.Available() != available {
+				return false
+			}
+		}
+		return found
+	})
+}
+
+func waitForTSOLeaderStreamRecovery(re *require.Assertions) {
+	recovered := make(chan struct{})
+	notify := sync.OnceFunc(func() { close(recovered) })
+	const backgroundHook = "github.com/tikv/pd/client/clients/tso/notifyAfterBackgroundStoreTSOLeaderStream"
+	re.NoError(failpoint.EnableCall(backgroundHook, notify))
+	defer func() { re.NoError(failpoint.Disable(backgroundHook)) }()
+	const recoveryHook = "github.com/tikv/pd/client/clients/tso/afterTSOLeaderStreamRecovery"
+	re.NoError(failpoint.EnableCall(recoveryHook, notify))
+	defer func() { re.NoError(failpoint.Disable(recoveryHook)) }()
+	re.NoError(failpoint.Disable("github.com/tikv/pd/client/clients/tso/unreachableNetwork"))
+	select {
+	case <-recovered:
+	case <-time.After(20 * time.Second):
+		re.FailNow("TSO client did not recover its direct leader stream")
+	}
 }

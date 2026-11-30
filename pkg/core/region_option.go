@@ -16,9 +16,9 @@ package core
 
 import (
 	"math"
-	"math/rand"
+	"math/rand/v2"
+	"slices"
 	"sort"
-	"time"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
@@ -31,23 +31,28 @@ type RegionCreateOption func(region *RegionInfo)
 // WithDownPeers sets the down peers for the region.
 func WithDownPeers(downPeers []*pdpb.PeerStats) RegionCreateOption {
 	return func(region *RegionInfo) {
-		region.downPeers = append(downPeers[:0:0], downPeers...)
+		region.downPeers = slices.Clone(downPeers)
 		sort.Sort(peerStatsSlice(region.downPeers))
 	}
 }
 
 // WithFlowRoundByDigit set the digit, which use to round to the nearest number
 func WithFlowRoundByDigit(digit int) RegionCreateOption {
-	flowRoundDivisor := uint64(math.Pow10(digit))
+	divisor := GetFlowRoundDivisorByDigit(digit)
 	return func(region *RegionInfo) {
-		region.flowRoundDivisor = flowRoundDivisor
+		region.flowRoundDivisor = divisor
 	}
+}
+
+// GetFlowRoundDivisorByDigit get the flow round divisor by digit
+func GetFlowRoundDivisorByDigit(digit int) uint64 {
+	return uint64(math.Pow10(digit))
 }
 
 // WithPendingPeers sets the pending peers for the region.
 func WithPendingPeers(pendingPeers []*metapb.Peer) RegionCreateOption {
 	return func(region *RegionInfo) {
-		region.pendingPeers = append(pendingPeers[:0:0], pendingPeers...)
+		region.pendingPeers = slices.Clone(pendingPeers)
 		sort.Sort(peerSlice(region.pendingPeers))
 	}
 }
@@ -225,10 +230,19 @@ func WithRemoveStorePeer(storeID uint64) RegionCreateOption {
 	}
 }
 
-// SetBuckets sets the buckets for the region, only use test.
+// SetBuckets sets the buckets for the region, only use test and region syncer client.
 func SetBuckets(buckets *metapb.Buckets) RegionCreateOption {
 	return func(region *RegionInfo) {
-		region.UpdateBuckets(buckets, region.GetBuckets())
+		// bucket version is the timestamp of tikv report buckets, so it must greater than 0.
+		// otherwise it means this is just avoid marshal panic, we should reset it.
+		if buckets != nil && buckets.GetVersion() > 0 {
+			region.bucketMeta = &metapb.BucketMeta{
+				Version: buckets.GetVersion(),
+				Keys:    buckets.GetKeys(),
+			}
+		} else {
+			region.bucketMeta = nil
+		}
 	}
 }
 
@@ -292,6 +306,13 @@ func SetApproximateSize(v int64) RegionCreateOption {
 func SetApproximateKvSize(v int64) RegionCreateOption {
 	return func(region *RegionInfo) {
 		region.approximateKvSize = v
+	}
+}
+
+// SetApproximateIAKvSize sets the approximate IA size for the region.
+func SetApproximateIAKvSize(v int64) RegionCreateOption {
+	return func(region *RegionInfo) {
+		region.approximateIAKvSize = v
 	}
 }
 
@@ -380,6 +401,18 @@ func WithReplacePeerStore(oldStoreID, newStoreID uint64) RegionCreateOption {
 	}
 }
 
+// WithReplaceLeaderStore sets the peer on leaderStoreID as the leader.
+func WithReplaceLeaderStore(leaderStoreID uint64) RegionCreateOption {
+	return func(region *RegionInfo) {
+		for _, p := range region.GetPeers() {
+			if !IsLearner(p) && p.GetStoreId() == leaderStoreID {
+				region.leader = p
+				return
+			}
+		}
+	}
+}
+
 // WithInterval sets the interval
 func WithInterval(interval *pdpb.TimeInterval) RegionCreateOption {
 	return func(region *RegionInfo) {
@@ -396,8 +429,7 @@ func SetSource(source RegionSource) RegionCreateOption {
 
 // RandomKindReadQuery returns query stat with random query kind, only used for unit test.
 func RandomKindReadQuery(queryRead uint64) *pdpb.QueryStats {
-	r := rand.New(rand.NewSource(time.Now().UnixNano()))
-	switch r.Intn(3) {
+	switch rand.IntN(3) {
 	case 0:
 		return &pdpb.QueryStats{
 			Coprocessor: queryRead,
@@ -417,8 +449,7 @@ func RandomKindReadQuery(queryRead uint64) *pdpb.QueryStats {
 
 // RandomKindWriteQuery returns query stat with random query kind, only used for unit test.
 func RandomKindWriteQuery(queryWrite uint64) *pdpb.QueryStats {
-	r := rand.New(rand.NewSource(time.Now().UnixNano()))
-	switch r.Intn(7) {
+	switch rand.IntN(7) {
 	case 0:
 		return &pdpb.QueryStats{
 			Put: queryWrite,

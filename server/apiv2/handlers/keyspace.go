@@ -16,6 +16,7 @@ package handlers
 
 import (
 	"encoding/json"
+	goerrors "errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 
+	"github.com/tikv/pd/pkg/audit"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/server"
@@ -38,12 +40,13 @@ const managerUninitializedErr = "keyspace manager is not initialized"
 func RegisterKeyspace(r *gin.RouterGroup) {
 	router := r.Group("keyspaces")
 	router.Use(middlewares.BootstrapChecker())
-	router.POST("", CreateKeyspace)
-	router.GET("", LoadAllKeyspaces)
-	router.GET("/:name", LoadKeyspace)
-	router.PATCH("/:name/config", UpdateKeyspaceConfig)
-	router.PUT("/:name/state", UpdateKeyspaceState)
-	router.GET("/id/:id", LoadKeyspaceByID)
+	router.POST("", middlewares.AuditWithRedactedBody("CreateKeyspace", audit.LocalLogLabel, audit.PrometheusHistogram), CreateKeyspace)
+	router.POST("/id", middlewares.AuditWithRedactedBody("CreateKeyspaceByID", audit.LocalLogLabel, audit.PrometheusHistogram), CreateKeyspaceByID)
+	router.GET("", middlewares.Audit("LoadAllKeyspaces", audit.PrometheusHistogram), LoadAllKeyspaces)
+	router.GET("/:name", middlewares.Audit("LoadKeyspace", audit.PrometheusHistogram), LoadKeyspace)
+	router.PATCH("/:name/config", middlewares.AuditWithRedactedBody("UpdateKeyspaceConfig", audit.LocalLogLabel, audit.PrometheusHistogram), UpdateKeyspaceConfig)
+	router.PUT("/:name/state", middlewares.AuditWithRedactedBody("UpdateKeyspaceState", audit.LocalLogLabel, audit.PrometheusHistogram), UpdateKeyspaceState)
+	router.GET("/id/:id", middlewares.Audit("LoadKeyspaceByID", audit.PrometheusHistogram), LoadKeyspaceByID)
 }
 
 // CreateKeyspaceParams represents parameters needed when creating a new keyspace.
@@ -55,14 +58,15 @@ type CreateKeyspaceParams struct {
 
 // CreateKeyspace creates keyspace according to given input.
 //
-// @Tags     keyspaces
-// @Summary  Create new keyspace.
-// @Param    body  body  CreateKeyspaceParams  true  "Create keyspace parameters"
-// @Produce  json
-// @Success  200  {object}  KeyspaceMeta
-// @Failure  400  {string}  string  "The input is invalid."
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /keyspaces [post]
+//	@Tags		keyspaces
+//	@Summary	Create new keyspace.
+//	@Param		body	body	CreateKeyspaceParams	true	"Create keyspace parameters"
+//	@Produce	json
+//	@Success	200	{object}	KeyspaceMeta
+//	@Failure	400	{string}	string	"The input is invalid or violates the keyspace GC policy."
+//	@Failure	409	{string}	string	"The creation conflicts with another metadata update."
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/keyspaces [post]
 func CreateKeyspace(c *gin.Context) {
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
 	manager := svr.GetKeyspaceManager()
@@ -73,7 +77,7 @@ func CreateKeyspace(c *gin.Context) {
 	createParams := &CreateKeyspaceParams{}
 	err := c.BindJSON(createParams)
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrBindJSON.Wrap(err).GenWithStackByCause())
+		c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrBindJSON.Wrap(err).GenWithStackByCause().Error())
 		return
 	}
 	req := &keyspace.CreateKeyspaceRequest{
@@ -83,7 +87,52 @@ func CreateKeyspace(c *gin.Context) {
 	}
 	meta, err := manager.CreateKeyspace(req)
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
+		c.AbortWithStatusJSON(keyspaceConfigErrorStatus(err), err.Error())
+		return
+	}
+	c.IndentedJSON(http.StatusOK, &KeyspaceMeta{meta})
+}
+
+// CreateKeyspaceByIDParams represents parameters needed when creating a new keyspace by ID.
+type CreateKeyspaceByIDParams struct {
+	ID     *uint32           `json:"id"`
+	Name   string            `json:"name"`
+	Config map[string]string `json:"config"`
+}
+
+// CreateKeyspaceByID creates keyspace according to given input.
+//
+//	@Tags		keyspaces
+//	@Summary	Create new keyspace by ID.
+//	@Param		body	body	CreateKeyspaceByIDParams	true	"Create keyspace parameters"
+//	@Produce	json
+//	@Success	200	{object}	KeyspaceMeta
+//	@Failure	400	{string}	string	"The input is invalid or violates the keyspace GC policy."
+//	@Failure	409	{string}	string	"The creation conflicts with another metadata update."
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/keyspaces/id [post]
+func CreateKeyspaceByID(c *gin.Context) {
+	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
+	manager := svr.GetKeyspaceManager()
+	if manager == nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, managerUninitializedErr)
+		return
+	}
+	createParams := &CreateKeyspaceByIDParams{}
+	err := c.BindJSON(createParams)
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrBindJSON.Wrap(err).GenWithStackByCause().Error())
+		return
+	}
+	req := &keyspace.CreateKeyspaceByIDRequest{
+		ID:         createParams.ID,
+		Name:       createParams.Name,
+		Config:     createParams.Config,
+		CreateTime: time.Now().Unix(),
+	}
+	meta, err := manager.CreateKeyspaceByID(req)
+	if err != nil {
+		c.AbortWithStatusJSON(keyspaceConfigErrorStatus(err), err.Error())
 		return
 	}
 	c.IndentedJSON(http.StatusOK, &KeyspaceMeta{meta})
@@ -91,13 +140,13 @@ func CreateKeyspace(c *gin.Context) {
 
 // LoadKeyspace returns target keyspace.
 //
-// @Tags     keyspaces
-// @Summary  Get keyspace info.
-// @Param    name  path  string  true  "Keyspace Name"
-// @Produce  json
-// @Success  200  {object}  KeyspaceMeta
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /keyspaces/{name} [get]
+//	@Tags		keyspaces
+//	@Summary	Get keyspace info.
+//	@Param		name	path	string	true	"Keyspace Name"
+//	@Produce	json
+//	@Success	200	{object}	KeyspaceMeta
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/keyspaces/{name} [get]
 func LoadKeyspace(c *gin.Context) {
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
 	manager := svr.GetKeyspaceManager()
@@ -130,13 +179,13 @@ func LoadKeyspace(c *gin.Context) {
 
 // LoadKeyspaceByID returns target keyspace.
 //
-// @Tags     keyspaces
-// @Summary  Get keyspace info.
-// @Param    id  path  string  true  "Keyspace id"
-// @Produce  json
-// @Success  200  {object}  KeyspaceMeta
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /keyspaces/id/{id} [get]
+//	@Tags		keyspaces
+//	@Summary	Get keyspace info.
+//	@Param		id	path	string	true	"Keyspace id"
+//	@Produce	json
+//	@Success	200	{object}	KeyspaceMeta
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/keyspaces/id/{id} [get]
 func LoadKeyspaceByID(c *gin.Context) {
 	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
 	if err != nil {
@@ -205,15 +254,15 @@ type LoadAllKeyspacesResponse struct {
 
 // LoadAllKeyspaces loads range of keyspaces.
 //
-// @Tags     keyspaces
-// @Summary  list keyspaces.
-// @Param    page_token  query  string  false  "page token"
-// @Param    limit       query  string  false  "maximum number of results to return"
-// @Produce  json
-// @Success  200  {object}  LoadAllKeyspacesResponse
-// @Failure  400  {string}  string  "The input is invalid."
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
-// @Router   /keyspaces [get]
+//	@Tags		keyspaces
+//	@Summary	list keyspaces.
+//	@Param		page_token	query	string	false	"page token"
+//	@Param		limit		query	string	false	"maximum number of results to return"
+//	@Produce	json
+//	@Success	200	{object}	LoadAllKeyspacesResponse
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Router		/keyspaces [get]
 func LoadAllKeyspaces(c *gin.Context) {
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
 	manager := svr.GetKeyspaceManager()
@@ -251,7 +300,7 @@ func LoadAllKeyspaces(c *gin.Context) {
 			resultKeyspaces[i] = &KeyspaceMeta{scanned[i]}
 		}
 		// Also set next_page_token here.
-		resp.NextPageToken = strconv.Itoa(int(scanned[len(scanned)-1].Id))
+		resp.NextPageToken = strconv.Itoa(int(scanned[len(scanned)-1].GetId()))
 	}
 	resp.Keyspaces = resultKeyspaces
 	c.IndentedJSON(http.StatusOK, resp)
@@ -263,20 +312,25 @@ func LoadAllKeyspaces(c *gin.Context) {
 // which will both be set to "" if value type is string during binding.
 type UpdateConfigParams struct {
 	Config map[string]*string `json:"config"`
+	// Preconditions specifies prerequisites for updating config, using a JSON-merge-patch-like encoding:
+	// - key -> null means the key must be absent.
+	// - key -> "value" means the key must exist and equal "value".
+	Preconditions map[string]*string `json:"preconditions,omitempty"`
 }
 
 // UpdateKeyspaceConfig updates target keyspace's config.
 // This api uses PATCH semantic and supports JSON Merge Patch.
 // format and processing rules.
 //
-// @Tags     keyspaces
-// @Summary  Update keyspace config.
-// @Param    name  path  string              true  "Keyspace Name"
-// @Param    body  body  UpdateConfigParams  true  "Update keyspace parameters"
-// @Produce  json
-// @Success  200  {object}  KeyspaceMeta
-// @Failure  400  {string}  string  "The input is invalid."
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
+//	@Tags		keyspaces
+//	@Summary	Update keyspace config.
+//	@Param		name	path	string				true	"Keyspace Name"
+//	@Param		body	body	UpdateConfigParams	true	"Update keyspace parameters"
+//	@Produce	json
+//	@Success	200	{object}	KeyspaceMeta
+//	@Failure	400	{string}	string	"The input is invalid or violates the keyspace GC policy."
+//	@Failure	409	{string}	string	"The update conflicts or preconditions are not met."
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
 //
 // Router /keyspaces/{name}/config [patch]
 func UpdateKeyspaceConfig(c *gin.Context) {
@@ -291,26 +345,35 @@ func UpdateKeyspaceConfig(c *gin.Context) {
 	configParams := &UpdateConfigParams{}
 	err := c.BindJSON(configParams)
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrBindJSON.Wrap(err).GenWithStackByCause())
+		c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrBindJSON.Wrap(err).GenWithStackByCause().Error())
 		return
 	}
-	mutations := getMutations(configParams.Config)
-
-	// Check if the update is supported.
-	for _, mutation := range mutations {
-		if mutation.Key == keyspace.GCManagementType && mutation.Value == keyspace.KeyspaceLevelGC {
-			err = errs.ErrUnsupportedOperationInKeyspace
-			c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
-
-	meta, err := manager.UpdateKeyspaceConfig(name, mutations)
-	if err != nil {
+	if _, present := configParams.Config[keyspace.RegionBoundType]; present {
+		err = errs.ErrUnsupportedOperationInKeyspace.FastGen("region bound type")
 		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
 		return
 	}
+
+	meta, err := manager.UpdateKeyspaceConfigWithPreconditions(name, getMutations(configParams.Config), configParams.Preconditions)
+	if err != nil {
+		c.AbortWithStatusJSON(keyspaceConfigErrorStatus(err), err.Error())
+		return
+	}
 	c.IndentedJSON(http.StatusOK, &KeyspaceMeta{meta})
+}
+
+// keyspaceConfigErrorStatus keeps creation and config-update policy responses consistent.
+func keyspaceConfigErrorStatus(err error) int {
+	switch {
+	case goerrors.Is(err, errs.ErrKeyspaceConfigPreconditionFailed), goerrors.Is(err, errs.ErrEtcdTxnConflict):
+		return http.StatusConflict
+	case goerrors.Is(err, errs.ErrKeyspaceGCConfigInvalid), goerrors.Is(err, errs.ErrKeyspaceGCModeMismatch),
+		goerrors.Is(err, errs.ErrKeyspaceGCModeImmutable), goerrors.Is(err, errs.ErrKeyspaceLegacyGCConfigUnsupported),
+		goerrors.Is(err, errs.ErrUnknownMetaServiceGroup), goerrors.Is(err, errs.ErrMetaServiceGroupDisabled):
+		return http.StatusBadRequest
+	default:
+		return http.StatusInternalServerError
+	}
 }
 
 // getMutations converts a given JSON merge patch to a series of keyspace config mutations.
@@ -341,14 +404,14 @@ type UpdateStateParam struct {
 
 // UpdateKeyspaceState update the target keyspace's state.
 //
-// @Tags     keyspaces
-// @Summary  Update keyspace state.
-// @Param    name  path  string            true  "Keyspace Name"
-// @Param    body  body  UpdateStateParam  true  "New state for the keyspace"
-// @Produce  json
-// @Success  200  {object}  KeyspaceMeta
-// @Failure  400  {string}  string  "The input is invalid."
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
+//	@Tags		keyspaces
+//	@Summary	Update keyspace state.
+//	@Param		name	path	string				true	"Keyspace Name"
+//	@Param		body	body	UpdateStateParam	true	"New state for the keyspace"
+//	@Produce	json
+//	@Success	200	{object}	KeyspaceMeta
+//	@Failure	400	{string}	string	"The input is invalid."
+//	@Failure	500	{string}	string	"PD server failed to proceed the request."
 //
 // Router /keyspaces/{name}/state [put]
 func UpdateKeyspaceState(c *gin.Context) {
@@ -362,7 +425,7 @@ func UpdateKeyspaceState(c *gin.Context) {
 	param := &UpdateStateParam{}
 	err := c.BindJSON(param)
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrBindJSON.Wrap(err).GenWithStackByCause())
+		c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrBindJSON.Wrap(err).GenWithStackByCause().Error())
 		return
 	}
 	targetState, ok := keyspacepb.KeyspaceState_value[strings.ToUpper(param.State)]
@@ -394,7 +457,7 @@ func (meta *KeyspaceMeta) MarshalJSON() ([]byte, error) {
 		StateChangedAt int64             `json:"state_changed_at,omitempty"`
 		Config         map[string]string `json:"config,omitempty"`
 	}{
-		meta.Id,
+		meta.GetId(),
 		meta.Name,
 		meta.State.String(),
 		meta.CreatedAt,
@@ -418,7 +481,7 @@ func (meta *KeyspaceMeta) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	pbMeta := &keyspacepb.KeyspaceMeta{
-		Id:             aux.ID,
+		Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: aux.ID},
 		Name:           aux.Name,
 		State:          keyspacepb.KeyspaceState(keyspacepb.KeyspaceState_value[aux.State]),
 		CreatedAt:      aux.CreatedAt,

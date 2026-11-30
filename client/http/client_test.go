@@ -16,17 +16,50 @@ package http
 
 import (
 	"context"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/pkg/retry"
 )
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
+
+func TestConfigWithTrailingSlash(t *testing.T) {
+	for _, suffix := range []string{"", "/", "///", "/proxy%2Ftenant/"} {
+		t.Run(suffix, func(t *testing.T) {
+			re := require.New(t)
+			as := assert.New(t)
+			requestPath := ConfigWithTTLSeconds(5)
+			if suffix == "/proxy%2Ftenant/" {
+				requestPath = "/proxy%2Ftenant" + requestPath
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				as.Equal(http.MethodPost, r.Method)
+				as.Equal(requestPath, r.RequestURI)
+				body, err := io.ReadAll(r.Body)
+				as.NoError(err)
+				as.JSONEq(`{"schedule.leader-schedule-limit":8}`, string(body))
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+			c := newClientWithMockServiceDiscovery("test-trailing-slash", []string{server.URL + suffix})
+			defer c.Close()
+			re.NoError(c.SetConfig(context.Background(), map[string]any{"schedule.leader-schedule-limit": 8}, 5))
+		})
+	}
+}
 
 func TestPDAllowFollowerHandleHeader(t *testing.T) {
 	re := require.New(t)
@@ -46,8 +79,10 @@ func TestPDAllowFollowerHandleHeader(t *testing.T) {
 	})
 	c := newClientWithMockServiceDiscovery("test-header", []string{"http://127.0.0.1"}, WithHTTPClient(httpClient))
 	defer c.Close()
-	c.GetRegions(context.Background())
-	c.GetHistoryHotRegions(context.Background(), &HistoryHotRegionsRequest{})
+	_, err := c.GetRegions(context.Background())
+	re.NoError(err)
+	_, err = c.GetHistoryHotRegions(context.Background(), &HistoryHotRegionsRequest{})
+	re.NoError(err)
 	re.Equal(2, checked)
 }
 
@@ -68,16 +103,17 @@ func TestWithCallerID(t *testing.T) {
 	})
 	c := newClientWithMockServiceDiscovery("test-caller-id", []string{"http://127.0.0.1"}, WithHTTPClient(httpClient))
 	defer c.Close()
-	c.GetRegions(context.Background())
+	_, err := c.GetRegions(context.Background())
+	re.NoError(err)
 	expectedVal.Store("test")
-	c.WithCallerID(expectedVal.Load().(string)).GetRegions(context.Background())
+	_, err = c.WithCallerID(expectedVal.Load().(string)).GetRegions(context.Background())
+	re.NoError(err)
 	re.Equal(2, checked)
 }
 
 func TestWithBackoffer(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	c := newClientWithMockServiceDiscovery("test-with-backoffer", []string{"http://127.0.0.1"})
 	defer c.Close()
 
@@ -102,8 +138,7 @@ func TestWithBackoffer(t *testing.T) {
 
 func TestWithTargetURL(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	c := newClientWithMockServiceDiscovery("test-with-target-url", []string{"http://127.0.0.1", "http://127.0.0.2", "http://127.0.0.3"})
 	defer c.Close()
 
@@ -111,4 +146,64 @@ func TestWithTargetURL(t *testing.T) {
 	re.ErrorIs(err, errs.ErrClientNoTargetMember)
 	_, err = c.WithTargetURL("http://127.0.0.2").GetStatus(ctx)
 	re.ErrorContains(err, "connect: connection refused")
+}
+
+func TestGetAffinityGroupsByPrefix(t *testing.T) {
+	re := require.New(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		re.Equal(http.MethodGet, r.Method)
+		re.Equal("/pd/api/v2/affinity-groups?prefix=_tidb_ks1_pt_100_p", r.RequestURI)
+		w.Header().Set("Content-Type", "application/json")
+		_, err := io.WriteString(w, `{"affinity_groups":{"_tidb_ks1_pt_100_p101":{"id":"_tidb_ks1_pt_100_p101"}}}`)
+		re.NoError(err)
+	}))
+	defer server.Close()
+
+	c := newClientWithMockServiceDiscovery("test-affinity-prefix", []string{server.URL})
+	defer c.Close()
+	groups, err := c.GetAffinityGroupsByPrefix(context.Background(), "_tidb_ks1_pt_100_p")
+	re.NoError(err)
+	re.Len(groups, 1)
+	re.Contains(groups, "_tidb_ks1_pt_100_p101")
+}
+
+func TestAffinityGroupPathValidation(t *testing.T) {
+	validID := "Group_1-" + strings.Repeat("g", 56)
+	for _, tc := range []struct {
+		method string
+		query  string
+		send   func(Client, string) error
+	}{
+		{http.MethodGet, "", func(c Client, id string) error {
+			_, err := c.GetAffinityGroup(t.Context(), id)
+			return err
+		}},
+		{http.MethodPut, "", func(c Client, id string) error {
+			_, err := c.UpdateAffinityGroupPeers(t.Context(), id, 1, []uint64{1})
+			return err
+		}},
+		{http.MethodDelete, "", func(c Client, id string) error {
+			return c.DeleteAffinityGroup(t.Context(), id, false)
+		}},
+		{http.MethodDelete, "?force=true", func(c Client, id string) error {
+			return c.DeleteAffinityGroup(t.Context(), id, true)
+		}},
+	} {
+		calls := 0
+		transport := NewHTTPClientWithRequestChecker(func(req *http.Request) error {
+			calls++
+			require.Equal(t, tc.method, req.Method)
+			require.Equal(t, "/pd/api/v2/affinity-groups/"+validID+tc.query, req.URL.RequestURI())
+			return nil
+		})
+		c := newClientWithMockServiceDiscovery("affinity-path", []string{"http://127.0.0.1"}, WithHTTPClient(transport))
+		t.Cleanup(c.Close)
+		require.ErrorContains(t, tc.send(c, ""), "group ID must not be empty")
+		for _, id := range []string{"g/", "../g", "a/b", "../a?force=true#% b", "a b", "g\n", validID + "g"} {
+			require.ErrorContains(t, tc.send(c, id), "invalid group ID", "%s %q", tc.method, id)
+		}
+		require.Zero(t, calls)
+		require.NoError(t, tc.send(c, validID))
+		require.Equal(t, 1, calls)
+	}
 }

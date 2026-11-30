@@ -16,13 +16,15 @@ package core
 
 import (
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
+
+	"github.com/tikv/pd/pkg/utils/keyutil"
 )
 
 func TestRegionInfo(t *testing.T) {
@@ -74,7 +76,7 @@ func TestRegionInfo(t *testing.T) {
 	re.Regexp("Remove peer.*", DiffRegionPeersInfo(r, info))
 	re.Equal(removePeer, r.GetStorePeer(n))
 	r = r.Clone(WithRemoveStorePeer(n))
-	re.Equal("", DiffRegionPeersInfo(r, info))
+	re.Empty(DiffRegionPeersInfo(r, info))
 	re.Nil(r.GetStorePeer(n))
 	r = r.Clone(WithStartKey([]byte{0}))
 	re.Regexp("StartKey Changed.*", DiffRegionKeyInfo(r, info))
@@ -280,11 +282,11 @@ func TestRandomRegion(t *testing.T) {
 
 	regionA := NewTestRegionInfo(1, 1, []byte(""), []byte("g"))
 	updateNewItem(tree, regionA)
-	ra := tree.randomRegion([]KeyRange{NewKeyRange("", "")})
+	ra := tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("", "")})
 	re.Equal(regionA, ra)
 	ra = tree.randomRegion(nil)
 	re.Equal(regionA, ra)
-	ra2 := tree.RandomRegions(2, []KeyRange{NewKeyRange("", "")})
+	ra2 := tree.RandomRegions(2, []keyutil.KeyRange{keyutil.NewKeyRange("", "")})
 	re.Equal([]*RegionInfo{regionA, regionA}, ra2)
 	ra2 = tree.RandomRegions(2, nil)
 	re.Equal([]*RegionInfo{regionA, regionA}, ra2)
@@ -296,74 +298,113 @@ func TestRandomRegion(t *testing.T) {
 	updateNewItem(tree, regionC)
 	updateNewItem(tree, regionD)
 
-	rb := tree.randomRegion([]KeyRange{NewKeyRange("g", "n")})
+	rb := tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("g", "n")})
 	re.Equal(regionB, rb)
-	rc := tree.randomRegion([]KeyRange{NewKeyRange("n", "t")})
+	rc := tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("n", "t")})
 	re.Equal(regionC, rc)
-	rd := tree.randomRegion([]KeyRange{NewKeyRange("t", "")})
+	rd := tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("t", "")})
 	re.Equal(regionD, rd)
 
-	rf := tree.randomRegion([]KeyRange{NewKeyRange("", "a")})
+	rf := tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("", "a")})
 	re.Nil(rf)
-	rf = tree.randomRegion([]KeyRange{NewKeyRange("o", "s")})
+	rf = tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("o", "s")})
 	re.Nil(rf)
-	rf = tree.randomRegion([]KeyRange{NewKeyRange("", "a")})
+	rf = tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("", "a")})
 	re.Nil(rf)
-	rf = tree.randomRegion([]KeyRange{NewKeyRange("z", "")})
+	rf = tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("z", "")})
 	re.Nil(rf)
 
 	checkRandomRegion(re, tree, []*RegionInfo{regionA, regionB, regionC, regionD}, nil)
-	checkRandomRegion(re, tree, []*RegionInfo{regionA, regionB, regionC, regionD}, []KeyRange{NewKeyRange("", "")})
-	checkRandomRegion(re, tree, []*RegionInfo{regionA, regionB}, []KeyRange{NewKeyRange("", "n")})
-	checkRandomRegion(re, tree, []*RegionInfo{regionC, regionD}, []KeyRange{NewKeyRange("n", "")})
-	checkRandomRegion(re, tree, []*RegionInfo{}, []KeyRange{NewKeyRange("h", "s")})
-	checkRandomRegion(re, tree, []*RegionInfo{regionB, regionC}, []KeyRange{NewKeyRange("a", "z")})
+	checkRandomRegion(re, tree, []*RegionInfo{regionA, regionB, regionC, regionD}, []keyutil.KeyRange{keyutil.NewKeyRange("", "")})
+	checkRandomRegion(re, tree, []*RegionInfo{regionA, regionB}, []keyutil.KeyRange{keyutil.NewKeyRange("", "n")})
+	checkRandomRegion(re, tree, []*RegionInfo{regionC, regionD}, []keyutil.KeyRange{keyutil.NewKeyRange("n", "")})
+	checkRandomRegion(re, tree, []*RegionInfo{}, []keyutil.KeyRange{keyutil.NewKeyRange("h", "s")})
+	checkRandomRegion(re, tree, []*RegionInfo{regionB, regionC}, []keyutil.KeyRange{keyutil.NewKeyRange("a", "z")})
 }
 
 func TestRandomRegionDiscontinuous(t *testing.T) {
 	re := require.New(t)
 	tree := newRegionTree()
-	r := tree.randomRegion([]KeyRange{NewKeyRange("c", "f")})
+	r := tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("c", "f")})
 	re.Nil(r)
 
 	// test for single region
 	regionA := NewTestRegionInfo(1, 1, []byte("c"), []byte("f"))
 	updateNewItem(tree, regionA)
-	ra := tree.randomRegion([]KeyRange{NewKeyRange("c", "e")})
+	ra := tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("c", "e")})
 	re.Nil(ra)
-	ra = tree.randomRegion([]KeyRange{NewKeyRange("c", "f")})
+	ra = tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("c", "f")})
 	re.Equal(regionA, ra)
-	ra = tree.randomRegion([]KeyRange{NewKeyRange("c", "g")})
+	ra = tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("c", "g")})
 	re.Equal(regionA, ra)
-	ra = tree.randomRegion([]KeyRange{NewKeyRange("a", "e")})
+	ra = tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("a", "e")})
 	re.Nil(ra)
-	ra = tree.randomRegion([]KeyRange{NewKeyRange("a", "f")})
+	ra = tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("a", "f")})
 	re.Equal(regionA, ra)
-	ra = tree.randomRegion([]KeyRange{NewKeyRange("a", "g")})
+	ra = tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("a", "g")})
 	re.Equal(regionA, ra)
 
 	regionB := NewTestRegionInfo(2, 2, []byte("n"), []byte("x"))
 	updateNewItem(tree, regionB)
-	rb := tree.randomRegion([]KeyRange{NewKeyRange("g", "x")})
+	rb := tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("g", "x")})
 	re.Equal(regionB, rb)
-	rb = tree.randomRegion([]KeyRange{NewKeyRange("g", "y")})
+	rb = tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("g", "y")})
 	re.Equal(regionB, rb)
-	rb = tree.randomRegion([]KeyRange{NewKeyRange("n", "y")})
+	rb = tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("n", "y")})
 	re.Equal(regionB, rb)
-	rb = tree.randomRegion([]KeyRange{NewKeyRange("o", "y")})
+	rb = tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("o", "y")})
 	re.Nil(rb)
 
 	regionC := NewTestRegionInfo(3, 3, []byte("z"), []byte(""))
 	updateNewItem(tree, regionC)
-	rc := tree.randomRegion([]KeyRange{NewKeyRange("y", "")})
+	rc := tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("y", "")})
 	re.Equal(regionC, rc)
 	regionD := NewTestRegionInfo(4, 4, []byte(""), []byte("a"))
 	updateNewItem(tree, regionD)
-	rd := tree.randomRegion([]KeyRange{NewKeyRange("", "b")})
+	rd := tree.randomRegion([]keyutil.KeyRange{keyutil.NewKeyRange("", "b")})
 	re.Equal(regionD, rd)
 
 	checkRandomRegion(re, tree, []*RegionInfo{regionA, regionB, regionC, regionD}, nil)
-	checkRandomRegion(re, tree, []*RegionInfo{regionA, regionB, regionC, regionD}, []KeyRange{NewKeyRange("", "")})
+	checkRandomRegion(re, tree, []*RegionInfo{regionA, regionB, regionC, regionD}, []keyutil.KeyRange{keyutil.NewKeyRange("", "")})
+}
+
+func TestStoreRegionCount(t *testing.T) {
+	re := require.New(t)
+	regions := NewRegionsInfo()
+	i := uint64(1)
+	voterFn := func() *metapb.Peer {
+		i++
+		return &metapb.Peer{
+			StoreId: 2,
+			Id:      i,
+			Role:    metapb.PeerRole_Voter,
+		}
+	}
+	learnerFn := func() *metapb.Peer {
+		i++
+		return &metapb.Peer{
+			StoreId: 3,
+			Id:      i,
+			Role:    metapb.PeerRole_Learner,
+		}
+	}
+
+	regions.CheckAndPutRegion(NewTestRegionInfo(1, 1, []byte("a"), []byte("c"), WithAddPeer(voterFn()), WithAddPeer(learnerFn())))
+	regions.CheckAndPutRegion(NewTestRegionInfo(2, 1, []byte("e"), []byte("g"), WithAddPeer(voterFn()), WithAddPeer(learnerFn())))
+	regions.CheckAndPutRegion(NewTestRegionInfo(3, 1, []byte("g"), []byte("i"), WithAddPeer(voterFn()), WithAddPeer(learnerFn())))
+	for _, key := range [][]byte{[]byte("a"), []byte("b"), []byte("c"), []byte("d"), []byte("e"), []byte("f"), []byte("g"), []byte("h"), []byte("")} {
+		count := regions.GetRegionCount([]byte("a"), key)
+		scanCount := len(regions.ScanRegions([]byte("a"), key, 100))
+		re.Equal(count, scanCount, "endKey: %s", key)
+		storeCount := regions.GetStoreLeaderCountByRange(uint64(1), []byte("a"), key)
+		re.Equal(count, storeCount, "endKey: %s", key)
+		learnerStoreCount := regions.GetStoreLearnerCountByRange(uint64(3), []byte("a"), key)
+		re.Equal(count, learnerStoreCount, "endKey: %s", key)
+		for _, storeID := range []uint64{1, 2, 3} {
+			storePeerCount := regions.GetStorePeerCountByRange(storeID, []byte("a"), key)
+			re.Equal(count, storePeerCount, "endKey: %s", key)
+		}
+	}
 }
 
 func updateNewItem(tree *regionTree, region *RegionInfo) {
@@ -371,7 +412,7 @@ func updateNewItem(tree *regionTree, region *RegionInfo) {
 	tree.update(item, false)
 }
 
-func checkRandomRegion(re *require.Assertions, tree *regionTree, regions []*RegionInfo, ranges []KeyRange) {
+func checkRandomRegion(re *require.Assertions, tree *regionTree, regions []*RegionInfo, ranges []keyutil.KeyRange) {
 	keys := make(map[string]struct{})
 	for i := 0; i < 10000 && len(keys) < len(regions); i++ {
 		re := tree.randomRegion(ranges)
@@ -405,8 +446,8 @@ func (m *mockRegionTreeData) clearTree() *mockRegionTreeData {
 }
 
 func (m *mockRegionTreeData) shuffleItems() *mockRegionTreeData {
-	for i := 0; i < len(m.items); i++ {
-		j := rand.Intn(i + 1)
+	for i := range m.items {
+		j := rand.IntN(i + 1)
 		m.items[i], m.items[j] = m.items[j], m.items[i]
 	}
 	return m
@@ -415,7 +456,7 @@ func (m *mockRegionTreeData) shuffleItems() *mockRegionTreeData {
 func mock1MRegionTree() *mockRegionTreeData {
 	data := &mockRegionTreeData{newRegionTree(), make([]*RegionInfo, 1000000)}
 	for i := range 1_000_000 {
-		region := &RegionInfo{meta: &metapb.Region{Id: uint64(i), StartKey: []byte(fmt.Sprintf("%20d", i)), EndKey: []byte(fmt.Sprintf("%20d", i+1))}}
+		region := &RegionInfo{meta: &metapb.Region{Id: uint64(i), StartKey: fmt.Appendf(nil, "%20d", i), EndKey: fmt.Appendf(nil, "%20d", i+1)}}
 		updateNewItem(data.tree, region)
 		data.items[i] = region
 	}
@@ -427,7 +468,7 @@ const MaxCount = 1_000_000
 func BenchmarkRegionTreeSequentialInsert(b *testing.B) {
 	tree := newRegionTree()
 	for i := range b.N {
-		item := &RegionInfo{meta: &metapb.Region{StartKey: []byte(fmt.Sprintf("%20d", i)), EndKey: []byte(fmt.Sprintf("%20d", i+1))}}
+		item := &RegionInfo{meta: &metapb.Region{StartKey: fmt.Appendf(nil, "%20d", i), EndKey: fmt.Appendf(nil, "%20d", i+1)}}
 		updateNewItem(tree, item)
 	}
 }
@@ -446,8 +487,8 @@ func BenchmarkRegionTreeRandomOverlapsInsert(b *testing.B) {
 	var items []*RegionInfo
 	for range MaxCount {
 		var startKey, endKey int
-		key1 := rand.Intn(MaxCount)
-		key2 := rand.Intn(MaxCount)
+		key1 := rand.IntN(MaxCount)
+		key2 := rand.IntN(MaxCount)
 		if key1 < key2 {
 			startKey = key1
 			endKey = key2
@@ -455,7 +496,7 @@ func BenchmarkRegionTreeRandomOverlapsInsert(b *testing.B) {
 			startKey = key2
 			endKey = key1
 		}
-		items = append(items, &RegionInfo{meta: &metapb.Region{StartKey: []byte(fmt.Sprintf("%20d", startKey)), EndKey: []byte(fmt.Sprintf("%20d", endKey))}})
+		items = append(items, &RegionInfo{meta: &metapb.Region{StartKey: fmt.Appendf(nil, "%20d", startKey), EndKey: fmt.Appendf(nil, "%20d", endKey)}})
 	}
 	b.ResetTimer()
 	for i := range b.N {
@@ -493,8 +534,8 @@ func BenchmarkRegionTreeRandomLookUpRegion(b *testing.B) {
 
 func BenchmarkRegionTreeScan(b *testing.B) {
 	data := mock1MRegionTree().shuffleItems()
-	b.ResetTimer()
-	for range b.N {
+
+	for b.Loop() {
 		data.tree.scanRanges()
 	}
 }

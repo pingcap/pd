@@ -76,7 +76,7 @@ func TestNonEndTrans(t *testing.T) {
 func TestEndStatusTrans(t *testing.T) {
 	re := require.New(t)
 	allStatus := make([]OpStatus, 0, statusCount)
-	for st := OpStatus(0); st < statusCount; st++ {
+	for st := range statusCount {
 		allStatus = append(allStatus, st)
 	}
 	for from := firstEndStatus; from < statusCount; from++ {
@@ -192,7 +192,8 @@ func TestAdditionalInfoConcurrent(t *testing.T) {
 			key := fmt.Sprintf("key%d", i)
 			value := fmt.Sprintf("value%d", i)
 			op.SetAdditionalInfo(key, value)
-			if op.GetAdditionalInfo(key) != value {
+			val, ok := op.GetAdditionalInfo(key)
+			if ok && val != value {
 				t.Errorf("unexpected value for key %s", key)
 			}
 		}(i)

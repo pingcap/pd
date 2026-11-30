@@ -28,6 +28,17 @@ func TestKeyUtil(t *testing.T) {
 	re.Equal("61-62", key)
 }
 
+func TestBuildKeyRangeMaps(t *testing.T) {
+	re := require.New(t)
+	re.Nil(BuildKeyRangeMaps())
+	re.Equal([]any{
+		map[string]any{"start_key": "", "end_key": "74"},
+		map[string]any{"start_key": "ab12", "end_key": "cd12"},
+	}, BuildKeyRangeMaps("", "74", "ab12", "cd12"))
+	keys := []string{"start", "end"}
+	re.Panics(func() { BuildKeyRangeMaps(keys[:1]...) })
+}
+
 func TestLess(t *testing.T) {
 	re := require.New(t)
 	TestData := []struct {
@@ -81,6 +92,35 @@ func TestLess(t *testing.T) {
 	}
 	for _, data := range TestData {
 		re.Equal(data.expect, less(data.a, data.b, data.boundary))
+	}
+}
+
+func TestKeyCompare(t *testing.T) {
+	re := require.New(t)
+	TestData := []struct {
+		a        []byte
+		b        []byte
+		startKey []byte
+		endKey   []byte
+	}{
+		{
+			[]byte("a"),
+			[]byte("b"),
+			[]byte("b"),
+			[]byte("a"),
+		},
+		{
+			[]byte("a"),
+			[]byte(""),
+			[]byte(""),
+			[]byte("a"),
+		},
+	}
+	for _, data := range TestData {
+		re.Equal(data.startKey, MaxStartKey(data.a, data.b))
+		re.Equal(data.startKey, MaxStartKey(data.b, data.a))
+		re.Equal(data.endKey, MinEndKey(data.a, data.b))
+		re.Equal(data.endKey, MinEndKey(data.b, data.a))
 	}
 }
 

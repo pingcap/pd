@@ -17,7 +17,10 @@ package operator
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -27,6 +30,8 @@ import (
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/core/constant"
+	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/schedule/config"
@@ -62,6 +67,14 @@ func (suite *createOperatorTestSuite) SetupTest() {
 	suite.cluster.AddLabelsStore(8, 0, map[string]string{"zone": "z2", "host": "h1"})
 	suite.cluster.AddLabelsStore(9, 0, map[string]string{"zone": "z2", "host": "h2"})
 	suite.cluster.AddLabelsStore(10, 0, map[string]string{"zone": "z3", "host": "h1", "noleader": "true"})
+	// Add stores with different leader counts for testing ByCount tie-breaker.
+	suite.cluster.AddLeaderStore(11, 100) // 100 leaders
+	suite.cluster.AddLeaderStore(12, 50)  // 50 leaders
+	suite.cluster.AddLeaderStore(13, 10)  // 10 leaders
+	// Add stores with same leader count but different leader sizes for testing BySize tie-breaker.
+	suite.cluster.AddLeaderStore(14, 50, 10000) // 50 leaders, 10000 MiB
+	suite.cluster.AddLeaderStore(15, 50, 5000)  // 50 leaders, 5000 MiB
+	suite.cluster.AddLeaderStore(16, 50, 1000)  // 50 leaders, 1000 MiB
 }
 
 func (suite *createOperatorTestSuite) TearDownTest() {
@@ -144,7 +157,7 @@ func (suite *createOperatorTestSuite) TestCreateSplitRegionOperator() {
 			EndKey:   testCase.endKey,
 			Peers:    testCase.originPeers,
 		}, testCase.originPeers[0])
-		op, err := CreateSplitRegionOperator("test", region, 0, testCase.policy, testCase.keys)
+		op, err := CreateSplitRegionOperator("test", region, OpSplit, testCase.policy, testCase.keys)
 		if testCase.expectedError {
 			re.Error(err)
 			continue
@@ -295,7 +308,7 @@ func (suite *createOperatorTestSuite) TestCreateMergeRegionOperator() {
 	for _, testCase := range testCases {
 		source := core.NewRegionInfo(&metapb.Region{Id: 68, Peers: testCase.sourcePeers}, testCase.sourcePeers[0])
 		target := core.NewRegionInfo(&metapb.Region{Id: 86, Peers: testCase.targetPeers}, testCase.targetPeers[0])
-		ops, err := CreateMergeRegionOperator("test", suite.cluster, source, target, 0)
+		ops, err := CreateMergeRegionOperator("test", suite.cluster, source, target, OpMerge)
 		if testCase.expectedError {
 			re.Error(err)
 			continue
@@ -308,7 +321,8 @@ func (suite *createOperatorTestSuite) TestCreateMergeRegionOperator() {
 		re.Equal(1, ops[1].Len())
 		re.Equal(MergeRegion{source.GetMeta(), target.GetMeta(), true}, ops[1].Step(0).(MergeRegion))
 
-		expectedSteps := append(testCase.prepareSteps, MergeRegion{source.GetMeta(), target.GetMeta(), false})
+		expectedSteps := slices.Clone(testCase.prepareSteps)
+		expectedSteps = append(expectedSteps, MergeRegion{source.GetMeta(), target.GetMeta(), false})
 		for i := range ops[0].Len() {
 			switch step := ops[0].Step(i).(type) {
 			case TransferLeader:
@@ -346,6 +360,43 @@ func (suite *createOperatorTestSuite) TestCreateMergeRegionOperator() {
 			}
 		}
 	}
+}
+
+func (suite *createOperatorTestSuite) TestCompositeOperatorLeaderLimit() {
+	re := suite.Require()
+	tc := suite.cluster
+	tc.AddLeaderRegion(1, 1, 2, 3)
+	region := tc.GetRegion(1)
+	for _, id := range []uint64{2, 4} {
+		tc.SetStoreLimit(id, storelimit.TransferLeaderIn, 0.00006)
+		tc.ResetStoreLimit(id, storelimit.TransferLeaderIn, 0.000001)
+		re.True(tc.GetStore(id).GetStoreLimit().Take(storelimit.RegionInfluence[storelimit.TransferLeaderIn], storelimit.TransferLeaderIn, constant.Medium))
+	}
+	peer := &metapb.Peer{Id: 14, StoreId: 4}
+	op, err := CreateMoveLeaderOperator("test", tc, region, OpRegion, 1, peer)
+	re.Error(err)
+	re.Nil(op)
+
+	// Peer-only changes do not spend the leader-transfer budget.
+	op, err = CreateAddPeerOperator("test", tc, region, peer, OpRegion)
+	re.NoError(err)
+	influence := NewTotalOpInfluence([]*Operator{op}, tc.GetBasicCluster())
+	re.Zero(influence.GetStoreInfluence(4).GetStepCost(storelimit.TransferLeaderIn))
+
+	// Removing the leader can choose another follower with available budget.
+	op, err = CreateRemovePeerOperator("test", tc, OpRegion, region, 1)
+	re.NoError(err)
+	influence = NewTotalOpInfluence([]*Operator{op}, tc.GetBasicCluster())
+	re.Zero(influence.GetStoreInfluence(2).GetStepCost(storelimit.TransferLeaderIn))
+	re.Equal(storelimit.RegionInfluence[storelimit.TransferLeaderIn], influence.GetStoreInfluence(3).GetStepCost(storelimit.TransferLeaderIn))
+
+	tc.SetStoreLimit(4, storelimit.TransferLeaderIn, storelimit.Unlimited)
+	tc.ResetStoreLimit(4, storelimit.TransferLeaderIn, storelimit.Unlimited/time.Minute.Seconds())
+	op, err = CreateMoveLeaderOperator("test", tc, region, OpAdmin, 1, peer)
+	re.NoError(err)
+	re.Equal(constant.Urgent, op.GetPriorityLevel())
+	influence = NewTotalOpInfluence([]*Operator{op}, tc.GetBasicCluster())
+	re.Equal(storelimit.RegionInfluence[storelimit.TransferLeaderIn], influence.GetStoreInfluence(4).GetStepCost(storelimit.TransferLeaderIn))
 }
 
 func (suite *createOperatorTestSuite) TestCreateTransferLeaderOperator() {
@@ -442,6 +493,14 @@ func (suite *createOperatorTestSuite) TestCreateTransferLeaderOperator() {
 		default:
 			suite.T().Errorf("unexpected type: %s", step.String())
 		}
+	}
+	region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: testCases[0].originPeers}, testCases[0].originPeers[0])
+	suite.cluster.ResetStoreLimit(3, storelimit.TransferLeaderIn, 0.000001)
+	re.True(suite.cluster.GetStore(3).GetStoreLimit().Take(storelimit.RegionInfluence[storelimit.TransferLeaderIn], storelimit.TransferLeaderIn, constant.Medium))
+	for _, kind := range []OpKind{OpLeader, OpAdmin} {
+		op, err := CreateTransferLeaderOperator("test", suite.cluster, region, 3, nil, kind)
+		re.ErrorContains(err, "target leader is not allowed")
+		re.Nil(op)
 	}
 }
 
@@ -580,6 +639,44 @@ func (suite *createOperatorTestSuite) TestCreateLeaveJointStateOperator() {
 				ChangePeerV2Leave{
 					PromoteLearners: []PromoteLearner{{ToStore: 4}},
 					DemoteVoters:    []DemoteVoter{{ToStore: 1}, {ToStore: 3}},
+				},
+			},
+		},
+		// Test leader score tie-breaker: when multiple stores are indistinguishable
+		// by preference functions, choose the store with lower leader count.
+		// Store 11 has 100 leaders, store 12 has 50, store 13 has 10.
+		// Should transfer to store 13 (lowest leader count).
+		{
+			originPeers: []*metapb.Peer{
+				{Id: 11, StoreId: 11, Role: metapb.PeerRole_DemotingVoter},
+				{Id: 12, StoreId: 12, Role: metapb.PeerRole_Voter},
+				{Id: 13, StoreId: 13, Role: metapb.PeerRole_Voter},
+			},
+			kind: OpLeader,
+			steps: []OpStep{
+				TransferLeader{FromStore: 11, ToStore: 13},
+				ChangePeerV2Leave{
+					PromoteLearners: []PromoteLearner{},
+					DemoteVoters:    []DemoteVoter{{ToStore: 11}},
+				},
+			},
+		},
+		// Test leader size tie-breaker: when leader counts are equal,
+		// choose the store with lower leader size.
+		// Store 14 has 50 leaders (10000 MiB), store 15 has 50 leaders (5000 MiB), store 16 has 50 leaders (1000 MiB).
+		// Should transfer to store 16 (lowest leader size).
+		{
+			originPeers: []*metapb.Peer{
+				{Id: 14, StoreId: 14, Role: metapb.PeerRole_DemotingVoter},
+				{Id: 15, StoreId: 15, Role: metapb.PeerRole_Voter},
+				{Id: 16, StoreId: 16, Role: metapb.PeerRole_Voter},
+			},
+			kind: OpLeader,
+			steps: []OpStep{
+				TransferLeader{FromStore: 14, ToStore: 16},
+				ChangePeerV2Leave{
+					PromoteLearners: []PromoteLearner{},
+					DemoteVoters:    []DemoteVoter{{ToStore: 14}},
 				},
 			},
 		},
@@ -985,6 +1082,58 @@ func (suite *createOperatorTestSuite) TestCreateMoveRegionOperator() {
 	}
 }
 
+func (suite *createOperatorTestSuite) TestCreateMoveRegionOperatorPreservesWitness() {
+	suite.cluster.SetEnablePlacementRules(false)
+	for _, joint := range []bool{false, true} {
+		suite.cluster.SetEnableUseJointConsensus(joint)
+		for _, tt := range []struct {
+			name   string
+			voters []uint64
+		}{
+			{"retained", []uint64{4, 2, 5}},
+			{"removed", []uint64{4, 3, 5}},
+		} {
+			suite.Run(fmt.Sprintf("%s/joint=%t", tt.name, joint), func() {
+				re := suite.Require()
+				peers := []*metapb.Peer{
+					{Id: 1, StoreId: 1},
+					{Id: 2, StoreId: 2, IsWitness: true},
+					{Id: 3, StoreId: 3},
+					{Id: 10, StoreId: 10, Role: metapb.PeerRole_Learner},
+				}
+				region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[0])
+				roles := map[uint64]placement.PeerRoleType{10: placement.Learner}
+				for _, storeID := range tt.voters {
+					roles[storeID] = placement.Voter
+				}
+				roles[4] = placement.Leader
+				// Repeated builds expose witness assignment based on map iteration order.
+				for range 50 {
+					op, err := CreateMoveRegionOperator("test", suite.cluster, region, OpAdmin, roles)
+					re.NoError(err)
+					re.NotNil(op)
+					for i := range op.Len() {
+						switch step := op.Step(i).(type) {
+						case BecomeWitness, BecomeNonWitness, BatchSwitchWitness:
+							suite.T().Fatalf("unexpected witness change: %s", step)
+						case AddLearner:
+							re.False(step.IsWitness, "new peer on store %d", step.ToStore)
+						case PromoteLearner:
+							re.False(step.IsWitness, "new voter on store %d", step.ToStore)
+						case ChangePeerV2Enter:
+							for _, peer := range step.PromoteLearners {
+								re.False(peer.IsWitness, "new voter on store %d", peer.ToStore)
+							}
+						case RemovePeer:
+							re.NotContains(roles, step.FromStore, "retained peers must stay on their stores")
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
 func (suite *createOperatorTestSuite) TestMoveRegionWithoutJointConsensus() {
 	re := suite.Require()
 	type testCase struct {
@@ -1143,11 +1292,42 @@ func (suite *createOperatorTestSuite) TestMoveRegionWithoutJointConsensus() {
 	}
 }
 
+func (suite *createOperatorTestSuite) TestNonAdminScatterDoesNotForceTargetLeader() {
+	re := suite.Require()
+	peers := []*metapb.Peer{
+		{Id: 1, StoreId: 1, Role: metapb.PeerRole_Voter},
+		{Id: 2, StoreId: 2, Role: metapb.PeerRole_Voter},
+		{Id: 10, StoreId: 10, Role: metapb.PeerRole_Voter},
+	}
+	region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[0])
+	targetPeers := map[uint64]*metapb.Peer{
+		1:  peers[0],
+		2:  peers[1],
+		10: peers[2],
+	}
+
+	adminOp, err := CreateScatterRegionOperator("admin-scatter", suite.cluster, region, targetPeers, 10, false)
+	re.NoError(err)
+	re.NotNil(adminOp)
+	re.Equal(OpAdmin, adminOp.SchedulerKind())
+	re.Zero(adminOp.Kind() & OpSplitScatter)
+
+	nonAdminOp, err := CreateNonAdminScatterRegionOperator("internal-scatter", suite.cluster, region, targetPeers, 2, false)
+	re.NoError(err)
+	re.NotNil(nonAdminOp)
+	re.Equal(OpSplitScatter, nonAdminOp.SchedulerKind())
+	re.NotZero(nonAdminOp.Kind() & OpSplitScatter)
+
+	nonAdminOp, err = CreateNonAdminScatterRegionOperator("internal-scatter", suite.cluster, region, targetPeers, 10, false)
+	re.Error(err)
+	re.Nil(nonAdminOp)
+	re.Contains(err.Error(), "target leader is not allowed")
+}
+
 // Ref https://github.com/tikv/pd/issues/5401
 func TestCreateLeaveJointStateOperatorWithoutFitRules(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opts := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opts)

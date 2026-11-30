@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -37,6 +38,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/plan"
 	"github.com/tikv/pd/pkg/schedule/types"
+	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/reflectutil"
 	"github.com/tikv/pd/pkg/utils/syncutil"
 )
@@ -54,7 +56,7 @@ type balanceWitnessSchedulerConfig struct {
 	syncutil.RWMutex
 	schedulerConfig
 
-	Ranges []core.KeyRange `json:"ranges"`
+	Ranges []keyutil.KeyRange `json:"ranges"`
 	// Batch is used to generate multiple operators by one scheduling
 	Batch int `json:"batch"`
 }
@@ -100,7 +102,7 @@ func (conf *balanceWitnessSchedulerConfig) validateLocked() bool {
 func (conf *balanceWitnessSchedulerConfig) clone() *balanceWitnessSchedulerConfig {
 	conf.RLock()
 	defer conf.RUnlock()
-	ranges := make([]core.KeyRange, len(conf.Ranges))
+	ranges := make([]keyutil.KeyRange, len(conf.Ranges))
 	copy(ranges, conf.Ranges)
 	return &balanceWitnessSchedulerConfig{
 		Ranges: ranges,
@@ -114,10 +116,10 @@ func (conf *balanceWitnessSchedulerConfig) getBatch() int {
 	return conf.Batch
 }
 
-func (conf *balanceWitnessSchedulerConfig) getRanges() []core.KeyRange {
+func (conf *balanceWitnessSchedulerConfig) getRanges() []keyutil.KeyRange {
 	conf.RLock()
 	defer conf.RUnlock()
-	ranges := make([]core.KeyRange, len(conf.Ranges))
+	ranges := make([]keyutil.KeyRange, len(conf.Ranges))
 	copy(ranges, conf.Ranges)
 	return ranges
 }
@@ -258,7 +260,7 @@ func (s *balanceWitnessScheduler) Schedule(cluster sche.SchedulerCluster, dryRun
 			makeInfluence(op, solver, usedRegions, sourceCandidate)
 		}
 	}
-	s.retryQuota.gc(sourceCandidate.stores)
+	s.gc(sourceCandidate.stores)
 	return result, collector.GetPlans()
 }
 
@@ -267,7 +269,7 @@ func createTransferWitnessOperator(cs *candidateStores, s *balanceWitnessSchedul
 	store := cs.getStore()
 	ssolver.Step++
 	defer func() { ssolver.Step-- }()
-	retryLimit := s.retryQuota.getLimit(store)
+	retryLimit := s.getLimit(store)
 	ssolver.Source, ssolver.Target = store, nil
 	var op *operator.Operator
 	for range retryLimit {
@@ -280,7 +282,7 @@ func createTransferWitnessOperator(cs *candidateStores, s *balanceWitnessSchedul
 		}
 	}
 	if op != nil {
-		s.retryQuota.resetLimit(store)
+		s.resetLimit(store)
 	} else {
 		s.attenuate(store)
 		log.Debug("no operator created for selected stores", zap.String("scheduler", s.GetName()), zap.Uint64("transfer-out", store.GetID()))
@@ -294,7 +296,7 @@ func createTransferWitnessOperator(cs *candidateStores, s *balanceWitnessSchedul
 // the best follower peer and transfers the witness.
 func (s *balanceWitnessScheduler) transferWitnessOut(solver *solver, collector *plan.Collector) *operator.Operator {
 	solver.Region = filter.SelectOneRegion(solver.RandWitnessRegions(solver.sourceStoreID(), s.conf.getRanges()),
-		collector, filter.NewRegionPendingFilter(), filter.NewRegionDownFilter())
+		collector, filter.NewRegionPendingFilter(), filter.NewRegionDownFilter(), filter.NewAffinityFilter(solver.SchedulerCluster))
 	if solver.Region == nil {
 		log.Debug("store has no witness", zap.String("scheduler", s.GetName()), zap.Uint64("store-id", solver.sourceStoreID()))
 		schedulerCounter.WithLabelValues(s.GetName(), "no-witness-region").Inc()
@@ -306,7 +308,7 @@ func (s *balanceWitnessScheduler) transferWitnessOut(solver *solver, collector *
 	finalFilters := s.filters
 	conf := solver.GetSchedulerConfig()
 	if witnessFilter := filter.NewPlacementWitnessSafeguard(s.GetName(), conf, solver.GetBasicCluster(), solver.GetRuleManager(), solver.Region, solver.Source, solver.fit); witnessFilter != nil {
-		finalFilters = append(s.filters, witnessFilter)
+		finalFilters = slices.Concat(s.filters, []filter.Filter{witnessFilter})
 	}
 	targets = filter.SelectTargetStores(targets, finalFilters, conf, collector, s.filterCounter)
 	sort.Slice(targets, func(i, j int) bool {
@@ -350,7 +352,6 @@ func (s *balanceWitnessScheduler) createOperator(solver *solver, collector *plan
 		schedulerCounter.WithLabelValues(s.GetName(), "new-operator"),
 	)
 	op.FinishedCounters = append(op.FinishedCounters,
-		balanceDirectionCounter.WithLabelValues(s.GetName(), solver.sourceMetricLabel(), solver.targetMetricLabel()),
 		s.counter.WithLabelValues("move-witness", solver.sourceMetricLabel()+"-out"),
 		s.counter.WithLabelValues("move-witness", solver.targetMetricLabel()+"-in"),
 	)

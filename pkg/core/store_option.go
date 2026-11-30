@@ -76,6 +76,20 @@ func SetStoreDeployPath(deployPath string) StoreCreateOption {
 	}
 }
 
+// SetStoreTxnProtocolVersionRange sets the txn protocol version range for the store.
+// The range reported by the last successful PutStore replaces the previous one entirely:
+// a nil range clears the stored value, while a non-nil one (including an empty
+// [0, 0] message) is copied to keep its presence.
+func SetStoreTxnProtocolVersionRange(versionRange *metapb.TxnProtocolVersionRange) StoreCreateOption {
+	return func(store *StoreInfo) {
+		meta := typeutil.DeepClone(store.meta, StoreFactory)
+		meta.TxnProtocolVersionRange = typeutil.DeepClone(versionRange, func() *metapb.TxnProtocolVersionRange {
+			return &metapb.TxnProtocolVersionRange{}
+		})
+		store.meta = meta
+	}
+}
+
 // SetStoreState sets the state for the store.
 func SetStoreState(state metapb.StoreState, physicallyDestroyed ...bool) StoreCreateOption {
 	return func(store *StoreInfo) {
@@ -100,14 +114,24 @@ func SetStoreState(state metapb.StoreState, physicallyDestroyed ...bool) StoreCr
 	}
 }
 
+// SetNodeState sets the node state for the store.
+// Only used for testing.
+func SetNodeState(nodeState metapb.NodeState) StoreCreateOption {
+	return func(store *StoreInfo) {
+		meta := typeutil.DeepClone(store.meta, StoreFactory)
+		meta.NodeState = nodeState
+		store.meta = meta
+	}
+}
+
 // PauseLeaderTransfer prevents the store from been selected as source or target store of TransferLeader.
 func PauseLeaderTransfer(d constant.Direction) StoreCreateOption {
 	return func(store *StoreInfo) {
 		switch d {
 		case constant.In:
-			store.pauseLeaderTransferIn = true
+			store.pauseLeaderTransferIn.Add(1)
 		case constant.Out:
-			store.pauseLeaderTransferOut = true
+			store.pauseLeaderTransferOut.Add(1)
 		}
 	}
 }
@@ -117,9 +141,9 @@ func ResumeLeaderTransfer(d constant.Direction) StoreCreateOption {
 	return func(store *StoreInfo) {
 		switch d {
 		case constant.In:
-			store.pauseLeaderTransferIn = false
+			store.pauseLeaderTransferIn.Add(-1)
 		case constant.Out:
-			store.pauseLeaderTransferOut = false
+			store.pauseLeaderTransferOut.Add(-1)
 		}
 	}
 }
@@ -128,7 +152,15 @@ func ResumeLeaderTransfer(d constant.Direction) StoreCreateOption {
 // leader to the store
 func SlowStoreEvicted() StoreCreateOption {
 	return func(store *StoreInfo) {
-		store.slowStoreEvicted = true
+		store.slowStoreEvicted.Add(1)
+	}
+}
+
+// StoppingStoreEvicted marks a store as a stopping store and prevents transferring
+// leader to the store
+func StoppingStoreEvicted() StoreCreateOption {
+	return func(store *StoreInfo) {
+		store.stoppingStoreEvicted.Add(1)
 	}
 }
 
@@ -136,21 +168,28 @@ func SlowStoreEvicted() StoreCreateOption {
 // leader to the store
 func SlowTrendEvicted() StoreCreateOption {
 	return func(store *StoreInfo) {
-		store.slowTrendEvicted = true
+		store.slowTrendEvicted.Add(1)
 	}
 }
 
 // SlowTrendRecovered cleans the evicted by slow trend state of a store.
 func SlowTrendRecovered() StoreCreateOption {
 	return func(store *StoreInfo) {
-		store.slowTrendEvicted = false
+		store.slowTrendEvicted.Add(-1)
 	}
 }
 
 // SlowStoreRecovered cleans the evicted state of a store.
 func SlowStoreRecovered() StoreCreateOption {
 	return func(store *StoreInfo) {
-		store.slowStoreEvicted = false
+		store.slowStoreEvicted.Add(-1)
+	}
+}
+
+// StoppingStoreRecovered cleans the evicted state of a store.
+func StoppingStoreRecovered() StoreCreateOption {
+	return func(store *StoreInfo) {
+		store.stoppingStoreEvicted.Add(-1)
 	}
 }
 
@@ -224,17 +263,19 @@ func SetLastHeartbeatTS(lastHeartbeatTS time.Time) StoreCreateOption {
 	}
 }
 
-// SetLastPersistTime updates the time of last persistent.
+// SetLastPersistTime advances the time of the last successful persistence.
 func SetLastPersistTime(lastPersist time.Time) StoreCreateOption {
 	return func(store *StoreInfo) {
-		store.lastPersistTime = lastPersist
+		if lastPersist.After(store.lastPersistTime) {
+			store.lastPersistTime = lastPersist
+		}
 	}
 }
 
 // SetStoreStats sets the statistics information for the store.
 func SetStoreStats(stats *pdpb.StoreStats) StoreCreateOption {
 	return func(store *StoreInfo) {
-		store.storeStats.updateRawStats(stats)
+		store.updateRawStats(stats)
 	}
 }
 
@@ -285,6 +326,13 @@ func SetLastAwakenTime(lastAwaken time.Time) StoreCreateOption {
 	}
 }
 
+// SetNetworkSlowTriggers sets triggered network slow evict count for the store.
+func SetNetworkSlowTriggers(networkSlowTriggers uint64) StoreCreateOption {
+	return func(store *StoreInfo) {
+		store.networkSlowTriggers = networkSlowTriggers
+	}
+}
+
 // SetStoreMeta sets the meta for the store.
 // NOTICE: LastHeartbeat is not persisted each time, so it is not set by this function. Please use SetLastHeartbeatTS instead.
 func SetStoreMeta(newMeta *metapb.Store) StoreCreateOption {
@@ -301,6 +349,9 @@ func SetStoreMeta(newMeta *metapb.Store) StoreCreateOption {
 		meta.Labels = newMeta.GetLabels()
 		meta.NodeState = newMeta.GetNodeState()
 		meta.PhysicallyDestroyed = newMeta.GetPhysicallyDestroyed()
+		meta.TxnProtocolVersionRange = typeutil.DeepClone(newMeta.GetTxnProtocolVersionRange(), func() *metapb.TxnProtocolVersionRange {
+			return &metapb.TxnProtocolVersionRange{}
+		})
 		store.meta = meta
 	}
 }

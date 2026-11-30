@@ -16,9 +16,10 @@ package endpoint
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
-	"math/rand"
+	"math/rand/v2"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,23 +28,144 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc"
 
 	"github.com/pingcap/errors"
 
 	"github.com/tikv/pd/pkg/errs"
-	"github.com/tikv/pd/pkg/mcs/utils/constant"
+	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
+	"github.com/tikv/pd/pkg/utils/typeutil"
 )
 
 func newEtcdStorageEndpoint(t *testing.T) (se *StorageEndpoint, clean func()) {
-	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1)
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
 	kvBase := kv.NewEtcdKVBase(client)
 
 	s := NewStorageEndpoint(kvBase, nil)
 	return s, clean
+}
+
+func TestMigrateNativeBRBarrier(t *testing.T) {
+	const id = keypath.NativeBRServiceSafePointID
+	source := keypath.ServiceGCSafePointPath(id)
+	expires := time.Now().Add(time.Hour).Unix()
+	for _, tc := range []struct {
+		name      string
+		expiresAt int64
+		existing  bool
+	}{
+		{name: "finite", expiresAt: expires},
+		{name: "infinite", expiresAt: math.MaxInt64},
+		{name: "expired", expiresAt: 1},
+		{name: "already registered", expiresAt: expires, existing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+			defer clean()
+			store := NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
+			p := store.GetGCStateProvider()
+			ctx := t.Context()
+			re.NoError(store.Save(source, fmt.Sprintf(`{"service_id":"native_br","safe_point":100,"expired_at":%d}`, tc.expiresAt)))
+			if tc.existing {
+				re.NoError(p.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+					return wb.SetGlobalGCBarrier(NewGlobalGCBarrier(id, 200, nil))
+				}))
+			}
+			re.NoError(p.MigrateNativeBRBarrier(ctx, client))
+			old, err := store.Load(source)
+			re.NoError(err)
+			re.Empty(old)
+			barrier, err := p.LoadGlobalGCBarrier(id)
+			re.NoError(err)
+			switch {
+			case tc.existing:
+				re.Equal(NewGlobalGCBarrier(id, 200, nil), barrier)
+			case tc.expiresAt == 1:
+				re.Nil(barrier)
+			default:
+				re.NotNil(barrier)
+				re.Equal(uint64(100), barrier.BarrierTS)
+				if tc.expiresAt == math.MaxInt64 {
+					re.Nil(barrier.ExpirationTime.Time)
+				} else {
+					re.NotNil(barrier.ExpirationTime.Time)
+					re.Equal(tc.expiresAt, barrier.ExpirationTime.Time.Unix())
+				}
+			}
+			before, err := store.Load(keypath.GCStateRevisionPath())
+			re.NoError(err)
+			re.NoError(p.MigrateNativeBRBarrier(ctx, client))
+			after, err := store.Load(keypath.GCStateRevisionPath())
+			re.NoError(err)
+			re.Equal(before, after)
+		})
+	}
+}
+
+func TestMigrateNativeBRBarrierConflictsWithV1Renewal(t *testing.T) {
+	re := require.New(t)
+	const id = keypath.NativeBRServiceSafePointID
+	const record = `{"service_id":"native_br","safe_point":100,"expired_at":%d}`
+	source := keypath.ServiceGCSafePointPath(id)
+	expires := time.Now().Add(time.Hour)
+	renewed := fmt.Sprintf(record, expires.Add(time.Hour).Unix())
+
+	var store *StorageEndpoint
+	client := newTestEtcdClientWithInterceptor(t, func(ctx context.Context, method string, req, reply any,
+		cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		txn, _ := req.(*etcdserverpb.TxnRequest)
+		for _, op := range txn.GetSuccess() {
+			if string(op.GetRequestDeleteRange().GetKey()) == source {
+				// Renew only the V1 key just before etcd evaluates the migration transaction.
+				if err := store.Save(source, renewed); err != nil {
+					return err
+				}
+				break
+			}
+		}
+		return invoker(ctx, method, req, reply, cc, opts...)
+	})
+	store = NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
+	provider := store.GetGCStateProvider()
+	re.NoError(store.Save(source, fmt.Sprintf(record, expires.Unix())))
+
+	re.ErrorIs(provider.MigrateNativeBRBarrier(t.Context(), client), errs.ErrEtcdTxnConflict)
+	value, err := store.Load(source)
+	re.NoError(err)
+	re.Equal(renewed, value)
+	global, err := provider.LoadGlobalGCBarrier(id)
+	re.NoError(err)
+	re.Nil(global)
+}
+
+func TestMigrateNativeBRBarrierLeavesScopedBarrier(t *testing.T) {
+	re := require.New(t)
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	store := NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
+	p := store.GetGCStateProvider()
+	ctx := t.Context()
+	const id = keypath.NativeBRServiceSafePointID
+	// A scoped barrier created by new PD uses the same key and encoding as the Starter record.
+	re.NoError(p.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+		return wb.SetGCBarrier(constant.NullKeyspaceID, NewGCBarrier(id, 101, nil))
+	}))
+	re.NoError(p.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+		return wb.SetTxnSafePoint(2, 150)
+	}))
+	re.NoError(p.MigrateNativeBRBarrier(ctx, client))
+	scoped, err := p.LoadGCBarrier(constant.NullKeyspaceID, id)
+	re.NoError(err)
+	re.Equal(NewGCBarrier(id, 101, nil), scoped)
+	global, err := p.LoadGlobalGCBarrier(id)
+	re.NoError(err)
+	re.Nil(global)
 }
 
 func TestGCBarriersConversions(t *testing.T) {
@@ -80,7 +202,7 @@ func TestGCBarriersConversions(t *testing.T) {
 	// Test representing GC barriers by service safe points.
 	for i, gcBarrier := range gcBarriers {
 		expectedServiceSafePoint := serviceSafePoints[i]
-		serviceSafePoint := gcBarrier.toServiceSafePoint(keyspaces[i])
+		serviceSafePoint := gcBarrier.ToServiceSafePoint(keyspaces[i])
 		re.Equal(expectedServiceSafePoint, serviceSafePoint)
 	}
 
@@ -88,6 +210,39 @@ func TestGCBarriersConversions(t *testing.T) {
 		expectedGCBarrier := gcBarriers[i]
 		gcBarrier := gcBarrierFromServiceSafePoint(serviceSafePoint)
 		re.Equal(expectedGCBarrier, gcBarrier)
+	}
+}
+
+func TestGlobalGCBarriersMarshalling(t *testing.T) {
+	re := require.New(t)
+
+	t1 := time.Date(2025, 2, 20, 15, 30, 00, 0, time.Local)
+	t2 := t1.Add(time.Minute)
+	t3 := t1.Add(time.Millisecond)
+	t4 := t1.Add(time.Millisecond * 999)
+
+	gcBarriers := []*GlobalGCBarrier{
+		NewGlobalGCBarrier("a", 1, nil),
+		NewGlobalGCBarrier("b", 2, &t1),
+		NewGlobalGCBarrier("c", uint64(t1.UnixMilli())<<18, &t2),
+		NewGlobalGCBarrier("d", math.MaxUint64-1, &t3),
+		NewGlobalGCBarrier("e", 456139133457530881, &t4),
+	}
+
+	// Check t3 & t4 are rounded
+	t3Rounded := time.Date(2025, 2, 20, 15, 30, 01, 0, time.Local)
+	re.Equal(t3Rounded, *gcBarriers[3].ExpirationTime.Time)
+	re.Equal(t3Rounded, *gcBarriers[4].ExpirationTime.Time)
+
+	// Test Marshal & Unmarshal for GlobalGCBarrier
+	for _, gcBarrier := range gcBarriers {
+		str, err := json.Marshal(gcBarrier)
+		re.NoError(err)
+
+		var barrier GlobalGCBarrier
+		err = json.Unmarshal(str, &barrier)
+		re.NoError(err)
+		re.Equal(barrier, *gcBarrier)
 	}
 }
 
@@ -233,8 +388,8 @@ func TestGCStateTransactionACID(t *testing.T) {
 				return nil
 			default:
 			}
-			from := rand.Intn(len(allKeys))
-			to := rand.Intn(len(allKeys) - 1)
+			from := rand.IntN(len(allKeys))
+			to := rand.IntN(len(allKeys) - 1)
 			if to >= from {
 				to++
 			}
@@ -480,7 +635,7 @@ func TestGCBarrier(t *testing.T) {
 
 		if keyspaceID == constant.NullKeyspaceID {
 			// Check by the legacy service safe point API for null keyspace.
-			keys, ssps, err := provider.CompatibleLoadAllServiceGCSafePoints()
+			keys, ssps, err := provider.CompatibleLoadAllServiceGCSafePoints(keyspaceID)
 			re.NoError(err)
 			re.Len(keys, 3)
 			re.Len(ssps, 3)
@@ -517,6 +672,81 @@ func TestGCBarrier(t *testing.T) {
 		re.NoError(err)
 		re.Empty(loadedBarriers)
 	}
+}
+
+func TestGlobalGCBarrier(t *testing.T) {
+	re := require.New(t)
+	se, clean := newEtcdStorageEndpoint(t)
+	defer clean()
+	provider := se.GetGCStateProvider()
+	expirationTime := time.Unix(1740127928, 0)
+
+	gcBarriers := []*GlobalGCBarrier{
+		{BarrierID: "1", BarrierTS: 1, ExpirationTime: typeutil.TimeOptional{Time: &expirationTime}},
+		{BarrierID: "2", BarrierTS: 2, ExpirationTime: typeutil.TimeOptional{Time: nil}},
+		{BarrierID: "3", BarrierTS: 3, ExpirationTime: typeutil.TimeOptional{Time: &expirationTime}},
+	}
+
+	// Empty.
+	loadedBarriers, err := provider.LoadAllGlobalGCBarriers()
+	re.NoError(err)
+	re.Empty(loadedBarriers)
+
+	// Loading not existing GC barrier results in nils.
+	for _, gcBarrier := range gcBarriers {
+		loadedBarrier, err := provider.LoadGlobalGCBarrier(gcBarrier.BarrierID)
+		re.NoError(err)
+		re.Nil(loadedBarrier)
+	}
+
+	for _, gcBarrier := range gcBarriers {
+		err := provider.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+			return wb.SetGlobalGCBarrier(gcBarrier)
+		})
+		re.NoError(err)
+	}
+
+	// Check the raw data.
+	pathPrefix := keypath.GlobalGCBarrierPrefix()
+	re.JSONEq(`{"barrier_id":"1","expiration_time":1740127928,"barrier_ts":1}`,
+		loadValue(re, se, pathPrefix+"1"))
+	re.JSONEq(`{"barrier_id":"2","expiration_time":0,"barrier_ts":2}`,
+		loadValue(re, se, pathPrefix+"2"))
+	re.JSONEq(`{"barrier_id":"3","expiration_time":1740127928,"barrier_ts":3}`,
+		loadValue(re, se, pathPrefix+"3"))
+
+	// Check with the GC barrier API.
+	loadedBarriers, err = provider.LoadAllGlobalGCBarriers()
+	re.NoError(err)
+	re.Len(loadedBarriers, 3)
+	for i, barrier := range loadedBarriers {
+		re.Equal(gcBarriers[i].BarrierID, barrier.BarrierID)
+		re.Equal(gcBarriers[i].BarrierTS, barrier.BarrierTS)
+		re.Equal(gcBarriers[i].ExpirationTime, barrier.ExpirationTime)
+
+		// Check key matches.
+		b, err := provider.LoadGlobalGCBarrier(barrier.BarrierID)
+		re.NoError(err)
+		re.Equal(barrier.BarrierID, b.BarrierID)
+	}
+
+	// Test deletion
+	for _, gcBarrier := range gcBarriers {
+		err = provider.RunInGCStateTransaction(func(wb *GCStateWriteBatch) error {
+			return wb.DeleteGlobalGCBarrier(gcBarrier.BarrierID)
+		})
+		re.NoError(err)
+
+		// Not exist anymore.
+		loadedBarrier, err := provider.LoadGlobalGCBarrier(gcBarrier.BarrierID)
+		re.NoError(err)
+		re.Nil(loadedBarrier)
+	}
+
+	// After deletion, reading range returns empty again.
+	loadedBarriers, err = provider.LoadAllGlobalGCBarriers()
+	re.NoError(err)
+	re.Empty(loadedBarriers)
 }
 
 func TestGCBarrierExpiring(t *testing.T) {
@@ -678,7 +908,7 @@ func TestDataPhysicalRepresentation(t *testing.T) {
 		re.NoError(err)
 
 		// A `RunInGCStateTransaction` operation will also cause an update to the revision key.
-		expectedKeys := append([]kv.KeyValuePair{}, writableKvPairs...)
+		expectedKeys := slices.Clone(writableKvPairs)
 		expectedKeys = append(expectedKeys, kv.KeyValuePair{
 			Key:   "/pd/0/gc/gc_state_revision",
 			Value: "1",
@@ -758,7 +988,7 @@ func TestDataPhysicalRepresentation(t *testing.T) {
 		re.Equal("instance2", key)
 		re.Equal(uint64(456139133457530888), minStartTS)
 
-		keys, ssps, err := provider.CompatibleLoadAllServiceGCSafePoints()
+		keys, ssps, err := provider.CompatibleLoadAllServiceGCSafePoints(constant.NullKeyspaceID)
 		re.NoError(err)
 		re.Equal([]string{
 			"/pd/0/gc/safe_point/service/gc_worker",

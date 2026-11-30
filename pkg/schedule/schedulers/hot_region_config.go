@@ -17,8 +17,11 @@ package schedulers
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -44,6 +47,13 @@ const (
 )
 
 var defaultPrioritiesConfig = prioritiesConfig{
+	read:        []string{utils.CPUPriority, utils.BytePriority},
+	writeLeader: []string{utils.QueryPriority, utils.BytePriority},
+	writePeer:   []string{utils.BytePriority, utils.KeyPriority},
+}
+
+// because tikv <= 8.5.6 and < 9.0.0-beta.1 does not report cpu information, we will use query and byte as the read priorities
+var queryPrioritiesConfig = prioritiesConfig{
 	read:        []string{utils.QueryPriority, utils.BytePriority},
 	writeLeader: []string{utils.QueryPriority, utils.BytePriority},
 	writePeer:   []string{utils.BytePriority, utils.KeyPriority},
@@ -60,28 +70,29 @@ var compatiblePrioritiesConfig = prioritiesConfig{
 func initHotRegionScheduleConfig() *hotRegionSchedulerConfig {
 	cfg := &hotRegionSchedulerConfig{
 		baseDefaultSchedulerConfig: newBaseDefaultSchedulerConfig(),
-		hotRegionSchedulerParam: hotRegionSchedulerParam{
-			MinHotByteRate:         100,
-			MinHotKeyRate:          10,
-			MinHotQueryRate:        10,
-			MaxZombieRounds:        3,
-			MaxPeerNum:             1000,
-			ByteRateRankStepRatio:  0.05,
-			KeyRateRankStepRatio:   0.05,
-			QueryRateRankStepRatio: 0.05,
-			CountRankStepRatio:     0.01,
-			GreatDecRatio:          0.95,
-			MinorDecRatio:          0.99,
-			SrcToleranceRatio:      1.05, // Tolerate 5% difference
-			DstToleranceRatio:      1.05, // Tolerate 5% difference
-			StrictPickingStore:     true,
-			EnableForTiFlash:       true,
-			RankFormulaVersion:     "v2",
-			ForbidRWType:           "none",
-			SplitThresholds:        0.2,
-			HistorySampleDuration:  typeutil.NewDuration(statistics.DefaultHistorySampleDuration),
-			HistorySampleInterval:  typeutil.NewDuration(statistics.DefaultHistorySampleInterval),
-		},
+		MinHotByteRate:             100,
+		MinHotKeyRate:              10,
+		MinHotQueryRate:            10,
+		MinHotCPURate:              10,
+		MaxZombieRounds:            3,
+		PendingWeight:              1,
+		MaxPeerNum:                 1000,
+		ByteRateRankStepRatio:      0.05,
+		KeyRateRankStepRatio:       0.05,
+		QueryRateRankStepRatio:     0.05,
+		CPURateRankStepRatio:       0.05,
+		CountRankStepRatio:         0.01,
+		GreatDecRatio:              0.95,
+		MinorDecRatio:              0.99,
+		SrcToleranceRatio:          1.05, // Tolerate 5% difference
+		DstToleranceRatio:          1.05, // Tolerate 5% difference
+		StrictPickingStore:         true,
+		EnableForTiFlash:           true,
+		RankFormulaVersion:         "v2",
+		ForbidRWType:               "none",
+		SplitThresholds:            0.2,
+		HistorySampleDuration:      typeutil.NewDuration(statistics.DefaultHistorySampleDuration),
+		HistorySampleInterval:      typeutil.NewDuration(statistics.DefaultHistorySampleInterval),
 	}
 	cfg.applyPrioritiesConfig(defaultPrioritiesConfig)
 	return cfg
@@ -92,19 +103,22 @@ func (conf *hotRegionSchedulerConfig) getValidConf() *hotRegionSchedulerParam {
 		MinHotByteRate:         conf.MinHotByteRate,
 		MinHotKeyRate:          conf.MinHotKeyRate,
 		MinHotQueryRate:        conf.MinHotQueryRate,
+		MinHotCPURate:          conf.MinHotCPURate,
 		MaxZombieRounds:        conf.MaxZombieRounds,
+		PendingWeight:          conf.PendingWeight,
 		MaxPeerNum:             conf.MaxPeerNum,
 		ByteRateRankStepRatio:  conf.ByteRateRankStepRatio,
 		KeyRateRankStepRatio:   conf.KeyRateRankStepRatio,
 		QueryRateRankStepRatio: conf.QueryRateRankStepRatio,
+		CPURateRankStepRatio:   conf.CPURateRankStepRatio,
 		CountRankStepRatio:     conf.CountRankStepRatio,
 		GreatDecRatio:          conf.GreatDecRatio,
 		MinorDecRatio:          conf.MinorDecRatio,
 		SrcToleranceRatio:      conf.SrcToleranceRatio,
 		DstToleranceRatio:      conf.DstToleranceRatio,
-		ReadPriorities:         adjustPrioritiesConfig(conf.lastQuerySupported, conf.ReadPriorities, getReadPriorities),
-		WriteLeaderPriorities:  adjustPrioritiesConfig(conf.lastQuerySupported, conf.WriteLeaderPriorities, getWriteLeaderPriorities),
-		WritePeerPriorities:    adjustPrioritiesConfig(conf.lastQuerySupported, conf.WritePeerPriorities, getWritePeerPriorities),
+		ReadPriorities:         adjustPrioritiesConfig(conf.lastQuerySupported, conf.lastCPUSupported, conf.ReadPriorities, getReadPriorities),
+		WriteLeaderPriorities:  adjustPrioritiesConfig(conf.lastQuerySupported, conf.lastCPUSupported, conf.WriteLeaderPriorities, getWriteLeaderPriorities),
+		WritePeerPriorities:    adjustPrioritiesConfig(conf.lastQuerySupported, conf.lastCPUSupported, conf.WritePeerPriorities, getWritePeerPriorities),
 		StrictPickingStore:     conf.StrictPickingStore,
 		EnableForTiFlash:       conf.EnableForTiFlash,
 		RankFormulaVersion:     conf.getRankFormulaVersionLocked(),
@@ -119,7 +133,9 @@ type hotRegionSchedulerParam struct {
 	MinHotByteRate  float64 `json:"min-hot-byte-rate"`
 	MinHotKeyRate   float64 `json:"min-hot-key-rate"`
 	MinHotQueryRate float64 `json:"min-hot-query-rate"`
+	MinHotCPURate   float64 `json:"min-hot-cpu-rate"`
 	MaxZombieRounds int     `json:"max-zombie-rounds"`
+	PendingWeight   float64 `json:"pending-weight"`
 	MaxPeerNum      int     `json:"max-peer-number"`
 
 	// rank step ratio decide the step when calculate rank
@@ -127,6 +143,7 @@ type hotRegionSchedulerParam struct {
 	ByteRateRankStepRatio  float64 `json:"byte-rate-rank-step-ratio"`
 	KeyRateRankStepRatio   float64 `json:"key-rate-rank-step-ratio"`
 	QueryRateRankStepRatio float64 `json:"query-rate-rank-step-ratio"`
+	CPURateRankStepRatio   float64 `json:"cpu-rate-rank-step-ratio"`
 	CountRankStepRatio     float64 `json:"count-rank-step-ratio"`
 	GreatDecRatio          float64 `json:"great-dec-ratio"`
 	MinorDecRatio          float64 `json:"minor-dec-ratio"` // only for v1
@@ -161,6 +178,7 @@ type hotRegionSchedulerConfig struct {
 	hotRegionSchedulerParam
 
 	lastQuerySupported bool
+	lastCPUSupported   bool
 }
 
 func (conf *hotRegionSchedulerConfig) encodeConfig() ([]byte, error) {
@@ -173,6 +191,12 @@ func (conf *hotRegionSchedulerConfig) getStoreStatZombieDuration() time.Duration
 	conf.RLock()
 	defer conf.RUnlock()
 	return time.Duration(conf.MaxZombieRounds*utils.StoreHeartBeatReportInterval) * time.Second
+}
+
+func (conf *hotRegionSchedulerConfig) getPendingWeight() float64 {
+	conf.RLock()
+	defer conf.RUnlock()
+	return conf.PendingWeight
 }
 
 func (conf *hotRegionSchedulerConfig) getRegionsStatZombieDuration() time.Duration {
@@ -229,6 +253,12 @@ func (conf *hotRegionSchedulerConfig) getQueryRateRankStepRatio() float64 {
 	return conf.QueryRateRankStepRatio
 }
 
+func (conf *hotRegionSchedulerConfig) getCPURateRankStepRatio() float64 {
+	conf.RLock()
+	defer conf.RUnlock()
+	return conf.CPURateRankStepRatio
+}
+
 func (conf *hotRegionSchedulerConfig) getCountRankStepRatio() float64 {
 	conf.RLock()
 	defer conf.RUnlock()
@@ -283,6 +313,12 @@ func (conf *hotRegionSchedulerConfig) getMinHotQueryRate() float64 {
 	return conf.MinHotQueryRate
 }
 
+func (conf *hotRegionSchedulerConfig) getMinHotCPURate() float64 {
+	conf.RLock()
+	defer conf.RUnlock()
+	return conf.MinHotCPURate
+}
+
 func (conf *hotRegionSchedulerConfig) getReadPriorities() []string {
 	conf.RLock()
 	defer conf.RUnlock()
@@ -319,16 +355,16 @@ func (conf *hotRegionSchedulerConfig) getRankFormulaVersion() string {
 	return conf.getRankFormulaVersionLocked()
 }
 
-func (conf *hotRegionSchedulerConfig) getHistorySampleDuration() time.Duration {
-	conf.RLock()
-	defer conf.RUnlock()
-	return conf.HistorySampleDuration.Duration
-}
-
 func (conf *hotRegionSchedulerConfig) getHistorySampleInterval() time.Duration {
 	conf.RLock()
 	defer conf.RUnlock()
 	return conf.HistorySampleInterval.Duration
+}
+
+func (conf *hotRegionSchedulerConfig) getHistorySampleConfig() (duration, interval time.Duration) {
+	conf.RLock()
+	defer conf.RUnlock()
+	return conf.HistorySampleDuration.Duration, conf.HistorySampleInterval.Duration
 }
 
 // nolint: unused, unparam
@@ -393,7 +429,7 @@ func (conf *hotRegionSchedulerConfig) handleGetConfig(w http.ResponseWriter, _ *
 func isPriorityValid(priorities []string) (map[string]bool, error) {
 	priorityMap := map[string]bool{}
 	for _, p := range priorities {
-		if p != utils.BytePriority && p != utils.KeyPriority && p != utils.QueryPriority {
+		if p != utils.BytePriority && p != utils.KeyPriority && p != utils.QueryPriority && p != utils.CPUPriority {
 			return nil, errs.ErrSchedulerConfig.FastGenByArgs("invalid scheduling dimensions")
 		}
 		priorityMap[p] = true
@@ -408,14 +444,79 @@ func isPriorityValid(priorities []string) (map[string]bool, error) {
 }
 
 func (conf *hotRegionSchedulerParam) validateLocked() error {
+	if conf.MaxPeerNum < 0 {
+		return errs.ErrSchedulerConfig.FastGenByArgs("max-peer-number should be nonnegative")
+	}
+	// Region heartbeats have the longer interval, so this also bounds the store-stat lifetime.
+	maxZombieRounds := int(math.MaxInt64 / (utils.RegionHeartBeatReportInterval * time.Second))
+	if conf.MaxZombieRounds < 0 || conf.MaxZombieRounds > maxZombieRounds {
+		return errs.ErrSchedulerConfig.FastGenByArgs(fmt.Sprintf("max-zombie-rounds should be in range [0, %d]", maxZombieRounds))
+	}
+	duration, interval := conf.HistorySampleDuration.Duration, conf.HistorySampleInterval.Duration
+	if duration < 0 {
+		return errs.ErrSchedulerConfig.FastGenByArgs("history-sample-duration should be nonnegative")
+	}
+	if interval < 0 {
+		return errs.ErrSchedulerConfig.FastGenByArgs("history-sample-interval should be nonnegative")
+	}
+	for _, item := range []struct {
+		name  string
+		value float64
+	}{
+		{"min-hot-byte-rate", conf.MinHotByteRate},
+		{"min-hot-key-rate", conf.MinHotKeyRate},
+		{"min-hot-query-rate", conf.MinHotQueryRate},
+		{"min-hot-cpu-rate", conf.MinHotCPURate},
+		{"src-tolerance-ratio", conf.SrcToleranceRatio},
+		{"dst-tolerance-ratio", conf.DstToleranceRatio},
+	} {
+		if math.IsNaN(item.value) || math.IsInf(item.value, 0) || item.value < 0 {
+			return errs.ErrSchedulerConfig.FastGenByArgs(item.name + " should be finite and nonnegative")
+		}
+	}
+	for _, item := range []struct {
+		name  string
+		value float64
+	}{
+		{"byte-rate-rank-step-ratio", conf.ByteRateRankStepRatio},
+		{"key-rate-rank-step-ratio", conf.KeyRateRankStepRatio},
+		{"query-rate-rank-step-ratio", conf.QueryRateRankStepRatio},
+		{"cpu-rate-rank-step-ratio", conf.CPURateRankStepRatio},
+		{"count-rank-step-ratio", conf.CountRankStepRatio},
+	} {
+		if !(item.value > 0 && item.value <= 1) {
+			return errs.ErrSchedulerConfig.FastGenByArgs(item.name + " should be finite and in range (0, 1]")
+		}
+	}
+	// V2 clamps finite values to [0.7, 0.95], including legacy values outside (0, 1].
+	if math.IsNaN(conf.GreatDecRatio) || math.IsInf(conf.GreatDecRatio, 0) ||
+		(conf.RankFormulaVersion != "v2" && !(conf.GreatDecRatio > 0 && conf.GreatDecRatio <= 1)) {
+		return errs.ErrSchedulerConfig.FastGenByArgs("great-dec-ratio should be finite and in range (0, 1] for v1")
+	}
+	if math.IsNaN(conf.MinorDecRatio) || math.IsInf(conf.MinorDecRatio, 0) {
+		return errs.ErrSchedulerConfig.FastGenByArgs("minor-dec-ratio should be finite")
+	}
+	// The empty version selects v1. V2 does not use the minor decline ratio.
+	if conf.RankFormulaVersion != "v2" {
+		if !(conf.MinorDecRatio > 0 && conf.MinorDecRatio <= 1) {
+			return errs.ErrSchedulerConfig.FastGenByArgs("minor-dec-ratio should be in range (0, 1]")
+		}
+		if conf.GreatDecRatio > conf.MinorDecRatio {
+			return errs.ErrSchedulerConfig.FastGenByArgs("great-dec-ratio should not exceed minor-dec-ratio")
+		}
+	}
 	if _, err := isPriorityValid(conf.ReadPriorities); err != nil {
 		return err
 	}
-	if _, err := isPriorityValid(conf.WriteLeaderPriorities); err != nil {
+	if pm, err := isPriorityValid(conf.WriteLeaderPriorities); err != nil {
 		return err
+	} else if pm[utils.CPUPriority] {
+		return errs.ErrSchedulerConfig.FastGenByArgs("cpu is not allowed to be set in priorities for write-leader-priorities")
 	}
 	if pm, err := isPriorityValid(conf.WritePeerPriorities); err != nil {
 		return err
+	} else if pm[utils.CPUPriority] {
+		return errs.ErrSchedulerConfig.FastGenByArgs("cpu is not allowed to be set in priorities for write-peer-priorities")
 	} else if pm[utils.QueryPriority] {
 		return errs.ErrSchedulerConfig.FastGenByArgs("query is not allowed to be set in priorities for write-peer-priorities")
 	}
@@ -428,9 +529,63 @@ func (conf *hotRegionSchedulerParam) validateLocked() error {
 		conf.ForbidRWType != "none" && conf.ForbidRWType != "" {
 		return errs.ErrSchedulerConfig.FastGenByArgs("invalid forbid-rw-type")
 	}
-	if conf.SplitThresholds < 0.01 || conf.SplitThresholds > 1.0 {
+	if math.IsNaN(conf.PendingWeight) || math.IsInf(conf.PendingWeight, 0) || conf.PendingWeight < defaultPendingWeight {
+		return errs.ErrSchedulerConfig.FastGenByArgs("invalid pending-weight, should be finite and at least 1")
+	}
+	if math.IsNaN(conf.SplitThresholds) || conf.SplitThresholds < 0.01 || conf.SplitThresholds > 1.0 {
 		return errs.ErrSchedulerConfig.FastGenByArgs("invalid split-thresholds, should be in range [0.01, 1.0]")
 	}
+	return nil
+}
+
+// adjustLegacyConfig keeps previously accepted numeric settings from preventing
+// startup or reload. New configurations and online updates still use strict validation.
+func (conf *hotRegionSchedulerConfig) adjustLegacyConfig() error {
+	validationErr := conf.validateLocked()
+	if validationErr == nil {
+		return nil
+	}
+	defaults := initHotRegionScheduleConfig()
+	if conf.MaxPeerNum < 0 {
+		conf.MaxPeerNum = defaults.MaxPeerNum
+	}
+	maxZombieRounds := int(math.MaxInt64 / (utils.RegionHeartBeatReportInterval * time.Second))
+	conf.MaxZombieRounds = min(max(conf.MaxZombieRounds, 0), maxZombieRounds)
+	conf.HistorySampleDuration.Duration = max(conf.HistorySampleDuration.Duration, 0)
+	conf.HistorySampleInterval.Duration = max(conf.HistorySampleInterval.Duration, 0)
+	for _, value := range []*float64{
+		&conf.MinHotByteRate, &conf.MinHotKeyRate, &conf.MinHotQueryRate, &conf.MinHotCPURate,
+		&conf.SrcToleranceRatio, &conf.DstToleranceRatio,
+	} {
+		*value = max(*value, 0)
+	}
+	for _, item := range []struct {
+		value    *float64
+		fallback float64
+	}{
+		{&conf.ByteRateRankStepRatio, defaults.ByteRateRankStepRatio},
+		{&conf.KeyRateRankStepRatio, defaults.KeyRateRankStepRatio},
+		{&conf.QueryRateRankStepRatio, defaults.QueryRateRankStepRatio},
+		{&conf.CPURateRankStepRatio, defaults.CPURateRankStepRatio},
+		{&conf.CountRankStepRatio, defaults.CountRankStepRatio},
+	} {
+		if !(*item.value > 0 && *item.value <= 1) {
+			*item.value = item.fallback
+		}
+	}
+	if conf.RankFormulaVersion != "v2" {
+		if !(conf.GreatDecRatio > 0 && conf.GreatDecRatio <= 1) {
+			conf.GreatDecRatio = defaults.GreatDecRatio
+		}
+		if !(conf.MinorDecRatio > 0 && conf.MinorDecRatio <= 1) {
+			conf.MinorDecRatio = defaults.MinorDecRatio
+		}
+		conf.GreatDecRatio = min(conf.GreatDecRatio, conf.MinorDecRatio)
+	}
+	if err := conf.validateLocked(); err != nil {
+		return err
+	}
+	log.Warn("adjusted legacy hot-region scheduler configuration to safe values", errs.ZapError(validationErr))
 	return nil
 }
 
@@ -439,8 +594,16 @@ func (conf *hotRegionSchedulerConfig) handleSetConfig(w http.ResponseWriter, r *
 	defer conf.Unlock()
 	rd := render.New(render.Options{IndentJSON: true})
 
-	param := &conf.hotRegionSchedulerParam
-	oldc, _ := json.Marshal(param)
+	// Create a temporary copy to avoid data race during JSON unmarshaling
+	// Marshal the current config first to capture the old state
+	oldc, _ := json.Marshal(&conf.hotRegionSchedulerParam)
+	// Create a new param instance to unmarshal into
+	var param hotRegionSchedulerParam
+	// Deep copy by marshaling and unmarshaling
+	if err := json.Unmarshal(oldc, &param); err != nil {
+		rd.JSON(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	data, err := io.ReadAll(r.Body)
 	r.Body.Close()
 	if err != nil {
@@ -448,22 +611,18 @@ func (conf *hotRegionSchedulerConfig) handleSetConfig(w http.ResponseWriter, r *
 		return
 	}
 
-	if err := json.Unmarshal(data, param); err != nil {
+	if err := json.Unmarshal(data, &param); err != nil {
 		rd.JSON(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if err := param.validateLocked(); err != nil {
-		// revert to old version
-		if err2 := json.Unmarshal(oldc, param); err2 != nil {
-			rd.JSON(w, http.StatusInternalServerError, err2.Error())
-		} else {
-			rd.JSON(w, http.StatusBadRequest, err.Error())
-		}
+		// Validation failed, return error without updating config
+		rd.JSON(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	newc, _ := json.Marshal(param)
+	newc, _ := json.Marshal(&param)
 	if !bytes.Equal(oldc, newc) {
-		conf.hotRegionSchedulerParam = *param
+		conf.hotRegionSchedulerParam = param
 		if err := conf.save(); err != nil {
 			log.Warn("failed to persist config", zap.Error(err))
 		}
@@ -477,7 +636,7 @@ func (conf *hotRegionSchedulerConfig) handleSetConfig(w http.ResponseWriter, r *
 		rd.JSON(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	ok := reflectutil.FindSameFieldByJSON(param, m)
+	ok := reflectutil.FindSameFieldByJSON(&param, m)
 	if ok {
 		rd.Text(w, http.StatusOK, "Config is the same with origin, so do nothing.")
 		return
@@ -502,6 +661,22 @@ func (conf *hotRegionSchedulerConfig) checkQuerySupport(cluster sche.SchedulerCl
 	return querySupport
 }
 
+func (conf *hotRegionSchedulerConfig) checkCPUSupport(cluster sche.SchedulerCluster) bool {
+	version := cluster.GetSchedulerConfig().GetClusterVersion()
+	cpuSupport := versioninfo.IsHotScheduleWithCPUSupported(version)
+	conf.Lock()
+	defer conf.Unlock()
+	if cpuSupport != conf.lastCPUSupported {
+		log.Info("cpu supported changed",
+			zap.Bool("last-cpu-support", conf.lastCPUSupported),
+			zap.String("cluster-version", version.String()),
+			zap.Reflect("config", conf),
+			zap.Reflect("valid-config", conf.getValidConf()))
+		conf.lastCPUSupported = cpuSupport
+	}
+	return cpuSupport
+}
+
 type prioritiesConfig struct {
 	read        []string
 	writeLeader []string
@@ -509,9 +684,9 @@ type prioritiesConfig struct {
 }
 
 func (conf *hotRegionSchedulerConfig) applyPrioritiesConfig(p prioritiesConfig) {
-	conf.ReadPriorities = append(p.read[:0:0], p.read...)
-	conf.WriteLeaderPriorities = append(p.writeLeader[:0:0], p.writeLeader...)
-	conf.WritePeerPriorities = append(p.writePeer[:0:0], p.writePeer...)
+	conf.ReadPriorities = slices.Clone(p.read)
+	conf.WriteLeaderPriorities = slices.Clone(p.writeLeader)
+	conf.WritePeerPriorities = slices.Clone(p.writePeer)
 }
 
 func getReadPriorities(c *prioritiesConfig) []string {
@@ -526,20 +701,34 @@ func getWritePeerPriorities(c *prioritiesConfig) []string {
 	return c.writePeer
 }
 
-// adjustPrioritiesConfig will adjust config for cluster with low version tikv
-// because tikv below 5.2.0 does not report query information, we will use byte and key as the scheduling dimensions
-func adjustPrioritiesConfig(querySupport bool, origins []string, getPriorities func(*prioritiesConfig) []string) []string {
+// adjustPrioritiesConfig will adjust config for cluster with low version tikv.
+// because tikv below 5.2.0 does not report query information, we will use byte and key as the scheduling dimensions.
+// because tikv <= 8.5.6 and < 9.0.0-beta.1 does not report cpu information, we will use query and byte as the read priorities.
+func adjustPrioritiesConfig(querySupport, cpuSupport bool, origins []string, getPriorities func(*prioritiesConfig) []string) []string {
 	withQuery := slice.AnyOf(origins, func(i int) bool {
 		return origins[i] == utils.QueryPriority
 	})
+	withCPU := slice.AnyOf(origins, func(i int) bool {
+		return origins[i] == utils.CPUPriority
+	})
 	compatibles := getPriorities(&compatiblePrioritiesConfig)
-	if !querySupport && withQuery {
+	if !querySupport && (withQuery || withCPU) {
 		return compatibles
 	}
 
+	cpuFallback := getPriorities(&queryPrioritiesConfig)
+	if !cpuSupport && withCPU {
+		return cpuFallback
+	}
+
 	defaults := getPriorities(&defaultPrioritiesConfig)
+	// When CPU is unavailable, malformed or legacy configs should fall back to the
+	// query-based read defaults instead of silently selecting CPU-first priorities.
+	if !cpuSupport {
+		defaults = cpuFallback
+	}
 	isLegal := slice.AllOf(origins, func(i int) bool {
-		return origins[i] == utils.BytePriority || origins[i] == utils.KeyPriority || origins[i] == utils.QueryPriority
+		return origins[i] == utils.BytePriority || origins[i] == utils.KeyPriority || origins[i] == utils.QueryPriority || origins[i] == utils.CPUPriority
 	})
 	if len(defaults) == len(origins) && isLegal && origins[0] != origins[1] {
 		return origins
