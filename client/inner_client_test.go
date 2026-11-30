@@ -45,10 +45,15 @@ func (*delayedDialServiceDiscovery) ExecAndAddLeaderSwitchedCallback(callback sd
 }
 
 func (s *delayedDialServiceDiscovery) GetOrCreateGRPCConn(url string) (*grpc.ClientConn, error) {
+	return s.GetOrCreateGRPCConnWithContext(context.Background(), url)
+}
+
+func (s *delayedDialServiceDiscovery) GetOrCreateGRPCConnWithContext(ctx context.Context, url string) (*grpc.ClientConn, error) {
 	s.dialOnce.Do(func() {
+		_, s.dialErr = grpcutil.GetOrCreateGRPCConn(ctx, &s.clientConns, url, nil)
+		// Keep the lookup in flight after dialing to verify shutdown ordering.
 		close(s.dialStarted)
 		<-s.resumeDial
-		_, s.dialErr = grpcutil.GetOrCreateGRPCConn(context.Background(), &s.clientConns, url, nil)
 		close(s.dialFinished)
 	})
 	if s.dialErr != nil {
@@ -100,6 +105,7 @@ func TestCloseWaitsForTSOConnectionsBeforeClosingDiscovery(t *testing.T) {
 	// Keep the dial in flight until shutdown either completes or waits for it.
 	select {
 	case <-closed:
+		t.Fatal("shutdown returned before the in-flight TSO lookup finished")
 	case <-time.After(100 * time.Millisecond):
 	}
 	resumeDial()
@@ -118,5 +124,5 @@ func TestCloseWaitsForTSOConnectionsBeforeClosingDiscovery(t *testing.T) {
 	conn, ok := discovery.clientConns.Load("http://127.0.0.1:1")
 	re.True(ok)
 	re.Equal(connectivity.Shutdown, conn.(*grpc.ClientConn).GetState(),
-		"a connection created during shutdown must be closed")
+		"discovery must close the connection after the in-flight lookup finishes")
 }

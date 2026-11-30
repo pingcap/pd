@@ -210,7 +210,7 @@ func (c *Cli) getTSOLeaderClientConn(ctx context.Context, url string) *grpc.Clie
 	if len(url) == 0 {
 		log.Fatal("[tso] the tso leader should exist")
 	}
-	cc, err := c.getOrCreateGRPCConn(ctx, url)
+	cc, err := c.svcDiscovery.GetOrCreateGRPCConnWithContext(ctx, url)
 	if err != nil {
 		log.Warn("[tso] failed to get tso leader client connection",
 			zap.String("serving-url", url),
@@ -219,36 +219,6 @@ func (c *Cli) getTSOLeaderClientConn(ctx context.Context, url string) *grpc.Clie
 		return nil
 	}
 	return cc
-}
-
-func (c *Cli) getOrCreateGRPCConn(ctx context.Context, url string) (*grpc.ClientConn, error) {
-	if discovery, ok := c.svcDiscovery.(sd.GRPCConnProviderWithContext); ok {
-		return discovery.GetOrCreateGRPCConnWithContext(ctx, url)
-	}
-	return c.getOrCreateLegacyGRPCConn(ctx, url)
-}
-
-// getOrCreateLegacyGRPCConn lets recovery stop waiting for a lookup that cannot
-// accept a context. Close still joins the lookup, and discovery owns any late connection.
-func (c *Cli) getOrCreateLegacyGRPCConn(ctx context.Context, url string) (*grpc.ClientConn, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	type result struct {
-		conn *grpc.ClientConn
-		err  error
-	}
-	done := make(chan result, 1)
-	c.wg.Go(func() {
-		conn, err := c.svcDiscovery.GetOrCreateGRPCConn(url)
-		done <- result{conn: conn, err: err}
-	})
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case result := <-done:
-		return result.conn, result.err
-	}
 }
 
 // newConnectionCtxManager creates the manager of TSO streams. An evicted stream fails its
@@ -340,7 +310,7 @@ func (c *Cli) backupClientConn(ctx context.Context) (*grpc.ClientConn, string) {
 	)
 	for range urls {
 		url := urls[rand.IntN(len(urls))]
-		if cc, err = c.getOrCreateGRPCConn(ctx, url); err != nil {
+		if cc, err = c.svcDiscovery.GetOrCreateGRPCConnWithContext(ctx, url); err != nil {
 			continue
 		}
 		healthCtx, healthCancel := context.WithTimeout(ctx, c.option.Timeout)
@@ -733,7 +703,7 @@ func (c *Cli) getAllTSOStreamBuilders(ctx context.Context) map[string]tsoStreamB
 		if ctx.Err() != nil {
 			break
 		}
-		if cc, err = c.getOrCreateGRPCConn(ctx, addr); err != nil {
+		if cc, err = c.svcDiscovery.GetOrCreateGRPCConnWithContext(ctx, addr); err != nil {
 			continue
 		}
 		healthCtx, healthCancel := context.WithTimeout(ctx, c.option.Timeout)

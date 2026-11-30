@@ -450,6 +450,27 @@ func TestGRPCDialOption(t *testing.T) {
 	re.Greater(time.Since(start), 500*time.Millisecond)
 }
 
+func TestRouterServiceDiscoveryConnectionOwnership(t *testing.T) {
+	const url = "http://127.0.0.1:1"
+	conn, err := grpc.NewClient(url, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	discovery := &routerServiceDiscovery{
+		ServiceDiscovery: NewMockServiceDiscovery(nil, nil),
+		ctx:              t.Context(),
+		option:           opt.NewOption(),
+	}
+	discovery.clientConns.Store(url, conn)
+
+	// The embedded discovery must not supply connections from a different owner.
+	got, err := discovery.GetOrCreateGRPCConnWithContext(t.Context(), url)
+	require.NoError(t, err)
+	require.Same(t, conn, got)
+	got, err = discovery.GetOrCreateGRPCConn(url)
+	require.NoError(t, err)
+	require.Same(t, conn, got)
+}
+
 func TestExecWithBackoffLimitsCalls(t *testing.T) {
 	re := require.New(t)
 	for _, maxRetryTimes := range []int{0, 1, 3} {

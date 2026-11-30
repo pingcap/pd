@@ -101,7 +101,12 @@ func (r *routerServiceDiscovery) GetServiceClientByKind(_ APIKind) ServiceClient
 
 // GetOrCreateGRPCConn creates a gRPC connection to the router service.
 func (r *routerServiceDiscovery) GetOrCreateGRPCConn(url string) (*grpc.ClientConn, error) {
-	return grpcutil.GetOrCreateGRPCConn(r.ctx, &r.clientConns, url, r.tlsCfg, r.option.GRPCDialOptions...)
+	return r.GetOrCreateGRPCConnWithContext(r.ctx, url)
+}
+
+// GetOrCreateGRPCConnWithContext bounds connection setup by the caller's context.
+func (r *routerServiceDiscovery) GetOrCreateGRPCConnWithContext(ctx context.Context, url string) (*grpc.ClientConn, error) {
+	return grpcutil.GetOrCreateGRPCConn(ctx, &r.clientConns, url, r.tlsCfg, r.option.GRPCDialOptions...)
 }
 
 // RemoveClientConn removes and closes the grpc client connection of the given URL.

@@ -249,7 +249,7 @@ type countingServiceDiscovery struct {
 	backupURLs    []string
 	serviceURLs   []string
 	onSchedule    func()
-	onGetConn     func(string)
+	onGetConn     func(context.Context, string)
 	servingURL    string
 }
 
@@ -268,8 +268,14 @@ func (*countingServiceDiscovery) GetServiceClient() sd.ServiceClient            
 func (*countingServiceDiscovery) GetServiceClientByKind(sd.APIKind) sd.ServiceClient { return nil }
 func (*countingServiceDiscovery) GetAllServiceClients() []sd.ServiceClient           { return nil }
 func (s *countingServiceDiscovery) GetOrCreateGRPCConn(url string) (*grpc.ClientConn, error) {
+	return s.GetOrCreateGRPCConnWithContext(context.Background(), url)
+}
+func (s *countingServiceDiscovery) GetOrCreateGRPCConnWithContext(ctx context.Context, url string) (*grpc.ClientConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s.onGetConn != nil {
-		s.onGetConn(url)
+		s.onGetConn(ctx, url)
 	}
 	if s.conns != nil {
 		return s.conns[url], nil
@@ -602,7 +608,7 @@ func TestTSOReconnectTimeoutFallsBackToFollower(t *testing.T) {
 				}
 				client.leaderURL.Store(oldLeader)
 				remaining := max(1, tt.obsoleteLookups)
-				svc.onGetConn = func(url string) {
+				svc.onGetConn = func(_ context.Context, url string) {
 					if remaining == 0 {
 						return
 					}
@@ -1247,9 +1253,9 @@ func TestDispatcherStreamRecoveryShutdown(t *testing.T) {
 		var once sync.Once
 		var client *Cli
 		svc := &countingServiceDiscovery{}
-		svc.onGetConn = func(string) {
+		svc.onGetConn = func(ctx context.Context, _ string) {
 			once.Do(func() { close(started) })
-			<-client.ctx.Done()
+			<-ctx.Done()
 		}
 		client = newRecoveryTestClient(t, opt.NewOption(), svc, nil)
 		client.leaderURL.Store("leader")
@@ -1304,7 +1310,7 @@ func TestDispatcherStreamRecoveryTimeout(t *testing.T) {
 			blocked := make(chan struct{})
 			release := make(chan struct{})
 			var client *Cli
-			svc.onGetConn = func(url string) {
+			svc.onGetConn = func(ctx context.Context, url string) {
 				count := lookups.Add(1)
 				if count <= int32(tt.switches) {
 					next := "leader-a"
@@ -1316,7 +1322,7 @@ func TestDispatcherStreamRecoveryTimeout(t *testing.T) {
 				} else if count == int32(tt.switches)+1 {
 					close(blocked)
 					select {
-					case <-client.ctx.Done():
+					case <-ctx.Done():
 					case <-release:
 					}
 					client.leaderURL.Store("leader-ready")
@@ -1404,7 +1410,7 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 		proxy         bool
 		changeMode    bool
 		blocked       string
-		legacy        bool
+		wrapped       bool
 		switchBack    bool
 		changeMembers bool
 		published     bool
@@ -1414,15 +1420,15 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 		{name: "disable-proxy-during-health", proxy: true, changeMode: true, blocked: "health"},
 		{name: "disable-proxy-during-build", proxy: true, changeMode: true, blocked: "build"},
 		{name: "new-leader-during-dial", blocked: "dial"},
-		{name: "legacy-discovery-new-leader-during-dial", blocked: "dial", legacy: true},
-		{name: "legacy-discovery-leader-switch-away-and-back", blocked: "dial", legacy: true, switchBack: true},
+		{name: "wrapped-discovery-new-leader-during-dial", blocked: "dial", wrapped: true},
+		{name: "wrapped-discovery-leader-switch-away-and-back", blocked: "dial", wrapped: true, switchBack: true},
 		{name: "new-leader-during-proxy-build", proxy: true, blocked: "build"},
 		{name: "new-leader-during-forwarding-health", blocked: "health"},
 		{name: "new-leader-during-forwarding-build", blocked: "forward"},
 		{name: "new-leader-after-final-direct-attempt", blocked: "fallback"},
 		{name: "new-leader-has-independent-retry-budget", blocked: "mixed-budget"},
 		{name: "removed-follower-during-proxy-dial", proxy: true, blocked: "dial", changeMembers: true},
-		{name: "removed-follower-during-legacy-proxy-dial", proxy: true, blocked: "dial", changeMembers: true, legacy: true},
+		{name: "removed-follower-during-wrapped-proxy-dial", proxy: true, blocked: "dial", changeMembers: true, wrapped: true},
 		{name: "removed-follower-during-proxy-health", proxy: true, blocked: "health", changeMembers: true},
 		{name: "membership-change-preserves-published-stream", proxy: true, blocked: "health", changeMembers: true, published: true},
 		{name: "membership-change-during-proxy-build", proxy: true, blocked: "build", changeMembers: true},
@@ -1434,9 +1440,6 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 			release := make(chan struct{})
 			releaseWait := sync.OnceFunc(func() { close(release) })
 			defer releaseWait()
-			legacyRelease, legacyReturned := make(chan struct{}), make(chan struct{})
-			releaseLegacy := sync.OnceFunc(func() { close(legacyRelease) })
-			defer releaseLegacy()
 			var startOnce sync.Once
 			var changed atomic.Bool
 			block := func(ctx context.Context) error {
@@ -1475,17 +1478,7 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 			svc.getConn = func(ctx context.Context, url string) (*grpc.ClientConn, error) {
 				if (url == oldLeader && !tc.changeMembers || url == follower && tc.changeMembers) &&
 					tc.blocked == "dial" && !changed.Load() {
-					if tc.legacy {
-						defer close(legacyReturned)
-						startOnce.Do(func() { close(started) })
-						select {
-						case <-legacyRelease:
-						case <-ctx.Done():
-							return nil, ctx.Err()
-						}
-					} else {
-						return nil, block(ctx)
-					}
+					return nil, block(ctx)
 				}
 				return svc.conns[url], nil
 			}
@@ -1523,8 +1516,8 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 			option.EnableForwarding = tc.blocked == "health" && !tc.proxy || tc.blocked == "forward" || tc.blocked == "fallback" || tc.blocked == "mixed-budget"
 			option.SetEnableTSOFollowerProxy(tc.proxy)
 			var discovery sd.ServiceDiscovery = svc
-			if tc.legacy {
-				// An opaque wrapper exposes only the original discovery interface.
+			if tc.wrapped {
+				// An opaque wrapper must preserve context-aware connection acquisition.
 				discovery = struct{ sd.ServiceDiscovery }{svc}
 			}
 			client = newRecoveryTestClient(t, option, discovery, builder)
@@ -1571,13 +1564,11 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 			if tc.published {
 				require.NoError(t, client.conCtxMgr.GetConnectionCtx(oldLeader).Ctx.Err())
 			}
-			if tc.legacy {
+			if tc.wrapped {
 				current := client.conCtxMgr.RandomlyPick()
 				require.NotNil(t, current)
-				releaseLegacy()
-				waitForRecovery(t, legacyReturned, time.Second, "obsolete lookup did not return")
-				// A late connection must not replace the healthy stream or close
-				// discovery's connection. Verify another request before shutdown.
+				// Canceling recovery must preserve discovery's connections and the
+				// healthy stream. Verify another request before shutdown.
 				next := client.GetTSORequest(t.Context())
 				_, err = client.DispatchRequest(next)
 				require.NoError(t, err)
@@ -1590,48 +1581,6 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestTSOLegacyDiscoveryLookupJoinsOnClose(t *testing.T) {
-	started, release := make(chan struct{}), make(chan struct{})
-	releaseLookup := sync.OnceFunc(func() { close(release) })
-	svc := &countingServiceDiscovery{onGetConn: func(string) {
-		close(started)
-		<-release
-	}}
-	client := NewClient(t.Context(), opt.NewOption(), svc, nil)
-	client.dispatcher.Store(newTSODispatcher(client.ctx, client))
-	closeClient := sync.OnceFunc(client.Close)
-	t.Cleanup(closeClient)
-	t.Cleanup(releaseLookup)
-	ctx, cancel := context.WithCancel(client.ctx)
-	defer cancel()
-	lookupDone := make(chan error, 1)
-	go func() {
-		_, err := client.getOrCreateGRPCConn(ctx, "old-leader")
-		lookupDone <- err
-	}()
-	waitForRecovery(t, started, time.Second, "legacy lookup did not start")
-	cancel()
-	select {
-	case err := <-lookupDone:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(time.Second):
-		t.Fatal("recovery did not stop waiting for the legacy lookup")
-	}
-	closed := make(chan struct{})
-	go func() {
-		closeClient()
-		close(closed)
-	}()
-	<-client.ctx.Done()
-	select {
-	case <-closed:
-		t.Fatal("Close returned while the legacy lookup was still running")
-	case <-time.After(constants.RetryInterval / 2):
-	}
-	releaseLookup()
-	waitForRecovery(t, closed, time.Second, "Close did not join the completed legacy lookup")
 }
 
 func TestTSOConnectionUpdaterSwitchesProxyDuringLeaderChanges(t *testing.T) {
@@ -1650,7 +1599,7 @@ func TestTSOConnectionUpdaterSwitchesProxyDuringLeaderChanges(t *testing.T) {
 	proxyStarted, directStarted := make(chan struct{}), make(chan struct{})
 	var proxyOnce, directOnce sync.Once
 	var client *Cli
-	svc.onGetConn = func(url string) {
+	svc.onGetConn = func(_ context.Context, url string) {
 		switch url {
 		case proxyURL:
 			proxyOnce.Do(func() { close(proxyStarted) })
