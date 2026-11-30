@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -54,13 +55,11 @@ type regionCache struct {
 // Manager is the manager of all affinity information.
 type Manager struct {
 	// RWMutex protects only in-memory data. (Does not include auxiliary data needed for meta updates, such as keyRanges)
-	// It can be acquired on its own or while already holding metaMutex,
-	// but metaMutex must never be acquired while RWMutex is held to avoid deadlocks.
+	// When nested, acquire locks in this order: metaMutex, targetWriteMutex, RWMutex.
 	syncutil.RWMutex
 	// metaMutex protects both in-memory and storage metadata.
 	// Metadata updates typically hold metaMutex for the whole operation,
 	// and may acquire RWMutex only for the final in-memory update.
-	// The only strict rule is that metaMutex must not be taken inside RWMutex.
 	metaMutex syncutil.Mutex
 
 	ctx              context.Context
@@ -68,6 +67,18 @@ type Manager struct {
 	storeSetInformer core.StoreSetInformer
 	conf             config.SharedConfigProvider
 	regionLabeler    *labeler.RegionLabeler // region labeler for syncing key ranges
+	// targetWriter writes the targets this Manager decides when it does not own the storage,
+	// as in the scheduling service. When it is nil, the Manager writes its own storage.
+	targetWriter TargetWriter
+	// targetWriteMutex protects the queue, backoff, and per-group state for background first-win requests.
+	targetWriteMutex          syncutil.Mutex
+	pendingTargets            map[string][]observedTarget // FIFO candidates by group ID
+	pendingTargetIDs          []string
+	sendingTargets            map[string]observedTarget
+	targetDrainRunning        bool
+	targetDrainWake           chan struct{}
+	targetWriteRetryAt        time.Time
+	targetEndpointUnsupported bool
 
 	// labelRuleVer is increased while holding RWMutex whenever a group's label rule may change.
 	// A lookup reads it before the region labeler and saves its result only if it is unchanged,
@@ -81,6 +92,9 @@ type Manager struct {
 	unavailableStores   map[uint64]storeCondition    // {store_id} -> storeCondition
 	// storeConditionsKnown reports whether unavailableStores has been populated by a store check.
 	storeConditionsKnown bool
+	// storeConditionsGeneration changes when the last group is deleted, so a
+	// scan that started before the deletion cannot publish its results afterward.
+	storeConditionsGeneration uint64
 
 	// The following members are protected by metaMutex only, not protected by RWMutex.
 	// Validated PD writes cannot introduce conflicts, so they only need to
@@ -172,17 +186,16 @@ func (m *Manager) initGroupLocked(group *Group) {
 		log.Error("group already initialized", zap.String("group-id", group.ID))
 		return
 	}
+	m.setGroupLocked(group)
+}
+
+func (m *Manager) setGroupLocked(group *Group) {
 	groupInfo := &runtimeGroupInfo{
-		ID:                  group.ID,
-		CreateTimestamp:     group.CreateTimestamp,
-		LeaderStoreID:       group.LeaderStoreID,
-		VoterStoreIDs:       slices.Clone(group.VoterStoreIDs),
-		AffinityVer:         1,
-		AffinityRegionCount: 0,
-		Regions:             make(map[uint64]regionCache),
-		LabelRule:           nil,
-		RangeCount:          0,
+		Group:       *group,
+		AffinityVer: 1,
+		Regions:     make(map[uint64]regionCache),
 	}
+	groupInfo.VoterStoreIDs = slices.Clone(group.VoterStoreIDs)
 	m.setTargetAvailabilityLocked(groupInfo)
 	m.groups[group.ID] = groupInfo
 }
@@ -229,12 +242,27 @@ func (m *Manager) resetCountLocked(groupInfo *runtimeGroupInfo) {
 func (m *Manager) setTargetAvailabilityLocked(groupInfo *runtimeGroupInfo) {
 	availability := groupDegraded
 	if m.storeConditionsKnown {
-		availability = calcGroupAvailability(m.unavailableStores, groupInfo.LeaderStoreID, groupInfo.VoterStoreIDs)
+		availability = groupExpired
+		if m.allVotersExist(groupInfo.VoterStoreIDs) {
+			availability = calcGroupAvailability(m.unavailableStores, groupInfo.LeaderStoreID, groupInfo.VoterStoreIDs)
+		}
 	}
 	groupInfo.resetTargetAvailability(availability)
 }
 
+// allVotersExist also catches stores whose tombstones have already been purged.
+func (m *Manager) allVotersExist(voterStoreIDs []uint64) bool {
+	for _, id := range voterStoreIDs {
+		if m.storeSetInformer.GetStore(id) == nil {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *Manager) updateGroupPeers(groupID string, leaderStoreID uint64, voterStoreIDs []uint64) (*GroupState, error) {
+	m.targetWriteMutex.Lock()
+	defer m.targetWriteMutex.Unlock()
 	m.Lock()
 	defer m.Unlock()
 
@@ -243,8 +271,11 @@ func (m *Manager) updateGroupPeers(groupID string, leaderStoreID uint64, voterSt
 		return nil, errs.ErrAffinityGroupNotFound.GenWithStackByArgs(groupID)
 	}
 
+	groupInfo.lastSentWritten = false
+	delete(m.sendingTargets, groupID)
 	groupInfo.LeaderStoreID = leaderStoreID
 	groupInfo.VoterStoreIDs = slices.Clone(voterStoreIDs)
+	groupInfo.persistedGroup = nil
 	if m.storeConditionsKnown {
 		m.setTargetAvailabilityLocked(groupInfo)
 	} else {
@@ -272,7 +303,7 @@ func (m *Manager) ExpireAffinityGroup(groupID string) {
 }
 
 // ExpireAffinityGroupIf changes the Group availability to groupExpired only when
-// the group still matches the expected runtime instance, version, and target.
+// the group still matches the expected runtime instance, version, revision, and target.
 func (m *Manager) ExpireAffinityGroupIf(expected *GroupState) (*GroupState, bool) {
 	if expected == nil {
 		return nil, false
@@ -284,6 +315,7 @@ func (m *Manager) ExpireAffinityGroupIf(expected *GroupState) (*GroupState, bool
 		(expected.groupInfoPtr != nil && groupInfo != expected.groupInfoPtr) ||
 		groupInfo.CreateTimestamp != expected.CreateTimestamp ||
 		groupInfo.AffinityVer != expected.affinityVer ||
+		groupInfo.modRevision != expected.modRevision ||
 		groupInfo.LeaderStoreID != expected.LeaderStoreID ||
 		!slices.Equal(groupInfo.VoterStoreIDs, expected.VoterStoreIDs) {
 		return nil, false
@@ -351,6 +383,11 @@ func (m *Manager) deleteGroupLocked(groupID string) {
 	m.labelRuleVer.Add(1)
 	m.clearGroupCacheLocked(groupID)
 	delete(m.groups, groupID)
+	if len(m.groups) == 0 {
+		m.unavailableStores = nil
+		m.storeConditionsKnown = false
+		m.storeConditionsGeneration++
+	}
 }
 
 // deleteGroups requires metaMutex so range conflicts can be scanned before
@@ -422,16 +459,6 @@ func (m *Manager) InvalidCache(regionID uint64) {
 	m.deleteCacheLocked(regionID)
 }
 
-func (m *Manager) getCache(region *core.RegionInfo) (*regionCache, *GroupState) {
-	m.RLock()
-	defer m.RUnlock()
-	cache, ok := m.regions[region.GetID()]
-	if ok {
-		return &cache, newGroupState(cache.groupInfo)
-	}
-	return nil, nil
-}
-
 // GetRegionAffinityGroupState returns the affinity group state and isAffinity for a region.
 // This is a read-only operation that does not modify cache and we use this for temporary check
 func (m *Manager) GetRegionAffinityGroupState(region *core.RegionInfo) (group *GroupState, isAffinity bool) {
@@ -446,11 +473,19 @@ func (m *Manager) GetAndCacheRegionAffinityGroupState(region *core.RegionInfo) (
 }
 
 func (m *Manager) calcRegionAffinityGroupState(region *core.RegionInfo, saveCache bool) (group *GroupState, isAffinity bool) {
-	if region == nil || !m.IsAvailable() {
+	if region == nil {
+		return nil, false
+	}
+	m.RLock()
+	if len(m.groups) == 0 {
+		m.RUnlock()
 		return nil, false
 	}
 	var cache *regionCache
-	cache, group = m.getCache(region)
+	if cached, ok := m.regions[region.GetID()]; ok {
+		cache, group = &cached, newGroupState(cached.groupInfo)
+	}
+	m.RUnlock()
 	if cache == nil || group == nil || cache.affinityVer != group.affinityVer || region != cache.region {
 		labelRuleVer := m.labelRuleVer.Load()
 		groupID := m.regionLabeler.GetRegionLabel(region, AffinityLabelKey)
@@ -497,7 +532,7 @@ func (m *Manager) GetAffinityGroupState(id string) *GroupState {
 
 // CheckAndGetAffinityGroupState returns the group state after validating the ID and presence.
 func (m *Manager) CheckAndGetAffinityGroupState(groupID string) (*GroupState, error) {
-	if err := ValidateGroupID(groupID); err != nil {
+	if err := ValidateExistingGroupID(groupID); err != nil {
 		return nil, err
 	}
 	state := m.GetAffinityGroupState(groupID)
@@ -555,17 +590,30 @@ func (m *Manager) ReconcileRangeConflicts() {
 
 // SyncGroupFromEtcd synchronizes a group from etcd to the in-memory state.
 func (m *Manager) SyncGroupFromEtcd(group *Group) {
+	m.SyncGroupFromEtcdWithRevision(group, 0)
+}
+
+// SyncGroupFromEtcdWithRevision synchronizes a group and its key's modification revision.
+// A zero modRevision deduplicates by stored group contents.
+func (m *Manager) SyncGroupFromEtcdWithRevision(group *Group, modRevision int64) {
 	m.metaMutex.Lock()
 	defer m.metaMutex.Unlock()
 
 	// Fast path: avoid taking write lock if nothing changes.
 	m.RLock()
 	existingGroup, exists := m.groups[group.ID]
-	if exists &&
-		existingGroup.LeaderStoreID == group.LeaderStoreID &&
-		slices.Equal(existingGroup.VoterStoreIDs, group.VoterStoreIDs) {
-		m.RUnlock()
-		return
+	matchesStored := false
+	if exists {
+		if modRevision > 0 && modRevision <= existingGroup.modRevision {
+			m.RUnlock()
+			return
+		}
+		stored := existingGroup.storedGroup()
+		matchesStored = sameStoredGroup(&stored, group)
+		if modRevision == 0 && matchesStored {
+			m.RUnlock()
+			return
+		}
 	}
 	m.RUnlock()
 
@@ -588,12 +636,37 @@ func (m *Manager) SyncGroupFromEtcd(group *Group) {
 		}
 	}
 
+	m.targetWriteMutex.Lock()
+	defer m.targetWriteMutex.Unlock()
 	m.Lock()
 	defer m.Unlock()
-	// Check if the group exists again to avoid other threads modifying the group.
-	groupInfo, exists := m.groups[group.ID]
-	if !exists {
+	if exists {
+		// An accepted watch event supersedes both confirmed and in-flight writes.
+		existingGroup.lastSentWritten = false
+		delete(m.sendingTargets, group.ID)
+	}
+	switch {
+	case !exists:
 		m.initGroupLocked(group)
+	case matchesStored && existingGroup.persistedGroup != nil:
+		// A newer etcd write can reassert the stored peers after a local replacement.
+		// Apply it and invalidate observations made before the write.
+		m.applyGroupTargetLocked(existingGroup, group)
+	default:
+		changed := m.syncGroupTargetLocked(existingGroup, group)
+		if !changed && matchesStored && existingGroup.IsExpired() && m.storeConditionsKnown &&
+			m.allVotersExist(existingGroup.VoterStoreIDs) &&
+			calcGroupAvailability(m.unavailableStores, existingGroup.LeaderStoreID, existingGroup.VoterStoreIDs) == groupAvailable {
+			// A newer write can restore a healthy target after the group has expired.
+			m.setTargetAvailabilityLocked(existingGroup)
+			m.resetCountLocked(existingGroup)
+		}
+	}
+	if modRevision > 0 {
+		m.groups[group.ID].modRevision = modRevision
+	}
+	if !exists {
+		m.rangeConflictsStale = true
 		if labelRule != nil {
 			if labelErr != nil {
 				log.Warn("failed to attach existing label rule to new affinity group",
@@ -612,23 +685,41 @@ func (m *Manager) SyncGroupFromEtcd(group *Group) {
 		}
 		// Once group created, the buffer must be deleted.
 		delete(m.labelRuleBuffer, group.ID)
-		m.rangeConflictsStale = true
-	} else {
-		changed := false
-		if groupInfo.LeaderStoreID != group.LeaderStoreID {
-			groupInfo.LeaderStoreID = group.LeaderStoreID
-			changed = true
-		}
-		if !slices.Equal(groupInfo.VoterStoreIDs, group.VoterStoreIDs) {
-			groupInfo.VoterStoreIDs = slices.Clone(group.VoterStoreIDs)
-			changed = true
-		}
-
-		if changed {
-			m.setTargetAvailabilityLocked(groupInfo)
-			m.resetCountLocked(groupInfo)
-		}
 	}
+}
+
+// syncGroupTargetLocked applies the stored target and returns whether it
+// replaced the group or reset its availability and counts.
+// Both metaMutex and the write lock of RWMutex must be held.
+func (m *Manager) syncGroupTargetLocked(groupInfo *runtimeGroupInfo, group *Group) bool {
+	if groupInfo.CreateTimestamp != group.CreateTimestamp {
+		// The replacement happens under the same lock, so store conditions remain valid.
+		m.clearGroupCacheLocked(group.ID)
+		m.setGroupLocked(group)
+		// The label watcher will not resend an unchanged rule for the new instance.
+		m.updateGroupLabelRuleLockedWithCount(group.ID, groupInfo.LabelRule, groupInfo.RangeCount, false)
+		m.groups[group.ID].rangeConflict = groupInfo.rangeConflict
+		return true
+	}
+	// A duplicate or a healthy local confirmation preserves runtime state
+	// if the voter order also matches.
+	if (groupInfo.persistedGroup == nil || groupInfo.IsAvailable()) &&
+		sameStoredGroup(&groupInfo.Group, group) && slices.Equal(groupInfo.VoterStoreIDs, group.VoterStoreIDs) {
+		groupInfo.persistedGroup = nil
+		return false
+	}
+	m.applyGroupTargetLocked(groupInfo, group)
+	return true
+}
+
+// applyGroupTargetLocked installs the persisted target and invalidates cached affinity.
+// The write lock of RWMutex must be held.
+func (m *Manager) applyGroupTargetLocked(groupInfo *runtimeGroupInfo, group *Group) {
+	groupInfo.Group = *group
+	groupInfo.VoterStoreIDs = slices.Clone(group.VoterStoreIDs)
+	groupInfo.persistedGroup = nil
+	m.setTargetAvailabilityLocked(groupInfo)
+	m.resetCountLocked(groupInfo)
 }
 
 // SyncGroupDeleteFromEtcd synchronizes a group deletion from etcd.
