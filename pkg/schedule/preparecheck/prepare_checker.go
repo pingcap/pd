@@ -94,7 +94,7 @@ func (checker *Checker) Check(c *core.BasicCluster) bool {
 
 func areStoreRegionsCollected(c *core.BasicCluster, factor float64) bool {
 	for _, store := range c.GetStores() {
-		if !store.IsPreparing() && !store.IsServing() {
+		if store.IsRemoved() {
 			continue
 		}
 		storeID := store.GetID()

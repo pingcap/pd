@@ -539,7 +539,8 @@ func (sc *schedulingController) SetPrepared() {
 	sc.coordinator.GetPrepareChecker().SetPrepared()
 }
 
-func (sc *schedulingController) resetPreparedAndRegionCache() {
+// ResetPreparedAndRegionCache atomically pauses scheduling and clears the local region cache.
+func (sc *schedulingController) ResetPreparedAndRegionCache() {
 	sc.mu.RLock()
 	defer sc.mu.RUnlock()
 	sc.coordinator.GetPrepareChecker().ResetPreparedAndRun(sc.ResetRegionCache)

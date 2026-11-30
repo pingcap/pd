@@ -87,8 +87,8 @@ func NewCoordinator(parentCtx context.Context, cluster sche.ClusterInformer, hbS
 	ctx, cancel := context.WithCancel(parentCtx)
 	prepareChecker := preparecheck.NewChecker(cluster.GetPrepareRegionCount)
 	opController := operator.NewController(ctx, cluster.GetBasicCluster(), cluster.GetSharedConfig(), hbStreams)
-	schedulers := schedulers.NewController(ctx, cluster, cluster.GetStorage(), opController, prepareChecker)
-	checkers := checker.NewController(ctx, cluster, cluster.GetCheckerConfig(), opController, prepareChecker)
+	schedulers := schedulers.NewControllerWithPrepareChecker(ctx, cluster, cluster.GetStorage(), opController, prepareChecker)
+	checkers := checker.NewControllerWithPrepareChecker(ctx, cluster, cluster.GetCheckerConfig(), opController, prepareChecker)
 
 	// Set the callbacks for operator success
 	opController.SetSuccessCallbacks(
@@ -164,6 +164,20 @@ func (c *Coordinator) GetPatrolRegionsDuration() time.Duration {
 	return c.checkers.GetPatrolRegionsDuration()
 }
 
+// DispatchRegion dispatches an existing operator while scheduling is prepared.
+func (c *Coordinator) DispatchRegion(region *core.RegionInfo) {
+	c.prepareChecker.RunIfPrepared(func() {
+		c.opController.Dispatch(region, operator.DispatchFromHeartBeat, c.RecordOpStepWithTTL)
+	})
+}
+
+// PushOperators retries unfinished operators while scheduling is prepared.
+func (c *Coordinator) PushOperators() {
+	c.prepareChecker.RunIfPrepared(func() {
+		c.opController.PushOperators(c.RecordOpStepWithTTL)
+	})
+}
+
 // drivePushOperator is used to push the unfinished operator to the executor.
 func (c *Coordinator) drivePushOperator() {
 	defer logutil.LogPanic()
@@ -178,7 +192,7 @@ func (c *Coordinator) drivePushOperator() {
 			log.Info("drive push operator has been stopped")
 			return
 		case <-ticker.C:
-			c.opController.PushOperators(c.RecordOpStepWithTTL)
+			c.PushOperators()
 		}
 	}
 }

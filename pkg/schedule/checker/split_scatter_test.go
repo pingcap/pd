@@ -36,7 +36,6 @@ import (
 	"github.com/tikv/pd/pkg/schedule/hbstream"
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/schedule/operator"
-	"github.com/tikv/pd/pkg/schedule/preparecheck"
 	"github.com/tikv/pd/pkg/schedule/scatter"
 	"github.com/tikv/pd/pkg/statistics/utils"
 )
@@ -936,9 +935,7 @@ func newTestSplitScatterController(t *testing.T) (*Controller, *mockcluster.Clus
 
 	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
 	oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
-	prepareChecker := preparecheck.NewChecker(tc.GetPrepareRegionCount)
-	prepareChecker.SetPrepared()
-	controller := NewController(ctx, tc, tc.GetCheckerConfig(), oc, prepareChecker)
+	controller := NewController(ctx, tc, tc.GetCheckerConfig(), oc)
 
 	cleanup := func() {
 		controller.splitScatter.clearPendingSplitScatter()

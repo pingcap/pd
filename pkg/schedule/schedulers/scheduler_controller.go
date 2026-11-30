@@ -63,9 +63,15 @@ type Controller struct {
 	prepareChecker    *preparecheck.Checker
 }
 
-// NewController creates a scheduler controller.
-// prepareChecker must be the cluster's shared readiness checker.
-func NewController(ctx context.Context, cluster sche.SchedulerCluster, storage endpoint.ConfigStorage, opController *operator.Controller, prepareChecker *preparecheck.Checker) *Controller {
+// NewController creates a scheduler controller that is ready to run independently.
+func NewController(ctx context.Context, cluster sche.SchedulerCluster, storage endpoint.ConfigStorage, opController *operator.Controller) *Controller {
+	prepareChecker := preparecheck.NewChecker(cluster.GetPrepareRegionCount)
+	prepareChecker.SetPrepared()
+	return NewControllerWithPrepareChecker(ctx, cluster, storage, opController, prepareChecker)
+}
+
+// NewControllerWithPrepareChecker creates a scheduler controller using the cluster's shared readiness checker.
+func NewControllerWithPrepareChecker(ctx context.Context, cluster sche.SchedulerCluster, storage endpoint.ConfigStorage, opController *operator.Controller, prepareChecker *preparecheck.Checker) *Controller {
 	return &Controller{
 		ctx:               ctx,
 		cluster:           cluster,

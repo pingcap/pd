@@ -696,7 +696,7 @@ func TestControllerAddSchedulerRollbackOnSaveFailure(t *testing.T) {
 		ConfigSliceDecoder(types.EvictLeaderScheduler, []string{"1"}), func(string) error { return nil })
 	re.NoError(err)
 
-	c := NewController(context.Background(), tc, storage.NewStorageWithMemoryBackend(), oc, newPreparedChecker(tc))
+	c := NewController(context.Background(), tc, storage.NewStorageWithMemoryBackend(), oc)
 
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/schedulers/persistFail", "return(true)"))
 	defer func() {
@@ -730,7 +730,7 @@ func TestControllerAddSchedulerHandlerRollbackOnPrepareFailure(t *testing.T) {
 	re.NoError(err)
 
 	testStorage := storage.NewStorageWithMemoryBackend()
-	c := NewController(context.Background(), tc, testStorage, oc, newPreparedChecker(tc))
+	c := NewController(context.Background(), tc, testStorage, oc)
 
 	re.Error(c.AddSchedulerHandler(sl, "1,999"))
 
@@ -773,7 +773,7 @@ func TestControllerAddSchedulerHandlerPreservesExistingConfigOnPrepareFailure(t 
 	sl, err := CreateScheduler(types.EvictLeaderScheduler, oc, testStorage,
 		ConfigSliceDecoder(types.EvictLeaderScheduler, []string{"1,999"}), func(string) error { return nil })
 	re.NoError(err)
-	c := NewController(context.Background(), tc, testStorage, oc, newPreparedChecker(tc))
+	c := NewController(context.Background(), tc, testStorage, oc)
 
 	re.Error(c.AddSchedulerHandler(sl, "1,999"))
 
@@ -804,7 +804,7 @@ func TestControllerAddSchedulerRollbackOnPrepareFailure(t *testing.T) {
 		ConfigSliceDecoder(types.EvictLeaderScheduler, []string{"1,999"}), func(string) error { return nil })
 	re.NoError(err)
 
-	c := NewController(context.Background(), tc, storage.NewStorageWithMemoryBackend(), oc, newPreparedChecker(tc))
+	c := NewController(context.Background(), tc, storage.NewStorageWithMemoryBackend(), oc)
 
 	re.Error(c.AddScheduler(sl, "1,999"))
 

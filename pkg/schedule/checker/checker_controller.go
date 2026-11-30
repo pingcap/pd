@@ -99,9 +99,15 @@ type Controller struct {
 	metrics               *checkerControllerMetrics
 }
 
-// NewController creates a new Controller.
-// prepareChecker must be the cluster's shared readiness checker.
-func NewController(ctx context.Context, cluster sche.CheckerCluster, conf config.CheckerConfigProvider, opController *operator.Controller, prepareChecker *preparecheck.Checker) *Controller {
+// NewController creates a checker controller that is ready to run independently.
+func NewController(ctx context.Context, cluster sche.CheckerCluster, conf config.CheckerConfigProvider, opController *operator.Controller) *Controller {
+	prepareChecker := preparecheck.NewChecker(cluster.GetPrepareRegionCount)
+	prepareChecker.SetPrepared()
+	return NewControllerWithPrepareChecker(ctx, cluster, conf, opController, prepareChecker)
+}
+
+// NewControllerWithPrepareChecker creates a checker controller using the cluster's shared readiness checker.
+func NewControllerWithPrepareChecker(ctx context.Context, cluster sche.CheckerCluster, conf config.CheckerConfigProvider, opController *operator.Controller, prepareChecker *preparecheck.Checker) *Controller {
 	pendingProcessedRegions := cache.NewIDTTL(ctx, time.Minute, 3*time.Minute)
 	ruleManager := cluster.GetRuleManager()
 	c := &Controller{

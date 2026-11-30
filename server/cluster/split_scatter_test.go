@@ -36,6 +36,7 @@ import (
 	"github.com/tikv/pd/pkg/mock/mockid"
 	"github.com/tikv/pd/pkg/schedule/hbstream"
 	"github.com/tikv/pd/pkg/schedule/labeler"
+	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/scatter"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/utils/testutil"
@@ -125,6 +126,57 @@ func TestResetPreparedAndResetRegionCacheForwardsToScheduling(t *testing.T) {
 	re.Equal(1, forwarded)
 	re.False(cluster.GetCoordinator().GetPrepareChecker().IsPrepared())
 	re.Zero(cluster.GetTotalRegionCount())
+	region := newSplitScatterRegion(100, nil, []byte("m"), 0)
+	re.NoError(cluster.HandleRegionHeartbeat(region))
+	re.NoError(cluster.ResetSchedulingRegionCache(t.Context()))
+	re.Equal(2, forwarded)
+	re.Same(region, cluster.GetRegion(region.GetID()))
+}
+
+func TestResetPreparedWaitsForRemovingStoreRegions(t *testing.T) {
+	re := require.New(t)
+	cluster, _ := newSplitScatterTestCluster(t)
+	cluster.opt.SetMaxReplicas(1)
+	cluster.RemoveRegion(cluster.GetRegion(100))
+	first := newSplitScatterRegionWithStores(100, nil, []byte("m"), 0, 1)
+	second := newSplitScatterRegionWithStores(101, []byte("m"), nil, 0, 1)
+	re.NoError(cluster.putRegion(first))
+	re.NoError(cluster.putRegion(second))
+	re.NoError(cluster.setStore(cluster.GetStore(1).Clone(core.SetStoreStats(&pdpb.StoreStats{RegionCount: 2}))))
+	cluster.UpdateAllStoreStatus()
+	re.NoError(cluster.RemoveStore(1, false))
+	re.True(cluster.GetStore(1).IsRemoving())
+	re.NoError(cluster.ResetPreparedAndResetRegionCache(t.Context()))
+
+	re.NoError(cluster.HandleRegionHeartbeat(first))
+	cluster.UpdateAllStoreStatus()
+	re.False(cluster.GetCoordinator().ShouldRun())
+	re.Nil(cluster.GetRegion(second.GetID()))
+	re.NoError(cluster.HandleRegionHeartbeat(second))
+	cluster.UpdateAllStoreStatus()
+	re.True(cluster.GetCoordinator().ShouldRun())
+}
+
+func TestResetPreparedPausesExistingOperatorHeartbeatDispatch(t *testing.T) {
+	re := require.New(t)
+	cluster, _ := newSplitScatterTestCluster(t)
+	region := cluster.GetRegion(100)
+	coordinator := cluster.GetCoordinator()
+	streams := coordinator.GetHeartbeatStreams()
+	op := operator.NewTestOperator(region.GetID(), region.GetRegionEpoch(), operator.OpLeader,
+		operator.TransferLeader{FromStore: 1, ToStore: 2})
+	re.True(cluster.GetOperatorController().AddOperator(op))
+	re.NotNil(streams.PopMsg())
+	re.NoError(cluster.ResetPreparedAndResetRegionCache(t.Context()))
+
+	re.NoError(cluster.HandleRegionHeartbeat(region))
+	re.False(coordinator.GetPrepareChecker().IsPrepared())
+	re.Nil(streams.PopMsg())
+	re.Same(op, cluster.GetOperatorController().GetOperator(region.GetID()))
+
+	cluster.SetPrepared()
+	re.NoError(cluster.HandleRegionHeartbeat(region))
+	re.NotNil(streams.PopMsg())
 }
 
 func TestHandleAskBatchSplitSchedulesSplitScatterInPatrol(t *testing.T) {

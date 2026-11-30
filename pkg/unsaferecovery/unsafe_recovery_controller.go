@@ -112,27 +112,34 @@ const (
 	DemoteFailedVoter
 	CreateEmptyRegion
 	ExitForceLeader
-	Resetting
 	Finished
 	Failed
+	Resetting
 )
 
 type cluster interface {
 	core.StoreSetInformer
 
-	Context() context.Context
-	ResetPreparedAndResetRegionCache(context.Context) error
+	ResetRegionCache()
 	AllocID(uint32) (uint64, uint32, error)
 	BuryStore(storeID uint64, forceBury bool) error
 	GetSchedulerConfig() sc.SchedulerConfigProvider
+}
+
+type clusterWithCacheReset interface {
+	cluster
+	Context() context.Context
+	ResetPreparedAndRegionCache()
+	ResetSchedulingRegionCache(context.Context) error
 }
 
 // Controller is used to control the unsafe recovery process.
 type Controller struct {
 	syncutil.RWMutex
 
-	cluster cluster
-	stage   stage
+	cluster    cluster
+	cacheReset clusterWithCacheReset
+	stage      stage
 	// the round of recovery, which is an increasing number to identify the reports of each round
 	step              uint64
 	recoveryStartStep uint64
@@ -165,6 +172,7 @@ type Controller struct {
 	AffectedTableIDs     map[int64]struct{}
 	affectedMetaRegions  map[uint64]struct{}
 	newlyCreatedRegions  map[uint64]struct{}
+	regionCacheReset     bool
 	resettingRegionCache bool
 	resetRegionCacheErr  error
 	err                  error
@@ -187,6 +195,14 @@ func NewController(cluster cluster) *Controller {
 	return u
 }
 
+// NewControllerWithCacheReset creates a controller that pauses scheduling before
+// clearing the local cache and waits for the independent scheduling cache reset.
+func NewControllerWithCacheReset(cluster clusterWithCacheReset) *Controller {
+	u := NewController(cluster)
+	u.cacheReset = cluster
+	return u
+}
+
 func (u *Controller) reset() {
 	u.stage = Idle
 	u.step = 0
@@ -201,6 +217,7 @@ func (u *Controller) reset() {
 	u.affectedMetaRegions = make(map[uint64]struct{}, 0)
 	u.newlyCreatedRegions = make(map[uint64]struct{}, 0)
 	u.orphanedPeers = make(map[uint64][]*metapb.Peer)
+	u.regionCacheReset = false
 	u.resettingRegionCache = false
 	u.resetRegionCacheErr = nil
 	u.err = nil
@@ -468,13 +485,30 @@ func (u *Controller) startRegionCacheReset() bool {
 // resetRegionCacheAndFinish must be called without the controller lock:
 // scheduling holds the prepare-checker read lock while calling IsRunning.
 func (u *Controller) resetRegionCacheAndFinish() {
-	parentCtx := u.cluster.Context()
-	if parentCtx == nil {
-		parentCtx = context.Background()
+	u.RLock()
+	resetLocal := !u.regionCacheReset
+	u.RUnlock()
+	if resetLocal {
+		if u.cacheReset != nil {
+			u.cacheReset.ResetPreparedAndRegionCache()
+		} else {
+			u.cluster.ResetRegionCache()
+		}
+		u.Lock()
+		u.regionCacheReset = true
+		u.Unlock()
 	}
-	ctx, cancel := context.WithTimeout(parentCtx, resetRegionCacheTimeout)
-	err := u.cluster.ResetPreparedAndResetRegionCache(ctx)
-	cancel()
+
+	var err error
+	if u.cacheReset != nil {
+		parentCtx := u.cacheReset.Context()
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(parentCtx, resetRegionCacheTimeout)
+		err = u.cacheReset.ResetSchedulingRegionCache(ctx)
+		cancel()
+	}
 
 	u.Lock()
 	defer u.Unlock()

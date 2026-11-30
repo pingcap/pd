@@ -15,6 +15,7 @@
 package schedule
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"testing/synctest"
@@ -30,11 +31,55 @@ import (
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
+	"github.com/tikv/pd/pkg/schedule/checker"
+	"github.com/tikv/pd/pkg/schedule/config"
+	sche "github.com/tikv/pd/pkg/schedule/core"
+	"github.com/tikv/pd/pkg/schedule/hbstream"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/preparecheck"
 	"github.com/tikv/pd/pkg/schedule/schedulers"
 	"github.com/tikv/pd/pkg/schedule/types"
+	"github.com/tikv/pd/pkg/storage/endpoint"
 )
+
+// Preserve the public constructors, including assignments to function values.
+var (
+	_ func(context.Context, sche.CheckerCluster, config.CheckerConfigProvider, *operator.Controller) *checker.Controller = checker.NewController
+	_ func(context.Context, sche.SchedulerCluster, endpoint.ConfigStorage, *operator.Controller) *schedulers.Controller  = schedulers.NewController
+)
+
+func TestPushOperatorsWaitsForPreparation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		cluster := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
+		cluster.AddLeaderStore(1, 0)
+		cluster.AddLeaderStore(2, 0)
+		region := cluster.AddLeaderRegion(1, 1, 2)
+		streams := hbstream.NewTestHeartbeatStreams(t.Context(), cluster, false)
+		defer streams.Close()
+		coordinator := NewCoordinator(t.Context(), cluster, streams)
+		defer coordinator.Stop()
+		coordinator.GetPrepareChecker().SetPrepared()
+		op := operator.NewTestOperator(region.GetID(), region.GetRegionEpoch(), operator.OpLeader,
+			operator.TransferLeader{FromStore: 1, ToStore: 2})
+		re.True(coordinator.GetOperatorController().AddOperator(op))
+		re.NotNil(streams.PopMsg())
+
+		coordinator.GetPrepareChecker().ResetPreparedAndRun(cluster.ResetRegionCache)
+		// Make the existing operator eligible for its next periodic push.
+		time.Sleep(3 * time.Second)
+		coordinator.PushOperators()
+		re.Same(op, coordinator.GetOperatorController().GetOperator(region.GetID()))
+		re.Nil(streams.PopMsg())
+		cluster.PutRegion(region)
+		coordinator.PushOperators()
+		re.Nil(streams.PopMsg())
+
+		coordinator.GetPrepareChecker().SetPrepared()
+		coordinator.PushOperators()
+		re.NotNil(streams.PopMsg(), "a due operator must resume after preparation")
+	})
+}
 
 func TestMain(m *testing.M) {
 	// Pooled timers cannot cross synctest bubble boundaries.

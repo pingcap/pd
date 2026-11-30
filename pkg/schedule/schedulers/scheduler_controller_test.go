@@ -48,7 +48,7 @@ func TestRemoveSchedulerWaitsForLoopAndCleanup(t *testing.T) {
 	t.Cleanup(clean)
 	ctx, cancel := context.WithCancel(t.Context())
 	store := storage.NewStorageWithMemoryBackend()
-	c := NewController(ctx, tc, store, oc, newPreparedChecker(tc))
+	c := NewController(ctx, tc, store, oc)
 	scheduler, err := CreateScheduler(types.ShuffleLeaderScheduler, oc, store,
 		ConfigSliceDecoder(types.ShuffleLeaderScheduler, []string{"", ""}))
 	re.NoError(err)

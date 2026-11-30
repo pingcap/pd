@@ -947,9 +947,3 @@ func (mc *Cluster) ObserveRegionsStats() {
 	storeIDs, writeBytesRates, writeKeysRates := mc.GetStoresWriteRate()
 	mc.HotStat.ObserveRegionsStats(storeIDs, writeBytesRates, writeKeysRates)
 }
-
-// ResetPreparedAndResetRegionCache mocks method.
-func (mc *Cluster) ResetPreparedAndResetRegionCache(context.Context) error {
-	mc.ResetRegionCache()
-	return nil
-}

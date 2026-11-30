@@ -366,7 +366,7 @@ func (c *RaftCluster) initClusterWithStorage(
 	failpoint.Inject("syncRegionChannelFull", func() {
 		c.changedRegions = make(chan *core.RegionInfo, 100)
 	})
-	c.unsafeRecoveryController = unsaferecovery.NewController(c)
+	c.unsafeRecoveryController = unsaferecovery.NewControllerWithCacheReset(c)
 	c.keyspaceGroupManager = keyspaceGroupManager
 	c.hbstreams = hbstreams
 	c.ruleManager = placement.NewRuleManager(c.ctx, metadataStorage, c, c.GetOpts())
@@ -3107,7 +3107,12 @@ func (c *RaftCluster) SetResetSchedulingCacheFunc(fn func(context.Context) error
 // clears the local region cache. It also resets the active scheduling service
 // when scheduling runs independently.
 func (c *RaftCluster) ResetPreparedAndResetRegionCache(ctx context.Context) error {
-	c.resetPreparedAndRegionCache()
+	c.ResetPreparedAndRegionCache()
+	return c.ResetSchedulingRegionCache(ctx)
+}
+
+// ResetSchedulingRegionCache resets only the independent scheduling service cache.
+func (c *RaftCluster) ResetSchedulingRegionCache(ctx context.Context) error {
 	if !c.IsServiceIndependent(constant.SchedulingServiceName) {
 		return nil
 	}
