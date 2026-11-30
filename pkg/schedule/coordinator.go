@@ -48,7 +48,9 @@ import (
 
 const (
 	runSchedulerCheckInterval = 3 * time.Second
-	maxLoadConfigRetries      = 10
+	// CollectTimeout is the timeout for collecting regions.
+	CollectTimeout       = preparecheck.CollectTimeout
+	maxLoadConfigRetries = 10
 	// pushOperatorTickInterval is the interval try to push the operator.
 	pushOperatorTickInterval = 500 * time.Millisecond
 

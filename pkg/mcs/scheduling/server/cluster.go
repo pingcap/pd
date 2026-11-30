@@ -1057,11 +1057,6 @@ func (c *Cluster) SetPrepared() {
 	c.coordinator.GetPrepareChecker().SetPrepared()
 }
 
-// ResetPrepared reset the prepare checker.
-func (c *Cluster) ResetPrepared() {
-	c.coordinator.GetPrepareChecker().ResetPrepared()
-}
-
 // ResetPreparedAndResetRegionCache atomically pauses scheduling and clears the
 // region cache.
 func (c *Cluster) ResetPreparedAndResetRegionCache() {

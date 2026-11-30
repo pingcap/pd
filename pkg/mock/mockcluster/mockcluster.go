@@ -948,9 +948,6 @@ func (mc *Cluster) ObserveRegionsStats() {
 	mc.HotStat.ObserveRegionsStats(storeIDs, writeBytesRates, writeKeysRates)
 }
 
-// ResetPrepared mocks method.
-func (*Cluster) ResetPrepared() {}
-
 // ResetPreparedAndResetRegionCache mocks method.
 func (mc *Cluster) ResetPreparedAndResetRegionCache(context.Context) error {
 	mc.ResetRegionCache()

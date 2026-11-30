@@ -2200,8 +2200,6 @@ func TestExternalTimestamp(t *testing.T) {
 	tc, err := tests.NewTestCluster(ctx, 1)
 	defer tc.Destroy()
 	re.NoError(err)
-	fname := testutil.InitTempFileLogger(t, "debug")
-	defer os.RemoveAll(fname)
 	err = tc.RunInitialServers()
 	re.NoError(err)
 	tc.WaitLeader()

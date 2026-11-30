@@ -539,13 +539,6 @@ func (sc *schedulingController) SetPrepared() {
 	sc.coordinator.GetPrepareChecker().SetPrepared()
 }
 
-// ResetPrepared reset the prepare checker.
-func (sc *schedulingController) ResetPrepared() {
-	sc.mu.RLock()
-	defer sc.mu.RUnlock()
-	sc.coordinator.GetPrepareChecker().ResetPrepared()
-}
-
 func (sc *schedulingController) resetPreparedAndRegionCache() {
 	sc.mu.RLock()
 	defer sc.mu.RUnlock()

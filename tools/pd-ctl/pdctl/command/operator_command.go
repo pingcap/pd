@@ -274,13 +274,13 @@ func NewAddLearnerCommand() *cobra.Command {
 
 func addLearnerCommandFunc(cmd *cobra.Command, args []string) {
 	if len(args) != 2 {
-		cmd.Println(cmd.UsageString())
+		fmt.Println(cmd.UsageString())
 		return
 	}
 
 	ids, err := parseUint64s(args)
 	if err != nil {
-		cmd.Println(err)
+		fmt.Println(err)
 		return
 	}
 

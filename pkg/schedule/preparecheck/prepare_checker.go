@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors.
+// Copyright 2022 TiKV Project Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,8 +25,8 @@ import (
 	"github.com/tikv/pd/pkg/utils/syncutil"
 )
 
-// collectTimeout is the timeout for collecting regions.
-const collectTimeout = 5 * time.Minute
+// CollectTimeout is the timeout for collecting regions.
+const CollectTimeout = 5 * time.Minute
 
 // Checker is used to check if the coordinator has finished cluster information preparation.
 type Checker struct {
@@ -52,7 +52,7 @@ func (checker *Checker) Check(c *core.BasicCluster) bool {
 	if checker.prepared {
 		return true
 	}
-	if time.Since(checker.start) > collectTimeout {
+	if time.Since(checker.start) > CollectTimeout {
 		checker.prepared = true
 		return true
 	}
