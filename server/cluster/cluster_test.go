@@ -3174,9 +3174,7 @@ func TestPatrolRegionConcurrency(t *testing.T) {
 	// test patrol region concurrency
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/checker/breakPatrol", `return`))
 	checker.PatrolRegions()
-	testutil.Eventually(re, func() bool {
-		return len(oc.GetOperators()) >= mergeScheduleLimit
-	})
+	re.Len(oc.GetOperators(), mergeScheduleLimit/2*2)
 	checkOperatorDuplicate(re, oc.GetOperators())
 
 	// test patrol region concurrency with suspect regions
@@ -3186,9 +3184,7 @@ func TestPatrolRegionConcurrency(t *testing.T) {
 	}
 	checker.AddPendingProcessedRegions(false, suspectRegions...)
 	checker.PatrolRegions()
-	testutil.Eventually(re, func() bool {
-		return len(oc.GetOperators()) >= mergeScheduleLimit
-	})
+	re.Len(oc.GetOperators(), mergeScheduleLimit/2*2)
 	checkOperatorDuplicate(re, oc.GetOperators())
 	co.GetSchedulersController().Wait()
 	co.GetWaitGroup().Wait()
@@ -3207,17 +3203,9 @@ func TestPatrolRegionConcurrencyRespectReplicaLimit(t *testing.T) {
 		cfg.PatrolRegionWorkerCount = 8
 		cfg.ReplicaScheduleLimit = replicaScheduleLimit
 	}, nil, nil, re)
+	defer cleanup()
 	oc := co.GetOperatorController()
 	checker := co.GetCheckerController()
-	done := make(chan struct{})
-	defer func() {
-		cleanup()
-		select {
-		case <-done:
-		case <-time.After(time.Second):
-			re.Fail("patrol regions did not stop")
-		}
-	}()
 
 	for i := range 3 {
 		re.NoError(tc.addRegionStore(uint64(i+1), regionNum))
@@ -3226,18 +3214,14 @@ func TestPatrolRegionConcurrencyRespectReplicaLimit(t *testing.T) {
 		re.NoError(tc.addLeaderRegion(uint64(i+1), 1))
 	}
 
-	go func() {
-		checker.PatrolRegions()
-		close(done)
+	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/checker/breakPatrol", `return`))
+	defer func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/checker/breakPatrol"))
 	}()
-
-	testutil.Eventually(re, func() bool {
-		count := oc.OperatorCount(operator.OpReplica)
-		return count > uint64(replicaScheduleLimit) ||
-			(count == uint64(replicaScheduleLimit) && len(checker.GetPendingProcessedRegions()) > 0)
-	})
-	re.LessOrEqual(oc.OperatorCount(operator.OpReplica), uint64(replicaScheduleLimit))
+	checker.PatrolRegions()
+	re.Equal(uint64(replicaScheduleLimit), oc.OperatorCount(operator.OpReplica))
 	re.Len(oc.GetOperators(), replicaScheduleLimit)
+	re.NotEmpty(checker.GetPendingProcessedRegions())
 }
 
 func checkOperatorDuplicate(re *require.Assertions, ops []*operator.Operator) {

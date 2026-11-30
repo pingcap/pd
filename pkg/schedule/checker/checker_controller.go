@@ -83,7 +83,8 @@ type Controller struct {
 
 	// duration is the duration of the last patrol round.
 	// It's exported, so it should be protected by a mutex.
-	duration   atomic.Value // Store as time.Duration
+	duration atomic.Value // Store as time.Duration
+	// operatorMu serializes schedule-limit checks with synchronous admission.
 	operatorMu sync.Mutex
 
 	// interval is the config interval of patrol regions.
@@ -301,7 +302,7 @@ func (c *Controller) addPriorityOperator(region *core.RegionInfo) {
 		return
 	}
 	if !c.opController.ExceedStoreLimit(ops...) {
-		c.opController.AddWaitingOperator(ops...)
+		c.opController.AddOperator(ops...)
 	}
 }
 
@@ -440,7 +441,7 @@ func (c *Controller) tryAddOperators(region *core.RegionInfo) {
 	}
 
 	if !c.opController.ExceedStoreLimit(ops...) {
-		c.opController.AddWaitingOperator(ops...)
+		c.opController.AddOperator(ops...)
 		c.RemovePendingProcessedRegion(id)
 	} else {
 		c.AddPendingProcessedRegions(true, id)
