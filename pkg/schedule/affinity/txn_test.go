@@ -27,28 +27,52 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/codec"
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 )
+
+func newTxnTestManager(t *testing.T) *Manager {
+	t.Helper()
+	store := storage.NewStorageWithMemoryBackend()
+	regionLabeler, err := labeler.NewRegionLabeler(t.Context(), store, 5*time.Second)
+	require.NoError(t, err)
+	manager, err := NewManager(t.Context(), store, core.NewStoresInfo(), mockconfig.NewTestOptions(), regionLabeler)
+	require.NoError(t, err)
+	return manager
+}
+
+func transactionRangeForTest(keyspaceID uint32, tableID int64) keyutil.KeyRange {
+	key := func(id int64) []byte {
+		return codec.EncodeBytes(append(codec.MakeKeyspacePrefix(codec.TxnKeyspaceModePrefix, keyspaceID), codec.GenerateTableKey(id)...))
+	}
+	return keyutil.KeyRange{StartKey: key(tableID), EndKey: key(tableID + 1)}
+}
 
 func TestNextGenTiDBGroupOperations(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
 	store := storage.NewStorageWithMemoryBackend()
 	storeInfos := core.NewStoresInfo()
-	storeInfos.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1}))
+	storeInfos.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1}, core.SetLastHeartbeatTS(time.Now())))
 	regionLabeler, err := labeler.NewRegionLabeler(ctx, store, time.Second*5)
 	re.NoError(err)
 	manager, err := NewManager(ctx, store, storeInfos, mockconfig.NewTestOptions(), regionLabeler)
@@ -57,21 +81,29 @@ func TestNextGenTiDBGroupOperations(t *testing.T) {
 	re.NoError(failpoint.Enable(modeFlag, "return(false)"))
 	t.Cleanup(func() { re.NoError(failpoint.Disable(modeFlag)) })
 	// Seed legacy groups to exercise validation before skip-existing shortcuts.
-	legacy := []string{"_tidb_t_1001", "_tidb_pt_1001_p3"}
-	for _, id := range legacy {
-		re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: id}}))
+	legacy := []string{"_tidb_t_1001", "_tidb_pt_1001_p3", "_tidb_tg_100"}
+	classicKey := func(id int64) []byte {
+		return codec.EncodeBytes(codec.GenerateTableKey(id))
+	}
+	for i, id := range legacy {
+		first := int64(i * 4)
+		ranges := []keyutil.KeyRange{
+			{StartKey: classicKey(first + 1), EndKey: classicKey(first + 2)},
+			{StartKey: classicKey(first + 3), EndKey: classicKey(first + 4)},
+		}
+		re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: id, KeyRanges: ranges}}))
 		_, err := manager.UpdateAffinityGroupPeers(id, 1, []uint64{1})
 		re.NoError(err)
-		_, err = manager.CheckAndGetAffinityGroupState(id)
-		re.NoError(err)
-		op := []GroupKeyRanges{{GroupID: id, KeyRanges: []keyutil.KeyRange{{StartKey: []byte("a"), EndKey: []byte("b")}}}}
-		re.NoError(manager.UpdateAffinityGroupKeyRanges(op, nil))
-		re.NoError(manager.UpdateAffinityGroupKeyRanges(nil, op))
-		re.NoError(manager.DeleteAffinityGroups([]string{id}, true))
-		re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: id}}))
 	}
-	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "custom_group"}}))
+	orphan := GroupKeyRanges{GroupID: "_tidb_t_9999", KeyRanges: []keyutil.KeyRange{transactionRangeForTest(1, 9999)}}
+	re.NoError(regionLabeler.SetLabelRule(MakeLabelRule(orphan)))
+	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "custom_group", KeyRanges: []keyutil.KeyRange{
+		{StartKey: classicKey(13), EndKey: classicKey(14)},
+		{StartKey: classicKey(15), EndKey: classicKey(16)},
+	}}}))
 	re.NoError(failpoint.Enable(modeFlag, "return(true)"))
+	manager, err = NewManager(ctx, store, storeInfos, mockconfig.NewTestOptions(), regionLabeler)
+	re.NoError(err)
 	snapshot := func() string {
 		persisted := make(map[string]string)
 		re.NoError(store.LoadAllAffinityGroups(func(k, v string) { persisted[k] = v }))
@@ -85,50 +117,61 @@ func TestNextGenTiDBGroupOperations(t *testing.T) {
 			re.ErrorContains(create([]GroupKeyRanges{{GroupID: "new_group"}, {GroupID: id}}), "pd-ctl --keyspace-id")
 			re.False(manager.IsGroupExist("new_group"))
 		}
-		for _, force := range []bool{false, true} {
-			re.ErrorContains(manager.DeleteAffinityGroups([]string{"custom_group", id}, force), "pd-ctl --keyspace-id")
-			re.ErrorContains(manager.DeleteAffinityGroups([]string{id + "_missing"}, force), "pd-ctl --keyspace-id")
-		}
 		_, err := manager.UpdateAffinityGroupPeers(id, 1, []uint64{1})
 		re.ErrorContains(err, "pd-ctl --keyspace-id")
 		_, err = manager.CheckAndGetAffinityGroupState(id)
-		re.ErrorContains(err, "pd-ctl --keyspace-id")
-		_, err = CollectGroupStates(manager, []string{"custom_group", id})
-		re.ErrorContains(err, "pd-ctl --keyspace-id")
+		re.NoError(err)
+		states, err := CollectGroupStates(manager, []string{"custom_group", id})
+		re.NoError(err)
+		re.Contains(states, id)
 		for _, ranges := range [][]keyutil.KeyRange{nil, {{StartKey: []byte("a"), EndKey: []byte("b")}}} {
 			op := []GroupKeyRanges{{GroupID: id, KeyRanges: ranges}}
 			re.ErrorContains(manager.UpdateAffinityGroupKeyRanges(op, nil), "pd-ctl --keyspace-id")
-			re.ErrorContains(manager.UpdateAffinityGroupKeyRanges(nil, op), "pd-ctl --keyspace-id")
+			if len(ranges) == 0 {
+				re.NoError(manager.UpdateAffinityGroupKeyRanges(nil, op))
+			} else {
+				re.Error(manager.UpdateAffinityGroupKeyRanges(nil, op))
+			}
 		}
 		re.Equal(before, snapshot(), "rejected requests must not change persistent groups or ranges")
+	}
+	for _, id := range append(legacy, "custom_group") {
+		group := manager.keyRanges[id]
+		re.Len(group.KeyRanges, 2)
+		re.NoError(manager.UpdateAffinityGroupKeyRanges(nil, []GroupKeyRanges{{GroupID: id, KeyRanges: group.KeyRanges[:1]}}))
+		group.KeyRanges = group.KeyRanges[1:]
+		re.Equal(group, manager.keyRanges[id])
+		re.Equal(1, manager.GetAffinityGroupState(id).RangeCount)
+		ranges, err := extractKeyRangesFromLabelRule(regionLabeler.GetLabelRule(GetLabelRuleID(id)))
+		re.NoError(err)
+		re.Equal(group, ranges)
+	}
+	_, err = manager.CheckAndGetAffinityGroupState(orphan.GroupID)
+	re.ErrorIs(err, errs.ErrAffinityGroupNotFound)
+	re.NoError(manager.DeleteAffinityGroups(append(legacy, orphan.GroupID), true))
+	for _, id := range append(legacy, orphan.GroupID) {
+		re.Nil(regionLabeler.GetLabelRule(GetLabelRuleID(id)))
 	}
 	// Identical table IDs remain independent across keyspaces, including both bounds.
 	for _, keyspaceID := range []uint32{0, 42, 43, 16777215} {
 		id := fmt.Sprintf("_tidb_ks%d_t_1001", keyspaceID)
-		rangeForKeyspace := func(tableID int64) keyutil.KeyRange {
-			prefix := codec.MakeKeyspacePrefix(codec.TxnKeyspaceModePrefix, keyspaceID)
-			return keyutil.KeyRange{
-				StartKey: codec.EncodeBytes(append(prefix, codec.GenerateTableKey(tableID)...)),
-				EndKey:   codec.EncodeBytes(append(prefix, codec.GenerateTableKey(tableID+1)...)),
-			}
-		}
-		group := GroupKeyRanges{GroupID: id, KeyRanges: []keyutil.KeyRange{rangeForKeyspace(1001)}}
+		group := GroupKeyRanges{GroupID: id, KeyRanges: []keyutil.KeyRange{transactionRangeForTest(keyspaceID, 1001)}}
 		re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{group}))
 		_, err := manager.UpdateAffinityGroupPeers(id, 1, []uint64{1})
 		re.NoError(err)
 		state, err := manager.CheckAndGetAffinityGroupState(id)
 		re.NoError(err)
 		re.Equal(uint64(1), state.LeaderStoreID)
-		op := []GroupKeyRanges{{GroupID: id, KeyRanges: []keyutil.KeyRange{rangeForKeyspace(1002)}}}
+		op := []GroupKeyRanges{{GroupID: id, KeyRanges: []keyutil.KeyRange{transactionRangeForTest(keyspaceID, 1002)}}}
 		re.NoError(manager.UpdateAffinityGroupKeyRanges(op, nil))
 		re.NoError(manager.UpdateAffinityGroupKeyRanges(nil, op))
-		wrongRange := GroupKeyRanges{GroupID: id, KeyRanges: []keyutil.KeyRange{{StartKey: []byte("a"), EndKey: []byte("b")}}}
-		before := snapshot()
-		re.Error(manager.CreateAffinityGroupsIfNotExists([]GroupKeyRanges{wrongRange}))
-		re.Error(manager.UpdateAffinityGroupKeyRanges([]GroupKeyRanges{wrongRange}, nil))
-		re.Error(manager.UpdateAffinityGroupKeyRanges(nil, []GroupKeyRanges{wrongRange}))
-		re.Equal(before, snapshot())
 	}
+	wrongRange := GroupKeyRanges{GroupID: "_tidb_ks42_t_1001", KeyRanges: []keyutil.KeyRange{{StartKey: []byte("a"), EndKey: []byte("b")}}}
+	before = snapshot()
+	re.Error(manager.CreateAffinityGroupsIfNotExists([]GroupKeyRanges{wrongRange}))
+	re.Error(manager.UpdateAffinityGroupKeyRanges([]GroupKeyRanges{wrongRange}, nil))
+	re.Error(manager.UpdateAffinityGroupKeyRanges(nil, []GroupKeyRanges{wrongRange}))
+	re.Equal(before, snapshot())
 	re.NoError(manager.DeleteAffinityGroups([]string{"_tidb_ks42_t_1001"}, true))
 	for _, id := range []string{"_tidb_ks0_t_1001", "_tidb_ks43_t_1001", "_tidb_ks16777215_t_1001"} {
 		state, err := manager.CheckAndGetAffinityGroupState(id)
@@ -167,8 +210,8 @@ func TestKeyRangeOverlapValidation(t *testing.T) {
 	// Test 1: Non-overlapping ranges should succeed
 	keyRanges1 := []GroupKeyRanges{
 		{GroupID: "group1", KeyRanges: []keyutil.KeyRange{
-			{StartKey: []byte("a"), EndKey: []byte("b")},
-			{StartKey: []byte("c"), EndKey: []byte("d")},
+			{StartKey: keyForTest([]byte("a")), EndKey: keyForTest([]byte("b"))},
+			{StartKey: keyForTest([]byte("c")), EndKey: keyForTest([]byte("d"))},
 		}},
 	}
 	err = validate(keyRanges1)
@@ -177,8 +220,8 @@ func TestKeyRangeOverlapValidation(t *testing.T) {
 	// Test 2: Overlapping ranges within same request should fail
 	keyRanges2 := []GroupKeyRanges{
 		{GroupID: "group1", KeyRanges: []keyutil.KeyRange{
-			{StartKey: []byte("a"), EndKey: []byte("c")},
-			{StartKey: []byte("b"), EndKey: []byte("d")},
+			{StartKey: keyForTest([]byte("a")), EndKey: keyForTest([]byte("c"))},
+			{StartKey: keyForTest([]byte("b")), EndKey: keyForTest([]byte("d"))},
 		}},
 	}
 	err = validate(keyRanges2)
@@ -188,8 +231,8 @@ func TestKeyRangeOverlapValidation(t *testing.T) {
 	// Test 3: Adjacent ranges (not overlapping) should succeed
 	keyRanges3 := []GroupKeyRanges{
 		{GroupID: "group1", KeyRanges: []keyutil.KeyRange{
-			{StartKey: []byte("a"), EndKey: []byte("b")},
-			{StartKey: []byte("b"), EndKey: []byte("c")},
+			{StartKey: keyForTest([]byte("a")), EndKey: keyForTest([]byte("b"))},
+			{StartKey: keyForTest([]byte("b")), EndKey: keyForTest([]byte("c"))},
 		}},
 	}
 	err = validate(keyRanges3)
@@ -198,8 +241,8 @@ func TestKeyRangeOverlapValidation(t *testing.T) {
 	// Test 5: Duplicate range should fail validation
 	keyRangesDup := []GroupKeyRanges{
 		{GroupID: "group1", KeyRanges: []keyutil.KeyRange{
-			{StartKey: []byte("a"), EndKey: []byte("c")},
-			{StartKey: []byte("a"), EndKey: []byte("c")},
+			{StartKey: keyForTest([]byte("a")), EndKey: keyForTest([]byte("c"))},
+			{StartKey: keyForTest([]byte("a")), EndKey: keyForTest([]byte("c"))},
 		}},
 	}
 	err = validate(keyRangesDup)
@@ -207,10 +250,10 @@ func TestKeyRangeOverlapValidation(t *testing.T) {
 	re.Contains(err.Error(), "overlap")
 
 	// Test 4: Verify checkKeyRangesOverlap function directly
-	overlaps := checkKeyRangesOverlap([]byte("a"), []byte("c"), []byte("b"), []byte("d"))
+	overlaps := checkKeyRangesOverlap(keyForTest([]byte("a")), keyForTest([]byte("c")), keyForTest([]byte("b")), keyForTest([]byte("d")))
 	re.True(overlaps, "Ranges [a,c) and [b,d) should overlap")
 
-	overlaps = checkKeyRangesOverlap([]byte("a"), []byte("b"), []byte("c"), []byte("d"))
+	overlaps = checkKeyRangesOverlap(keyForTest([]byte("a")), keyForTest([]byte("b")), keyForTest([]byte("c")), keyForTest([]byte("d")))
 	re.False(overlaps, "Ranges [a,b) and [c,d) should not overlap")
 }
 
@@ -266,7 +309,7 @@ func TestKeyRangeOverlapRebuild(t *testing.T) {
 func testKeyRanges(bounds ...string) []keyutil.KeyRange {
 	ranges := make([]keyutil.KeyRange, 0, len(bounds)/2)
 	for pair := range slices.Chunk(bounds, 2) {
-		ranges = append(ranges, keyutil.KeyRange{StartKey: []byte(pair[0]), EndKey: []byte(pair[1])})
+		ranges = append(ranges, keyutil.KeyRange{StartKey: keyForTest([]byte(pair[0])), EndKey: keyForTest([]byte(pair[1]))})
 	}
 	return ranges
 }
@@ -278,6 +321,128 @@ func newTestAffinityManager(t *testing.T, store storage.Storage, stores *core.St
 	manager, err := NewManager(t.Context(), store, stores, mockconfig.NewTestOptions(), regionLabeler)
 	require.NoError(t, err)
 	return manager
+}
+
+func TestTargetCASAndLostReplyWithEtcd(t *testing.T) {
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	ctx := t.Context()
+	test := newTargetTestWithStorage(t, ctx, storage.NewStorageWithEtcdBackend(client), "g", "h")
+	store, state := test.store, test.GetAffinityGroupState
+	other := newTestAffinityManager(t, store, test.storeSetInformer.(*core.StoresInfo))
+	adminWrite := func(leader uint64) {
+		_, err := other.UpdateAffinityGroupPeers("g", leader, []uint64{1, 2, 3})
+		test.NoError(err)
+	}
+	read := func() *mvccpb.KeyValue {
+		resp, err := client.Get(ctx, keypath.AffinityGroupPath("g"))
+		test.NoError(err)
+		test.Len(resp.Kvs, 1)
+		return resp.Kvs[0]
+	}
+	test.checkGroupsAvailability()
+	first, stale := test.target("h", 1, 1, 2, 3), test.target("g", 1, 1, 2, 3)
+	before := state("h").affinityVer
+	writes := 0
+	test.interceptTxns(func(ctx context.Context, apply func(kv.Txn) error) error {
+		return store.RunInTxn(ctx, func(txn kv.Txn) error {
+			err := apply(txn)
+			writes++
+			if writes == 2 {
+				adminWrite(2)
+			}
+			return err
+		})
+	})
+	written, err := test.UpdateAffinityGroupTargets(ctx, []GroupTarget{first, stale})
+	test.ErrorIs(err, errs.ErrEtcdTxnConflict, "another Manager wrote between the read and commit")
+	test.Equal([]string{"h"}, written.WrittenGroupIDs)
+	test.Equal(first.result(), test.stored("h"), "earlier commits survive a later error")
+	test.Equal(before+1, state("h").affinityVer)
+	test.Equal(uint64(2), test.stored("g").LeaderStoreID)
+	test.Zero(state("g").LeaderStoreID)
+
+	test.storage = store
+	test.ExpireAffinityGroup("g")
+	test.applyStoreConditions(map[uint64]storeCondition{2: storeBusy})
+	test.write([]string{}, stale)
+	degraded := state("g")
+	test.Equal(uint64(2), degraded.LeaderStoreID)
+	test.False(degraded.AffinitySchedulingAllowed)
+	test.False(degraded.RegularSchedulingAllowed, "the reconciled target gets a degraded window")
+	test.applyStoreConditions(nil)
+
+	target, original := test.target("g", 3, 1, 2, 3), read()
+	target.ExpectedModRevision = original.ModRevision
+	adminWrite(1)
+	adminWrite(2)
+	restored := read()
+	test.Equal(original.Value, restored.Value)
+	test.Greater(restored.ModRevision, original.ModRevision)
+	test.write([]string{}, target)
+	test.Equal(restored.ModRevision, read().ModRevision, "a stale revision must reject ABA even when the group matches")
+
+	target.ExpectedModRevision = restored.ModRevision
+	lostReply := errors.New("committed reply lost")
+	test.interceptTxns(func(ctx context.Context, apply func(kv.Txn) error) error {
+		test.NoError(store.RunInTxn(ctx, apply))
+		return lostReply
+	})
+	_, err = test.UpdateAffinityGroupTargets(ctx, []GroupTarget{target})
+	test.ErrorIs(err, lostReply)
+	test.Equal(uint64(2), state("g").LeaderStoreID)
+	test.Equal(target.result(), test.stored("g"))
+	test.storage = store
+	beforeRetry := read().ModRevision
+	target.Expected.VoterStoreIDs = []uint64{3, 2, 1}
+	test.write([]string{"g"}, target)
+	test.Equal(*target.result(), state("g").Group)
+	test.Equal(beforeRetry, read().ModRevision, "idempotent retries do not put again")
+
+	test.NoError(test.UpdateAffinityGroupKeyRanges([]GroupKeyRanges{{GroupID: "g", KeyRanges: []keyutil.KeyRange{targetTestRange}}}, nil))
+	test.GetAndCacheRegionAffinityGroupState(targetRegion(3, 1, 2))
+	stable := state("g")
+	test.Equal(1, stable.AffinityRegionCount)
+	test.Equal(PhaseStable, stable.Phase)
+	test.write([]string{"g"}, target)
+	test.Equal(stable, state("g"))
+}
+
+func TestUpdateAffinityGroupTargetsSkipsRangeConflict(t *testing.T) {
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	test := newTargetTestWithStorage(t, t.Context(), storage.NewStorageWithEtcdBackend(client), "g", "h")
+	readGroupRevision := func() int64 {
+		resp, err := client.Get(t.Context(), keypath.AffinityGroupPath("g"))
+		test.NoError(err)
+		test.Len(resp.Kvs, 1)
+		return resp.Kvs[0].ModRevision
+	}
+
+	_, err := test.UpdateAffinityGroupPeers("g", 1, []uint64{1, 2})
+	test.NoError(err)
+	test.NoError(test.UpdateAffinityGroupKeyRanges([]GroupKeyRanges{{GroupID: "g", KeyRanges: testKeyRanges("a", "d")}}, nil))
+	revision := readGroupRevision()
+	changed, unchanged := test.target("g", 2, 1, 2), test.target("g", 1, 1, 2)
+	changed.ExpectedModRevision, unchanged.ExpectedModRevision = revision, revision
+
+	rule := MakeLabelRule(GroupKeyRanges{GroupID: "h", KeyRanges: testKeyRanges("b", "c")})
+	test.NoError(test.regionLabeler.SetLabelRule(rule))
+	test.NoError(test.SyncKeyRangesFromEtcd(rule))
+	test.ReconcileRangeConflicts()
+	test.True(test.GetAffinityGroupState("g").rangeConflict)
+	test.Equal(revision, readGroupRevision(), "only the label rule changed")
+	test.write([]string{}, changed)
+	test.write([]string{"g"}, unchanged)
+	test.Equal(revision, readGroupRevision(), "neither skipping nor confirming writes a new value")
+	test.Equal(unchanged.result(), test.stored("g"))
+
+	test.NoError(test.regionLabeler.DeleteLabelRule(rule.ID))
+	test.SyncKeyRangesDeleteFromEtcd(rule.ID)
+	test.ReconcileRangeConflicts()
+	test.False(test.GetAffinityGroupState("g").rangeConflict)
+	test.write([]string{"g"}, changed)
+	test.Equal(changed.result(), test.stored("g"))
 }
 
 // Persist pairs directly to model legacy data that would fail write validation.
@@ -430,31 +595,56 @@ func TestLoadRegionLabelIgnoreUnknownGroup(t *testing.T) {
 	regionLabeler, err := labeler.NewRegionLabeler(ctx, store, time.Second*5)
 	re.NoError(err)
 
-	// Inject a leftover label rule for a non-existent group "ghost".
+	// Inject leftover label rules for non-existent groups.
 	plan := regionLabeler.NewPlan()
-	rule := &labeler.LabelRule{
-		ID:       GetLabelRuleID("ghost"),
-		Labels:   []labeler.RegionLabel{{Key: AffinityLabelKey, Value: "ghost"}},
-		RuleType: labeler.KeyRange,
-		Data: []any{
-			map[string]any{"start_key": hex.EncodeToString([]byte{0x01}), "end_key": hex.EncodeToString([]byte{0x02})},
-		},
+	for i, id := range []string{"ghost", "ghost-2"} {
+		rule := &labeler.LabelRule{
+			ID:       GetLabelRuleID(id),
+			Labels:   []labeler.RegionLabel{{Key: AffinityLabelKey, Value: id}},
+			RuleType: labeler.KeyRange,
+			Data: []any{
+				map[string]any{"start_key": hex.EncodeToString(keyForTest([]byte{byte(2*i + 1)})), "end_key": hex.EncodeToString(keyForTest([]byte{byte(2*i + 2)}))},
+			},
+		}
+		re.NoError(plan.SetLabelRule(rule))
 	}
-	re.NoError(plan.SetLabelRule(rule))
 	re.NoError(endpoint.RunBatchOpInTxn(ctx, store, plan.CommitOps()))
 	plan.Apply()
 
-	// Manager initialization should ignore the unknown label rule.
+	// Manager initialization should ignore the unknown label rules, and report
+	// them once at the warning level.
+	logCore, logs := observer.New(zapcore.WarnLevel)
+	restore := log.ReplaceGlobals(zap.New(logCore), nil)
 	manager, err := NewManager(ctx, store, storeInfos, conf, regionLabeler)
+	restore()
 	re.NoError(err)
 	re.False(manager.IsGroupExist("ghost"))
+	warnings := logs.FilterMessageSnippet("found affinity label rules without affinity groups").All()
+	re.Len(warnings, 1)
+	fields := warnings[0].ContextMap()
+	re.Equal(int64(2), fields["count"])
+	re.Equal([]any{"ghost", "ghost-2"}, fields["group-ids"])
+
+	rule := regionLabeler.GetLabelRule(GetLabelRuleID("ghost"))
+	orphan, err := extractKeyRangesFromLabelRule(rule)
+	re.NoError(err)
+	for _, id := range []string{"missing", orphan.GroupID} {
+		op := []GroupKeyRanges{{GroupID: id, KeyRanges: orphan.KeyRanges}}
+		re.ErrorIs(manager.UpdateAffinityGroupKeyRanges(op, nil), errs.ErrAffinityGroupNotFound)
+		re.ErrorIs(manager.UpdateAffinityGroupKeyRanges(nil, op), errs.ErrAffinityGroupNotFound)
+	}
+	re.Empty(manager.keyRanges)
+	re.Equal(rule, regionLabeler.GetLabelRule(rule.ID))
+	manager.keyRanges[orphan.GroupID] = orphan
+	re.ErrorIs(manager.UpdateAffinityGroupKeyRanges([]GroupKeyRanges{orphan}, nil), errs.ErrAffinityGroupNotFound)
+	delete(manager.keyRanges, orphan.GroupID)
 
 	// Creating a new group with overlapping range should succeed (ghost is ignored).
 	err = manager.CreateAffinityGroups([]GroupKeyRanges{{
 		GroupID: "real",
 		KeyRanges: []keyutil.KeyRange{{
-			StartKey: []byte{0x01},
-			EndKey:   []byte{0x02},
+			StartKey: keyForTest([]byte{0x01}),
+			EndKey:   keyForTest([]byte{0x02}),
 		}},
 	}})
 	re.NoError(err)
@@ -608,40 +798,173 @@ func TestAffinityGroupsBatchFailure(t *testing.T) {
 	}
 }
 
-// TestUpdateAffinityGroupKeyRangesAddToEmptyGroup documents the current failure
-// when adding key ranges to a group created without initial ranges.
-func TestUpdateAffinityGroupKeyRangesAddToEmptyGroup(t *testing.T) {
+func TestCreateAffinityGroupsDuplicateIDs(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
+	manager := newTxnTestManager(t)
+	group := GroupKeyRanges{GroupID: "duplicate", KeyRanges: []keyutil.KeyRange{transactionRangeForTest(1, 1)}}
+	// Put the duplicate beyond the first transaction to catch partial creation.
+	batch := []GroupKeyRanges{group}
+	for i := range etcdutil.MaxEtcdTxnOps {
+		batch = append(batch, GroupKeyRanges{GroupID: fmt.Sprintf("padding_%d", i)})
+	}
+	batch = append(batch, GroupKeyRanges{GroupID: group.GroupID})
+	assertRejected := func(want int) {
+		for _, create := range []func([]GroupKeyRanges) error{manager.CreateAffinityGroups, manager.CreateAffinityGroupsIfNotExists} {
+			re.ErrorIs(create(batch), errs.ErrAffinityGroupContent)
+			var ids []string
+			re.NoError(manager.storage.LoadAllAffinityGroups(func(id, _ string) { ids = append(ids, id) }))
+			re.Len(ids, want)
+			re.Equal(want, manager.GetAffinityGroupCount())
+		}
+	}
+	assertRejected(0)
+	re.Empty(manager.keyRanges)
+	re.Nil(manager.regionLabeler.GetLabelRule(GetLabelRuleID(group.GroupID)))
+	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{group}))
+	assertRejected(1)
+	re.Equal(group, manager.keyRanges[group.GroupID])
+}
 
-	store := storage.NewStorageWithMemoryBackend()
-	storeInfos := core.NewStoresInfo()
-	store1 := core.NewStoreInfo(&metapb.Store{Id: 1, Address: "test1"})
-	store1 = store1.Clone(core.SetLastHeartbeatTS(time.Now()))
-	storeInfos.PutStore(store1)
+func TestUpdateAffinityGroupKeyRangesEmptyOperations(t *testing.T) {
+	re := require.New(t)
+	manager := newTxnTestManager(t)
+	id := "group"
+	empty := GroupKeyRanges{GroupID: id}
+	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{empty}))
+	op := GroupKeyRanges{GroupID: id, KeyRanges: []keyutil.KeyRange{transactionRangeForTest(1, 1)}}
+	for _, ops := range [][]GroupKeyRanges{{empty, op}, {op, empty}} {
+		re.NoError(manager.UpdateAffinityGroupKeyRanges(ops, []GroupKeyRanges{{GroupID: "missing"}}))
+		re.Equal(op, manager.keyRanges[id])
+		other := GroupKeyRanges{GroupID: id, KeyRanges: []keyutil.KeyRange{transactionRangeForTest(1, 2)}}
+		for _, duplicate := range []struct{ add, remove []GroupKeyRanges }{
+			{add: []GroupKeyRanges{other, other}},
+			{remove: []GroupKeyRanges{op, op}},
+			{add: []GroupKeyRanges{other}, remove: []GroupKeyRanges{op}},
+		} {
+			re.ErrorIs(manager.UpdateAffinityGroupKeyRanges(duplicate.add, duplicate.remove), errs.ErrAffinityGroupExist)
+			re.Equal(op, manager.keyRanges[id])
+		}
+		re.NoError(manager.UpdateAffinityGroupKeyRanges([]GroupKeyRanges{empty}, []GroupKeyRanges{empty, op}))
+		re.Zero(manager.GetAffinityGroupState(id).RangeCount)
+		re.Nil(manager.regionLabeler.GetLabelRule(GetLabelRuleID(id)))
+	}
+	re.NoError(manager.UpdateAffinityGroupKeyRanges([]GroupKeyRanges{empty, empty, {GroupID: "missing"}}, nil))
+}
 
-	conf := mockconfig.NewTestOptions()
+func TestNextGenCustomGroupMergedRanges(t *testing.T) {
+	re := require.New(t)
+	manager := newTxnTestManager(t)
+	first, other := transactionRangeForTest(1, 1), transactionRangeForTest(2, 1)
+	group := GroupKeyRanges{GroupID: "custom", KeyRanges: []keyutil.KeyRange{first}}
+	legacy := GroupKeyRanges{GroupID: "legacy", KeyRanges: []keyutil.KeyRange{transactionRangeForTest(3, 1), other}}
+	const modeFlag = "github.com/tikv/pd/pkg/versioninfo/kerneltype/mockNextGenBuildFlag"
+	re.NoError(failpoint.Enable(modeFlag, "return(false)"))
+	t.Cleanup(func() { re.NoError(failpoint.Disable(modeFlag)) })
+	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{group, legacy}))
+	re.NoError(failpoint.Enable(modeFlag, "return(true)"))
+	add := GroupKeyRanges{GroupID: group.GroupID, KeyRanges: []keyutil.KeyRange{transactionRangeForTest(4, 1)}}
+	re.NoError(validateGroupKeyRanges(add))
+	re.ErrorIs(manager.UpdateAffinityGroupKeyRanges([]GroupKeyRanges{add}, nil), errs.ErrAffinityGroupContent)
+	re.Equal(group, manager.keyRanges[group.GroupID])
+	legacyAdd := GroupKeyRanges{GroupID: legacy.GroupID, KeyRanges: []keyutil.KeyRange{transactionRangeForTest(3, 2)}}
+	re.ErrorIs(manager.UpdateAffinityGroupKeyRanges([]GroupKeyRanges{legacyAdd}, nil), errs.ErrAffinityGroupContent)
+	re.NoError(manager.UpdateAffinityGroupKeyRanges(nil, []GroupKeyRanges{{GroupID: legacy.GroupID, KeyRanges: legacy.KeyRanges[1:]}}))
+	re.Equal(legacy.KeyRanges[:1], manager.keyRanges[legacy.GroupID].KeyRanges)
+}
 
-	regionLabeler, err := labeler.NewRegionLabeler(ctx, store, time.Second*5)
+type rangeOrderStorage struct {
+	storage.Storage
+	operations []string
+	failSaveID string
+}
+
+func (s *rangeOrderStorage) SaveRegionRule(txn kv.Txn, id string, rule any) error {
+	s.operations = append(s.operations, id)
+	if id == s.failSaveID {
+		return errors.New("injected range storage failure")
+	}
+	return s.Storage.SaveRegionRule(txn, id, rule)
+}
+
+func (s *rangeOrderStorage) DeleteRegionRule(txn kv.Txn, id string) error {
+	s.operations = append(s.operations, id)
+	return s.Storage.DeleteRegionRule(txn, id)
+}
+
+func TestUpdateAffinityGroupKeyRangesPartialCommit(t *testing.T) {
+	re := require.New(t)
+	store := &rangeOrderStorage{Storage: storage.NewStorageWithMemoryBackend()}
+	regionLabeler, err := labeler.NewRegionLabeler(t.Context(), store, 5*time.Second)
 	re.NoError(err)
-	manager, err := NewManager(ctx, store, storeInfos, conf, regionLabeler)
+	manager, err := NewManager(t.Context(), store, core.NewStoresInfo(), mockconfig.NewTestOptions(), regionLabeler)
 	re.NoError(err)
 
-	// Create a group without key ranges or peers.
-	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "empty-group"}}))
+	// Empty operations consume no transaction slots. The first transaction
+	// commits every nonempty add and the first two nonempty removes.
+	const addCount = etcdutil.MaxEtcdTxnOps - 2
+	add := make([]GroupKeyRanges, 1, addCount+1)
+	add[0].GroupID = "empty-add"
+	initial := make([]GroupKeyRanges, 0, addCount+4)
+	expected := make(map[string]GroupKeyRanges, addCount+3)
+	for i := range addCount {
+		id := fmt.Sprintf("add-%03d", addCount-i)
+		op := GroupKeyRanges{GroupID: id, KeyRanges: []keyutil.KeyRange{transactionRangeForTest(1, int64(i+1))}}
+		initial = append(initial, GroupKeyRanges{GroupID: id})
+		add = append(add, op)
+		expected[id] = op
+	}
+	remove := []GroupKeyRanges{{GroupID: "empty-remove"}}
+	for i, tc := range []struct {
+		id        string
+		removeAll bool
+		committed bool
+	}{
+		{id: "z-remove", committed: true},
+		{id: "a-remove", removeAll: true, committed: true},
+		{id: "m-remove", removeAll: true},
+		{id: "b-remove"},
+	} {
+		tableID := int64(1000 + 2*i)
+		removed := transactionRangeForTest(1, tableID)
+		ranges := []keyutil.KeyRange{removed}
+		if !tc.removeAll {
+			ranges = append(ranges, transactionRangeForTest(1, tableID+1))
+		}
+		initial = append(initial, GroupKeyRanges{GroupID: tc.id, KeyRanges: ranges})
+		remove = append(remove, GroupKeyRanges{GroupID: tc.id, KeyRanges: []keyutil.KeyRange{removed}})
+		if tc.committed {
+			ranges = ranges[1:]
+		}
+		if len(ranges) > 0 {
+			expected[tc.id] = GroupKeyRanges{GroupID: tc.id, KeyRanges: ranges}
+		}
+	}
+	re.NoError(manager.CreateAffinityGroups(initial))
+	store.operations = nil
+	// Fail the second transaction after it has staged its first removal.
+	store.failSaveID = GetLabelRuleID("b-remove")
+	re.ErrorContains(manager.UpdateAffinityGroupKeyRanges(add, remove), "injected range storage failure")
 
-	// Adding ranges should succeed; currently it returns "label rule not found".
-	err = manager.UpdateAffinityGroupKeyRanges(
-		[]GroupKeyRanges{{
-			GroupID: "empty-group",
-			KeyRanges: []keyutil.KeyRange{{
-				StartKey: []byte{0x00},
-				EndKey:   []byte{0x01},
-			}},
-		}},
-		nil,
-	)
+	var order []string
+	for _, ops := range [][]GroupKeyRanges{add[1:], remove[1:]} {
+		for _, op := range ops {
+			order = append(order, GetLabelRuleID(op.GroupID))
+		}
+	}
+	re.Equal(order, store.operations, "storage must follow request order, with all adds before removes")
+
+	reloadedLabeler, err := labeler.NewRegionLabeler(t.Context(), store, 5*time.Second)
 	re.NoError(err)
+	reloaded, err := NewManager(t.Context(), store, core.NewStoresInfo(), mockconfig.NewTestOptions(), reloadedLabeler)
+	re.NoError(err)
+	re.Equal(expected, reloaded.keyRanges, "storage should contain only the committed updates")
+	re.Equal(expected, manager.keyRanges, "cached key ranges should match storage")
+	for _, group := range initial {
+		id := group.GroupID
+		re.Equal(len(expected[id].KeyRanges), manager.GetAffinityGroupState(id).RangeCount, id)
+		ruleID := GetLabelRuleID(id)
+		re.Equal(reloadedLabeler.GetLabelRule(ruleID), regionLabeler.GetLabelRule(ruleID), id)
+	}
 }
 
 func TestDuplicateRangeAdd(t *testing.T) {
@@ -661,7 +984,7 @@ func TestDuplicateRangeAdd(t *testing.T) {
 	manager, err := NewManager(ctx, store, storeInfos, conf, regionLabeler)
 	re.NoError(err)
 
-	r := keyutil.KeyRange{StartKey: []byte{0x00}, EndKey: []byte{0x10}}
+	r := keyutil.KeyRange{StartKey: keyForTest([]byte{0x00}), EndKey: keyForTest([]byte{0x10})}
 
 	// First add.
 	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "dup",
@@ -696,8 +1019,8 @@ func TestDeleteAffinityGroupsForceMissing(t *testing.T) {
 	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{
 		GroupID: "with-range",
 		KeyRanges: []keyutil.KeyRange{{
-			StartKey: []byte{0x00},
-			EndKey:   []byte{0x10},
+			StartKey: keyForTest([]byte{0x00}),
+			EndKey:   keyForTest([]byte{0x10}),
 		}},
 	}}))
 
@@ -724,8 +1047,8 @@ func TestSameGroupNonOverlappingAdd(t *testing.T) {
 	manager, err := NewManager(ctx, store, storeInfos, conf, regionLabeler)
 	re.NoError(err)
 
-	r1 := keyutil.KeyRange{StartKey: []byte{0x00}, EndKey: []byte{0x10}}
-	r2 := keyutil.KeyRange{StartKey: []byte{0x20}, EndKey: []byte{0x30}}
+	r1 := keyutil.KeyRange{StartKey: keyForTest([]byte{0x00}), EndKey: keyForTest([]byte{0x10})}
+	r2 := keyutil.KeyRange{StartKey: keyForTest([]byte{0x20}), EndKey: keyForTest([]byte{0x30})}
 
 	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "g", KeyRanges: []keyutil.KeyRange{r1}}}))
 
@@ -759,7 +1082,7 @@ func TestOverlapDuringMigration(t *testing.T) {
 	manager, err := NewManager(ctx, store, storeInfos, conf, regionLabeler)
 	re.NoError(err)
 
-	r := keyutil.KeyRange{StartKey: []byte{0x00}, EndKey: []byte{0x10}}
+	r := keyutil.KeyRange{StartKey: keyForTest([]byte{0x00}), EndKey: keyForTest([]byte{0x10})}
 	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "g1", KeyRanges: []keyutil.KeyRange{r}}}))
 
 	err = manager.UpdateAffinityGroupKeyRanges(
@@ -787,8 +1110,8 @@ func TestPartialOverlapSameGroup(t *testing.T) {
 	manager, err := NewManager(ctx, store, storeInfos, conf, regionLabeler)
 	re.NoError(err)
 
-	rOld := keyutil.KeyRange{StartKey: []byte{0x00}, EndKey: []byte{0x10}}
-	rNew := keyutil.KeyRange{StartKey: []byte{0x00}, EndKey: []byte{0x05}}
+	rOld := keyutil.KeyRange{StartKey: keyForTest([]byte{0x00}), EndKey: keyForTest([]byte{0x10})}
+	rNew := keyutil.KeyRange{StartKey: keyForTest([]byte{0x00}), EndKey: keyForTest([]byte{0x05})}
 
 	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "g", KeyRanges: []keyutil.KeyRange{rOld}}}))
 
@@ -820,7 +1143,7 @@ func TestNewGroupOverlapWithExistingGroup(t *testing.T) {
 	re.NoError(err)
 
 	// Create group A with range [0x00, 0x20]
-	rangeA := keyutil.KeyRange{StartKey: []byte{0x00}, EndKey: []byte{0x20}}
+	rangeA := keyutil.KeyRange{StartKey: keyForTest([]byte{0x00}), EndKey: keyForTest([]byte{0x20})}
 	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{
 		GroupID:   "groupA",
 		KeyRanges: []keyutil.KeyRange{rangeA},
@@ -828,7 +1151,7 @@ func TestNewGroupOverlapWithExistingGroup(t *testing.T) {
 
 	// Try to create group B with overlapping range [0x10, 0x30]
 	// This should be rejected because it overlaps with group A's existing range
-	rangeB := keyutil.KeyRange{StartKey: []byte{0x10}, EndKey: []byte{0x30}}
+	rangeB := keyutil.KeyRange{StartKey: keyForTest([]byte{0x10}), EndKey: keyForTest([]byte{0x30})}
 	err = manager.CreateAffinityGroups([]GroupKeyRanges{{
 		GroupID:   "groupB",
 		KeyRanges: []keyutil.KeyRange{rangeB},
@@ -856,7 +1179,7 @@ func TestNewGroupOverlapWithExistingGroup(t *testing.T) {
 
 	// Now test the critical case: batch update with multiple groups
 	// Create group D with range [0x40, 0x50]
-	rangeD := keyutil.KeyRange{StartKey: []byte{0x40}, EndKey: []byte{0x50}}
+	rangeD := keyutil.KeyRange{StartKey: keyForTest([]byte{0x40}), EndKey: keyForTest([]byte{0x50})}
 	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{
 		GroupID:   "groupD",
 		KeyRanges: []keyutil.KeyRange{rangeD},
@@ -867,8 +1190,8 @@ func TestNewGroupOverlapWithExistingGroup(t *testing.T) {
 
 	// Try to add ranges to both group C and group E in a single batch,
 	// where group C's new range [0x45, 0x55] overlaps with group D's existing range [0x40, 0x50]
-	rangeC := keyutil.KeyRange{StartKey: []byte{0x45}, EndKey: []byte{0x55}} // overlaps with D
-	rangeE := keyutil.KeyRange{StartKey: []byte{0x60}, EndKey: []byte{0x70}} // no overlap
+	rangeC := keyutil.KeyRange{StartKey: keyForTest([]byte{0x45}), EndKey: keyForTest([]byte{0x55})} // overlaps with D
+	rangeE := keyutil.KeyRange{StartKey: keyForTest([]byte{0x60}), EndKey: keyForTest([]byte{0x70})} // no overlap
 	err = manager.UpdateAffinityGroupKeyRanges(
 		[]GroupKeyRanges{
 			{GroupID: "groupC", KeyRanges: []keyutil.KeyRange{rangeC}},

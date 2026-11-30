@@ -17,6 +17,7 @@ package affinity
 import (
 	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -38,6 +39,9 @@ import (
 )
 
 const (
+	// maxLoggedLeftoverGroupIDs limits the group IDs that the warning about label
+	// rules without groups lists.
+	maxLoggedLeftoverGroupIDs = 10
 	// LabelRuleIDPrefix is the prefix for affinity group label rules.
 	// This is exposed publicly to allow other packages (like watcher) to use it.
 	LabelRuleIDPrefix = "affinity_group/"
@@ -106,7 +110,12 @@ func (m *Manager) CreateAffinityGroupsIfNotExists(changes []GroupKeyRanges) erro
 func (m *Manager) createGroupsWithSkipExisting(changes []GroupKeyRanges, skipExisting bool) error {
 	// Step 0: Validate all groups first (without lock)
 	groups := make([]*Group, 0, len(changes))
+	seenIDs := make(map[string]struct{}, len(changes))
 	for _, change := range changes {
+		if _, exists := seenIDs[change.GroupID]; exists {
+			return errs.ErrAffinityGroupContent.FastGenByArgs("duplicate group " + change.GroupID)
+		}
+		seenIDs[change.GroupID] = struct{}{}
 		if err := validateGroupKeyRanges(change); err != nil {
 			return err
 		}
@@ -190,10 +199,6 @@ func (m *Manager) createGroupsWithSkipExisting(changes []GroupKeyRanges, skipExi
 	// Step 5: Save the Group and Label information in storage.
 	committed, err := m.runGroupOpsInTxn(groupOps)
 	if err != nil {
-		log.Error("failed to add affinity groups",
-			zap.Int("total-groups", len(filteredChanges)),
-			zap.Int("committed-groups", committed),
-			zap.Error(err))
 		// Publish the groups that have committed and treat the failed
 		// transaction as not committed. Only groups with ranges have a label
 		// rule in the plan.
@@ -241,7 +246,7 @@ func (m *Manager) DeleteAffinityGroups(groupIDs []string, force bool) error {
 		return errs.ErrAffinityGroupContent.FastGenByArgs("no group ids provided")
 	}
 	for _, groupID := range groupIDs {
-		if err := ValidateGroupID(groupID); err != nil {
+		if err := ValidateExistingGroupID(groupID); err != nil {
 			return err
 		}
 	}
@@ -304,10 +309,6 @@ func (m *Manager) DeleteAffinityGroups(groupIDs []string, force bool) error {
 	// Step 5: Save the Group and Label information in storage.
 	committed, err := m.runGroupOpsInTxn(groupOps)
 	if err != nil {
-		log.Error("failed to delete affinity groups",
-			zap.Int("total-groups", len(toDelete)),
-			zap.Int("committed-groups", committed),
-			zap.Error(err))
 		// Publish the deletions that have committed and treat the failed
 		// transaction as not committed.
 		plan, toDelete = plan.Prefix(committed), toDelete[:committed]
@@ -348,17 +349,18 @@ func (m *Manager) runGroupOpsInTxn(groupOps [][]func(kv.Txn) error) (int, error)
 }
 
 // UpdateAffinityGroupPeers updates the leader and voter stores of an affinity group
-// and resets target availability using cached store conditions. The updated group
-// can be degraded or expired. Before the first store check, the update marks the
-// group available.
+// and resets target availability using cached store conditions. Before the first
+// store scan, it checks the candidate stores directly and marks the group
+// available on success.
 func (m *Manager) UpdateAffinityGroupPeers(groupID string, leaderStoreID uint64, voterStoreIDs []uint64) (*GroupState, error) {
 	return m.updateAffinityGroupPeersWithState(groupID, nil, leaderStoreID, voterStoreIDs)
 }
 
 // updateAffinityGroupPeersWithState updates the leader and voter stores of an affinity group
 // and resets target availability as described by UpdateAffinityGroupPeers.
-// A nil observed state indicates an admin update. Otherwise the runtime group and version must match,
-// its ranges must not conflict, and voter stores can change only when regular scheduling is allowed.
+// A nil observed state indicates an admin update. An observation must match the runtime
+// group instance, affinity version, and watched revision. Its ranges must not conflict,
+// and voter stores can change only when regular scheduling is allowed.
 func (m *Manager) updateAffinityGroupPeersWithState(groupID string, observed *GroupState, leaderStoreID uint64, voterStoreIDs []uint64) (*GroupState, error) {
 	// Step 0: Validate the correctness of leaderStoreID and voterStoreIDs.
 	if leaderStoreID == 0 || len(voterStoreIDs) == 0 {
@@ -383,11 +385,11 @@ func (m *Manager) updateAffinityGroupPeersWithState(groupID string, observed *Gr
 		return nil, errs.ErrAffinityGroupNotFound.GenWithStackByArgs(groupID)
 	}
 
-	voterStoreIDs = slices.Clone(voterStoreIDs)
-	slices.Sort(voterStoreIDs)
+	voterStoreIDs = sortedStoreIDs(voterStoreIDs)
 	if observed != nil {
 		// A recreated group can reuse the observed version.
-		if group.groupInfoPtr != observed.groupInfoPtr || group.affinityVer != observed.affinityVer || group.rangeConflict {
+		if group.groupInfoPtr != observed.groupInfoPtr || group.affinityVer != observed.affinityVer ||
+			group.modRevision != observed.modRevision || group.rangeConflict {
 			return group, nil
 		}
 		// Changing only the leader is allowed while regular scheduling is disabled.
@@ -395,19 +397,131 @@ func (m *Manager) updateAffinityGroupPeersWithState(groupID string, observed *Gr
 		if !group.RegularSchedulingAllowed && !slices.Equal(voterStoreIDs, group.VoterStoreIDs) {
 			return group, nil
 		}
+		// Policy updates preserve affinityVer, so use the current policy under metaMutex.
+		if group.BalancePolicy.IsFixed() && !group.RegularSchedulingAllowed && leaderStoreID != group.LeaderStoreID {
+			return group, nil
+		}
+		if group.AffinitySchedulingAllowed && leaderStoreID != group.LeaderStoreID {
+			return group, nil
+		}
+		if m.targetWriter != nil {
+			observation := observedTarget{
+				target: GroupTarget{
+					ExpectedModRevision: observed.modRevision,
+					LeaderStoreID:       leaderStoreID,
+					VoterStoreIDs:       voterStoreIDs,
+				},
+				groupInfoPtr: observed.groupInfoPtr,
+				affinityVer:  observed.affinityVer,
+				persistOnly:  group.AffinitySchedulingAllowed && group.targetUnpersisted,
+			}
+			m.RLock()
+			current := m.groups[groupID]
+			if !observation.matches(current) {
+				m.RUnlock()
+				return m.GetAffinityGroupState(groupID), nil
+			}
+			conditionsKnown := m.storeConditionsKnown
+			observation.target.Expected = current.storedGroup()
+			observation.target.Expected.VoterStoreIDs = slices.Clone(observation.target.Expected.VoterStoreIDs)
+			m.RUnlock()
+			if !conditionsKnown && !group.targetUnpersisted && group.LeaderStoreID != 0 && len(group.VoterStoreIDs) != 0 {
+				return group, nil
+			}
+			result := observation.target.result()
+			matchesStored := sameStoredGroup(&observation.target.Expected, result)
+			if !group.AffinitySchedulingAllowed && (matchesStored || sameStoredGroup(&group.Group, result)) {
+				m.recoverLocalObservedTarget(&observation, matchesStored)
+			}
+			if !matchesStored {
+				m.sendObservedTarget(observation)
+			}
+			return m.GetAffinityGroupState(groupID), nil
+		}
+		// Recheck the persisted target and policy before a classic first-win write.
+		target := GroupTarget{Expected: group.Group, LeaderStoreID: leaderStoreID, VoterStoreIDs: voterStoreIDs}
+		if _, _, err := m.updateGroupTargetLocked(m.ctx, target, true); err != nil {
+			return nil, err
+		}
+		return m.GetAffinityGroupState(groupID), nil
 	}
 
 	// Step 2: Save the Group in storage.
-	group.LeaderStoreID = leaderStoreID
-	group.VoterStoreIDs = slices.Clone(voterStoreIDs)
 	if err := m.storage.RunInTxn(m.ctx, func(txn kv.Txn) error {
+		stored, err := m.loadAffinityGroupInTxn(txn, groupID)
+		if err != nil {
+			return err
+		}
+		group.Group = *stored
+		group.LeaderStoreID = leaderStoreID
+		group.VoterStoreIDs = slices.Clone(voterStoreIDs)
 		return m.storage.SaveAffinityGroup(txn, groupID, &group.Group)
 	}); err != nil {
 		return nil, err
 	}
 
 	// Step 3: Save the information in memory.
-	return m.updateGroupPeers(groupID, leaderStoreID, voterStoreIDs)
+	m.targetWriteMutex.Lock()
+	defer m.targetWriteMutex.Unlock()
+	m.Lock()
+	defer m.Unlock()
+	groupInfo := m.groups[groupID]
+	groupInfo.lastSentWritten = false
+	delete(m.sendingTargets, groupID)
+	return newGroupState(m.applyAdminGroupTargetLocked(groupInfo, &group.Group)), nil
+}
+
+// UpdateAffinityGroupPolicy updates the balance policy while preserving the target.
+func (m *Manager) UpdateAffinityGroupPolicy(groupID string, policy BalancePolicy) (*GroupState, error) {
+	if err := ValidateGroupID(groupID); err != nil {
+		return nil, err
+	}
+	if policy != BalancePolicyAuto && policy != BalancePolicyFixed {
+		return nil, errs.ErrAffinityGroupContent.FastGenByArgs(
+			fmt.Sprintf("invalid balance policy %q, it must be %q or %q", policy, BalancePolicyAuto, BalancePolicyFixed))
+	}
+
+	m.metaMutex.Lock()
+	defer m.metaMutex.Unlock()
+	if !m.IsGroupExist(groupID) {
+		return nil, errs.ErrAffinityGroupNotFound.GenWithStackByArgs(groupID)
+	}
+	var updated *Group
+	if err := m.storage.RunInTxn(m.ctx, func(txn kv.Txn) error {
+		var err error
+		updated, err = m.loadAffinityGroupInTxn(txn, groupID)
+		if err != nil {
+			return err
+		}
+		if updated.BalancePolicy == policy {
+			return nil
+		}
+		updated.BalancePolicy = policy
+		return m.storage.SaveAffinityGroup(txn, groupID, updated)
+	}); err != nil {
+		return nil, err
+	}
+
+	m.Lock()
+	defer m.Unlock()
+	m.syncGroupTargetLocked(m.groups[groupID], updated)
+	return newGroupState(m.groups[groupID]), nil
+}
+
+func (m *Manager) loadAffinityGroupInTxn(txn kv.Txn, groupID string) (*Group, error) {
+	value, _, err := m.storage.LoadAffinityGroupInTxn(txn, groupID)
+	if err != nil {
+		return nil, err
+	}
+	if value == "" {
+		return nil, errs.ErrAffinityGroupNotFound.GenWithStackByArgs(groupID)
+	}
+	var group Group
+	if err := json.Unmarshal([]byte(value), &group); err != nil {
+		return nil, errors.WithStack(err)
+	}
+	group.VoterStoreIDs = sortedStoreIDs(group.VoterStoreIDs)
+	return &group, nil
 }
 
 type plannedRangeUpdate struct {
@@ -417,21 +531,24 @@ type plannedRangeUpdate struct {
 }
 
 // UpdateAffinityGroupKeyRanges batch modifies key ranges for multiple affinity groups.
-// Note: Validates add and remove operations separately, then writes both in one batch, which spans several
-// transactions when it has more than MaxEtcdTxnOps operations.
-// Currently migration (removing a range from group A and adding the same range to group B in one request)
-// is not supported because add validation checks overlaps against existing ranges before removals are applied.
+// It validates the full request before writing the adds followed by the removes.
+// A batch may span multiple transactions. Only acknowledged transactions are
+// published in memory; an ambiguous commit error is reconciled on reload.
+// Add validation checks existing ranges before applying removals, so moving a
+// range between groups requires separate requests.
 func (m *Manager) UpdateAffinityGroupKeyRanges(addOps, removeOps []GroupKeyRanges) error {
-	// Validate the full batch before planning changes, including empty operations.
-	for _, ops := range [][]GroupKeyRanges{addOps, removeOps} {
-		for _, op := range ops {
-			if err := validateGroupKeyRanges(op); err != nil {
-				return err
-			}
+	for _, op := range addOps {
+		if err := ValidateGroupID(op.GroupID); err != nil {
+			return err
+		}
+	}
+	for _, op := range removeOps {
+		if err := ValidateExistingGroupID(op.GroupID); err != nil {
+			return err
 		}
 	}
 
-	// Step 0: Validate that a Group is either fully added or fully removed.
+	// Each group can have at most one nonempty operation.
 	seenGroups := make(map[string]struct{}, len(addOps)+len(removeOps))
 	for _, ops := range [][]GroupKeyRanges{addOps, removeOps} {
 		for _, op := range ops {
@@ -444,109 +561,71 @@ func (m *Manager) UpdateAffinityGroupKeyRanges(addOps, removeOps []GroupKeyRange
 			seenGroups[op.GroupID] = struct{}{}
 		}
 	}
+	if len(seenGroups) == 0 {
+		return nil
+	}
 
 	m.metaMutex.Lock()
 	defer m.metaMutex.Unlock()
 
-	planned := make([]plannedRangeUpdate, 0, len(addOps)+len(removeOps))
-
-	// Step 1: Validate the added KeyRanges.
+	planned := make([]plannedRangeUpdate, 0, len(seenGroups))
 	for _, op := range addOps {
-		currentRanges, err := m.getCurrentRanges(op.GroupID)
-		if err != nil {
-			return err
-		}
 		if len(op.KeyRanges) == 0 {
 			continue
 		}
-		planned = append(planned, plannedRangeUpdate{
-			ranges: GroupKeyRanges{
-				GroupID:   op.GroupID,
-				KeyRanges: slices.Concat(currentRanges.KeyRanges, op.KeyRanges),
-			},
-		})
+		current, err := m.getCurrentRanges(op.GroupID)
+		if err != nil {
+			return err
+		}
+		current.KeyRanges = slices.Concat(current.KeyRanges, op.KeyRanges)
+		planned = append(planned, plannedRangeUpdate{ranges: current})
 	}
-	// Validate no overlaps with newly added ranges
-	if len(addOps) > 0 {
+	if len(planned) > 0 {
 		if err := m.validateNoOverlapLocked(addOps); err != nil {
 			return err
 		}
 	}
-
-	// Step 2: Validate the removed KeyRanges.
 	for _, op := range removeOps {
-		currentRanges, err := m.getCurrentRanges(op.GroupID)
-		if err != nil {
-			return err
-		}
 		if len(op.KeyRanges) == 0 {
 			continue
 		}
-		remaining, err := applyRemoveOps(currentRanges, op)
+		current, err := m.getCurrentRanges(op.GroupID)
 		if err != nil {
 			return err
 		}
-		planned = append(planned, plannedRangeUpdate{
-			ranges:   remaining,
-			isRemove: true,
-		})
-	}
-	if len(planned) == 0 {
-		return nil
+		remaining, err := applyRemoveOps(current, op)
+		if err != nil {
+			return err
+		}
+		planned = append(planned, plannedRangeUpdate{ranges: remaining, isRemove: true})
 	}
 
-	// Step 3: Create the change plan for the Label.
 	plan := m.regionLabeler.NewPlan()
 	for i := range planned {
 		item := &planned[i]
-		if !item.isRemove || len(item.ranges.KeyRanges) > 0 {
-			// Overwrite the old rule when ranges are added or still remain after removal.
-			labelRule := MakeLabelRule(item.ranges)
-			if err := plan.SetLabelRule(labelRule); err != nil {
-				log.Error("failed to create label rule",
-					zap.String("failed-group-id", item.ranges.GroupID),
-					zap.Int("total-groups", len(planned)),
-					zap.Error(err))
-				return err
-			}
-			item.labelRule = labelRule
-		} else {
-			// Delete the rule when no ranges remain after removal.
-			labelRuleID := GetLabelRuleID(item.ranges.GroupID)
-			if err := plan.DeleteLabelRule(labelRuleID); err != nil {
-				log.Error("failed to delete label rule for affinity group",
-					zap.String("group-id", item.ranges.GroupID),
-					zap.String("label-rule-id", labelRuleID),
-					zap.Error(err))
+		// Removals may leave legacy ranges in place for incremental repair.
+		if !item.isRemove {
+			if err := validateGroupKeyRanges(item.ranges); err != nil {
 				return err
 			}
 		}
+		if len(item.ranges.KeyRanges) > 0 {
+			item.labelRule = MakeLabelRule(item.ranges)
+			if err := plan.SetLabelRule(item.labelRule); err != nil {
+				return err
+			}
+		} else if err := plan.DeleteLabelRule(GetLabelRuleID(item.ranges.GroupID)); err != nil {
+			return err
+		}
 	}
 
-	// Step 4: Save the Label information in storage. Each operation writes one
-	// label rule.
-	labelOps := plan.CommitOps()
-	ruleOps := make([][]func(kv.Txn) error, len(planned))
-	for i := range planned {
-		ruleOps[i] = []func(kv.Txn) error{labelOps[i]}
-	}
-	committed, err := m.runGroupOpsInTxn(ruleOps)
-	if err != nil {
-		log.Error("failed to update affinity group ranges",
-			zap.Int("total-groups", len(planned)),
-			zap.Int("committed-groups", committed),
-			zap.Error(err))
-		// Publish the rules that have committed and treat the failed
-		// transaction as not committed.
-		plan, planned = plan.Prefix(committed), planned[:committed]
-	}
-	if len(planned) == 0 {
+	// Each planned update writes one label rule in request order.
+	committed, err := endpoint.RunBatchOpInTxnWithCount(m.ctx, m.storage, plan.CommitOps())
+	if committed == 0 {
 		return err
 	}
-
-	// Step 5: Save the Group and Label information in memory.
-	plan.Apply()
-
+	plan.ApplyPrefix(committed)
+	planned = planned[:committed]
 	for _, item := range planned {
 		if len(item.ranges.KeyRanges) > 0 {
 			m.keyRanges[item.ranges.GroupID] = item.ranges
@@ -559,7 +638,6 @@ func (m *Manager) UpdateAffinityGroupKeyRanges(addOps, removeOps []GroupKeyRange
 	if m.hasRangeConflicts {
 		conflicts = m.collectRangeConflictsLocked()
 	}
-
 	m.Lock()
 	defer m.Unlock()
 	for _, item := range planned {
@@ -573,6 +651,9 @@ func (m *Manager) UpdateAffinityGroupKeyRanges(addOps, removeOps []GroupKeyRange
 
 // getCurrentRanges retrieves the current key ranges for a group.
 func (m *Manager) getCurrentRanges(groupID string) (GroupKeyRanges, error) {
+	if !m.IsGroupExist(groupID) {
+		return GroupKeyRanges{}, errs.ErrAffinityGroupNotFound.FastGenByArgs(groupID)
+	}
 	// Try cache first
 	if gkr, ok := m.keyRanges[groupID]; ok {
 		return gkr, nil
@@ -582,13 +663,7 @@ func (m *Manager) getCurrentRanges(groupID string) (GroupKeyRanges, error) {
 	labelRule := m.regionLabeler.GetLabelRule(GetLabelRuleID(groupID))
 	if labelRule == nil {
 		// Allow starting from empty when the group exists but has no ranges yet.
-		m.RLock()
-		_, exists := m.groups[groupID]
-		m.RUnlock()
-		if exists {
-			return GroupKeyRanges{GroupID: groupID}, nil
-		}
-		return GroupKeyRanges{}, errors.Errorf("label rule not found for group %s", groupID)
+		return GroupKeyRanges{GroupID: groupID}, nil
 	}
 
 	return extractKeyRangesFromLabelRule(labelRule)
@@ -845,6 +920,7 @@ func (m *Manager) reconcileRangeConflictsLocked(conflicts map[string]struct{}) {
 // Both metaMutex and the manager write lock must be held.
 func (m *Manager) loadRegionLabel() {
 	totalRanges := 0
+	var leftoverGroupIDs []string
 
 	m.regionLabeler.IterateLabelRules(func(rule *labeler.LabelRule) bool {
 		groupID, ok := parseAffinityGroupIDFromLabelRule(rule)
@@ -854,9 +930,7 @@ func (m *Manager) loadRegionLabel() {
 		}
 
 		if _, exists := m.groups[groupID]; !exists {
-			log.Debug("found label rule for unknown affinity group, skip rebuilding",
-				zap.String("group-id", groupID),
-				zap.String("rule-id", rule.ID))
+			leftoverGroupIDs = append(leftoverGroupIDs, groupID)
 			return true
 		}
 
@@ -880,6 +954,15 @@ func (m *Manager) loadRegionLabel() {
 
 		return true
 	})
+
+	if len(leftoverGroupIDs) > 0 {
+		// Old orphan rules can still split Regions and block merges even though
+		// they are excluded from overlap checks.
+		slices.Sort(leftoverGroupIDs)
+		log.Warn("found affinity label rules without affinity groups, delete each with pd-ctl config affinity delete --force",
+			zap.Int("count", len(leftoverGroupIDs)),
+			zap.Strings("group-ids", leftoverGroupIDs[:min(len(leftoverGroupIDs), maxLoggedLeftoverGroupIDs)]))
+	}
 
 	m.reconcileRangeConflictsLocked(m.collectRangeConflictsLocked())
 

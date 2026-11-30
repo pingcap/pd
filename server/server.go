@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	goerrors "errors"
 	"fmt"
 	"maps"
 	"math"
@@ -269,7 +270,7 @@ func CreateServer(ctx context.Context, cfg *config.Config, services []string, le
 	// 3. Disable microservice and disable keyspace group. (both serverless scenario and non-serverless scenario)
 	// We should separate the keyspace group from the microservice later.
 	isKeyspaceGroupEnabled := len(services) != 0
-	log.Info("PD config", zap.Bool("enable-keyspace-group", isKeyspaceGroupEnabled), zap.Reflect("config", cfg))
+	log.Info("PD config", zap.Bool("enable-keyspace-group", isKeyspaceGroupEnabled), zap.Reflect("config", RedactedConfig(cfg)))
 	serviceMiddlewareCfg := config.NewServiceMiddlewareConfig()
 
 	s := &Server{
@@ -1230,6 +1231,17 @@ func (s *Server) GetServiceMiddlewareConfig() *config.ServiceMiddlewareConfig {
 	return cfg
 }
 
+// RedactedConfig returns a shallow copy of cfg with Volcengine TOS metering
+// credentials masked for logging and external inspection.
+func RedactedConfig(cfg *config.Config) *config.Config {
+	if cfg == nil {
+		return nil
+	}
+	cloned := cfg.Clone()
+	cloned.Metering = metering.RedactedConfig(cloned.Metering)
+	return cloned
+}
+
 // GetConfig gets the config information.
 func (s *Server) GetConfig() *config.Config {
 	cfg := s.cfg.Clone()
@@ -2141,10 +2153,25 @@ func (s *Server) campaignLeader() {
 	callbacksDuration := time.Since(callbacksStart)
 	log.Info("trigger leader callback functions completed", zap.Duration("cost", callbacksDuration))
 
+	if kerneltype.IsNextGen() {
+		if err := s.storage.GetGCStateProvider().MigrateNativeBRBarrier(ctx, s.client); err != nil {
+			log.Warn("failed to migrate legacy native_br GC barrier", errs.ZapError(err))
+			return
+		}
+	}
+
 	// Try to create raft cluster.
 	createRaftClusterStart := time.Now()
 	if err := s.createRaftCluster(); err != nil {
 		resetLeaderOnce.Do(resetLeader)
+		// A slow etcd leader can win the election with an already expired local
+		// lease. Let a peer take over instead of repeating initialization on the
+		// same member while the other PD members wait for etcd leadership.
+		if goerrors.Is(err, errs.ErrNotLeader) && s.member.GetEtcdLeader() == s.member.ID() {
+			if err := s.member.ResignEtcdLeader(s.serverLoopCtx, s.Name(), ""); err != nil {
+				log.Warn("failed to transfer etcd leadership after losing leadership during initialization", errs.ZapError(err))
+			}
+		}
 		log.Warn("failed to create raft cluster", errs.ZapError(err), zap.Duration("cost", time.Since(createRaftClusterStart)))
 		return
 	}
