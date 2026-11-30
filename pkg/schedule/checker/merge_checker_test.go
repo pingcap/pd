@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/hex"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -76,8 +77,7 @@ func TestMergeCheckerTestSuite(t *testing.T) {
 
 func TestTryAddOperatorsRejectsMergePairPastLimit(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opt := mockconfig.NewTestOptions()
 	tc := mockcluster.NewCluster(ctx, opt)
@@ -125,6 +125,62 @@ func TestHasOperatorCapacity(t *testing.T) {
 				testCase.limit,
 				testCase.candidateCount,
 			))
+		})
+	}
+}
+
+func TestCheckerCountsPromotingOperator(t *testing.T) {
+	for _, priority := range []bool{false, true} {
+		t.Run(strconv.FormatBool(priority), func(t *testing.T) {
+			re := require.New(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			opt := mockconfig.NewTestOptions()
+			scheduleCfg := opt.GetScheduleConfig().Clone()
+			scheduleCfg.ReplicaScheduleLimit = 1
+			opt.SetScheduleConfig(scheduleCfg)
+			tc := mockcluster.NewCluster(ctx, opt)
+			for storeID := uint64(1); storeID <= 3; storeID++ {
+				tc.AddRegionStore(storeID, 0)
+			}
+			tc.AddLeaderRegion(1, 1)
+			tc.AddLeaderRegion(2, 1)
+			stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
+			defer stream.Close()
+			oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
+			controller := NewController(ctx, tc, tc.GetCheckerConfig(), oc)
+			op, err := operator.CreateAddPeerOperator("promoting-replica", tc, tc.GetRegion(1),
+				&metapb.Peer{Id: 10, StoreId: 2}, operator.OpReplica)
+			re.NoError(err)
+
+			published, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var blocked atomic.Bool
+			const fp = "github.com/tikv/pd/pkg/schedule/operator/afterPublishOperator"
+			re.NoError(failpoint.EnableCall(fp, func() {
+				if blocked.CompareAndSwap(false, true) {
+					close(published)
+					<-resume
+				}
+			}))
+			defer func() {
+				close(resume)
+				<-done
+				re.NoError(failpoint.Disable(fp))
+			}()
+			go func() {
+				defer close(done)
+				oc.AddWaitingOperator(op)
+			}()
+			<-published
+			re.Zero(oc.OperatorCount(operator.OpReplica))
+			re.Equal(uint64(1), oc.OperatorCountIncludingWaiting(operator.OpReplica))
+			if priority {
+				controller.addPriorityOperator(tc.GetRegion(2))
+			} else {
+				controller.tryAddOperators(tc.GetRegion(2))
+			}
+			re.Nil(oc.GetOperator(2))
+			re.Empty(oc.GetWaitingOperators())
 		})
 	}
 }

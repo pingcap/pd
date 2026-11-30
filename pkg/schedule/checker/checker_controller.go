@@ -84,7 +84,7 @@ type Controller struct {
 	// duration is the duration of the last patrol round.
 	// It's exported, so it should be protected by a mutex.
 	duration atomic.Value // Store as time.Duration
-	// operatorMu serializes schedule-limit checks with synchronous admission.
+	// operatorMu serializes schedule-limit checks with admission to the waiting queue.
 	operatorMu sync.Mutex
 
 	// interval is the config interval of patrol regions.
@@ -303,7 +303,7 @@ func (c *Controller) addPriorityOperator(region *core.RegionInfo) {
 		return
 	}
 	if !c.opController.ExceedStoreLimit(ops...) {
-		c.opController.AddOperator(ops...)
+		c.opController.AddWaitingOperator(ops...)
 	}
 }
 
@@ -341,7 +341,7 @@ func (c *Controller) CheckRegion(region *core.RegionInfo) []*operator.Operator {
 					panic("cached should be used")
 				})
 				fit := c.priorityInspector.Inspect(region)
-				if opController.OperatorCount(operator.OpReplica) < c.conf.GetReplicaScheduleLimit() {
+				if opController.OperatorCountIncludingWaiting(operator.OpReplica) < c.conf.GetReplicaScheduleLimit() {
 					return []*operator.Operator{c.ruleChecker.CheckWithFit(region, fit)}
 				}
 				operator.IncOperatorLimitCounter(c.ruleChecker.GetType(), operator.OpReplica)
@@ -360,7 +360,7 @@ func (c *Controller) CheckRegion(region *core.RegionInfo) []*operator.Operator {
 
 		if ops := measureChecker(c.metrics.checkRegionHistograms[replicaChecker], func() []*operator.Operator {
 			if op := c.replicaChecker.Check(region); op != nil {
-				if opController.OperatorCount(operator.OpReplica) < c.conf.GetReplicaScheduleLimit() {
+				if opController.OperatorCountIncludingWaiting(operator.OpReplica) < c.conf.GetReplicaScheduleLimit() {
 					return []*operator.Operator{op}
 				}
 				operator.IncOperatorLimitCounter(c.replicaChecker.GetType(), operator.OpReplica)
@@ -380,7 +380,7 @@ func (c *Controller) CheckRegion(region *core.RegionInfo) []*operator.Operator {
 	}
 
 	if ops := measureChecker(c.metrics.checkRegionHistograms[affinityChecker], func() []*operator.Operator {
-		current := opController.OperatorCount(operator.OpAffinity)
+		current := opController.OperatorCountIncludingWaiting(operator.OpAffinity)
 		limit := c.conf.GetAffinityScheduleLimit()
 		if current < limit {
 			ops := c.affinityChecker.Check(region)
@@ -397,7 +397,7 @@ func (c *Controller) CheckRegion(region *core.RegionInfo) []*operator.Operator {
 	}
 
 	if ops := measureChecker(c.metrics.checkRegionHistograms[mergeChecker], func() []*operator.Operator {
-		current := opController.OperatorCount(operator.OpMerge)
+		current := opController.OperatorCountIncludingWaiting(operator.OpMerge)
 		limit := c.conf.GetMergeScheduleLimit()
 		if current < limit {
 			ops := c.mergeChecker.Check(region)
@@ -442,7 +442,7 @@ func (c *Controller) tryAddOperators(region *core.RegionInfo) {
 	}
 
 	if !c.opController.ExceedStoreLimit(ops...) {
-		c.opController.AddOperator(ops...)
+		c.opController.AddWaitingOperator(ops...)
 		c.RemovePendingProcessedRegion(id)
 	} else {
 		c.AddPendingProcessedRegions(true, id)

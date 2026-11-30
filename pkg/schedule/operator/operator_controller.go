@@ -57,7 +57,8 @@ var (
 
 type opCounter struct {
 	syncutil.RWMutex
-	count map[OpKind]uint64
+	count   map[OpKind]uint64
+	waiting map[OpKind]uint64
 }
 
 func (c *opCounter) inc(kind OpKind) {
@@ -78,6 +79,35 @@ func (c *opCounter) getCountByKind(kind OpKind) uint64 {
 	c.RLock()
 	defer c.RUnlock()
 	return c.count[kind]
+}
+
+func (c *opCounter) addWaiting(ops ...*Operator) {
+	c.Lock()
+	defer c.Unlock()
+	for _, op := range ops {
+		c.waiting[op.SchedulerKind()]++
+	}
+}
+
+func (c *opCounter) removeWaiting(ops ...*Operator) {
+	c.Lock()
+	defer c.Unlock()
+	for _, op := range ops {
+		c.waiting[op.SchedulerKind()]--
+	}
+}
+
+func (c *opCounter) promote(kind OpKind) {
+	c.Lock()
+	defer c.Unlock()
+	c.waiting[kind]--
+	c.count[kind]++
+}
+
+func (c *opCounter) getCountIncludingWaiting(kind OpKind) uint64 {
+	c.RLock()
+	defer c.RUnlock()
+	return c.count[kind] + c.waiting[kind]
 }
 
 // Controller is used to limit the speed of scheduling.
@@ -121,7 +151,7 @@ func NewController(ctx context.Context, cluster *core.BasicCluster, config confi
 		records:   newRecords(ctx),
 		wop:       newRandBuckets(),
 		wopStatus: newWaitingOperatorStatus(),
-		counts:    &opCounter{count: make(map[OpKind]uint64)},
+		counts:    &opCounter{count: make(map[OpKind]uint64), waiting: make(map[OpKind]uint64)},
 	}
 }
 
@@ -363,18 +393,22 @@ func (oc *Controller) AddWaitingOperator(ops ...*Operator) int {
 			continue
 		}
 
+		// Reserve capacity before the operators become visible to concurrent promoters.
+		oc.wopStatus.incCount(desc)
 		if isMerge {
 			// count two merge operators as one, so wopStatus.ops[desc] should
 			// not be updated here
 			// TODO: call checkAddOperator ...
-			oc.wop.PutMergeOperators([]*Operator{op, ops[i+1]})
+			pair := ops[i : i+2]
+			oc.counts.addWaiting(pair...)
+			oc.wop.PutMergeOperators(pair)
 			i++
 			added++
 		} else {
+			oc.counts.addWaiting(op)
 			oc.wop.PutOperator(op)
 		}
 		operatorCounter.WithLabelValues(desc, "put").Inc()
-		oc.wopStatus.incCount(desc)
 		added++
 		needPromoted++
 	}
@@ -406,7 +440,7 @@ func (oc *Controller) AddOperator(ops ...*Operator) bool {
 		return false
 	}
 	for _, op := range ops {
-		if !oc.addOperatorInner(op) {
+		if !oc.addOperatorInner(op, false) {
 			return false
 		}
 	}
@@ -431,6 +465,7 @@ func (oc *Controller) PromoteWaitingOperator() {
 				oc.buryOperator(op)
 			}
 			oc.wopStatus.decCount(ops[0].Desc())
+			oc.counts.removeWaiting(ops...)
 			continue
 		}
 
@@ -441,14 +476,16 @@ func (oc *Controller) PromoteWaitingOperator() {
 				oc.buryOperator(op)
 			}
 			oc.wopStatus.decCount(ops[0].Desc())
+			oc.counts.removeWaiting(ops...)
 			continue
 		}
 		oc.wopStatus.decCount(ops[0].Desc())
 		break
 	}
 
-	for _, op := range ops {
-		if !oc.addOperatorInner(op) {
+	for i, op := range ops {
+		if !oc.addOperatorInner(op, true) {
+			oc.counts.removeWaiting(ops[i+1:]...)
 			break
 		}
 	}
@@ -543,7 +580,12 @@ func isHigherPriorityOperator(new, old *Operator) bool {
 	return new.GetPriorityLevel() > old.GetPriorityLevel()
 }
 
-func (oc *Controller) addOperatorInner(op *Operator) bool {
+func (oc *Controller) addOperatorInner(op *Operator, fromWaiting bool) bool {
+	defer func() {
+		if fromWaiting {
+			oc.counts.removeWaiting(op)
+		}
+	}()
 	regionID := op.RegionID()
 
 	old, loaded := oc.operators.LoadOrStore(regionID, op)
@@ -581,7 +623,12 @@ func (oc *Controller) addOperatorInner(op *Operator) bool {
 
 	failpoint.InjectCall("afterPublishOperator")
 
-	oc.counts.inc(op.SchedulerKind())
+	if fromWaiting {
+		oc.counts.promote(op.SchedulerKind())
+		fromWaiting = false
+	} else {
+		oc.counts.inc(op.SchedulerKind())
+	}
 	// Now start the operator after successfully adding it to the map
 	if !op.Start() {
 		_ = oc.removeOperatorWithoutBury(op)
@@ -912,6 +959,11 @@ func WithRangeOption(ranges []keyutil.KeyRange) OpInfluenceOption {
 // kind only has one OpKind.
 func (oc *Controller) OperatorCount(kind OpKind) uint64 {
 	return oc.counts.getCountByKind(kind)
+}
+
+// OperatorCountIncludingWaiting counts running, waiting, and promoting operators of one kind.
+func (oc *Controller) OperatorCountIncludingWaiting(kind OpKind) uint64 {
+	return oc.counts.getCountIncludingWaiting(kind)
 }
 
 // GetOpInfluence gets OpInfluence.

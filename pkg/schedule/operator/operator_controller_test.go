@@ -942,7 +942,7 @@ func (suite *operatorControllerTestSuite) TestInfluenceOpt() {
 		},
 		timeout: time.Minute,
 	}
-	re.True(controller.addOperatorInner(op))
+	re.True(controller.addOperatorInner(op, false))
 	op.Start()
 	inf := controller.GetOpInfluence(cluster.GetBasicCluster())
 	re.Len(inf.StoresInfluence, 1)
@@ -1247,6 +1247,67 @@ func (suite *operatorControllerTestSuite) TestAddWaitingOperator() {
 	re.True(labelerManager.ScheduleDisabled(source))
 	// add operator should be success since it is not check in addWaitingOperator
 	re.Equal(2, controller.AddWaitingOperator(ops...))
+}
+
+type heldWaitingOperators struct {
+	WaitingOperator
+	held bool
+}
+
+func (w *heldWaitingOperators) GetOperator() []*Operator {
+	if w.held {
+		return nil
+	}
+	return w.WaitingOperator.GetOperator()
+}
+
+func (suite *operatorControllerTestSuite) TestCountWaitingOperators() {
+	for _, kind := range []OpKind{OpReplica, OpMerge, OpAffinity} {
+		for _, reject := range []bool{false, true} {
+			suite.Run(fmt.Sprintf("%s/reject=%t", kind, reject), func() {
+				re := suite.Require()
+				tc := mockcluster.NewCluster(suite.ctx, mockconfig.NewTestOptions())
+				for storeID := uint64(1); storeID <= 3; storeID++ {
+					tc.AddRegionStore(storeID, 0)
+				}
+				tc.AddLeaderRegionWithRange(1, "a", "b", 1, 2, 3)
+				tc.AddLeaderRegionWithRange(2, "b", "c", 1, 2, 3)
+				stream := hbstream.NewTestHeartbeatStreams(suite.ctx, tc, false)
+				defer stream.Close()
+				oc := NewController(suite.ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
+				waiting := &heldWaitingOperators{WaitingOperator: oc.wop, held: true}
+				oc.wop = waiting
+				ops := []*Operator{NewTestOperator(1, tc.GetRegion(1).GetRegionEpoch(), kind,
+					TransferLeader{FromStore: 1, ToStore: 2})}
+				if kind != OpReplica {
+					var err error
+					ops, err = CreateMergeRegionOperator("merge", tc, tc.GetRegion(1), tc.GetRegion(2), kind)
+					re.NoError(err)
+				}
+				re.Equal(len(ops), oc.AddWaitingOperator(ops...))
+				re.Zero(oc.OperatorCount(kind))
+				re.Equal(uint64(len(ops)), oc.OperatorCountIncludingWaiting(kind))
+				re.Len(oc.GetWaitingOperators(), len(ops))
+				if reject {
+					// Invalidate the region after enqueueing, before promotion validates it.
+					tc.PutRegion(tc.GetRegion(1).Clone(core.WithIncVersion()))
+				}
+				waiting.held = false
+				oc.PromoteWaitingOperator()
+				re.Empty(oc.GetWaitingOperators())
+				if reject {
+					re.Zero(oc.OperatorCountIncludingWaiting(kind))
+				} else {
+					re.Equal(uint64(len(ops)), oc.OperatorCount(kind))
+					re.Equal(uint64(len(ops)), oc.OperatorCountIncludingWaiting(kind))
+					for _, op := range ops {
+						oc.RemoveOperator(op)
+					}
+					re.Zero(oc.OperatorCountIncludingWaiting(kind))
+				}
+			})
+		}
+	}
 }
 
 // issue #5279
