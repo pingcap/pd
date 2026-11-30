@@ -39,7 +39,6 @@ import (
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mcs/utils"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
-	"github.com/tikv/pd/pkg/utils/configutil"
 	"github.com/tikv/pd/pkg/utils/grpcutil"
 	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/metricutil"
@@ -212,8 +211,7 @@ type Server interface {
 type Config interface {
 	Parse(*pflag.FlagSet) error
 	GetMetricConfig() *metricutil.MetricConfig
-	GetSecurityConfig() configutil.SecurityConfig
-	GetLogConfig() (log.Config, *zap.Logger, *log.ZapProperties)
+	InitLogger() error
 }
 
 // ServerBootstrap is a generic service bootstrap framework
@@ -247,6 +245,7 @@ func (b *ServerBootstrap[S, C]) Start(cmd *cobra.Command, args []string) {
 		cmd.Println(err)
 		return
 	}
+	defer logutil.LogPanic()
 
 	// Check version flag
 	if printVersion, err := cmd.Flags().GetBool("version"); err != nil {
@@ -257,11 +256,7 @@ func (b *ServerBootstrap[S, C]) Start(cmd *cobra.Command, args []string) {
 		utils.Exit(0)
 	}
 
-	logCfg, logger, logProps := cfg.GetLogConfig()
-	err := logutil.SetupLogger(&logCfg, &logger, &logProps, cfg.GetSecurityConfig().RedactInfoLog)
-	if err == nil {
-		log.ReplaceGlobals(logger, logProps)
-	} else {
+	if err := cfg.InitLogger(); err != nil {
 		log.Fatal("initialize logger error", errs.ZapError(err))
 	}
 	// Flushing any buffered log entries

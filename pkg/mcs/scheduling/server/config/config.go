@@ -44,6 +44,7 @@ import (
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/configutil"
 	"github.com/tikv/pd/pkg/utils/grpcutil"
+	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/metricutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 )
@@ -200,14 +201,13 @@ func (c *Config) GetMetricConfig() *metricutil.MetricConfig {
 	return &c.Metric
 }
 
-// GetSecurityConfig returns the security config.
-func (c *Config) GetSecurityConfig() configutil.SecurityConfig {
-	return c.Security
-}
-
-// GetLogConfig returns the log config.
-func (c *Config) GetLogConfig() (log.Config, *zap.Logger, *log.ZapProperties) {
-	return c.Log, c.Logger, c.LogProps
+// InitLogger initializes the configured logger and installs it as the global logger.
+func (c *Config) InitLogger() error {
+	if err := logutil.SetupLogger(&c.Log, &c.Logger, &c.LogProps, c.Security.RedactInfoLog); err != nil {
+		return err
+	}
+	log.ReplaceGlobals(c.Logger, c.LogProps)
+	return nil
 }
 
 // validate is used to validate if some configurations are right.
