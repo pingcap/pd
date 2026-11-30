@@ -38,6 +38,10 @@ type RegionInfoProvider interface {
 	GetRegion(regionID uint64) *core.RegionInfo
 }
 
+type storeInfoProvider interface {
+	GetStore(storeID uint64) *core.StoreInfo
+}
+
 // RegionStatisticType represents the type of the region's status.
 type RegionStatisticType uint16
 
@@ -96,6 +100,7 @@ type RegionInfoWithTS struct {
 type RegionStatistics struct {
 	syncutil.RWMutex
 	rip         RegionInfoProvider
+	stores      storeInfoProvider
 	conf        sc.CheckerConfigProvider
 	stats       map[RegionStatisticType]map[uint64]any
 	index       map[uint64]RegionStatisticType
@@ -115,6 +120,8 @@ func NewRegionStatistics(
 		stats:       make(map[RegionStatisticType]map[uint64]any),
 		index:       make(map[uint64]RegionStatisticType),
 	}
+	// Providers without store information retain the region-only checks.
+	r.stores, _ = rip.(storeInfoProvider)
 	for _, typ := range regionStatisticTypes {
 		r.stats[typ] = make(map[uint64]any)
 	}
@@ -153,58 +160,64 @@ func (r *RegionStatistics) deleteEntry(deleteIndex RegionStatisticType, regionID
 	}
 }
 
-// RegionStatsNeedUpdate checks whether the region's status need to be updated
-// due to some special state types.
+// RegionStatsNeedUpdate checks whether the region's status needs to be updated,
+// including changes to replica configuration and stores supplied by the provider.
 func (r *RegionStatistics) RegionStatsNeedUpdate(region *core.RegionInfo) bool {
 	regionID := region.GetID()
-	if !r.isObserved(regionID) {
+	r.RLock()
+	recordedTypes, observed := r.index[regionID]
+	r.RUnlock()
+	if !observed {
 		return true
 	}
-	if r.IsRegionStatsType(regionID, OversizedRegion) !=
+	hasType := func(typ RegionStatisticType) bool { return recordedTypes&typ != 0 }
+	desiredReplicas, _, initialized := r.getDesiredReplicas(region)
+	if !initialized || hasType(MissPeer) != (len(region.GetPeers()) < desiredReplicas) ||
+		hasType(ExtraPeer) != (len(region.GetPeers()) > desiredReplicas) {
+		return true
+	}
+	if r.stores != nil {
+		offline := false
+		for _, peer := range region.GetPeers() {
+			if store := r.stores.GetStore(peer.GetStoreId()); store != nil && store.IsRemoving() {
+				offline = true
+				break
+			}
+		}
+		if hasType(OfflinePeer) != offline {
+			return true
+		}
+	}
+	if hasType(OversizedRegion) !=
 		region.IsOversized(int64(r.conf.GetRegionMaxSize()), int64(r.conf.GetRegionMaxKeys())) {
 		return true
 	}
 
-	if r.IsRegionStatsType(regionID, PendingPeer) != (len(region.GetPendingPeers()) != 0) {
+	if hasType(PendingPeer) != (len(region.GetPendingPeers()) != 0) {
 		return true
 	}
-	if r.IsRegionStatsType(regionID, DownPeer) != (len(region.GetDownPeers()) != 0) {
+	if hasType(DownPeer) != (len(region.GetDownPeers()) != 0) {
 		return true
 	}
-	if r.IsRegionStatsType(regionID, LearnerPeer) != (len(region.GetLearners()) != 0) {
+	if hasType(LearnerPeer) != (len(region.GetLearners()) != 0) {
 		return true
 	}
-	if r.IsRegionStatsType(regionID, EmptyRegion) != core.IsEmptyRegion(region.GetApproximateSize(), region.GetApproximateKeys()) {
+	if hasType(EmptyRegion) != core.IsEmptyRegion(region.GetApproximateSize(), region.GetApproximateKeys()) {
 		return true
 	}
 
 	// merge
-	return r.IsRegionStatsType(regionID, UndersizedRegion) !=
+	return hasType(UndersizedRegion) !=
 		region.NeedMerge(int64(r.conf.GetMaxMergeRegionSize()), int64(r.conf.GetMaxMergeRegionKeys()))
 }
 
-// isObserved returns whether the region is observed. And it also shows whether PD received heartbeat of this region.
-func (r *RegionStatistics) isObserved(id uint64) bool {
-	r.RLock()
-	defer r.RUnlock()
-	_, ok := r.index[id]
-	return ok
-}
-
-// Observe records the current regions' status.
-func (r *RegionStatistics) Observe(region *core.RegionInfo, stores []*core.StoreInfo) {
-	r.Lock()
-	defer r.Unlock()
-	var (
-		desiredReplicas = r.conf.GetMaxReplicas()
-		desiredVoters   = desiredReplicas
-		peerTypeIndex   RegionStatisticType
-	)
+func (r *RegionStatistics) getDesiredReplicas(region *core.RegionInfo) (desiredReplicas, desiredVoters int, initialized bool) {
+	desiredReplicas = r.conf.GetMaxReplicas()
+	desiredVoters = desiredReplicas
 	// Check if the region meets count requirements of its rules.
 	if r.conf.IsPlacementRulesEnabled() {
 		if !r.ruleManager.IsInitialized() {
-			log.Warn("ruleManager haven't been initialized")
-			return
+			return 0, 0, false
 		}
 		desiredReplicas = 0
 		desiredVoters = 0
@@ -216,6 +229,19 @@ func (r *RegionStatistics) Observe(region *core.RegionInfo, stores []*core.Store
 			}
 		}
 	}
+	return desiredReplicas, desiredVoters, true
+}
+
+// Observe records the current regions' status.
+func (r *RegionStatistics) Observe(region *core.RegionInfo, stores []*core.StoreInfo) {
+	r.Lock()
+	defer r.Unlock()
+	desiredReplicas, desiredVoters, initialized := r.getDesiredReplicas(region)
+	if !initialized {
+		log.Warn("ruleManager haven't been initialized")
+		return
+	}
+	var peerTypeIndex RegionStatisticType
 
 	peers := region.GetPeers()
 	downPeers := region.GetDownPeers()

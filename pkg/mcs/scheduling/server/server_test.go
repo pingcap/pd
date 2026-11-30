@@ -16,6 +16,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"sync"
 	"testing"
@@ -35,8 +36,10 @@ import (
 	sc "github.com/tikv/pd/pkg/schedule/config"
 	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/hbstream"
+	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/schedule/schedulers"
 	"github.com/tikv/pd/pkg/schedule/types"
+	"github.com/tikv/pd/pkg/statistics"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/testutil"
@@ -58,6 +61,79 @@ func TestStopCluster(t *testing.T) {
 	re.Nil(s.GetCluster())
 	re.Nil(cluster.GetHeartbeatStreams())
 	re.Nil(cluster.GetStorage())
+}
+
+func TestRegionStatisticsExternalChanges(t *testing.T) {
+	for _, placementRules := range []bool{false, true} {
+		t.Run(fmt.Sprintf("placement-rules=%t", placementRules), func(t *testing.T) {
+			re := require.New(t)
+			cfg, err := GenerateConfig(&config.Config{})
+			re.NoError(err)
+			cfg.Replication.EnablePlacementRules = placementRules
+			persistConfig := config.NewPersistConfig(cfg, nil)
+			basicCluster := core.NewBasicCluster()
+			hbStreams := hbstream.NewHeartbeatStreams(t.Context(), constant.SchedulingServiceName, basicCluster)
+			store := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
+			cluster, err := NewCluster(t.Context(), persistConfig, store, basicCluster, hbStreams, nil, nil, "")
+			re.NoError(err)
+			t.Cleanup(func() {
+				cluster.cancel()
+				cluster.cleanupRuntimeResources()
+			})
+			if placementRules {
+				re.NoError(cluster.ruleManager.SetRule(&placement.Rule{
+					GroupID: placement.DefaultGroupID,
+					ID:      placement.DefaultRuleID,
+					Role:    placement.Voter,
+					Count:   persistConfig.GetMaxReplicas(),
+				}))
+			}
+			for id := uint64(1); id <= 3; id++ {
+				basicCluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: id, NodeState: metapb.NodeState_Serving}))
+			}
+			peers := []*metapb.Peer{{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}}
+			region := core.NewRegionInfo(&metapb.Region{
+				Id:          1,
+				Peers:       peers,
+				RegionEpoch: &metapb.RegionEpoch{Version: 1, ConfVer: 1},
+			}, peers[0], core.SetSource(core.Heartbeat), core.SetApproximateSize(100), core.SetApproximateKeys(1000))
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			assertStats := func(t *testing.T, missing, extra, offline bool) {
+				t.Helper()
+				re := require.New(t)
+				saveKV, saveCache, _, _ := core.GenerateRegionGuideFunc(false)(core.ContextTODO(), region, cluster.GetRegion(region.GetID()))
+				re.False(saveKV)
+				re.False(saveCache)
+				re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region.Clone()))
+				re.Equal(missing, cluster.regionStats.IsRegionStatsType(region.GetID(), statistics.MissPeer))
+				re.Equal(extra, cluster.regionStats.IsRegionStatsType(region.GetID(), statistics.ExtraPeer))
+				re.Equal(offline, cluster.regionStats.IsRegionStatsType(region.GetID(), statistics.OfflinePeer))
+			}
+			assertStats(t, false, false, false)
+			setReplicas := func(replicas int) {
+				if placementRules {
+					rule := cluster.ruleManager.GetRule(placement.DefaultGroupID, placement.DefaultRuleID)
+					rule.Count = replicas
+					re.NoError(cluster.ruleManager.SetRule(rule))
+				} else {
+					persistConfig.SetMaxReplicas(replicas)
+				}
+			}
+			t.Run("replicas", func(t *testing.T) {
+				t.Cleanup(func() { setReplicas(3) })
+				for _, replicas := range []int{4, 2, 3} {
+					setReplicas(replicas)
+					assertStats(t, replicas > len(peers), replicas < len(peers), false)
+				}
+			})
+			t.Run("store-state", func(t *testing.T) {
+				for _, state := range []metapb.StoreState{metapb.StoreState_Offline, metapb.StoreState_Up} {
+					basicCluster.PutStore(basicCluster.GetStore(1).Clone(core.SetStoreState(state, false)))
+					assertStats(t, false, false, state == metapb.StoreState_Offline)
+				}
+			})
+		})
+	}
 }
 
 type schedulerWithBlockingCleanup struct {

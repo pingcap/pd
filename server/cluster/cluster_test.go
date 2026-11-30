@@ -1944,6 +1944,69 @@ func TestRegionSizeChanged(t *testing.T) {
 	re.False(cluster.regionStats.IsRegionStatsType(regionID, statistics.UndersizedRegion))
 }
 
+func TestRegionStatisticsExternalChanges(t *testing.T) {
+	for _, placementRules := range []bool{false, true} {
+		t.Run(fmt.Sprintf("placement-rules=%t", placementRules), func(t *testing.T) {
+			re := require.New(t)
+			_, opt, err := newTestScheduleConfig()
+			re.NoError(err)
+			opt.SetPlacementRuleEnabled(placementRules)
+			cluster := newTestRaftCluster(t.Context(), mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+			cluster.coordinator = schedule.NewCoordinator(t.Context(), cluster, nil)
+			for _, store := range newTestStores(6, "5.0.0") {
+				re.NoError(cluster.PutMetaStore(store.GetMeta()))
+			}
+			peers := []*metapb.Peer{{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}}
+			region := core.NewRegionInfo(&metapb.Region{
+				Id:          1,
+				Peers:       peers,
+				RegionEpoch: &metapb.RegionEpoch{Version: 1, ConfVer: 1},
+			}, peers[0], core.SetSource(core.Heartbeat), core.SetApproximateSize(100), core.SetApproximateKeys(1000))
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			assertStats := func(t *testing.T, missing, extra, offline bool) {
+				t.Helper()
+				re := require.New(t)
+				// External changes must not turn this into a cache-update heartbeat.
+				saveKV, saveCache, _, _ := regionGuide(core.ContextTODO(), region, cluster.GetRegion(region.GetID()))
+				re.False(saveKV)
+				re.False(saveCache)
+				re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region.Clone()))
+				re.Equal(missing, cluster.regionStats.IsRegionStatsType(region.GetID(), statistics.MissPeer))
+				re.Equal(extra, cluster.regionStats.IsRegionStatsType(region.GetID(), statistics.ExtraPeer))
+				re.Equal(offline, cluster.regionStats.IsRegionStatsType(region.GetID(), statistics.OfflinePeer))
+			}
+			assertStats(t, false, false, false)
+			setReplicas := func(replicas int) {
+				if placementRules {
+					rule := cluster.ruleManager.GetRule(placement.DefaultGroupID, placement.DefaultRuleID)
+					rule.Count = replicas
+					re.NoError(cluster.ruleManager.SetRule(rule))
+				} else {
+					opt.SetMaxReplicas(replicas)
+				}
+			}
+			t.Run("replicas", func(t *testing.T) {
+				t.Cleanup(func() { setReplicas(3) })
+				for _, replicas := range []int{4, 2, 3} {
+					setReplicas(replicas)
+					assertStats(t, replicas > len(peers), replicas < len(peers), false)
+				}
+			})
+			t.Run("store-state", func(t *testing.T) {
+				re := require.New(t)
+				re.NoError(cluster.RemoveStore(1, false))
+				assertStats(t, false, false, true)
+				re.NoError(cluster.RemoveStore(2, false))
+				assertStats(t, false, false, true)
+				re.NoError(cluster.UpStore(1))
+				assertStats(t, false, false, true)
+				re.NoError(cluster.UpStore(2))
+				assertStats(t, false, false, false)
+			})
+		})
+	}
+}
+
 func TestConcurrentReportBucket(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
