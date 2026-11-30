@@ -468,21 +468,7 @@ func (m *Manager) updateAffinityGroupPeersWithState(groupID string, observed *Gr
 	groupInfo := m.groups[groupID]
 	groupInfo.lastSentWritten = false
 	delete(m.sendingTargets, groupID)
-	changed := m.syncGroupTargetLocked(groupInfo, &group.Group)
-	groupInfo = m.groups[groupID]
-	if !sameGroupTarget(&groupInfo.Group, &group.Group) {
-		m.applyGroupTargetLocked(groupInfo, &group.Group)
-		changed = true
-	}
-	if m.storeConditionsKnown {
-		m.setTargetAvailabilityLocked(groupInfo)
-	} else {
-		groupInfo.SetAvailability(groupAvailable)
-	}
-	if !changed {
-		m.resetCountLocked(groupInfo)
-	}
-	return newGroupState(groupInfo), nil
+	return newGroupState(m.applyAdminGroupTargetLocked(groupInfo, &group.Group)), nil
 }
 
 // UpdateAffinityGroupPolicy updates the balance policy while preserving the target.

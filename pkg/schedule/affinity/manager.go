@@ -190,18 +190,18 @@ func (m *Manager) initGroupLocked(group *Group) {
 		log.Error("group already initialized", zap.String("group-id", group.ID))
 		return
 	}
-	m.setGroupLocked(group)
+	m.setTargetAvailabilityLocked(m.setGroupLocked(group))
 }
 
-func (m *Manager) setGroupLocked(group *Group) {
+func (m *Manager) setGroupLocked(group *Group) *runtimeGroupInfo {
 	groupInfo := &runtimeGroupInfo{
 		Group:       *group,
 		AffinityVer: 1,
 		Regions:     make(map[uint64]regionCache),
 	}
 	groupInfo.VoterStoreIDs = sortedStoreIDs(group.VoterStoreIDs)
-	m.setTargetAvailabilityLocked(groupInfo)
 	m.groups[group.ID] = groupInfo
+	return groupInfo
 }
 
 func (m *Manager) noGroupsExist(groups []*Group) error {
@@ -698,12 +698,7 @@ func (m *Manager) SyncGroupFromEtcdWithRevision(group *Group, modRevision int64)
 // Both metaMutex and the write lock of RWMutex must be held.
 func (m *Manager) syncGroupTargetLocked(groupInfo *runtimeGroupInfo, group *Group) bool {
 	if groupInfo.CreateTimestamp != group.CreateTimestamp {
-		// The replacement happens under the same lock, so store conditions remain valid.
-		m.clearGroupCacheLocked(group.ID)
-		m.setGroupLocked(group)
-		// The label watcher will not resend an unchanged rule for the new instance.
-		m.updateGroupLabelRuleLockedWithCount(group.ID, groupInfo.LabelRule, groupInfo.RangeCount, false)
-		m.groups[group.ID].rangeConflict = groupInfo.rangeConflict
+		m.applyGroupTargetLocked(groupInfo, group)
 		return true
 	}
 	// Keep an unpersisted local replacement across policy-only updates unless
@@ -730,11 +725,37 @@ func (m *Manager) syncGroupTargetLocked(groupInfo *runtimeGroupInfo, group *Grou
 // applyGroupTargetLocked installs the persisted target and invalidates cached affinity.
 // The write lock of RWMutex must be held.
 func (m *Manager) applyGroupTargetLocked(groupInfo *runtimeGroupInfo, group *Group) {
+	m.setTargetAvailabilityLocked(m.installGroupTargetLocked(groupInfo, group))
+}
+
+// applyAdminGroupTargetLocked replaces the target even if its peers are unchanged.
+// The admin request has already validated the candidate stores before writing.
+func (m *Manager) applyAdminGroupTargetLocked(groupInfo *runtimeGroupInfo, group *Group) *runtimeGroupInfo {
+	groupInfo = m.installGroupTargetLocked(groupInfo, group)
+	if m.storeConditionsKnown {
+		m.setTargetAvailabilityLocked(groupInfo)
+	} else {
+		groupInfo.resetTargetAvailability(groupAvailable)
+	}
+	return groupInfo
+}
+
+// installGroupTargetLocked installs the target and invalidates cached affinity.
+// The caller initializes target availability before releasing the write lock.
+func (m *Manager) installGroupTargetLocked(groupInfo *runtimeGroupInfo, group *Group) *runtimeGroupInfo {
+	if groupInfo.CreateTimestamp != group.CreateTimestamp {
+		m.clearGroupCacheLocked(group.ID)
+		recreated := m.setGroupLocked(group)
+		// The label watcher will not resend an unchanged rule for the new instance.
+		m.updateGroupLabelRuleLockedWithCount(group.ID, groupInfo.LabelRule, groupInfo.RangeCount, false)
+		recreated.rangeConflict = groupInfo.rangeConflict
+		return recreated
+	}
 	groupInfo.Group = *group
 	groupInfo.VoterStoreIDs = slices.Clone(group.VoterStoreIDs)
 	groupInfo.persistedGroup = nil
-	m.setTargetAvailabilityLocked(groupInfo)
 	m.resetCountLocked(groupInfo)
+	return groupInfo
 }
 
 // SyncGroupDeleteFromEtcd synchronizes a group deletion from etcd.

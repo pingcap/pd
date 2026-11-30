@@ -340,9 +340,10 @@ func TestAdminTargetUpdates(t *testing.T) {
 		test.False(test.GetAffinityGroupState("g").AffinitySchedulingAllowed)
 	})
 
-	t.Run("replaces local fallback and recreated group", func(t *testing.T) {
+	t.Run("replaces local fallback", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			test := newTargetTest(t, "g")
+			test.NoError(test.UpdateAffinityGroupKeyRanges([]GroupKeyRanges{{GroupID: "g", KeyRanges: []keyutil.KeyRange{targetTestRange}}}, nil))
 			test.checkGroupsAvailability()
 			_, err := test.UpdateAffinityGroupPeers("g", 1, []uint64{1, 2, 3})
 			test.NoError(err)
@@ -351,31 +352,121 @@ func TestAdminTargetUpdates(t *testing.T) {
 				return GroupTargetsResponse{}, ErrTargetWriterUnsupported
 			})
 			test.observe("g", 2, 1, 3)
+			_, isAffinity := test.GetAndCacheRegionAffinityGroupState(targetRegion(2, 1, 3))
+			test.True(isAffinity)
 			old := test.GetAffinityGroupState("g")
+			test.Equal(uint64(2), old.LeaderStoreID)
 			test.True(old.HasUnpersistedTarget())
+			test.Equal(1, old.AffinityRegionCount)
 			state, err := test.UpdateAffinityGroupPeers("g", 1, []uint64{1, 2, 3})
 			test.NoError(err)
 			test.Same(old.groupInfoPtr, state.groupInfoPtr)
-			test.False(state.HasUnpersistedTarget())
-
-			test.DegradeAffinityGroup("g")
-			test.observe("g", 2, 1, 3)
-			old = test.GetAffinityGroupState("g")
-			test.True(old.HasUnpersistedTarget())
-
-			recreated := *test.stored("g")
-			recreated.CreateTimestamp++
-			test.NoError(test.store.SaveAffinityGroup(test.store, "g", &recreated))
-			state, err = test.UpdateAffinityGroupPeers("g", 1, []uint64{1, 2, 3})
-			test.NoError(err)
-			test.NotSame(old.groupInfoPtr, state.groupInfoPtr)
-			test.Equal(recreated.CreateTimestamp, state.CreateTimestamp)
 			test.Equal(uint64(1), state.LeaderStoreID)
-			test.False(state.HasUnpersistedTarget())
-			test.Equal(test.stored("g"), &state.Group)
-			test.Equal(test.GetAffinityGroupState("g"), state)
+			test.Equal(old.affinityVer+1, state.affinityVer)
+			test.Zero(state.AffinityRegionCount)
+			test.True(state.AffinitySchedulingAllowed)
+			test.Nil(state.groupInfoPtr.persistedGroup)
 		})
 	})
+}
+
+func TestAdminTargetRecreatesGroup(t *testing.T) {
+	for name, conditionsKnown := range map[string]bool{"before store scan": false, "after store scan": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				test := newTargetTest(t, "g")
+				test.NoError(test.UpdateAffinityGroupKeyRanges([]GroupKeyRanges{{GroupID: "g", KeyRanges: []keyutil.KeyRange{targetTestRange}}}, nil))
+				if conditionsKnown {
+					test.checkGroupsAvailability()
+				}
+				_, err := test.UpdateAffinityGroupPeers("g", 1, []uint64{1, 2, 3})
+				test.NoError(err)
+				region := targetRegion(1, 2, 3)
+				_, isAffinity := test.GetAndCacheRegionAffinityGroupState(region)
+				test.True(isAffinity)
+				before := test.GetAffinityGroupState("g")
+				test.Equal(1, before.AffinityRegionCount)
+				test.Equal(conditionsKnown, test.storeConditionsKnown)
+
+				recreated := Group{ID: "g", CreateTimestamp: before.CreateTimestamp + 1, BalancePolicy: BalancePolicyFixed}
+				test.interceptTxns(func(ctx context.Context, apply func(kv.Txn) error) error {
+					// Storage sees the recreation before the local manager does.
+					if err := test.store.SaveAffinityGroup(test.store, "g", &recreated); err != nil {
+						return err
+					}
+					if conditionsKnown {
+						// The new leader becomes unavailable after validation.
+						test.applyStoreConditions(map[uint64]storeCondition{2: storeLeaderEvicted})
+					}
+					return test.store.RunInTxn(ctx, apply)
+				})
+				state, err := test.UpdateAffinityGroupPeers("g", 2, []uint64{3, 2, 1})
+				test.NoError(err)
+				recreated.LeaderStoreID = 2
+				recreated.VoterStoreIDs = []uint64{1, 2, 3}
+				test.Equal(recreated, state.Group)
+				test.Equal(&recreated, test.stored("g"))
+				test.NotSame(before.groupInfoPtr, state.groupInfoPtr)
+				test.Equal(uint64(2), state.affinityVer)
+				test.Same(before.groupInfoPtr.LabelRule, state.groupInfoPtr.LabelRule)
+				test.Equal(1, state.RangeCount)
+				test.Zero(state.RegionCount)
+				test.Zero(state.AffinityRegionCount)
+				test.Zero(test.affinityRegionCount)
+				test.NotContains(test.regions, region.GetID())
+				test.Nil(state.groupInfoPtr.persistedGroup)
+				if conditionsKnown {
+					test.Equal(groupDegraded, state.groupInfoPtr.GetAvailability())
+					test.Equal(newDegradedExpiredAtFromNow(), state.groupInfoPtr.degradedExpiredAt)
+				} else {
+					test.True(state.AffinitySchedulingAllowed)
+					test.Zero(state.groupInfoPtr.degradedExpiredAt)
+				}
+			})
+		})
+	}
+}
+
+func TestAdminTargetReappliesSamePeers(t *testing.T) {
+	for name, conditionsKnown := range map[string]bool{"before store scan": false, "after store scan": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				test := newTargetTest(t, "g")
+				test.NoError(test.UpdateAffinityGroupKeyRanges([]GroupKeyRanges{{GroupID: "g", KeyRanges: []keyutil.KeyRange{targetTestRange}}}, nil))
+				if conditionsKnown {
+					test.checkGroupsAvailability()
+				}
+				voters := []uint64{1, 2, 3}
+				_, err := test.UpdateAffinityGroupPeers("g", 1, voters)
+				test.NoError(err)
+				for _, availability := range []groupAvailability{groupAvailable, groupDegraded, groupExpired} {
+					_, isAffinity := test.GetAndCacheRegionAffinityGroupState(targetRegion(1, 2, 3))
+					test.True(isAffinity)
+					if availability != groupAvailable {
+						test.DegradeAffinityGroup("g")
+						test.NotZero(test.groups["g"].degradedExpiredAt)
+					}
+					if availability == groupExpired {
+						test.ExpireAffinityGroup("g")
+					}
+					before := test.GetAffinityGroupState("g")
+					test.Equal(availability, before.groupInfoPtr.GetAvailability())
+					if availability == groupAvailable {
+						test.Equal(1, before.AffinityRegionCount)
+					}
+					state, err := test.UpdateAffinityGroupPeers("g", 1, voters)
+					test.NoError(err)
+					test.Same(before.groupInfoPtr, state.groupInfoPtr)
+					test.Equal(before.Group, state.Group)
+					test.Equal(before.affinityVer+1, state.affinityVer, availability)
+					test.Zero(state.AffinityRegionCount)
+					test.True(state.AffinitySchedulingAllowed)
+					test.Zero(state.groupInfoPtr.degradedExpiredAt, availability)
+					test.Nil(state.groupInfoPtr.persistedGroup)
+				}
+			})
+		})
+	}
 }
 
 func TestFirstGroupRejectsRemovingStoreBeforeScan(t *testing.T) {
