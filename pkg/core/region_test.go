@@ -239,6 +239,84 @@ func TestSortedEqual(t *testing.T) {
 	}
 }
 
+func TestRegionPeerClassification(t *testing.T) {
+	peers := []*metapb.Peer{
+		{Id: 1, StoreId: 10},
+		{Id: 2, StoreId: 20},
+		{Id: 3, StoreId: 30, Role: metapb.PeerRole_Learner},
+		{Id: 4, StoreId: 40, IsWitness: true},
+		{Id: 5, StoreId: 50, Role: metapb.PeerRole_IncomingVoter},
+		{Id: 6, StoreId: 60, Role: metapb.PeerRole_DemotingVoter},
+		{Id: 7, StoreId: 70, Role: metapb.PeerRole_Learner, IsWitness: true},
+	}
+	tests := []struct {
+		name      string
+		order     []int
+		voters    []uint64
+		learners  []uint64
+		witnesses []uint64
+	}{
+		{name: "empty"},
+		{name: "single voter", order: []int{0}, voters: []uint64{1}},
+		{name: "sorted voters", order: []int{0, 1, 4, 5}, voters: []uint64{1, 2, 5, 6}},
+		{name: "unsorted voters", order: []int{5, 1, 4, 0}, voters: []uint64{1, 2, 5, 6}},
+		{name: "voter witness", order: []int{0, 1, 3}, voters: []uint64{1, 2, 4}, witnesses: []uint64{4}},
+		{name: "learners", order: []int{6, 2}, learners: []uint64{3, 7}, witnesses: []uint64{7}},
+		{name: "mixed roles", order: []int{6, 5, 4, 3, 2, 1, 0}, voters: []uint64{1, 2, 4, 5, 6}, learners: []uint64{3, 7}, witnesses: []uint64{4, 7}},
+	}
+	constructors := []struct {
+		name string
+		new  func(*metapb.Region) *RegionInfo
+	}{
+		{name: "new", new: func(meta *metapb.Region) *RegionInfo { return NewRegionInfo(meta, nil) }},
+		{name: "heartbeat", new: func(meta *metapb.Region) *RegionInfo {
+			return RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{Region: meta}, 1)
+		}},
+		{name: "clone", new: func(meta *metapb.Region) *RegionInfo { return NewRegionInfo(meta, nil).Clone() }},
+	}
+	peerIDs := func(peers []*metapb.Peer) []uint64 {
+		var ids []uint64
+		for _, peer := range peers {
+			ids = append(ids, peer.GetId())
+		}
+		return ids
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, constructor := range constructors {
+				t.Run(constructor.name, func(t *testing.T) {
+					re := require.New(t)
+					meta := &metapb.Region{Id: 1}
+					for _, index := range tt.order {
+						meta.Peers = append(meta.Peers, peers[index])
+					}
+					originalOrder := peerIDs(meta.Peers)
+					region := constructor.new(meta)
+					re.Equal(tt.voters, peerIDs(region.GetVoters()))
+					re.Equal(tt.learners, peerIDs(region.GetLearners()))
+					re.Equal(tt.witnesses, peerIDs(region.GetWitnesses()))
+					re.Equal(originalOrder, peerIDs(meta.Peers))
+					re.Equal(originalOrder, peerIDs(region.GetPeers()))
+					re.NotNil(region.GetVoters())
+					re.NotNil(region.GetLearners())
+					re.NotNil(region.GetWitnesses())
+				})
+			}
+		})
+	}
+	t.Run("clone role changes", func(t *testing.T) {
+		re := require.New(t)
+		region := NewRegionInfo(&metapb.Region{Id: 1, Peers: []*metapb.Peer{peers[0], peers[1]}}, peers[0])
+		clone := region.Clone(WithRole(2, metapb.PeerRole_Learner), WithWitness(1))
+		re.Equal([]uint64{1}, peerIDs(clone.GetVoters()))
+		re.Equal([]uint64{2}, peerIDs(clone.GetLearners()))
+		re.Equal([]uint64{1}, peerIDs(clone.GetWitnesses()))
+		re.Equal([]uint64{1, 2}, peerIDs(region.GetVoters()))
+		re.Empty(region.GetLearners())
+		re.Empty(region.GetWitnesses())
+	})
+}
+
 func TestInherit(t *testing.T) {
 	re := require.New(t)
 	// size in MB
@@ -1102,34 +1180,50 @@ func generateRegionItems(size int) []*RegionInfo {
 }
 
 func BenchmarkRegionFromHeartbeat(b *testing.B) {
-	peers := make([]*metapb.Peer, 0, 3)
-	for i := uint64(1); i <= 3; i++ {
-		peers = append(peers, &metapb.Peer{
-			Id:      i,
-			StoreId: i,
+	for _, tt := range []struct {
+		name    string
+		order   []uint64
+		learner bool
+		witness bool
+	}{
+		{name: "sorted-voters", order: []uint64{1, 2, 3}},
+		{name: "unsorted-voters", order: []uint64{3, 1, 2}},
+		{name: "learner", order: []uint64{1, 2, 3}, learner: true},
+		{name: "witness", order: []uint64{1, 2, 3}, witness: true},
+	} {
+		b.Run(tt.name, func(b *testing.B) {
+			peers := make([]*metapb.Peer, 0, len(tt.order))
+			for _, id := range tt.order {
+				peer := &metapb.Peer{Id: id, StoreId: id}
+				if tt.learner && id == 3 {
+					peer.Role = metapb.PeerRole_Learner
+				}
+				peer.IsWitness = tt.witness && id == 2
+				peers = append(peers, peer)
+			}
+			regionReq := &pdpb.RegionHeartbeatRequest{
+				Region: &metapb.Region{
+					Id:       1,
+					Peers:    peers,
+					StartKey: []byte{byte(2)},
+					EndKey:   []byte{byte(3)},
+					RegionEpoch: &metapb.RegionEpoch{
+						ConfVer: 2,
+						Version: 1,
+					},
+				},
+				Leader:          peers[0],
+				Term:            5,
+				ApproximateSize: 10,
+				PendingPeers:    []*metapb.Peer{peers[1]},
+				DownPeers:       []*pdpb.PeerStats{{Peer: peers[2], DownSeconds: 100}},
+			}
+			flowRoundDivisor := uint64(3)
+			b.ReportAllocs()
+			for b.Loop() {
+				RegionFromHeartbeat(regionReq, flowRoundDivisor)
+			}
 		})
-	}
-	regionReq := &pdpb.RegionHeartbeatRequest{
-		Region: &metapb.Region{
-			Id:       1,
-			Peers:    peers,
-			StartKey: []byte{byte(2)},
-			EndKey:   []byte{byte(3)},
-			RegionEpoch: &metapb.RegionEpoch{
-				ConfVer: 2,
-				Version: 1,
-			},
-		},
-		Leader:          peers[0],
-		Term:            5,
-		ApproximateSize: 10,
-		PendingPeers:    []*metapb.Peer{peers[1]},
-		DownPeers:       []*pdpb.PeerStats{{Peer: peers[2], DownSeconds: 100}},
-	}
-	flowRoundDivisor := uint64(3)
-
-	for b.Loop() {
-		RegionFromHeartbeat(regionReq, flowRoundDivisor)
 	}
 }
 
