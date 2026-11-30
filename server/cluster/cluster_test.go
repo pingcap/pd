@@ -4911,7 +4911,7 @@ func TestPatrolRegionConcurrency(t *testing.T) {
 	// test patrol region concurrency
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/checker/breakPatrol", `return`))
 	checker.PatrolRegions()
-	re.Len(oc.GetOperators(), mergeScheduleLimit/2*2)
+	re.Len(oc.GetOperators(), (mergeScheduleLimit+1)/2*2)
 	checkOperatorDuplicate(re, oc.GetOperators())
 
 	// test patrol region concurrency with suspect regions
@@ -4921,7 +4921,7 @@ func TestPatrolRegionConcurrency(t *testing.T) {
 	}
 	checker.AddPendingProcessedRegions(false, suspectRegions...)
 	checker.PatrolRegions()
-	re.Len(oc.GetOperators(), mergeScheduleLimit/2*2)
+	re.Len(oc.GetOperators(), (mergeScheduleLimit+1)/2*2)
 	checkOperatorDuplicate(re, oc.GetOperators())
 	co.GetSchedulersController().Wait()
 	co.GetWaitGroup().Wait()

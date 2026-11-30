@@ -84,8 +84,6 @@ type Controller struct {
 	// duration is the duration of the last patrol round.
 	// It's exported, so it should be protected by a mutex.
 	duration atomic.Value // Store as time.Duration
-	// operatorMu serializes schedule-limit checks with admission to the waiting queue.
-	operatorMu sync.Mutex
 
 	// interval is the config interval of patrol regions.
 	// It's used to update the ticker, so we need to
@@ -292,8 +290,6 @@ func (c *Controller) checkPriorityRegions() {
 }
 
 func (c *Controller) addPriorityOperator(region *core.RegionInfo) {
-	c.operatorMu.Lock()
-	defer c.operatorMu.Unlock()
 	if c.cluster.IsSchedulingHalted() {
 		return
 	}
@@ -303,7 +299,7 @@ func (c *Controller) addPriorityOperator(region *core.RegionInfo) {
 		return
 	}
 	if !c.opController.ExceedStoreLimit(ops...) {
-		c.opController.AddWaitingOperator(ops...)
+		c.addWaitingOperators(ops...)
 	}
 }
 
@@ -380,13 +376,8 @@ func (c *Controller) CheckRegion(region *core.RegionInfo) []*operator.Operator {
 	}
 
 	if ops := measureChecker(c.metrics.checkRegionHistograms[affinityChecker], func() []*operator.Operator {
-		current := opController.OperatorCountIncludingWaiting(operator.OpAffinity)
-		limit := c.conf.GetAffinityScheduleLimit()
-		if current < limit {
-			ops := c.affinityChecker.Check(region)
-			if hasOperatorCapacity(current, limit, uint64(len(ops))) {
-				return ops
-			}
+		if opController.OperatorCountIncludingWaiting(operator.OpAffinity) < c.conf.GetAffinityScheduleLimit() {
+			return c.affinityChecker.Check(region)
 		}
 		if c.affinityChecker.hasAffinityGroups() {
 			operator.IncOperatorLimitCounter(c.affinityChecker.GetType(), operator.OpAffinity)
@@ -397,13 +388,8 @@ func (c *Controller) CheckRegion(region *core.RegionInfo) []*operator.Operator {
 	}
 
 	if ops := measureChecker(c.metrics.checkRegionHistograms[mergeChecker], func() []*operator.Operator {
-		current := opController.OperatorCountIncludingWaiting(operator.OpMerge)
-		limit := c.conf.GetMergeScheduleLimit()
-		if current < limit {
-			ops := c.mergeChecker.Check(region)
-			if hasOperatorCapacity(current, limit, uint64(len(ops))) {
-				return ops
-			}
+		if opController.OperatorCountIncludingWaiting(operator.OpMerge) < c.conf.GetMergeScheduleLimit() {
+			return c.mergeChecker.Check(region)
 		}
 		operator.IncOperatorLimitCounter(c.mergeChecker.GetType(), operator.OpMerge)
 		return nil
@@ -413,8 +399,22 @@ func (c *Controller) CheckRegion(region *core.RegionInfo) []*operator.Operator {
 	return nil
 }
 
-func hasOperatorCapacity(current, limit, candidateCount uint64) bool {
-	return current < limit && candidateCount <= limit-current
+func (c *Controller) addWaitingOperators(ops ...*operator.Operator) int {
+	if c.cluster.IsSchedulingHalted() {
+		return 0
+	}
+	var limit uint64
+	switch ops[0].SchedulerKind() {
+	case operator.OpReplica:
+		limit = c.conf.GetReplicaScheduleLimit()
+	case operator.OpMerge:
+		limit = c.conf.GetMergeScheduleLimit()
+	case operator.OpAffinity:
+		limit = c.conf.GetAffinityScheduleLimit()
+	default:
+		return c.opController.AddWaitingOperator(ops...)
+	}
+	return c.opController.AddWaitingOperatorWithLimit(limit, ops...)
 }
 
 func (c *Controller) tryAddOperators(region *core.RegionInfo) {
@@ -427,13 +427,7 @@ func (c *Controller) tryAddOperators(region *core.RegionInfo) {
 		c.RemovePendingProcessedRegion(id)
 		return
 	}
-	c.operatorMu.Lock()
-	defer c.operatorMu.Unlock()
 	if c.cluster.IsSchedulingHalted() {
-		return
-	}
-	if c.opController.GetOperator(id) != nil {
-		c.RemovePendingProcessedRegion(id)
 		return
 	}
 	ops := c.CheckRegion(region)
@@ -441,8 +435,7 @@ func (c *Controller) tryAddOperators(region *core.RegionInfo) {
 		return
 	}
 
-	if !c.opController.ExceedStoreLimit(ops...) {
-		c.opController.AddWaitingOperator(ops...)
+	if !c.opController.ExceedStoreLimit(ops...) && c.addWaitingOperators(ops...) > 0 {
 		c.RemovePendingProcessedRegion(id)
 	} else {
 		c.AddPendingProcessedRegions(true, id)

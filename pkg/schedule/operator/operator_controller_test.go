@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1263,8 +1264,11 @@ func (w *heldWaitingOperators) GetOperator() []*Operator {
 
 func (suite *operatorControllerTestSuite) TestCountWaitingOperators() {
 	for _, kind := range []OpKind{OpReplica, OpMerge, OpAffinity} {
-		for _, reject := range []bool{false, true} {
-			suite.Run(fmt.Sprintf("%s/reject=%t", kind, reject), func() {
+		for _, outcome := range []string{"promote", "epoch", "store-limit", "start-failure"} {
+			if outcome == "store-limit" && kind != OpReplica {
+				continue
+			}
+			suite.Run(fmt.Sprintf("%s/%s", kind, outcome), func() {
 				re := suite.Require()
 				tc := mockcluster.NewCluster(suite.ctx, mockconfig.NewTestOptions())
 				for storeID := uint64(1); storeID <= 3; storeID++ {
@@ -1288,14 +1292,29 @@ func (suite *operatorControllerTestSuite) TestCountWaitingOperators() {
 				re.Zero(oc.OperatorCount(kind))
 				re.Equal(uint64(len(ops)), oc.OperatorCountIncludingWaiting(kind))
 				re.Len(oc.GetWaitingOperators(), len(ops))
-				if reject {
-					// Invalidate the region after enqueueing, before promotion validates it.
+				switch outcome {
+				case "epoch":
 					tc.PutRegion(tc.GetRegion(1).Clone(core.WithIncVersion()))
+				case "store-limit":
+					tc.SetStoreLimit(2, storelimit.TransferLeaderIn, 0.00006)
+					_ = oc.getOrCreateStoreLimit(2, storelimit.TransferLeaderIn).Take(storelimit.RegionInfluence[storelimit.TransferLeaderIn],
+						storelimit.TransferLeaderIn, ops[0].GetPriorityLevel())
+					re.True(oc.ExceedStoreLimit(ops...))
+				case "start-failure":
+					const unexpected = "github.com/tikv/pd/pkg/schedule/operator/unexpectedOperator"
+					const published = "github.com/tikv/pd/pkg/schedule/operator/afterPublishOperator"
+					re.NoError(failpoint.Disable(unexpected))
+					re.NoError(failpoint.EnableCall(published, func() { ops[0].Cancel() }))
+					defer func() {
+						re.NoError(failpoint.Disable(published))
+						re.NoError(failpoint.Enable(unexpected, "return(true)"))
+					}()
 				}
 				waiting.held = false
 				oc.PromoteWaitingOperator()
 				re.Empty(oc.GetWaitingOperators())
-				if reject {
+				if outcome != "promote" {
+					re.Empty(oc.GetOperators())
 					re.Zero(oc.OperatorCountIncludingWaiting(kind))
 				} else {
 					re.Equal(uint64(len(ops)), oc.OperatorCount(kind))
@@ -1305,6 +1324,66 @@ func (suite *operatorControllerTestSuite) TestCountWaitingOperators() {
 					}
 					re.Zero(oc.OperatorCountIncludingWaiting(kind))
 				}
+			})
+		}
+	}
+}
+
+func (suite *operatorControllerTestSuite) TestAddWaitingOperatorWithLimit() {
+	for _, kind := range []OpKind{OpReplica, OpMerge, OpAffinity} {
+		for _, limit := range []uint64{0, 1, 3} {
+			suite.Run(fmt.Sprintf("%s/limit=%d", kind, limit), func() {
+				re := suite.Require()
+				tc := mockcluster.NewCluster(suite.ctx, mockconfig.NewTestOptions())
+				for storeID := uint64(1); storeID <= 3; storeID++ {
+					tc.AddRegionStore(storeID, 0)
+				}
+				for regionID := uint64(1); regionID <= 10; regionID++ {
+					tc.AddLeaderRegionWithRange(regionID, fmt.Sprintf("%02d", regionID), fmt.Sprintf("%02d", regionID+1), 1, 2, 3)
+				}
+				stream := hbstream.NewTestHeartbeatStreams(suite.ctx, tc, false)
+				defer stream.Close()
+				oc := NewController(suite.ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
+				waiting := &heldWaitingOperators{WaitingOperator: oc.wop, held: true}
+				oc.wop = waiting
+				var candidates [][]*Operator
+				for regionID := uint64(1); regionID <= 9; regionID += 2 {
+					ops := []*Operator{NewTestOperator(regionID, tc.GetRegion(regionID).GetRegionEpoch(), kind,
+						TransferLeader{FromStore: 1, ToStore: 2})}
+					if kind != OpReplica {
+						var err error
+						ops, err = CreateMergeRegionOperator("merge", tc, tc.GetRegion(regionID), tc.GetRegion(regionID+1), kind)
+						re.NoError(err)
+					}
+					candidates = append(candidates, ops)
+				}
+				var added atomic.Int64
+				var wg sync.WaitGroup
+				start := make(chan struct{})
+				for _, ops := range candidates[:4] {
+					wg.Go(func() {
+						<-start
+						added.Add(int64(oc.AddWaitingOperatorWithLimit(limit, ops...)))
+					})
+				}
+				close(start)
+				wg.Wait()
+				expected := limit
+				if kind != OpReplica {
+					expected = (limit + 1) / 2 * 2
+				}
+				re.Equal(int64(expected), added.Load())
+				re.Len(oc.GetWaitingOperators(), int(expected))
+				re.Zero(oc.OperatorCount(kind))
+				re.Equal(expected, oc.OperatorCountIncludingWaiting(kind))
+				waiting.held = false
+				for range 4 {
+					oc.PromoteWaitingOperator()
+				}
+				re.Equal(expected, oc.OperatorCount(kind))
+				re.Equal(0, oc.AddWaitingOperatorWithLimit(limit, candidates[4]...))
+				oc.RemoveOperators()
+				re.Zero(oc.OperatorCountIncludingWaiting(kind))
 			})
 		}
 	}

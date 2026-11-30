@@ -81,12 +81,21 @@ func (c *opCounter) getCountByKind(kind OpKind) uint64 {
 	return c.count[kind]
 }
 
-func (c *opCounter) addWaiting(ops ...*Operator) {
+func (c *opCounter) addWaiting(limit *uint64, ops ...*Operator) bool {
 	c.Lock()
 	defer c.Unlock()
+	if limit != nil {
+		for _, op := range ops {
+			kind := op.SchedulerKind()
+			if c.count[kind]+c.waiting[kind] >= *limit {
+				return false
+			}
+		}
+	}
 	for _, op := range ops {
 		c.waiting[op.SchedulerKind()]++
 	}
+	return true
 }
 
 func (c *opCounter) removeWaiting(ops ...*Operator) {
@@ -360,12 +369,23 @@ func (oc *Controller) PushOperators(recordOpStepWithTTL func(regionID uint64)) {
 
 // AddWaitingOperator adds operators to waiting operators.
 func (oc *Controller) AddWaitingOperator(ops ...*Operator) int {
+	return oc.enqueueWaitingOperators(nil, ops...)
+}
+
+// AddWaitingOperatorWithLimit checks each kind's running and waiting count before enqueueing.
+// A merge pair is admitted together when below the limit and may exceed it by one operator.
+func (oc *Controller) AddWaitingOperatorWithLimit(limit uint64, ops ...*Operator) int {
+	return oc.enqueueWaitingOperators(&limit, ops...)
+}
+
+func (oc *Controller) enqueueWaitingOperators(limit *uint64, ops ...*Operator) int {
 	added := 0
 	needPromoted := 0
 
 	for i := 0; i < len(ops); i++ {
 		op := ops[i]
 		desc := op.Desc()
+		candidate := ops[i : i+1]
 		isMerge := false
 		if op.HasRelatedMergeRegion() {
 			if i+1 >= len(ops) {
@@ -379,17 +399,19 @@ func (oc *Controller) AddWaitingOperator(ops ...*Operator) int {
 				return added
 			}
 			isMerge = true
+			candidate = ops[i : i+2]
 		}
-		if pass, reason := oc.checkAddOperator(false, op); !pass {
-			_ = op.Cancel(reason)
-			oc.buryOperator(op)
-			if isMerge {
-				// Merge operation have two operators, cancel them all
-				i++
-				next := ops[i]
-				_ = next.Cancel(reason)
-				oc.buryOperator(next)
+		pass, reason := oc.checkAddOperator(false, op)
+		if pass && !oc.counts.addWaiting(limit, candidate...) {
+			operatorCounter.WithLabelValues(desc, "exceed-schedule-limit").Inc()
+			pass, reason = false, ExceedScheduleLimit
+		}
+		if !pass {
+			for _, rejected := range candidate {
+				_ = rejected.Cancel(reason)
+				oc.buryOperator(rejected)
 			}
+			i += len(candidate) - 1
 			continue
 		}
 
@@ -399,17 +421,13 @@ func (oc *Controller) AddWaitingOperator(ops ...*Operator) int {
 			// count two merge operators as one, so wopStatus.ops[desc] should
 			// not be updated here
 			// TODO: call checkAddOperator ...
-			pair := ops[i : i+2]
-			oc.counts.addWaiting(pair...)
-			oc.wop.PutMergeOperators(pair)
-			i++
-			added++
+			oc.wop.PutMergeOperators(candidate)
 		} else {
-			oc.counts.addWaiting(op)
 			oc.wop.PutOperator(op)
 		}
 		operatorCounter.WithLabelValues(desc, "put").Inc()
-		added++
+		added += len(candidate)
+		i += len(candidate) - 1
 		needPromoted++
 	}
 	operatorCounter.WithLabelValues(ops[0].Desc(), "promote-add").Add(float64(needPromoted))
