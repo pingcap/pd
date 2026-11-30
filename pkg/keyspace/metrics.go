@@ -30,12 +30,18 @@ const (
 
 // createKeyspaceStep represents the steps in create keyspace operation (for metrics label "step").
 const (
-	StepTotal               = "total"
-	StepAllocateID          = "allocate_id"
-	StepGetConfig           = "get_config"
-	StepSaveKeyspaceMeta    = "save_keyspace_meta"
-	StepSplitRegion         = "split_region"
-	StepEnableKeyspace      = "enable_keyspace"
+	StepTotal            = "total"
+	StepAllocateID       = "allocate_id"
+	StepGetConfig        = "get_config"
+	StepSaveKeyspaceMeta = "save_keyspace_meta"
+	StepSplitRegion      = "split_region"
+
+	// StepEnableKeyspace measures the atomic enable-and-group-assignment transaction.
+	StepEnableKeyspace = "enable_keyspace"
+
+	// StepUpdateKeyspaceGroup is the former standalone group assignment step.
+	//
+	// Deprecated: Group assignment is now included in StepEnableKeyspace.
 	StepUpdateKeyspaceGroup = "update_keyspace_group"
 )
 
@@ -56,7 +62,6 @@ var (
 	createKeyspaceStepDurationSaveKeyspace   prometheus.Observer
 	createKeyspaceStepDurationSplitRegion    prometheus.Observer
 	createKeyspaceStepDurationEnableKeyspace prometheus.Observer
-	createKeyspaceStepDurationUpdateKG       prometheus.Observer
 )
 
 func init() {
@@ -67,7 +72,6 @@ func init() {
 	createKeyspaceStepDurationSaveKeyspace = createKeyspaceStepDuration.WithLabelValues(StepSaveKeyspaceMeta)
 	createKeyspaceStepDurationSplitRegion = createKeyspaceStepDuration.WithLabelValues(StepSplitRegion)
 	createKeyspaceStepDurationEnableKeyspace = createKeyspaceStepDuration.WithLabelValues(StepEnableKeyspace)
-	createKeyspaceStepDurationUpdateKG = createKeyspaceStepDuration.WithLabelValues(StepUpdateKeyspaceGroup)
 }
 
 // createKeyspaceTracer traces create-keyspace steps: one callback per step (same pattern as RegionHeartbeatProcessTracer), records metrics and logs per step.
@@ -111,14 +115,9 @@ func (t *createKeyspaceTracer) OnSplitRegionFinished() {
 	t.onStepFinished(createKeyspaceStepDurationSplitRegion)
 }
 
-// OnEnableKeyspaceFinished is called when enable keyspace step is finished.
+// OnEnableKeyspaceFinished records the combined enable-and-group-assignment step.
 func (t *createKeyspaceTracer) OnEnableKeyspaceFinished() {
 	t.onStepFinished(createKeyspaceStepDurationEnableKeyspace)
-}
-
-// OnUpdateKeyspaceGroupFinished is called when update keyspace group step is finished.
-func (t *createKeyspaceTracer) OnUpdateKeyspaceGroupFinished() {
-	t.onStepFinished(createKeyspaceStepDurationUpdateKG)
 }
 
 // OnCreateKeyspaceComplete is called when the entire create keyspace operation completes successfully.

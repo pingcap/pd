@@ -36,6 +36,9 @@ import (
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/mock/mockid"
+	sc "github.com/tikv/pd/pkg/schedule/config"
+	"github.com/tikv/pd/pkg/schedule/core"
+	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
@@ -207,8 +210,7 @@ func getCreateKeyspaceStepCounts(re *require.Assertions) map[string]uint64 {
 	return counts
 }
 
-// expectedCreateKeyspaceSteps returns the ordered list of step names that recordStep should record
-// for one successful CreateKeyspace. Must match metrics.go and keyspace.go CreateKeyspace flow.
+// expectedCreateKeyspaceSteps lists the observations for one successful CreateKeyspace.
 func expectedCreateKeyspaceSteps() []string {
 	return []string{
 		StepAllocateID,
@@ -216,7 +218,6 @@ func expectedCreateKeyspaceSteps() []string {
 		StepSaveKeyspaceMeta,
 		StepSplitRegion,
 		StepEnableKeyspace,
-		StepUpdateKeyspaceGroup,
 		StepTotal,
 	}
 }
@@ -225,7 +226,6 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceMetrics() {
 	re := suite.Require()
 	manager := suite.manager
 	expectedSteps := expectedCreateKeyspaceSteps()
-	re.Len(expectedSteps, 7, "expected 7 steps in create keyspace")
 
 	before := getCreateKeyspaceStepCounts(re)
 
@@ -243,9 +243,9 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceMetrics() {
 	after := getCreateKeyspaceStepCounts(re)
 	for _, step := range expectedSteps {
 		re.Contains(after, step, "metric should have step %q", step)
-		re.GreaterOrEqual(after[step], before[step]+1,
-			"step %q: after (%d) should be >= before (%d) + 1", step, after[step], before[step])
+		re.Equal(before[step]+1, after[step], "step %q should be observed once", step)
 	}
+	re.NotContains(after, StepUpdateKeyspaceGroup)
 }
 
 func makeCreateKeyspaceByIDRequests(count int) []*CreateKeyspaceByIDRequest {
@@ -317,9 +317,31 @@ func (suite *keyspaceTestSuite) saveKeyspaceGroup(group *endpoint.KeyspaceGroup)
 	kgm.putKeyspaceGroupToCacheLocked(group)
 }
 
+type keyspaceLabelerCluster struct {
+	core.ClusterInformer
+	regionLabeler *labeler.RegionLabeler
+}
+
+func (*keyspaceLabelerCluster) GetSharedConfig() sc.SharedConfigProvider {
+	return nil
+}
+
+func (c *keyspaceLabelerCluster) GetRegionLabeler() *labeler.RegionLabeler {
+	return c.regionLabeler
+}
+
 func (suite *keyspaceTestSuite) TestCreateKeyspaceWithTransitioningGroup() {
+	re := suite.Require()
 	manager := suite.manager
-	store := manager.store.(endpoint.MetaServiceGroupStorage)
+	store := manager.store.(*endpoint.StorageEndpoint)
+	regionLabeler, err := labeler.NewRegionLabeler(suite.ctx, store, time.Hour)
+	re.NoError(err)
+	manager.cluster = &keyspaceLabelerCluster{regionLabeler: regionLabeler}
+	const skipSplit = "github.com/tikv/pd/pkg/keyspace/skipSplitRegion"
+	re.NoError(failpoint.Disable(skipSplit))
+	suite.T().Cleanup(func() {
+		re.NoError(failpoint.Enable(skipSplit, "return(true)"))
+	})
 	const metaGroupID = "meta-group"
 	manager.mgm = NewMetaServiceGroupManager(store, map[string]string{metaGroupID: "addr1"}, nil)
 	enabled := true
@@ -351,6 +373,11 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceWithTransitioningGroup() {
 				CreateTime: 123,
 			}
 			checkRollback := func(name string, id uint32) {
+				ruleID := getRegionLabelID(id)
+				re.Nil(regionLabeler.GetLabelRule(ruleID))
+				persistedRule, err := store.Load(keypath.RegionLabelKeyPath(ruleID))
+				re.NoError(err)
+				re.Empty(persistedRule)
 				re.NoError(manager.store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
 					found, _, err := manager.store.LoadKeyspaceID(txn, name)
 					re.NoError(err)
@@ -380,12 +407,14 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceWithTransitioningGroup() {
 			created, err := manager.CreateKeyspace(request)
 			re.NoError(err)
 			checkCreateRequest(re, request, created)
-			manager.rollbackKeyspaceCreation(created, true)
+			manager.rollbackKeyspaceCreation(created, true, regionLabeler)
 			_, err = manager.LoadKeyspace(created.GetName())
 			re.NoError(err)
+			re.NotNil(regionLabeler.GetLabelRule(getRegionLabelID(created.GetId())))
 			createdByID, err := manager.CreateKeyspaceByID(byIDRequest)
 			re.NoError(err)
 			checkCreateByIDRequest(re, byIDRequest, createdByID)
+			re.NotNil(regionLabeler.GetLabelRule(getRegionLabelID(explicitID)))
 			group, err := manager.kgm.GetKeyspaceGroupByID(tc.group.ID)
 			re.NoError(err)
 			re.ElementsMatch([]uint32{created.GetId(), explicitID}, group.Keyspaces)
@@ -759,6 +788,54 @@ func (suite *keyspaceTestSuite) TestUpdateKeyspaceState() {
 		re.NoError(err)
 		re.Equal(bootstrapKeyspaceName, name)
 	}
+}
+
+type keyspaceStorageWithCommitHook struct {
+	endpoint.KeyspaceStorage
+	afterCommit func()
+}
+
+func (s *keyspaceStorageWithCommitHook) RunInTxn(ctx context.Context, f func(kv.Txn) error) error {
+	if err := s.KeyspaceStorage.RunInTxn(ctx, f); err != nil {
+		return err
+	}
+	if hook := s.afterCommit; hook != nil {
+		s.afterCommit = nil
+		hook()
+	}
+	return nil
+}
+
+func (suite *keyspaceTestSuite) TestUpdateKeyspaceStateRejectsReusedID() {
+	re := suite.Require()
+	manager := suite.manager
+	const originalName, replacementName = "original", "replacement"
+	original, err := manager.CreateKeyspace(&CreateKeyspaceRequest{Name: originalName, CreateTime: 1})
+	re.NoError(err)
+	id := original.GetId()
+
+	store := &keyspaceStorageWithCommitHook{KeyspaceStorage: manager.store}
+	manager.store = store
+	store.afterCommit = func() {
+		// The pending name-based update has resolved the original ID.
+		_, err := manager.UpdateKeyspaceStateByID(id, keyspacepb.KeyspaceState_DISABLED, 2)
+		re.NoError(err)
+		_, err = manager.UpdateKeyspaceStateByID(id, keyspacepb.KeyspaceState_ARCHIVED, 3)
+		re.NoError(err)
+		_, err = manager.kgm.RemoveKeyspacesFromGroup(suite.ctx, constant.DefaultKeyspaceGroupID, manager, nil, []uint32{id})
+		re.NoError(err)
+		_, err = manager.CreateKeyspaceByID(&CreateKeyspaceByIDRequest{ID: &id, Name: replacementName, CreateTime: 4})
+		re.NoError(err)
+	}
+
+	meta, err := manager.UpdateKeyspaceState(originalName, keyspacepb.KeyspaceState_DISABLED, 5)
+	re.ErrorIs(err, errs.ErrKeyspaceNotFound)
+	re.Nil(meta)
+	loaded, err := manager.LoadKeyspaceByID(id)
+	re.NoError(err)
+	re.Equal(replacementName, loaded.GetName())
+	re.Equal(keyspacepb.KeyspaceState_ENABLED, loaded.GetState())
+	re.Equal(int64(4), loaded.GetStateChangedAt())
 }
 
 func (suite *keyspaceTestSuite) TestLoadRangeKeyspace() {
