@@ -404,10 +404,11 @@ func (gtb *GroupTokenBucket) balanceSlotTokens(
 			allocationMap[id] += avg
 		}
 	}
-	// Group debt also gates the floor for recreated slots. Refill keeps its pre-floor allocation.
+	// Group debt also gates the floor for recreated slots. Refill keeps its pre-floor allocation,
+	// so the requester's debt is checked after its share of this round's refill.
 	var refillAllocation map[uint64]float64
 	if requester, ok := gtb.tokenSlots[clientUniqueID]; ok && adjustDemand && requiredToken > 0 && requesterIdle &&
-		requester.curTokenCapacity >= -basicFillRate*targetPeriod.Seconds() &&
+		requester.curTokenCapacity+tokensForBalance*(allocationMap[clientUniqueID]/allocationBudget) >= -basicFillRate*targetPeriod.Seconds() &&
 		gtb.Tokens >= -allocationBudget*maxTargetPeriod.Seconds() &&
 		allocationMap[clientUniqueID] < basicFillRate {
 		if tokensForBalance != 0 {

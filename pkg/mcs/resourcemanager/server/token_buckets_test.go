@@ -898,11 +898,14 @@ func TestBalanceSlotTokensRequesterInDebtIsNotFloored(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		capacity  float64
+		refill    float64
 		wantFill  float64
 		wantOther float64
 	}{
-		{"debt within a target period", -2500, 500, 500},
-		{"debt above a target period", -2501, 1, 500 + 499.0/3},
+		{"debt within a target period", -2500, 0, 500, 500},
+		{"debt above a target period", -2501, 0, 1, 500 + 499.0/3},
+		// The requester's share of this refill brings its balance back within a target period.
+		{"debt repaid by the current refill", -2501, 4000, 500, 500},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			re := require.New(t)
@@ -921,7 +924,7 @@ func TestBalanceSlotTokensRequesterInDebtIsNotFloored(t *testing.T) {
 			requester.lastTokenCapacity = tc.capacity
 			gtb.tokenSlots[requesterID] = requester
 			mockRUTracker(gtb, requesterID, 1, now)
-			gtb.balanceSlotTokens(now, requesterID, 10, 0, 5000)
+			gtb.balanceSlotTokens(now, requesterID, 10, tc.refill, 5000)
 			re.InDelta(tc.wantFill, gtb.tokenSlots[requesterID].fillRate, 1e-9)
 			for clientID := uint64(1); clientID <= 3; clientID++ {
 				re.InDelta(tc.wantOther, gtb.tokenSlots[clientID].fillRate, 1e-9, "client %d", clientID)
