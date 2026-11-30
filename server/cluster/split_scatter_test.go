@@ -126,11 +126,24 @@ func TestResetPreparedAndResetRegionCacheForwardsToScheduling(t *testing.T) {
 	re.Equal(1, forwarded)
 	re.False(cluster.GetCoordinator().GetPrepareChecker().IsPrepared())
 	re.Zero(cluster.GetTotalRegionCount())
-	region := newSplitScatterRegion(100, nil, []byte("m"), 0)
-	re.NoError(cluster.HandleRegionHeartbeat(region))
-	re.NoError(cluster.ResetSchedulingRegionCache(t.Context()))
-	re.Equal(2, forwarded)
-	re.Same(region, cluster.GetRegion(region.GetID()))
+}
+
+func TestResetRegionCacheResetsPrepared(t *testing.T) {
+	t.Run("before coordinator initialization", func(t *testing.T) {
+		sc := &schedulingController{BasicCluster: core.NewBasicCluster()}
+		sc.PutRegion(core.NewTestRegionInfo(1, 1, nil, nil))
+		sc.ResetRegionCache()
+		require.Zero(t, sc.GetTotalRegionCount())
+	})
+	t.Run("prepared coordinator", func(t *testing.T) {
+		cluster, _ := newSplitScatterTestCluster(t)
+		checker := cluster.GetCoordinator().GetPrepareChecker()
+		require.True(t, checker.IsPrepared())
+		require.Positive(t, cluster.GetTotalRegionCount())
+		cluster.ResetRegionCache()
+		require.False(t, checker.IsPrepared())
+		require.Zero(t, cluster.GetTotalRegionCount())
+	})
 }
 
 func TestResetPreparedWaitsForRemovingStoreRegions(t *testing.T) {

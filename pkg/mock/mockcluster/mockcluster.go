@@ -91,11 +91,6 @@ func NewCluster(ctx context.Context, opts *config.PersistOptions) *Cluster {
 	return c
 }
 
-// Context returns the cluster context.
-func (mc *Cluster) Context() context.Context {
-	return mc.ctx
-}
-
 // GetStoreConfig returns the store config.
 func (mc *Cluster) GetStoreConfig() sc.StoreConfigProvider {
 	return mc.PersistOptions.GetStoreConfig()

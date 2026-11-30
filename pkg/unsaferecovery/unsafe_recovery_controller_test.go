@@ -16,10 +16,9 @@
 package unsaferecovery
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -50,29 +49,12 @@ func TestMain(m *testing.M) {
 
 type resetTrackingCluster struct {
 	*mockcluster.Cluster
-	localResetCalls int
-	resetCalls      int
-	resetErr        error
-	resetContext    context.Context
-	onLocalReset    func()
-	onReset         func()
+	onReset func()
 }
 
-func (c *resetTrackingCluster) ResetPreparedAndRegionCache() {
-	c.localResetCalls++
-	if c.onLocalReset != nil {
-		c.onLocalReset()
-	}
-	c.ResetRegionCache()
-}
-
-func (c *resetTrackingCluster) ResetSchedulingRegionCache(ctx context.Context) error {
-	c.resetCalls++
-	c.resetContext = ctx
-	if c.onReset != nil {
-		c.onReset()
-	}
-	return c.resetErr
+func (c *resetTrackingCluster) ResetRegionCache() {
+	c.onReset()
+	c.Cluster.ResetRegionCache()
 }
 
 func newStoreHeartbeat(storeID uint64, report *pdpb.StoreReport) *pdpb.StoreHeartbeatRequest {
@@ -2040,142 +2022,104 @@ type legacyCluster struct {
 }
 
 func TestLegacyControllerFinishesWithRegionCacheReset(t *testing.T) {
+	for _, modified := range []bool{false, true} {
+		t.Run(fmt.Sprintf("modified=%t", modified), func(t *testing.T) {
+			re := require.New(t)
+			cluster := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
+			region := core.NewTestRegionInfo(1, 1, nil, nil)
+			cluster.PutRegion(region)
+			recoveryController := NewController(legacyCluster{cluster})
+			recoveryController.stage = ExitForceLeader
+			recoveryController.recoveryStartStep = 1
+			recoveryController.step = 2
+			if modified {
+				recoveryController.step++
+			}
+			recoveryController.timeout = time.Now().Add(time.Minute)
+			recoveryController.storeReports[1] = nil
+			recoveryController.HandleStoreHeartbeat(
+				newStoreHeartbeat(1, &pdpb.StoreReport{Step: recoveryController.step}),
+				&pdpb.StoreHeartbeatResponse{},
+			)
+			re.Equal(Finished, recoveryController.GetStage())
+			if modified {
+				re.Zero(cluster.GetTotalRegionCount())
+			} else {
+				re.Same(region, cluster.GetRegion(region.GetID()))
+			}
+			re.Equal(8, int(Finished))
+			re.Equal(9, int(Failed))
+		})
+	}
+}
+
+func TestFinishDoesNotHoldControllerLockDuringCacheReset(t *testing.T) {
 	re := require.New(t)
-	cluster := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
-	cluster.PutRegion(core.NewTestRegionInfo(1, 1, nil, nil))
+	resetStarted, finishReset := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(finishReset) })
+	t.Cleanup(release)
+	cluster := &resetTrackingCluster{
+		Cluster: mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions()),
+		onReset: func() {
+			close(resetStarted)
+			<-finishReset
+		},
+	}
 	recoveryController := NewController(legacyCluster{cluster})
 	recoveryController.stage = ExitForceLeader
 	recoveryController.recoveryStartStep = 1
 	recoveryController.step = 3
 	recoveryController.timeout = time.Now().Add(time.Minute)
 	recoveryController.storeReports[1] = nil
-	recoveryController.HandleStoreHeartbeat(
-		newStoreHeartbeat(1, &pdpb.StoreReport{Step: recoveryController.step}),
-		&pdpb.StoreHeartbeatResponse{},
-	)
-	re.Equal(Finished, recoveryController.GetStage())
-	re.Zero(cluster.GetTotalRegionCount())
-	re.Equal(8, int(Finished))
-	re.Equal(9, int(Failed))
-}
-
-func TestFinishRetriesCacheResetBeforeLeavingRunningStage(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	cluster := &resetTrackingCluster{
-		Cluster:  mockcluster.NewCluster(ctx, mockconfig.NewTestOptions()),
-		resetErr: errors.New("scheduling cache reset failed"),
+	heartbeat := newStoreHeartbeat(1, &pdpb.StoreReport{Step: recoveryController.step})
+	handleDone := make(chan struct{})
+	go func() {
+		defer close(handleDone)
+		recoveryController.HandleStoreHeartbeat(heartbeat, &pdpb.StoreHeartbeatResponse{})
+	}()
+	t.Cleanup(func() {
+		release()
+		<-handleDone
+	})
+	select {
+	case <-resetStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cache invalidation did not start")
 	}
-	recoveryController := NewControllerWithCacheReset(cluster)
-	recoveryController.stage = ExitForceLeader
-	recoveryController.recoveryStartStep = 1
-	recoveryController.step = 3
-	recoveryController.timeout = time.Now().Add(time.Minute)
-	recoveryController.storeReports[1] = nil
 
-	recoveryController.HandleStoreHeartbeat(
-		newStoreHeartbeat(1, &pdpb.StoreReport{Step: recoveryController.step}),
-		&pdpb.StoreHeartbeatResponse{},
-	)
-
-	re.Equal(1, cluster.resetCalls)
-	re.Equal(1, cluster.localResetCalls)
-	_, hasDeadline := cluster.resetContext.Deadline()
-	re.True(hasDeadline)
-	re.True(recoveryController.IsRunning())
-	re.Equal(Resetting, recoveryController.GetStage())
-
-	recoveryController.timeout = time.Now().Add(-time.Second)
-	status := recoveryController.Show()
-	re.Equal(Resetting, recoveryController.GetStage())
-	re.Contains(status[len(status)-1].Info, "Resetting region cache")
-	re.Contains(status[len(status)-1].Details[0], "scheduling cache reset failed")
-	re.ErrorContains(recoveryController.AbortFailedStoresRemoval(), "resetting region cache")
-
-	region := core.NewTestRegionInfo(1, 1, nil, nil)
-	cluster.PutRegion(region)
-	recoveryController.HandleStoreHeartbeat(
-		newStoreHeartbeat(1, &pdpb.StoreReport{}),
-		&pdpb.StoreHeartbeatResponse{},
-	)
-	re.Equal(2, cluster.resetCalls)
-	re.Equal(1, cluster.localResetCalls)
-	re.Same(region, cluster.GetRegion(region.GetID()))
-	re.Equal(Resetting, recoveryController.GetStage())
-
-	cluster.resetErr = nil
-	recoveryController.HandleStoreHeartbeat(
-		newStoreHeartbeat(1, &pdpb.StoreReport{}),
-		&pdpb.StoreHeartbeatResponse{},
-	)
-	re.Equal(3, cluster.resetCalls)
-	re.Equal(1, cluster.localResetCalls)
-	re.Same(region, cluster.GetRegion(region.GetID()))
-	re.Equal(Finished, recoveryController.GetStage())
-}
-
-func TestFinishDoesNotHoldControllerLockDuringCacheReset(t *testing.T) {
-	for _, phase := range []string{"local", "remote"} {
-		t.Run(phase, func(t *testing.T) {
-			re := require.New(t)
-			ctx := t.Context()
-
-			resetStarted := make(chan struct{})
-			finishReset := make(chan struct{})
-			cluster := &resetTrackingCluster{Cluster: mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())}
-			onReset := func() {
-				close(resetStarted)
-				<-finishReset
-			}
-			if phase == "local" {
-				cluster.onLocalReset = onReset
-			} else {
-				cluster.onReset = onReset
-			}
-			recoveryController := NewControllerWithCacheReset(cluster)
-			recoveryController.stage = ExitForceLeader
-			recoveryController.recoveryStartStep = 1
-			recoveryController.step = 3
-			recoveryController.timeout = time.Now().Add(time.Minute)
-			recoveryController.storeReports[1] = nil
-
-			handleDone := make(chan struct{})
-			go func() {
-				recoveryController.HandleStoreHeartbeat(
-					newStoreHeartbeat(1, &pdpb.StoreReport{Step: recoveryController.step}),
-					&pdpb.StoreHeartbeatResponse{},
-				)
-				close(handleDone)
-			}()
-			<-resetStarted
-			// A concurrent heartbeat must not start another cache reset.
-			recoveryController.HandleStoreHeartbeat(newStoreHeartbeat(1, &pdpb.StoreReport{}), &pdpb.StoreHeartbeatResponse{})
-
-			isRunningDone := make(chan bool, 1)
-			go func() {
-				isRunningDone <- recoveryController.IsRunning()
-			}()
-			lockWasAvailable := false
-			select {
-			case running := <-isRunningDone:
-				lockWasAvailable = running
-			case <-time.After(100 * time.Millisecond):
-			}
-
-			close(finishReset)
-			<-handleDone
-			if !lockWasAvailable {
-				select {
-				case <-isRunningDone:
-				default:
-				}
-			}
-			re.True(lockWasAvailable)
-			re.Equal(1, cluster.localResetCalls)
-			re.Equal(1, cluster.resetCalls)
-		})
+	type statusSnapshot struct {
+		stage    stage
+		running  bool
+		abortErr error
+		info     string
 	}
+	statusDone := make(chan statusSnapshot, 1)
+	go func() {
+		result := statusSnapshot{
+			stage:    recoveryController.GetStage(),
+			running:  recoveryController.IsRunning(),
+			abortErr: recoveryController.AbortFailedStoresRemoval(),
+		}
+		status := recoveryController.Show()
+		result.info = status[len(status)-1].Info
+		// A later heartbeat must not repeat the cache invalidation.
+		recoveryController.HandleStoreHeartbeat(newStoreHeartbeat(1, nil), &pdpb.StoreHeartbeatResponse{})
+		statusDone <- result
+	}()
+	select {
+	case status := <-statusDone:
+		re.Equal(Finished, status.stage)
+		re.False(status.running)
+		re.ErrorContains(status.abortErr, "no ongoing unsafe recovery")
+		re.Equal("Unsafe recovery Finished", status.info)
+	case <-time.After(5 * time.Second):
+		release()
+		<-handleDone
+		<-statusDone
+		t.Fatal("recovery status blocked on cache invalidation")
+	}
+	release()
+	<-handleDone
 }
 
 func TestRunning(t *testing.T) {
