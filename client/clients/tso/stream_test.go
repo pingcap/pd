@@ -101,9 +101,10 @@ func TestTSOStreamBuild(t *testing.T) {
 						return
 					}
 					code := codes.DeadlineExceeded
-					if mode == "cancel" {
+					switch mode {
+					case "cancel":
 						code = codes.Canceled
-					} else if mode == "rpc-error" {
+					case "rpc-error":
 						code = codes.Unavailable
 					}
 					require.Equal(t, code, status.Code(err))
