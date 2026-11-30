@@ -181,6 +181,8 @@ func (o *Operator) hasReciprocalMergeRegion(other *Operator) bool {
 	return o.GetRelatedMergeRegion() == other.RegionID() && other.GetRelatedMergeRegion() == o.RegionID()
 }
 
+// findMergeRegionStep returns the first MergeRegion step. A MergeRegion wrapped
+// in another OpStep type is not readable here.
 func (o *Operator) findMergeRegionStep() (MergeRegion, bool) {
 	for _, step := range o.steps {
 		switch mr := step.(type) {
@@ -195,33 +197,21 @@ func (o *Operator) findMergeRegionStep() (MergeRegion, bool) {
 	return MergeRegion{}, false
 }
 
-// hasCompatibleMergeSteps reports whether two reciprocal merge operators
-// describe complementary halves of the same directed merge. Synthetic
-// operators that carry RelatedMergeRegion without MergeRegion steps remain
-// compatible with each other, whereas operators with MergeRegion steps must
-// agree on FromRegion/ToRegion IDs and carry opposite IsPassive roles.
+// hasCompatibleMergeSteps reports whether two reciprocal merge operators can be
+// halves of the same directed merge. Every MergeRegion step found must connect
+// the two operators' regions in the direction its IsPassive role implies, and
+// the two halves must have opposite roles. An operator without a readable
+// MergeRegion step relies on its reciprocal RelatedMergeRegion metadata.
 func (o *Operator) hasCompatibleMergeSteps(other *Operator) bool {
 	s1, ok1 := o.findMergeRegionStep()
 	s2, ok2 := other.findMergeRegionStep()
-	if !ok1 && !ok2 {
-		return true
-	}
-	if ok1 != ok2 {
+	if ok1 && !s1.connects(o.RegionID(), other.RegionID()) {
 		return false
 	}
-	if s1.FromRegion.GetId() == 0 || s1.ToRegion.GetId() == 0 {
+	if ok2 && !s2.connects(other.RegionID(), o.RegionID()) {
 		return false
 	}
-	if s1.FromRegion.GetId() != s2.FromRegion.GetId() || s1.ToRegion.GetId() != s2.ToRegion.GetId() {
-		return false
-	}
-	if s1.IsPassive == s2.IsPassive {
-		return false
-	}
-	if s1.IsPassive {
-		return o.RegionID() == s1.ToRegion.GetId() && other.RegionID() == s1.FromRegion.GetId()
-	}
-	return o.RegionID() == s1.FromRegion.GetId() && other.RegionID() == s1.ToRegion.GetId()
+	return !ok1 || !ok2 || s1.IsPassive != s2.IsPassive
 }
 
 func (o *Operator) isPairedMergeOperator(other *Operator) bool {

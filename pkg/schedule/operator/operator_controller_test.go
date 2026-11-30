@@ -2028,6 +2028,101 @@ func (suite *operatorControllerTestSuite) TestReplaceMergeOperatorPreservesNewOp
 		re.False(ok)
 	})
 
+	suite.Run("pairs MergeRegion steps wrapped in another OpStep", func() {
+		wrappers := []struct {
+			name string
+			wrap func(MergeRegion) OpStep
+		}{
+			{"embedded value", func(mr MergeRegion) OpStep { return struct{ MergeRegion }{mr} }},
+			{"embedded pointer", func(mr MergeRegion) OpStep { return struct{ *MergeRegion }{&mr} }},
+			{"embedded interface", func(mr MergeRegion) OpStep { return struct{ OpStep }{mr} }},
+		}
+		newOp := func(region *core.RegionInfo, step OpStep) *Operator {
+			return NewOperator("manual-merge", "test", region.GetID(), region.GetRegionEpoch(), OpMerge, 10, step)
+		}
+		setRelated := func(a, b *Operator) {
+			a.SetAdditionalInfo(string(RelatedMergeRegion), strconv.FormatUint(b.RegionID(), 10))
+			b.SetAdditionalInfo(string(RelatedMergeRegion), strconv.FormatUint(a.RegionID(), 10))
+		}
+		syncPair := func(a, b *Operator) { a.Sync(b) }
+		addWaiting := func(c *Controller, a, b *Operator) bool { return c.AddWaitingOperator(a, b) == 2 }
+		addBatch := func(c *Controller, a, b *Operator) bool { return c.AddOperator(a, b) }
+		addSplit := func(c *Controller, a, b *Operator) bool { return c.AddOperator(a) && c.AddOperator(b) }
+
+		for _, tc := range []struct {
+			name string
+			pair func(a, b *Operator)
+			add  func(c *Controller, a, b *Operator) bool
+		}{
+			{"synced waiting", syncPair, addWaiting},
+			{"synced batch", syncPair, addBatch},
+			{"synced split", syncPair, addSplit},
+			{"unsynced waiting", setRelated, addWaiting},
+			{"unsynced batch", setRelated, addBatch},
+			{"unsynced split", setRelated, addSplit},
+		} {
+			for _, w := range wrappers {
+				for _, wrapPassive := range []bool{false, true} {
+					for _, removePassive := range []bool{false, true} {
+						suite.Run(fmt.Sprintf("%s/%s/wrap passive %v/remove passive %v", tc.name, w.name, wrapPassive, removePassive), func() {
+							re := suite.Require()
+							_, controller, source, target := newSetup()
+							activeStep := MergeRegion{FromRegion: source.GetMeta(), ToRegion: target.GetMeta()}
+							passiveStep := MergeRegion{FromRegion: source.GetMeta(), ToRegion: target.GetMeta(), IsPassive: true}
+							active, passive := newOp(source, w.wrap(activeStep)), newOp(target, passiveStep)
+							if wrapPassive {
+								active, passive = newOp(source, activeStep), newOp(target, w.wrap(passiveStep))
+							}
+							tc.pair(active, passive)
+							re.True(tc.add(controller, active, passive))
+							re.Same(active, controller.GetOperator(source.GetID()))
+							re.Same(passive, controller.GetOperator(target.GetID()))
+
+							removed, partner := active, passive
+							if removePassive {
+								removed, partner = passive, active
+							}
+							re.True(controller.RemoveOperator(removed))
+							re.Equal(CANCELED, partner.Status())
+							re.Equal(uint64(0), controller.OperatorCount(OpMerge))
+						})
+					}
+				}
+			}
+		}
+
+		// A wrapped half does not bypass the check on the readable half.
+		for _, w := range wrappers {
+			suite.Run(w.name+"/rejects readable step with wrong regions", func() {
+				re := suite.Require()
+				cluster, controller, source, target := newSetup()
+				extra := suite.newRegionInfo(303, "3c", "3d", 10, 10, []uint64{305, 1}, []uint64{306, 2})
+				cluster.PutRegion(extra)
+				activeStep := MergeRegion{FromRegion: source.GetMeta(), ToRegion: target.GetMeta()}
+				passiveStep := MergeRegion{FromRegion: source.GetMeta(), ToRegion: target.GetMeta(), IsPassive: true}
+				for _, steps := range [][2]OpStep{
+					{MergeRegion{FromRegion: source.GetMeta(), ToRegion: extra.GetMeta()}, w.wrap(passiveStep)},
+					{w.wrap(activeStep), MergeRegion{FromRegion: extra.GetMeta(), ToRegion: target.GetMeta(), IsPassive: true}},
+					{MergeRegion{FromRegion: target.GetMeta(), ToRegion: source.GetMeta()}, w.wrap(passiveStep)},
+				} {
+					a, b := newOp(source, steps[0]), newOp(target, steps[1])
+					setRelated(a, b)
+					re.Equal(0, controller.AddWaitingOperator(a, b))
+					re.Equal(CANCELED, a.Status())
+					re.Equal(CANCELED, b.Status())
+
+					a, b = newOp(source, steps[0]), newOp(target, steps[1])
+					setRelated(a, b)
+					re.True(addSplit(controller, a, b))
+					re.False(a.isPairedMergeOperator(b))
+					re.True(controller.RemoveOperator(a))
+					re.Equal(STARTED, b.Status())
+					re.True(controller.RemoveOperator(b))
+				}
+			})
+		}
+	})
+
 	suite.Run("replacing partner after publishing second merge operator before start keeps counts balanced", func() {
 		re := suite.Require()
 		unexpectedFP := "github.com/tikv/pd/pkg/schedule/operator/unexpectedOperator"
