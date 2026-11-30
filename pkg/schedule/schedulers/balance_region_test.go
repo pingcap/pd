@@ -29,6 +29,7 @@ import (
 	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
+	"github.com/tikv/pd/pkg/schedule/filter"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/plan"
 	"github.com/tikv/pd/pkg/schedule/types"
@@ -1028,6 +1029,13 @@ func TestBalanceRegionRejectedFollowerDoesNotBlockLeader(t *testing.T) {
 							tc.UpdateStoreRegionSize(6, tc.GetStoreRegionSize(1)-1)
 						}
 						// Include a source whose retry quota has already attenuated to one.
+						if rejection == "no target" {
+							// Distinct failures must leave an opportunity for the leader role.
+							for id := uint64(200); id < 210; id++ {
+								candidate := rejected.Clone(core.WithNewRegionID(id))
+								cluster.followers = append(cluster.followers, candidate)
+							}
+						}
 						sb.limits[1] = retryLimit
 						ops, _ = sb.Schedule(cluster, false)
 						re.Len(ops, 1)
@@ -1328,6 +1336,95 @@ func TestBalanceRegionIdleRetryQuota(t *testing.T) {
 					re.LessOrEqual(cluster.regionChecks, int(storeCount-1)*retryLimit)
 					t.Logf("retry quota: %d; candidates checked: %d", retryLimit, cluster.regionChecks)
 				}
+			})
+		}
+	}
+}
+
+// TestBalanceRegionPlacementRetryQuota bounds work when lower-scoring stores cannot accept a Region.
+func TestBalanceRegionPlacementRetryQuota(t *testing.T) {
+	for _, placementRules := range []bool{false, true} {
+		for _, scoreVersion := range []string{"v1", "v2"} {
+			t.Run(fmt.Sprintf("placement=%t/score=%s", placementRules, scoreVersion), func(t *testing.T) {
+				re := require.New(t)
+				cancel, _, tc, oc := prepareSchedulersTest(false)
+				defer cancel()
+				tc.SetEnablePlacementRules(placementRules)
+				tc.SetMaxReplicasWithLabel(placementRules, 3, "zone")
+				tc.SetRegionScoreFormulaVersion(scoreVersion)
+				tc.SetTolerantSizeRatio(1)
+				const storeCount = uint64(60)
+				for id := uint64(1); id <= storeCount; id++ {
+					zone := "a"
+					if id > 50 {
+						zone = "b"
+						if id%2 == 0 {
+							zone = "c"
+						}
+					}
+					tc.AddLabelsStore(id, 0, map[string]string{"zone": zone})
+				}
+				for id := uint64(1); id <= 5000; id++ {
+					source := (id-1)%50 + 1
+					peer := uint64(51) + 2*((source-1)/10)
+					region := tc.AddLeaderRegion(id, source, peer, peer+1)
+					tc.PutRegion(region.Clone(core.SetApproximateSize(100), core.SetApproximateKeys(2000)))
+				}
+				for id := uint64(1); id <= storeCount; id++ {
+					tc.UpdateStoreStatus(id)
+					stats := &pdpb.StoreStats{
+						Capacity: 20 * units.GiB, UsedSize: 18 * units.GiB, Available: 2 * units.GiB,
+					}
+					if id > 50 {
+						stats = &pdpb.StoreStats{
+							Capacity: 400 * units.GiB, UsedSize: 180 * units.GiB, Available: 220 * units.GiB,
+						}
+					}
+					tc.PutStore(tc.GetStore(id).Clone(core.SetNewStoreStats(stats)))
+				}
+
+				// Score-improving targets either hold peers or would lose a zone.
+				region := tc.GetRegion(1)
+				solver := newSolver(plan.NewBalanceSchedulerPlan(), constant.NewScheduleKind(constant.RegionKind, constant.BySize), tc, oc.GetOpInfluence(tc.GetBasicCluster()))
+				solver.Source, solver.Region = tc.GetStore(1), region
+				solver.Target = tc.GetStore(2)
+				re.LessOrEqual(solver.sourceStoreScore(""), solver.targetStoreScore(""))
+				solver.Target = tc.GetStore(51)
+				re.Greater(solver.sourceStoreScore(""), solver.targetStoreScore(""))
+				re.NotNil(region.GetStorePeer(51))
+				re.NotNil(region.GetStorePeer(52))
+				safeguard := filter.NewPlacementSafeguard("test", tc.GetSchedulerConfig(), tc.GetBasicCluster(), tc.GetRuleManager(), region, tc.GetStore(1), tc.GetRuleManager().FitRegion(tc, region))
+				re.True(safeguard.Target(tc.GetSchedulerConfig(), tc.GetStore(2)).IsOK())
+				for id := uint64(53); id <= storeCount; id++ {
+					re.False(safeguard.Target(tc.GetSchedulerConfig(), tc.GetStore(id)).IsOK())
+				}
+
+				cluster := &balanceRegionSampler{Cluster: tc}
+				scheduler, err := CreateScheduler(types.BalanceRegionScheduler, oc, storage.NewStorageWithMemoryBackend(),
+					ConfigSliceDecoder(types.BalanceRegionScheduler, []string{"", ""}))
+				re.NoError(err)
+				for range 4 {
+					ops, _ := scheduler.Schedule(cluster, false)
+					re.Empty(ops)
+				}
+				for id := uint64(1); id <= 50; id++ {
+					re.Equal(1, scheduler.(*balanceRegionScheduler).limits[id])
+				}
+				// Each store has only leaders or followers. Quota one retains one fallback.
+				const maxChecks = 2 * int(storeCount-1)
+				cluster.regionChecks = 0
+				ops, _ := scheduler.Schedule(cluster, false)
+				re.Empty(ops)
+				re.Positive(cluster.regionChecks)
+				re.LessOrEqual(cluster.regionChecks, maxChecks)
+				t.Logf("quota=1, candidates checked: %d", cluster.regionChecks)
+				controller := NewScheduleController(t.Context(), cluster, oc, scheduler)
+				defer controller.Stop()
+				cluster.regionChecks = 0
+				re.Empty(controller.Schedule(false))
+				re.Positive(cluster.regionChecks)
+				re.LessOrEqual(cluster.regionChecks, maxChecks*maxScheduleRetries)
+				t.Logf("controller candidates checked: %d", cluster.regionChecks)
 			})
 		}
 	}

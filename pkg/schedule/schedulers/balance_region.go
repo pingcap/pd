@@ -167,13 +167,16 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 			break
 		}
 		foundRegion := false
-		// Only score rejections spend this budget. Region-specific failures
-		// remain bounded by the per-role sample limit.
+		// Score rejections share the source budget across peer roles.
 		scoreRejectedAttempts := 0
 		var balanceableDeltas map[int64]bool
 		var rejectedRegions []uint64
 		regionFilters := append(baseRegionFilters, filter.NewRegionWitnessFilter(solver.sourceStoreID()))
 		for i, selectRegions := range regionSelectors {
+			// Retain one fallback at quota one, including for region-specific
+			// failures, without checking the whole batch before trying another role.
+			const minRegionAttemptsPerRole = 2
+			regionAttempts := 0
 			if i == 1 {
 				regionFilters = append(regionFilters, pendingFilter)
 			}
@@ -185,6 +188,9 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 					break
 				}
 				for j, region := range regions {
+					if regionAttempts >= max(minRegionAttemptsPerRole, retryLimit) {
+						break
+					}
 					if slices.Contains(rejectedRegions, region.GetID()) {
 						continue
 					}
@@ -210,6 +216,7 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 					if solver.Region == nil {
 						continue
 					}
+					regionAttempts++
 					foundRegion = true
 					log.Debug("select region", zap.String("scheduler", s.GetName()), zap.Uint64("region-id", solver.Region.GetID()))
 					// Skip hot regions.
