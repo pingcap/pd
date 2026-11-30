@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -353,6 +354,41 @@ func TestAffinityAdministrativeCancellation(t *testing.T) {
 			require.ErrorIs(t, tc.run(test.Manager, canceledCtx), context.Canceled)
 		})
 	}
+
+	t.Run("while waiting to skip existing groups", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan error, 1)
+		func() {
+			test.metaMutex.Lock()
+			defer test.metaMutex.Unlock()
+			go func() {
+				_, err := test.CreateAffinityGroupsWithContext(ctx, []GroupKeyRanges{source}, true)
+				result <- err
+			}()
+
+			// Mutex waits do not unblock synctest.Wait. Observe the create
+			// goroutine waiting for the lock before canceling its request.
+			stacks := make([]byte, 64<<10)
+			require.Eventually(t, func() bool {
+				n := runtime.Stack(stacks, true)
+				if n == len(stacks) {
+					stacks = make([]byte, 2*len(stacks))
+					return false
+				}
+				for stack := range strings.SplitSeq(string(stacks[:n]), "\n\n") {
+					header, _, _ := strings.Cut(stack, "\n")
+					if strings.Contains(header, "[sync.Mutex.Lock]") &&
+						strings.Contains(stack, ".(*Manager).CreateAffinityGroupsWithContext(") {
+						return true
+					}
+				}
+				return false
+			}, 5*time.Second, time.Millisecond, "create did not block on metaMutex")
+			cancel()
+		}()
+		require.ErrorIs(t, <-result, context.Canceled)
+	})
 
 	t.Run("between batches", func(t *testing.T) {
 		batchTest := newTargetTestWithStorage(t, t.Context(), storage.NewStorageWithMemoryBackend())
