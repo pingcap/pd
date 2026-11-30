@@ -36,6 +36,28 @@ func newTestCluster(t *testing.T) *cluster {
 	return c
 }
 
+func TestRelativeTiUPHome(t *testing.T) {
+	re := require.New(t)
+	workDir, logDir := t.TempDir(), t.TempDir()
+	t.Chdir(workDir)
+	c := newTestCluster(t)
+	t.Setenv("TIUP_HOME", "relative'home")
+	home := filepath.Join(workDir, "relative'home")
+	re.Equal(filepath.Join(home, "data", c.tag, "port"), c.portFile())
+
+	// TiUP gets the same path although it runs in another directory.
+	originTiUPBin, originLogDir := tiupBin, playgroundLogDir
+	defer func() { tiupBin, playgroundLogDir = originTiUPBin, originLogDir }()
+	script := filepath.Join(logDir, "tiup.sh")
+	re.NoError(os.WriteFile(script, []byte(`printf %s "$TIUP_HOME"`), 0600))
+	tiupBin, playgroundLogDir = "sh "+script, logDir
+	c.runPlayground(t.TempDir(), nil)
+	re.Eventually(func() bool {
+		received, err := os.ReadFile(filepath.Join(logDir, c.tag+".log"))
+		return err == nil && string(received) == home
+	}, 10*time.Second, 10*time.Millisecond)
+}
+
 func TestCheckReady(t *testing.T) {
 	re := require.New(t)
 	c := newTestCluster(t)

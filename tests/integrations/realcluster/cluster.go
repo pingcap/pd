@@ -158,12 +158,19 @@ func (c *cluster) matchProcesses(name string, args ...string) (bool, error) {
 	return err == nil, err
 }
 
-func (c *cluster) dataDir() string {
-	tiupHome := os.Getenv("TIUP_HOME")
-	if tiupHome == "" {
-		tiupHome = filepath.Join(os.Getenv("HOME"), ".tiup")
+// tiupHome returns an absolute path, because TiUP runs in another working directory.
+func (c *cluster) tiupHome() string {
+	home := os.Getenv("TIUP_HOME")
+	if home == "" {
+		home = filepath.Join(os.Getenv("HOME"), ".tiup")
 	}
-	return filepath.Join(tiupHome, "data", c.tag)
+	home, err := filepath.Abs(home)
+	c.re.NoError(err)
+	return home
+}
+
+func (c *cluster) dataDir() string {
+	return filepath.Join(c.tiupHome(), "data", c.tag)
 }
 
 // portFile is written by the playground of this cluster when it starts.
@@ -240,14 +247,18 @@ func (c *cluster) deploy() {
 		re.NoError(err)
 	}
 
+	c.runPlayground(repoRoot, playgroundOpts)
+}
+
+func (c *cluster) runPlayground(repoRoot string, playgroundOpts []string) {
 	cmd := fmt.Sprintf(`%s playground nightly %s %s > %s 2>&1 & `,
 		tiupBin,
 		strings.Join(playgroundOpts, " "),
 		buildBinPathsOpts(c.mode == "ms"),
 		filepath.Join(playgroundLogDir, c.tag+".log"),
 	)
-	_, err = runCommandWithOutputInDir(cmd, repoRoot)
-	re.NoError(err)
+	_, err := runCommandWithOutputInDir(cmd, repoRoot, "TIUP_HOME="+c.tiupHome())
+	c.re.NoError(err)
 }
 
 func (c *cluster) waitReady() {

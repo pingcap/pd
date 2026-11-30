@@ -46,9 +46,10 @@ func runCommandWithOutput(cmdStr string) (string, error) {
 	return runCommandWithOutputInDir(cmdStr, "")
 }
 
-func runCommandWithOutputInDir(cmdStr, dir string) (string, error) {
+func runCommandWithOutputInDir(cmdStr, dir string, env ...string) (string, error) {
 	cmd := exec.Command("sh", "-c", cmdStr)
 	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), env...)
 	log.Info(cmd.String())
 	bytes, err := cmd.Output()
 	if err != nil {
