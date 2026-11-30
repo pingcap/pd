@@ -28,7 +28,6 @@ import (
 
 	"github.com/pingcap/log"
 
-	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/utils/grpcutil"
 )
@@ -186,16 +185,4 @@ func (bs *BaseServer) CloseClientConns() {
 		}
 		return true
 	})
-}
-
-// CloseBackendClients closes the etcd and HTTP clients after service loops stop.
-func (bs *BaseServer) CloseBackendClients() {
-	if bs.etcdClient != nil {
-		if err := bs.etcdClient.Close(); err != nil {
-			log.Error("close etcd client meet error", errs.ZapError(errs.ErrCloseEtcdClient, err))
-		}
-	}
-	if bs.httpClient != nil {
-		bs.httpClient.CloseIdleConnections()
-	}
 }

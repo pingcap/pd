@@ -16,7 +16,6 @@ package config
 
 import (
 	"encoding/json"
-	"path/filepath"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -24,9 +23,6 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
-	"go.uber.org/zap"
-
-	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/core/storelimit"
 	sc "github.com/tikv/pd/pkg/schedule/config"
@@ -307,16 +303,4 @@ func TestRedactInfoLogDefault(t *testing.T) {
 		re.NoError(cfg.adjust(&meta))
 		re.Equal(tc.expected, cfg.Security.RedactInfoLog, tc.data)
 	}
-}
-
-func TestInitLogger(t *testing.T) {
-	restore := log.ReplaceGlobals(zap.NewNop(), &log.ZapProperties{Level: zap.NewAtomicLevel()})
-	t.Cleanup(restore)
-	cfg := NewConfig()
-	cfg.Log.File.Filename = filepath.Join(t.TempDir(), "service.log")
-	require.NoError(t, cfg.InitLogger())
-	require.Equal(t, 300, cfg.Log.File.MaxSize)
-	require.NotNil(t, cfg.Logger)
-	require.NotNil(t, cfg.LogProps)
-	require.Same(t, cfg.Logger, log.L())
 }

@@ -24,7 +24,6 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
-	pingcaperrors "github.com/pingcap/errors"
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/errs"
@@ -69,17 +68,6 @@ func StringToZapLogLevel(level string) zapcore.Level {
 		return zapcore.InfoLevel
 	}
 	return zapcore.InfoLevel
-}
-
-// SetLogLevel updates the configuration and global logger after validating the level.
-func SetLogLevel(cfg *log.Config, level string) error {
-	if !IsLevelLegal(level) {
-		return pingcaperrors.Errorf("log level %s is illegal", level)
-	}
-	cfg.Level = level
-	log.SetLevel(StringToZapLogLevel(level))
-	log.Warn("log level changed", zap.String("level", log.GetLevel().String()))
-	return nil
 }
 
 // SetupLogger setup the logger.

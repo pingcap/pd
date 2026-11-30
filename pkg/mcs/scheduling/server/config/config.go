@@ -43,7 +43,6 @@ import (
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/configutil"
 	"github.com/tikv/pd/pkg/utils/grpcutil"
-	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/metricutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 )
@@ -181,20 +180,6 @@ func (c *Config) GetAdvertiseListenAddr() string {
 // GetTLSConfig returns the TLS config.
 func (c *Config) GetTLSConfig() *grpcutil.TLSConfig {
 	return &c.Security.TLSConfig
-}
-
-// GetMetricConfig returns the metric config.
-func (c *Config) GetMetricConfig() *metricutil.MetricConfig {
-	return &c.Metric
-}
-
-// InitLogger initializes the configured logger and installs it as the global logger.
-func (c *Config) InitLogger() error {
-	if err := logutil.SetupLogger(&c.Log, &c.Logger, &c.LogProps, c.Security.RedactInfoLog); err != nil {
-		return err
-	}
-	log.ReplaceGlobals(c.Logger, c.LogProps)
-	return nil
 }
 
 // Clone creates a copy of current config.
