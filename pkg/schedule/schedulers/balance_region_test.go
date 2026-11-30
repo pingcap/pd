@@ -1050,6 +1050,14 @@ type balanceRegionSampler struct {
 	regionChecks   int
 }
 
+func exhaustBalanceRegionAddPeerLimit(t *testing.T, tc *mockcluster.Cluster, storeID uint64) {
+	t.Helper()
+	tc.SetStoreLimit(storeID, storelimit.AddPeer, 0.00006)
+	tc.ResetStoreLimit(storeID, storelimit.AddPeer, 0.000001)
+	require.True(t, tc.GetStore(storeID).GetStoreLimit().Take(storelimit.RegionInfluence[storelimit.AddPeer], storelimit.AddPeer, constant.Medium))
+	require.False(t, tc.GetStore(storeID).IsAvailable(storelimit.AddPeer, constant.Medium))
+}
+
 func (c *balanceRegionSampler) IsRegionHot(region *core.RegionInfo) bool {
 	c.regionChecks++
 	return c.Cluster.IsRegionHot(region)
@@ -1135,10 +1143,7 @@ func TestBalanceRegionSampledFollowerFallback(t *testing.T) {
 							tc.UpdateStoreStatus(5)
 							for _, id := range []uint64{2, 3} {
 								// Exhaust receive capacity without preventing the leader from sending.
-								tc.SetStoreLimit(id, storelimit.AddPeer, 0.00006)
-								tc.ResetStoreLimit(id, storelimit.AddPeer, 0.000001)
-								re.True(tc.GetStore(id).GetStoreLimit().Take(storelimit.RegionInfluence[storelimit.AddPeer], storelimit.AddPeer, constant.Medium))
-								re.False(tc.GetStore(id).IsAvailable(storelimit.AddPeer, constant.Medium))
+								exhaustBalanceRegionAddPeerLimit(t, tc, id)
 							}
 							re.False(tc.IsRegionHot(rejected))
 							// An eligible but balanced target must not hide the movable follower.
@@ -1328,6 +1333,72 @@ func TestBalanceRegionIdleRetryQuota(t *testing.T) {
 	}
 }
 
+// TestBalanceRegionMixedEmptyRetryQuota bounds idle work when empty regions lower the average below every eligible candidate.
+func TestBalanceRegionMixedEmptyRetryQuota(t *testing.T) {
+	for _, storeCount := range []uint64{20, 100} {
+		for _, placementRules := range []bool{false, true} {
+			for _, scoreVersion := range []string{"v1", "v2"} {
+				t.Run(fmt.Sprintf("stores=%d/placement=%t/score=%s", storeCount+1, placementRules, scoreVersion), func(t *testing.T) {
+					re := require.New(t)
+					cancel, _, tc, oc := prepareSchedulersTest(false)
+					defer cancel()
+					tc.SetEnablePlacementRules(placementRules)
+					tc.SetMaxReplicasWithLabel(placementRules, 3)
+					tc.SetRegionScoreFormulaVersion(scoreVersion)
+					tc.SetTolerantSizeRatio(1)
+					for id := uint64(1); id <= storeCount+1; id++ {
+						tc.AddRegionStore(id, 0)
+					}
+					var regionID uint64
+					addRegion := func(leader, follower1, follower2 uint64, size, keys int64) {
+						regionID++
+						region := tc.AddLeaderRegion(regionID, leader, follower1, follower2)
+						tc.PutRegion(region.Clone(core.SetApproximateSize(size), core.SetApproximateKeys(keys)))
+					}
+					for i := range storeCount * 3 {
+						addRegion(i%storeCount+1, (i+1)%storeCount+1, (i+2)%storeCount+1, 100, 2000)
+					}
+					for i := range uint64(8) {
+						addRegion(storeCount+1, i+1, i+9, 100, 2000)
+					}
+					for i := range (storeCount + 1) * 4 {
+						addRegion(i%(storeCount+1)+1, (i+1)%(storeCount+1)+1, (i+2)%(storeCount+1)+1, 1, 0)
+					}
+					for id := uint64(1); id <= storeCount+1; id++ {
+						tc.UpdateStoreStatus(id)
+					}
+					re.Less(tc.GetAverageRegionSize(), int64(50))
+					cluster := &balanceRegionSampler{Cluster: tc}
+					scheduler, err := CreateScheduler(types.BalanceRegionScheduler, oc, storage.NewStorageWithMemoryBackend(),
+						ConfigSliceDecoder(types.BalanceRegionScheduler, []string{"", ""}))
+					re.NoError(err)
+					for range 4 {
+						ops, _ := scheduler.Schedule(cluster, false)
+						re.Empty(ops)
+					}
+					for id := uint64(1); id <= storeCount; id++ {
+						re.Equal(1, scheduler.(*balanceRegionScheduler).limits[id])
+					}
+					cluster.regionChecks = 0
+					ops, _ := scheduler.Schedule(cluster, false)
+					re.Empty(ops)
+					re.Positive(cluster.regionChecks)
+					re.LessOrEqual(cluster.regionChecks, int(storeCount))
+					t.Logf("quota=1, candidates checked: %d", cluster.regionChecks)
+
+					controller := NewScheduleController(t.Context(), cluster, oc, scheduler)
+					defer controller.Stop()
+					cluster.regionChecks = 0
+					re.Empty(controller.Schedule(false))
+					re.Positive(cluster.regionChecks)
+					re.LessOrEqual(cluster.regionChecks, int(storeCount)*maxScheduleRetries)
+					t.Logf("controller candidates checked: %d", cluster.regionChecks)
+				})
+			}
+		}
+	}
+}
+
 // TestBalanceRegionCandidateRejectionFallback preserves candidates after score or operator rejection.
 func TestBalanceRegionCandidateRejectionFallback(t *testing.T) {
 	for _, rejection := range []struct {
@@ -1377,10 +1448,7 @@ func TestBalanceRegionCandidateRejectionFallback(t *testing.T) {
 						}
 						tc.SetStoreBusy(2, true)
 						tc.SetStoreBusy(3, true)
-						tc.SetStoreLimit(4, storelimit.AddPeer, 0.00006)
-						tc.ResetStoreLimit(4, storelimit.AddPeer, 0.000001)
-						re.True(tc.GetStore(4).GetStoreLimit().Take(storelimit.RegionInfluence[storelimit.AddPeer], storelimit.AddPeer, constant.Medium))
-						re.False(tc.GetStore(4).IsAvailable(storelimit.AddPeer, constant.Medium))
+						exhaustBalanceRegionAddPeerLimit(t, tc, 4)
 						tc.SetStoreOffline(5)
 						cluster := &balanceRegionSampler{Cluster: tc}
 						if sameRole {
@@ -1460,6 +1528,102 @@ func TestBalanceRegionCandidateRejectionFallback(t *testing.T) {
 	}
 }
 
+// TestBalanceRegionScoreClampFallback preserves a larger candidate when v2 scores reject a smaller one.
+func TestBalanceRegionScoreClampFallback(t *testing.T) {
+	for _, placementRules := range []bool{false, true} {
+		for _, sameRole := range []bool{false, true} {
+			t.Run(fmt.Sprintf("placement=%t/same-role=%t", placementRules, sameRole), func(t *testing.T) {
+				re := require.New(t)
+				cancel, _, tc, oc := prepareSchedulersTest(false)
+				defer cancel()
+				tc.SetEnablePlacementRules(placementRules)
+				tc.SetMaxReplicasWithLabel(placementRules, 3)
+				tc.SetRegionScoreFormulaVersion("v2")
+				tc.SetTolerantSizeRatio(1)
+				for id := uint64(1); id <= 4; id++ {
+					tc.AddRegionStore(id, 0)
+				}
+				for id := uint64(1); id <= 100; id++ {
+					region := tc.AddLeaderRegion(id, 2, 1, 3)
+					size := int64(1)
+					switch id {
+					case 99:
+						size = 100
+						if !sameRole {
+							region = region.Clone(core.WithLeader(region.GetStorePeer(1)))
+						}
+					case 100:
+						size = 802
+					}
+					tc.PutRegion(region.Clone(core.SetApproximateSize(size), core.SetApproximateKeys(2000)))
+				}
+				region := tc.AddLeaderRegion(101, 2, 4, 3)
+				tc.PutRegion(region.Clone(core.SetApproximateSize(100), core.SetApproximateKeys(2000)))
+				for id := uint64(1); id <= 4; id++ {
+					tc.UpdateStoreStatus(id)
+				}
+				for _, id := range []uint64{1, 4} {
+					store := tc.GetStore(id)
+					tc.PutStore(store.Clone(core.SetNewStoreStats(&pdpb.StoreStats{
+						Capacity: 100 * units.GiB, UsedSize: units.GiB, Available: 50 * units.GiB,
+					})))
+				}
+				for _, id := range []uint64{2, 3} {
+					tc.UpdateStoreRegionWeight(id, 1000)
+					exhaustBalanceRegionAddPeerLimit(t, tc, id)
+				}
+				re.Equal(int64(10), tc.GetAverageRegionSize())
+				rejected, movable := tc.GetRegion(1), tc.GetRegion(99)
+				solver := newSolver(plan.NewBalanceSchedulerPlan(), constant.NewScheduleKind(constant.RegionKind, constant.BySize), tc, oc.GetOpInfluence(tc.GetBasicCluster()))
+				solver.Source, solver.Target, solver.Region = tc.GetStore(1), tc.GetStore(4), rejected
+				re.Equal(int64(10), solver.getRegionScoreDelta())
+				re.LessOrEqual(solver.sourceStoreScore(""), solver.targetStoreScore(""))
+				// The target skips its usage projection at delta == its current Region size.
+				solver.Region = movable
+				re.Equal(int64(100), solver.getRegionScoreDelta())
+				re.Greater(solver.sourceStoreScore(""), solver.targetStoreScore(""))
+				cluster := &balanceRegionSampler{Cluster: tc, followers: []*core.RegionInfo{rejected}, leaders: []*core.RegionInfo{movable}}
+				if sameRole {
+					cluster.followers = append(cluster.followers, movable)
+				}
+				scheduler, err := CreateScheduler(types.BalanceRegionScheduler, oc, storage.NewStorageWithMemoryBackend(),
+					ConfigSliceDecoder(types.BalanceRegionScheduler, []string{"", ""}))
+				re.NoError(err)
+				tc.SetStoreOffline(4)
+				for range 4 {
+					ops, _ := scheduler.Schedule(cluster, false)
+					re.Empty(ops)
+				}
+				re.Equal(1, scheduler.(*balanceRegionScheduler).limits[1])
+				tc.SetStoreUp(4)
+				ops, plans := scheduler.Schedule(cluster, true)
+				re.Len(ops, 1)
+				re.Equal(movable.GetID(), ops[0].RegionID())
+				operatorutil.CheckTransferPeer(re, ops[0], 0, 1, 4)
+				sawRejection, sawMove := false, false
+				for _, p := range plans {
+					bp := p.(*plan.BalanceSchedulerPlan)
+					if bp.Region == nil || bp.Target == nil || bp.Target.GetID() != 4 {
+						continue
+					}
+					if bp.Region.GetID() == rejected.GetID() {
+						re.Equal(plan.StatusStoreScoreDisallowed, int(bp.Status.StatusCode))
+						re.Equal(3, bp.Step)
+						sawRejection = true
+					}
+					if bp.Status.IsOK() {
+						re.Equal(movable.GetID(), bp.Region.GetID())
+						re.Equal(4, bp.Step)
+						sawMove = true
+					}
+				}
+				re.True(sawRejection)
+				re.True(sawMove)
+			})
+		}
+	}
+}
+
 // TestBalanceRegionThrottledTargetRetryQuota bounds work until the receiver recovers.
 func TestBalanceRegionThrottledTargetRetryQuota(t *testing.T) {
 	for _, placementRules := range []bool{false, true} {
@@ -1483,10 +1647,7 @@ func TestBalanceRegionThrottledTargetRetryQuota(t *testing.T) {
 				for id := uint64(1); id <= targetID; id++ {
 					tc.UpdateStoreStatus(id)
 				}
-				tc.SetStoreLimit(targetID, storelimit.AddPeer, 0.00006)
-				tc.ResetStoreLimit(targetID, storelimit.AddPeer, 0.000001)
-				re.True(tc.GetStore(targetID).GetStoreLimit().Take(storelimit.RegionInfluence[storelimit.AddPeer], storelimit.AddPeer, constant.Medium))
-				re.False(tc.GetStore(targetID).IsAvailable(storelimit.AddPeer, constant.Medium))
+				exhaustBalanceRegionAddPeerLimit(t, tc, targetID)
 				cluster := &balanceRegionSampler{Cluster: tc}
 				scheduler, err := CreateScheduler(types.BalanceRegionScheduler, oc, storage.NewStorageWithMemoryBackend(),
 					ConfigSliceDecoder(types.BalanceRegionScheduler, []string{"", ""}))
