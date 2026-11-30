@@ -312,6 +312,8 @@ func TestRegionPeerClassification(t *testing.T) {
 		re.Equal([]uint64{2}, peerIDs(clone.GetLearners()))
 		re.Equal([]uint64{1}, peerIDs(clone.GetWitnesses()))
 		re.Equal([]uint64{1, 2}, peerIDs(region.GetVoters()))
+		re.Equal(metapb.PeerRole_Voter, region.GetPeer(2).GetRole())
+		re.False(region.GetPeer(1).GetIsWitness())
 		re.Empty(region.GetLearners())
 		re.Empty(region.GetWitnesses())
 	})
