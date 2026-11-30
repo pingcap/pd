@@ -205,9 +205,8 @@ func (c *Cli) getLeaderURL() string {
 	return url.(string)
 }
 
-// getTSOLeaderClientConn returns the TSO leader gRPC client connection.
-func (c *Cli) getTSOLeaderClientConn(ctx context.Context) (*grpc.ClientConn, string) {
-	url := c.getLeaderURL()
+// getTSOLeaderClientConn returns the gRPC client connection for the selected TSO leader URL.
+func (c *Cli) getTSOLeaderClientConn(ctx context.Context, url string) *grpc.ClientConn {
 	if len(url) == 0 {
 		log.Fatal("[tso] the tso leader should exist")
 	}
@@ -217,9 +216,9 @@ func (c *Cli) getTSOLeaderClientConn(ctx context.Context) (*grpc.ClientConn, str
 			zap.String("serving-url", url),
 			errs.ZapError(err),
 		)
-		return nil, url
+		return nil
 	}
-	return cc, url
+	return cc
 }
 
 func (c *Cli) getOrCreateGRPCConn(ctx context.Context, url string) (*grpc.ClientConn, error) {
@@ -474,7 +473,8 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 			continue
 		}
 		previousURL := url
-		cc, url = c.getTSOLeaderClientConn(cctx)
+		url = recovery.url
+		cc = c.getTSOLeaderClientConn(cctx, url)
 		if url != previousURL {
 			attempts, networkErrNum = 0, 0
 		}
@@ -598,7 +598,8 @@ func (c *Cli) checkLeader(
 		forwardCancel()
 		metrics.RequestForwarded.WithLabelValues(forwardedHostTrim, addr).Set(0)
 	}()
-	cc, u := c.getTSOLeaderClientConn(ctx)
+	u := c.getLeaderURL()
+	cc := c.getTSOLeaderClientConn(ctx, u)
 	var healthCli healthpb.HealthClient
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -638,7 +639,8 @@ func (c *Cli) checkLeader(
 			return
 		case <-ticker.C:
 			// To ensure we can get the latest tso leader and once it's changed, we can exit this function.
-			cc, u = c.getTSOLeaderClientConn(ctx)
+			u = c.getLeaderURL()
+			cc = c.getTSOLeaderClientConn(ctx, u)
 		}
 	}
 }
