@@ -231,6 +231,54 @@ func TestWatcherLoadExistingData(t *testing.T) {
 	re.False(affinityManager.GetAffinityGroupState(testGroup.ID).AffinitySchedulingAllowed)
 }
 
+func TestAffinityLabelWatcherEvictsExpiredRule(t *testing.T) {
+	re := require.New(t)
+	ctx, client, clean := prepare(t)
+	defer clean()
+
+	group := makeTestGroup("expiring", 1, []uint64{1})
+	peer := makeTestGroup("overlapping", 2, []uint64{2})
+	re.NoError(putGroup(ctx, client, group))
+	re.NoError(putGroup(ctx, client, peer))
+	re.NoError(putLabelRule(ctx, client, makeTestLabelRule(peer.ID, "62", "64")))
+
+	expiredStart := time.Now().UTC().Add(-2 * time.Hour).Format(time.UnixDate)
+	ordinaryRule := makeTestLabelRule(group.ID, "61", "63")
+	ordinaryRule.Labels = []labeler.RegionLabel{{Key: "schedule", Value: "deny", TTL: "1h", StartAt: expiredStart}}
+	re.NoError(putLabelRule(ctx, client, ordinaryRule))
+
+	manager, watcher, err := setupAffinityManager(ctx, client)
+	re.NoError(err)
+	defer watcher.Close()
+	re.Zero(manager.GetAffinityGroupState(group.ID).RangeCount)
+	manager.RestoreAffinityGroup(group.ID)
+	manager.RestoreAffinityGroup(peer.ID)
+	re.True(manager.GetAffinityGroupState(group.ID).AffinitySchedulingAllowed)
+	re.True(manager.GetAffinityGroupState(peer.ID).AffinitySchedulingAllowed)
+
+	rule := makeTestLabelRule(group.ID, "61", "63")
+	rule.Labels[0].TTL = "1h"
+	re.NoError(putLabelRule(ctx, client, rule))
+	testutil.Eventually(re, func() bool {
+		state := manager.GetAffinityGroupState(group.ID)
+		peerState := manager.GetAffinityGroupState(peer.ID)
+		return state.RangeCount == 1 && !state.AffinitySchedulingAllowed &&
+			peerState.RangeCount == 1 && !peerState.AffinitySchedulingAllowed
+	})
+
+	rule.Labels[0].StartAt = expiredStart
+	re.NoError(putLabelRule(ctx, client, rule))
+	testutil.Eventually(re, func() bool {
+		state := manager.GetAffinityGroupState(group.ID)
+		peerState := manager.GetAffinityGroupState(peer.ID)
+		return state.RangeCount == 0 && state.AffinitySchedulingAllowed &&
+			peerState.RangeCount == 1 && peerState.AffinitySchedulingAllowed
+	})
+	resp, err := client.Get(ctx, keypath.RegionLabelKeyPath(rule.ID))
+	re.NoError(err)
+	re.Len(resp.Kvs, 1)
+}
+
 func TestAffinityLabelWatcherLogRedact(t *testing.T) {
 	const startKey, endKey = "7365637265742d7374617274", "7365637265742d7a"
 	const secondStartKey, secondEndKey = "7365637265742d7a61", "7365637265742d7a62"

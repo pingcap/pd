@@ -119,24 +119,28 @@ func (w *Watcher) initializeGroupWatcher(ctx context.Context) error {
 
 // initializeAffinityLabelWatcher initializes the watcher for affinity label rule changes.
 // It watches the region_label path but only processes rules with affinity group prefix.
+// Fully expired stored rules are handled as local deletes while awaiting PD garbage collection.
 func (w *Watcher) initializeAffinityLabelWatcher(ctx context.Context) error {
-	putFn := func(kv *mvccpb.KeyValue) error {
-		key := string(kv.Key)
-		log.Info("update affinity label rule", zap.String("key", key), logutil.ZapRedactByteString("value", kv.Value))
-		rule, err := labeler.NewLabelRuleFromJSON(kv.Value)
-		if err != nil {
-			log.Warn("failed to unmarshal affinity label rule", zap.String("key", key), zap.Error(err))
-			return err
-		}
-		return w.affinityManager.SyncKeyRangesFromEtcd(rule)
-	}
-
-	deleteFn := func(kv *mvccpb.KeyValue) error {
+	deleteFn := func(kv *mvccpb.KeyValue) {
 		key := string(kv.Key)
 		log.Info("delete affinity label rule", zap.String("key", key))
 		ruleID := strings.TrimPrefix(key, keypath.RegionLabelPathPrefix())
 		w.affinityManager.SyncKeyRangesDeleteFromEtcd(ruleID)
-		return nil
+	}
+
+	putFn := func(kv *mvccpb.KeyValue) error {
+		key := string(kv.Key)
+		log.Info("update affinity label rule", zap.String("key", key), logutil.ZapRedactByteString("value", kv.Value))
+		rule, err := labeler.LoadLabelRuleFromJSON(kv.Value)
+		if err != nil {
+			log.Warn("failed to unmarshal affinity label rule", zap.String("key", key), zap.Error(err))
+			return err
+		}
+		if rule == nil {
+			deleteFn(kv)
+			return nil
+		}
+		return w.affinityManager.SyncKeyRangesFromEtcd(rule)
 	}
 
 	w.labelWatcher = etcdutil.NewLoopWatcher(
@@ -148,7 +152,11 @@ func (w *Watcher) initializeAffinityLabelWatcher(ctx context.Context) error {
 			w.affinityManager.SetLabelRuleBatchInProgress(true)
 			return nil
 		},
-		putFn, deleteFn,
+		putFn,
+		func(kv *mvccpb.KeyValue) error {
+			deleteFn(kv)
+			return nil
+		},
 		func(events []*clientv3.Event) error {
 			w.affinityManager.SetLabelRuleBatchInProgress(false)
 			return w.reconcileRangeConflicts(events)
