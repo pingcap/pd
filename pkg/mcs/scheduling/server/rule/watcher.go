@@ -577,7 +577,30 @@ func (rw *Watcher) initializeRegionLabelWatcher() error {
 		affinityRuleIDs = affinityRuleIDs[:0]
 		return nil
 	}
-	var deleteFn func(*mvccpb.KeyValue) error
+	recordChange := func(id string, previous, current *labeler.LabelRule) {
+		if previous == nil && current == nil {
+			return
+		}
+		if previous != nil {
+			suspectKeyRanges = append(suspectKeyRanges, previous.GetKeyRanges()...)
+		}
+		if current != nil {
+			suspectKeyRanges = append(suspectKeyRanges, current.GetKeyRanges()...)
+		}
+		if strings.HasPrefix(id, affinity.LabelRuleIDPrefix) {
+			affinityRuleIDs = append(affinityRuleIDs, id)
+		}
+	}
+	deleteFn := func(kv *mvccpb.KeyValue) error {
+		key := string(kv.Key)
+		log.Debug("delete region label rule", zap.String("key", key))
+		id := strings.TrimPrefix(key, rw.regionLabelPathPrefix)
+		previous, err := rw.regionLabeler.DeleteLabelRuleLocked(id)
+		if err == nil {
+			recordChange(id, previous, nil)
+		}
+		return err
+	}
 	putFn := func(kv *mvccpb.KeyValue) error {
 		log.Debug("update region label rule", zap.String("key", string(kv.Key)), logutil.ZapRedactByteString("value", kv.Value))
 		rule, err := labeler.LoadLabelRuleFromJSON(kv.Value)
@@ -588,32 +611,9 @@ func (rw *Watcher) initializeRegionLabelWatcher() error {
 			// Etcd can retain expired rules until PD's label GC runs.
 			return deleteFn(kv)
 		}
-		err = rw.regionLabeler.SetLabelRuleLocked(rule)
+		previous, err := rw.regionLabeler.SetLabelRuleLocked(rule)
 		if err == nil {
-			krs := rule.GetKeyRanges()
-			if krs != nil {
-				suspectKeyRanges = append(suspectKeyRanges, krs...)
-			}
-			if strings.HasPrefix(rule.ID, affinity.LabelRuleIDPrefix) {
-				affinityRuleIDs = append(affinityRuleIDs, rule.ID)
-			}
-		}
-		return err
-	}
-	deleteFn = func(kv *mvccpb.KeyValue) error {
-		key := string(kv.Key)
-		log.Debug("delete region label rule", zap.String("key", key))
-		id := strings.TrimPrefix(key, rw.regionLabelPathPrefix)
-		rule := rw.regionLabeler.GetLabelRuleLocked(id)
-		err := rw.regionLabeler.DeleteLabelRuleLocked(id)
-		if err == nil && rule != nil {
-			krs := rule.GetKeyRanges()
-			if krs != nil {
-				suspectKeyRanges = append(suspectKeyRanges, krs...)
-			}
-			if strings.HasPrefix(id, affinity.LabelRuleIDPrefix) {
-				affinityRuleIDs = append(affinityRuleIDs, id)
-			}
+			recordChange(rule.ID, previous, rule)
 		}
 		return err
 	}
