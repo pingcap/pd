@@ -109,8 +109,8 @@ type HotPeerStat struct {
 	// AntiCount used to eliminate some noise when remove region in cache.
 	AntiCount int `json:"anti_count"`
 	// Keep query flags near the degree counters to limit cache-line reads.
-	// isLeader records the role when this sample was collected.
-	isLeader bool
+	// sampledLeader records the role when this sample was collected.
+	sampledLeader bool
 	// readRole overlays accepted metadata without changing sample provenance.
 	readRole readPeerRole
 	// inCold marks a cached peer absent from the latest store heartbeat.
@@ -151,7 +151,7 @@ func (stat *HotPeerStat) Log(str string) {
 	if log.GetLevel() <= zap.DebugLevel {
 		log.Debug(str,
 			zap.Uint64("region-id", stat.RegionID),
-			zap.Bool("is-leader", stat.isLeader),
+			zap.Bool("is-leader", stat.sampledLeader),
 			zap.Float64s("loads", stat.GetLoads()),
 			zap.Float64s("loads-instant", stat.Loads),
 			zap.Int("hot-degree", stat.HotDegree),
@@ -181,7 +181,7 @@ func (stat *HotPeerStat) IsLeader() bool {
 	case readRoleFollower, readRoleInvalid:
 		return false
 	default:
-		return stat.isLeader
+		return stat.sampledLeader
 	}
 }
 

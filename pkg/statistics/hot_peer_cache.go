@@ -327,14 +327,14 @@ func (f *HotPeerCache) checkPeerFlowForRegion(region *hotRegionInfo, peerStoreID
 		}
 
 		newItem := &HotPeerStat{
-			StoreID:    storeID,
-			RegionID:   regionID,
-			Loads:      f.kind.GetLoadRates(deltaLoads, interval),
-			isLeader:   sampledLeader,
-			readRole:   role,
-			peerID:     peerID,
-			actionType: utils.Update,
-			stores:     make([]uint64, region.storeCount()),
+			StoreID:       storeID,
+			RegionID:      regionID,
+			Loads:         f.kind.GetLoadRates(deltaLoads, interval),
+			sampledLeader: sampledLeader,
+			readRole:      role,
+			peerID:        peerID,
+			actionType:    utils.Update,
+			stores:        make([]uint64, region.storeCount()),
 		}
 		for i := range region.storeCount() {
 			newItem.stores[i] = region.storeID(i)
@@ -385,13 +385,13 @@ func checkColdPeerForReportedRegions[T any](f *HotPeerCache, storeID uint64, rep
 				StoreID:  storeID,
 				RegionID: regionID,
 				// use 0 to make the cold newItem won't affect the loads.
-				Loads:      make([]float64, len(oldItem.Loads)),
-				isLeader:   oldItem.isLeader,
-				readRole:   oldItem.readRole,
-				peerID:     oldItem.peerID,
-				actionType: utils.Update,
-				inCold:     true,
-				stores:     oldItem.stores,
+				Loads:         make([]float64, len(oldItem.Loads)),
+				sampledLeader: oldItem.sampledLeader,
+				readRole:      oldItem.readRole,
+				peerID:        oldItem.peerID,
+				actionType:    utils.Update,
+				inCold:        true,
+				stores:        oldItem.stores,
 			}
 			deltaLoads := make([]float64, utils.RegionStatCount)
 			thresholds := f.calcHotThresholds(storeID)
@@ -529,7 +529,7 @@ func (f *HotPeerCache) justTransferLeader(region *hotRegionInfo, oldItem *HotPee
 	if f.kind == utils.Write && region.leaderTransferred {
 		return true
 	}
-	if oldItem.isLeader { // old item is not nil according to the function
+	if oldItem.sampledLeader { // old item is not nil according to the function
 		return oldItem.StoreID != region.leaderStoreID
 	}
 	ids, ok := f.storesOfRegion[region.id()]
@@ -539,7 +539,7 @@ func (f *HotPeerCache) justTransferLeader(region *hotRegionInfo, oldItem *HotPee
 			if oldItem == nil || oldItem.readRole == readRoleInvalid {
 				continue
 			}
-			if oldItem.isLeader {
+			if oldItem.sampledLeader {
 				return oldItem.StoreID != region.leaderStoreID
 			}
 		}

@@ -341,7 +341,7 @@ func (f *HotPeerCache) refreshReadRegion(regionID uint64, region *core.RegionInf
 		if stat == nil {
 			continue
 		}
-		role := readRoleForRegion(stat.isLeader, stat.peerID, storeID, region)
+		role := readRoleForRegion(stat.sampledLeader, stat.peerID, storeID, region)
 		if stat.readRole != role {
 			// Invalid entries retain physical provenance until replacement or
 			// expiry, but are excluded from queries and cold-sample renewal.

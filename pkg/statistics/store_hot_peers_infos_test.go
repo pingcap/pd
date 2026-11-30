@@ -29,7 +29,7 @@ import (
 
 func TestSummaryHotPeerLoadsUseSnapshot(t *testing.T) {
 	peer := &HotPeerStat{
-		RegionID: 1, StoreID: 1, isLeader: true,
+		RegionID: 1, StoreID: 1, sampledLeader: true,
 		Loads: make([]float64, utils.DimLen), rollingLoads: make([]*dimStat, utils.DimLen),
 	}
 	for dim := range utils.DimLen {

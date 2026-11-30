@@ -206,7 +206,7 @@ func TestReadHotPeerStatsUseCurrentRegionLeader(t *testing.T) {
 		re.Equal(old.AntiCount, current.AntiCount)
 		re.Equal(storeID == region.GetLeader().GetStoreId(), old.IsLeader(), "an earlier result must retain its role")
 		raw := readProjectionRawPeer(t, cache, region.GetID(), storeID)
-		re.Equal(old.isLeader, raw.isLeader, "metadata must preserve the sampled role")
+		re.Equal(old.sampledLeader, raw.sampledLeader, "metadata must preserve the sampled role")
 		re.Same(old.rollingLoads[0], raw.rollingLoads[0], "metadata only replaces the immutable header")
 		re.Equal(current.IsLeader(), raw.IsLeader())
 		re.True(raw.lastTransferLeaderTime.IsZero(), "querying must not change sample-driven cooldown")
@@ -494,7 +494,7 @@ func TestReadHotPeerStatsRejectStaleMetadataFromQueuedSamples(t *testing.T) {
 				re.Equal(peer.GetStoreId() == moved.GetLeader().GetStoreId(), view.IsLeader())
 				re.True(view.IsNeedCoolDownTransferLeader(3, utils.Read))
 				raw := readProjectionRawPeer(t, cache, region.GetID(), peer.GetStoreId())
-				re.Equal(peer.GetStoreId() == region.GetLeader().GetStoreId(), raw.isLeader)
+				re.Equal(peer.GetStoreId() == region.GetLeader().GetStoreId(), raw.sampledLeader)
 			}
 		})
 	}
@@ -574,7 +574,7 @@ func TestReadInvalidPeerThresholdsMatchRemoval(t *testing.T) {
 					loads[dim] = utils.MinHotThresholds[kind] * float64(i+2) * 100
 				}
 				stat := &HotPeerStat{
-					StoreID: 1, RegionID: regionID, peerID: region.GetLeader().GetId(), isLeader: true,
+					StoreID: 1, RegionID: regionID, peerID: region.GetLeader().GetId(), sampledLeader: true,
 					HotDegree: 4, AntiCount: utils.Read.DefaultAntiCount(), Loads: loads, actionType: utils.Add,
 				}
 				cache.Update(stat, utils.Read)
