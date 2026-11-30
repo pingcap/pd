@@ -29,72 +29,56 @@ import (
 func TestClusterID(t *testing.T) {
 	t.Run("TestClientClusterID", func(t *testing.T) {
 		re := require.New(t)
-		s := clusterSuite{suiteName: "cluster_id", mode: "tikv-slim"}
+		s := clusterSuite{suiteName: "cluster_id", mode: modeTiKVSlim}
 		ctx := context.Background()
 		// deploy first cluster
-		tag1 := s.tag()
-		cluster1 := newCluster(re, tag1, dataDirForTag(tag1), s.mode, map[string]int{"pd": 1, "kv": 1, "db": 0, "tiflash": 0})
+		cluster1 := newCluster(re, s.tag(), s.mode, map[string]int{"pd": 1, "kv": 1, "db": 0, "tiflash": 0})
 		defer cluster1.stop()
 		cluster1.start()
 		// deploy second cluster
-		tag2 := s.tag()
-		cluster2 := newCluster(re, tag2, dataDirForTag(tag2), s.mode, map[string]int{"pd": 1, "kv": 1, "db": 0, "tiflash": 0})
+		cluster2 := newCluster(re, s.tag(), s.mode, map[string]int{"pd": 1, "kv": 1, "db": 0, "tiflash": 0})
 		cluster2.portOffset = 10000
 		defer cluster2.stop()
 		cluster2.start()
 
-		var ep1, ep2 []string
+		var pdEndpoints []string
 		warmUpCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		ticker := time.NewTicker(500 * time.Millisecond)
-		defer ticker.Stop()
-
 		for {
-			ep1 = cluster1.pdEndpoints()
-			ep2 = cluster2.pdEndpoints()
-			if len(ep1) == 1 && len(ep2) == 1 && ep1[0] != ep2[0] {
-				clusterID1, ok1 := fetchClusterID(warmUpCtx, ep1)
-				if ok1 && clusterID1 != 0 {
-					clusterID2, ok2 := fetchClusterID(warmUpCtx, ep2)
-					if ok2 && clusterID2 != 0 && clusterID1 != clusterID2 {
-						break
-					}
+			ep1, ep2 := cluster1.pdEndpoints(), cluster2.pdEndpoints()
+			if len(ep1) == 1 && len(ep2) == 1 {
+				id1, id2 := fetchClusterID(warmUpCtx, ep1), fetchClusterID(warmUpCtx, ep2)
+				if id1 != 0 && id2 != 0 && id1 != id2 {
+					pdEndpoints = []string{ep1[0], ep2[0]}
+					break
 				}
 			}
-			if warmUpCtx.Err() != nil {
-				re.FailNowf("clusters did not serve distinct cluster IDs before timeout", "ep1: %v, ep2: %v, err: %v", ep1, ep2, warmUpCtx.Err())
-			}
-			select {
-			case <-warmUpCtx.Done():
-				re.FailNowf("clusters did not serve distinct cluster IDs before timeout", "ep1: %v, ep2: %v, err: %v", ep1, ep2, warmUpCtx.Err())
-			case <-ticker.C:
-			}
+			re.NoError(warmUpCtx.Err(), "clusters don't serve distinct cluster IDs")
+			time.Sleep(500 * time.Millisecond)
 		}
 
-		pdEndpoints := []string{ep1[0], ep2[0]}
 		// Try to create a client with the mixed endpoints.
 		cli, err := pd.NewClientWithContext(
 			ctx, caller.TestComponent, pdEndpoints,
-			pd.SecurityOption{}, opt.WithMaxErrorRetry(1), opt.WithCustomTimeoutOption(10*time.Second),
+			pd.SecurityOption{}, opt.WithMaxErrorRetry(1),
 		)
-		if cli != nil {
-			defer cli.Close()
+		if err == nil {
+			cli.Close()
 		}
 		re.Error(err)
 		re.Contains(err.Error(), "unmatched cluster id")
 	})
 }
 
-func fetchClusterID(ctx context.Context, endpoints []string) (uint64, bool) {
+// fetchClusterID returns 0 if the cluster is not ready to serve.
+func fetchClusterID(ctx context.Context, endpoints []string) uint64 {
 	cli, err := pd.NewClientWithContext(
 		ctx, caller.TestComponent, endpoints,
-		pd.SecurityOption{}, opt.WithMaxErrorRetry(1), opt.WithCustomTimeoutOption(5*time.Second),
+		pd.SecurityOption{}, opt.WithMaxErrorRetry(1),
 	)
-	if cli != nil {
-		defer cli.Close()
-	}
 	if err != nil {
-		return 0, false
+		return 0
 	}
-	return cli.GetClusterID(ctx), true
+	defer cli.Close()
+	return cli.GetClusterID(ctx)
 }
