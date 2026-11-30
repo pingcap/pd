@@ -27,7 +27,6 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
-	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/diagnosticspb"
 	"github.com/pingcap/kvproto/pkg/tsopb"
 	"github.com/pingcap/log"
@@ -35,8 +34,8 @@ import (
 
 	bs "github.com/tikv/pd/pkg/basicserver"
 	"github.com/tikv/pd/pkg/errs"
-	"github.com/tikv/pd/pkg/mcs/common"
 	"github.com/tikv/pd/pkg/mcs/discovery"
+	mcsserver "github.com/tikv/pd/pkg/mcs/server"
 	"github.com/tikv/pd/pkg/mcs/utils"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/member"
@@ -57,7 +56,7 @@ const serviceName = "TSO Service"
 
 // Server is the TSO server, and it implements bs.Server.
 type Server struct {
-	*common.BaseServer
+	*mcsserver.BaseServer
 	diagnosticspb.DiagnosticsServer
 
 	// Server state. 0 is not running, 1 is running.
@@ -89,9 +88,12 @@ func (s *Server) Name() string {
 }
 
 // ServiceName returns the name of the service.
-func (*Server) ServiceName() string {
-	return serviceName
+func (s *Server) ServiceName() string {
+	return s.ServiceDisplayName()
 }
+
+// ServiceDisplayName returns the service name used in startup logs.
+func (*Server) ServiceDisplayName() string { return serviceName }
 
 // GetBasicServer returns the basic server.
 func (s *Server) GetBasicServer() bs.Server {
@@ -135,13 +137,7 @@ func (s *Server) RegisterGRPCService(grpcServer *grpc.Server) {
 
 // SetLogLevel sets log level.
 func (s *Server) SetLogLevel(level string) error {
-	if !logutil.IsLevelLegal(level) {
-		return errors.Errorf("log level %s is illegal", level)
-	}
-	s.cfg.Log.Level = level
-	log.SetLevel(logutil.StringToZapLogLevel(level))
-	log.Warn("log level changed", zap.String("level", log.GetLevel().String()))
-	return nil
+	return logutil.SetLogLevel(&s.cfg.Log, level)
 }
 
 // Run runs the TSO server.
@@ -182,15 +178,7 @@ func (s *Server) Close() {
 	s.serverLoopCancel()
 	s.serverLoopWg.Wait()
 
-	if s.GetClient() != nil {
-		if err := s.GetClient().Close(); err != nil {
-			log.Error("close etcd client meet error", errs.ZapError(errs.ErrCloseEtcdClient, err))
-		}
-	}
-
-	if s.GetHTTPClient() != nil {
-		s.GetHTTPClient().CloseIdleConnections()
-	}
+	s.CloseBackendClients()
 	log.Info("tso server is closed")
 }
 
@@ -368,7 +356,7 @@ func (s *Server) startServer() (err error) {
 // CreateServer creates the Server
 func CreateServer(ctx context.Context, cfg *Config) *Server {
 	svr := &Server{
-		BaseServer:        common.NewBaseServer(ctx),
+		BaseServer:        mcsserver.NewBaseServer(ctx),
 		DiagnosticsServer: sysutil.NewDiagnosticsServer(cfg.Log.File.Filename),
 		cfg:               cfg,
 	}
@@ -377,12 +365,5 @@ func CreateServer(ctx context.Context, cfg *Config) *Server {
 
 // CreateServerWrapper encapsulates the configuration/log/metrics initialization and create the server
 func CreateServerWrapper(cmd *cobra.Command, args []string) {
-	bootstrap := common.NewServerBootstrap(
-		// Server creation function
-		CreateServer,
-		// Config creation function
-		NewConfig,
-	)
-
-	bootstrap.Start(cmd, args)
+	mcsserver.RunCommand(cmd, args, CreateServer, NewConfig)
 }

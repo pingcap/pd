@@ -22,6 +22,8 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zapcore"
+
+	"github.com/pingcap/log"
 )
 
 func TestStringToZapLogLevel(t *testing.T) {
@@ -215,5 +217,34 @@ func TestRedactLog(t *testing.T) {
 			re.FailNow("unmatched case", testCase.name)
 		}
 		re.Equal(expectStringer.String(), RedactStringer(argStringer).String(), testCase.name)
+	}
+}
+
+func TestSetLogLevel(t *testing.T) {
+	logger, props, err := log.InitLogger(&log.Config{Level: "info"})
+	require.NoError(t, err)
+	restore := log.ReplaceGlobals(logger, props)
+	defer restore()
+	for _, test := range []struct {
+		input string
+		want  zapcore.Level
+	}{
+		{"fatal", zapcore.FatalLevel}, {"ERROR", zapcore.ErrorLevel}, {"warn", zapcore.WarnLevel}, {"warning", zapcore.WarnLevel}, {"debug", zapcore.DebugLevel}, {"INFO", zapcore.InfoLevel},
+	} {
+		t.Run(test.input, func(t *testing.T) {
+			cfg := log.Config{Level: "info"}
+			require.NoError(t, SetLogLevel(&cfg, test.input))
+			require.Equal(t, test.input, cfg.Level)
+			require.Equal(t, test.want, log.GetLevel())
+		})
+	}
+	for _, level := range []string{"", "trace", " info"} {
+		t.Run("invalid_"+level, func(t *testing.T) {
+			cfg := log.Config{Level: "warn"}
+			previous := log.GetLevel()
+			require.EqualError(t, SetLogLevel(&cfg, level), "log level "+level+" is illegal")
+			require.Equal(t, "warn", cfg.Level)
+			require.Equal(t, previous, log.GetLevel())
+		})
 	}
 }

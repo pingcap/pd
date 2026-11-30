@@ -201,6 +201,14 @@ func (c *Config) GetMetricConfig() *metricutil.MetricConfig {
 	return &c.Metric
 }
 
+// GetSecurityConfig returns the security config.
+func (c *Config) GetSecurityConfig() configutil.SecurityConfig { return c.Security }
+
+// GetLogConfig returns the log configuration and initialized logger state.
+func (c *Config) GetLogConfig() (log.Config, *zap.Logger, *log.ZapProperties) {
+	return c.Log, c.Logger, c.LogProps
+}
+
 // InitLogger initializes the configured logger and installs it as the global logger.
 func (c *Config) InitLogger() error {
 	if err := logutil.SetupLogger(&c.Log, &c.Logger, &c.LogProps, c.Security.RedactInfoLog); err != nil {
