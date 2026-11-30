@@ -48,6 +48,8 @@ type KeyspaceStorage interface {
 	RemoveKeyspace(txn kv.Txn, id uint32, name string) error
 	// LoadRangeKeyspace loads no more than limit keyspaces starting at startID.
 	LoadRangeKeyspace(txn kv.Txn, startID uint32, limit int) ([]*keyspacepb.KeyspaceMeta, error)
+	// ScanKeyspaceMeta reads one page of keyspace metadata starting at startID.
+	ScanKeyspaceMeta(ctx context.Context, startID uint32, limit int) ([]*keyspacepb.KeyspaceMeta, error)
 	RunInTxn(ctx context.Context, f func(txn kv.Txn) error) error
 }
 
@@ -133,16 +135,44 @@ func (*StorageEndpoint) LoadKeyspaceID(txn kv.Txn, name string) (bool, uint32, e
 // LoadRangeKeyspace loads keyspaces starting at startID.
 // limit specifies the limit of loaded keyspaces.
 func (*StorageEndpoint) LoadRangeKeyspace(txn kv.Txn, startID uint32, limit int) ([]*keyspacepb.KeyspaceMeta, error) {
-	startKey := keypath.KeyspaceMetaPath(startID)
-	endKey := clientv3.GetPrefixRangeEnd(keypath.KeyspaceMetaPrefix())
-	keys, values, err := txn.LoadRange(startKey, endKey, limit)
+	return loadKeyspaceRange(startID, limit, txn.LoadRange)
+}
+
+// ScanKeyspaceMeta reads a snapshot of up to limit keyspaces starting at startID.
+func (se *StorageEndpoint) ScanKeyspaceMeta(ctx context.Context, startID uint32, limit int) ([]*keyspacepb.KeyspaceMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	loadRange := se.LoadRange
+	if reader, ok := se.Base.(interface {
+		LoadRangeWithContext(context.Context, string, string, int) ([]string, []string, error)
+	}); ok {
+		loadRange = func(key, endKey string, limit int) ([]string, []string, error) {
+			return reader.LoadRangeWithContext(ctx, key, endKey, limit)
+		}
+	}
+	keyspaces, err := loadKeyspaceRange(startID, limit, loadRange)
 	if err != nil {
 		return nil, err
 	}
-	if len(keys) == 0 {
-		return []*keyspacepb.KeyspaceMeta{}, nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	keyspaces := make([]*keyspacepb.KeyspaceMeta, 0, len(keys))
+	return keyspaces, nil
+}
+
+func loadKeyspaceRange(
+	startID uint32,
+	limit int,
+	loadRange func(key, endKey string, limit int) (keys, values []string, err error),
+) ([]*keyspacepb.KeyspaceMeta, error) {
+	startKey := keypath.KeyspaceMetaPath(startID)
+	endKey := clientv3.GetPrefixRangeEnd(keypath.KeyspaceMetaPrefix())
+	_, values, err := loadRange(startKey, endKey, limit)
+	if err != nil {
+		return nil, err
+	}
+	keyspaces := make([]*keyspacepb.KeyspaceMeta, 0, len(values))
 	for _, value := range values {
 		keyspace := &keyspacepb.KeyspaceMeta{}
 		if err = proto.Unmarshal([]byte(value), keyspace); err != nil {

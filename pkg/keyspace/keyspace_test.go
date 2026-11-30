@@ -28,7 +28,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
+	"google.golang.org/grpc"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
@@ -1431,6 +1434,102 @@ func (suite *keyspaceTestSuite) TestPatrolKeyspaceAssignmentWithRange() {
 	for i := 1; i < etcdutil.MaxEtcdTxnOps*2+1; i++ {
 		re.Contains(defaultKeyspaceGroup.Keyspaces, uint32(i))
 	}
+}
+
+func TestKeyspaceScansUseLinearizableRanges(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, writer, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+
+	first := &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 1},
+		Name:     "first",
+		Config:   map[string]string{MetaServiceGroupIDKey: "group"},
+	}
+	second := &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 3},
+		Name:     "second",
+	}
+	third := &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 5},
+		Name:     "third",
+		Config:   map[string]string{MetaServiceGroupIDKey: "group"},
+	}
+	writeStore := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(writer), nil)
+	re.NoError(writeStore.RunInTxn(ctx, func(txn kv.Txn) error {
+		for _, meta := range []*keyspacepb.KeyspaceMeta{first, second, third} {
+			if err := writeStore.SaveKeyspaceMeta(txn, meta); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+
+	const rangeMethod = "/etcdserverpb.KV/Range"
+	const cancelStartID = uint32(99)
+	var methods []string
+	reader, err := clientv3.New(clientv3.Config{
+		Endpoints: writer.Endpoints(),
+		DialOptions: []grpc.DialOption{grpc.WithChainUnaryInterceptor(
+			func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn,
+				invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				methods = append(methods, method)
+				if request, ok := req.(*etcdserverpb.RangeRequest); ok {
+					re.False(request.Serializable)
+					if string(request.Key) == keypath.KeyspaceMetaPath(cancelStartID) {
+						cancel()
+					}
+				}
+				return invoke(ctx, method, req, reply, cc, opts...)
+			},
+		)},
+	})
+	re.NoError(err)
+	defer func() { re.NoError(reader.Close()) }()
+	store := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(reader), nil)
+	manager := NewKeyspaceManager(ctx, store, nil, nil, &mockConfig{}, nil, nil)
+
+	page, err := manager.LoadRangeKeyspace(2, 1)
+	re.NoError(err)
+	re.Equal([]*keyspacepb.KeyspaceMeta{second}, page)
+	re.Equal([]string{rangeMethod}, methods)
+
+	methods = nil
+	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/keyspace/keyspaceIteratorLoadingBatchSize", "return(2)"))
+	defer func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/keyspace/keyspaceIteratorLoadingBatchSize"))
+	}()
+	iter := manager.IterateKeyspaces()
+	for _, expected := range []*keyspacepb.KeyspaceMeta{first, second, third} {
+		meta, ok, err := iter.Next()
+		re.NoError(err)
+		re.True(ok)
+		re.Equal(expected, meta)
+	}
+	meta, ok, err := iter.Next()
+	re.NoError(err)
+	re.False(ok)
+	re.Nil(meta)
+	re.Equal([]string{rangeMethod, rangeMethod, rangeMethod}, methods)
+
+	methods = nil
+	counts, err := manager.CountKeyspacesByMetaServiceGroup(map[string]struct{}{"group": {}})
+	re.NoError(err)
+	re.Equal(map[string]int{"group": 2}, counts)
+	re.Equal([]string{rangeMethod}, methods)
+
+	methods = nil
+	page, err = manager.LoadRangeKeyspace(cancelStartID, 1)
+	re.ErrorIs(err, context.Canceled)
+	re.Nil(page)
+	re.Equal([]string{rangeMethod}, methods)
+
+	meta, ok, err = manager.IterateKeyspaces().Next()
+	re.ErrorIs(err, context.Canceled)
+	re.False(ok)
+	re.Nil(meta)
 }
 
 func TestIterateKeyspaces(t *testing.T) {

@@ -72,7 +72,12 @@ func (kv *etcdKVBase) Load(key string) (string, error) {
 
 // LoadRange loads a range of keys [key, endKey) from etcd.
 func (kv *etcdKVBase) LoadRange(key, endKey string, limit int) (keys, values []string, err error) {
-	resp, err := kv.loadRangeResp(kv.client.Ctx(), key, endKey, limit)
+	return kv.LoadRangeWithContext(kv.client.Ctx(), key, endKey, limit)
+}
+
+// LoadRangeWithContext loads a linearizable range of keys [key, endKey) from etcd.
+func (kv *etcdKVBase) LoadRangeWithContext(ctx context.Context, key, endKey string, limit int) (keys, values []string, err error) {
+	resp, err := kv.loadRangeResp(ctx, key, endKey, limit)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -1384,14 +1384,7 @@ func (manager *Manager) LoadRangeKeyspace(startID uint32, limit int) ([]*keyspac
 	if startID > constant.MaxValidKeyspaceID {
 		return nil, errors.Errorf("startID of the scan %d exceeds spaceID Max %d", startID, constant.MaxValidKeyspaceID)
 	}
-	var (
-		keyspaces []*keyspacepb.KeyspaceMeta
-		err       error
-	)
-	err = manager.store.RunInTxn(manager.ctx, func(txn kv.Txn) error {
-		keyspaces, err = manager.store.LoadRangeKeyspace(txn, startID, limit)
-		return err
-	})
+	keyspaces, err := manager.store.ScanKeyspaceMeta(manager.ctx, startID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1447,12 +1440,8 @@ func (manager *Manager) CountKeyspacesByMetaServiceGroup(groupIDs map[string]str
 		// Load directly from the store rather than via LoadRangeKeyspace: the
 		// latter calls mgm.AttachEndpoints which takes the mgm read lock, and this
 		// is invoked while the mgm write lock is held, which would deadlock.
-		var keyspaces []*keyspacepb.KeyspaceMeta
-		if err := manager.store.RunInTxn(manager.ctx, func(txn kv.Txn) error {
-			var err error
-			keyspaces, err = manager.store.LoadRangeKeyspace(txn, startID, etcdutil.MaxEtcdTxnOps)
-			return err
-		}); err != nil {
+		keyspaces, err := manager.store.ScanKeyspaceMeta(manager.ctx, startID, etcdutil.MaxEtcdTxnOps)
+		if err != nil {
 			return nil, err
 		}
 		for _, ks := range keyspaces {
