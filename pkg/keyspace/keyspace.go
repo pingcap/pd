@@ -552,6 +552,9 @@ func (manager *Manager) CreateKeyspaceByID(request *CreateKeyspaceByIDRequest) (
 }
 
 func (manager *Manager) saveNewKeyspace(keyspace *keyspacepb.KeyspaceMeta) error {
+	if err := validateMetaServiceGroupAssignment(keyspace.GetId(), keyspace.GetConfig()[MetaServiceGroupIDKey]); err != nil {
+		return err
+	}
 	manager.metaLock.Lock(keyspace.GetId())
 	defer manager.metaLock.Unlock(keyspace.GetId())
 
@@ -966,13 +969,18 @@ func (manager *Manager) updateKeyspaceConfigTxn(
 		}
 		delete(meta.Config, MetaServiceGroupAddressesKey)
 		newConfig := meta.GetConfig()
+		oldMetaServiceGroup := oldConfig[MetaServiceGroupIDKey]
+		newMetaServiceGroup := newConfig[MetaServiceGroupIDKey]
+		if oldMetaServiceGroup != newMetaServiceGroup {
+			if err := validateMetaServiceGroupAssignment(meta.GetId(), newMetaServiceGroup); err != nil {
+				return err
+			}
+		}
 		// Reassign the meta-service group before moving the TSO keyspace group.
 		// reassignKeyspaceLocked only stages its changes in txn (discarded if the
 		// txn doesn't commit), while UpdateKeyspaceGroup persists immediately. Doing
 		// the fallible meta-service validation first avoids leaving the TSO group move
 		// persisted but unreverted when the meta-service reassignment fails.
-		oldMetaServiceGroup := oldConfig[MetaServiceGroupIDKey]
-		newMetaServiceGroup := newConfig[MetaServiceGroupIDKey]
 		if manager.mgm != nil && oldMetaServiceGroup != newMetaServiceGroup {
 			// The read lock held by runTxnWithMetaGroupLock keeps this validation and
 			// the assignment update atomic with respect to UpdateGroupsSafely.

@@ -375,6 +375,10 @@ func UpdateKeyspaceConfig(c *gin.Context) {
 			c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
 			return
 		}
+		if goerrors.Is(err, errs.ErrSystemKeyspaceMetaServiceGroup) {
+			c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
+			return
+		}
 		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
 		return
 	}

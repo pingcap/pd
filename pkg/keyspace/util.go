@@ -370,6 +370,13 @@ func isProtectedKeyspaceName(name string) bool {
 	return name == constant.DefaultKeyspaceName
 }
 
+func validateMetaServiceGroupAssignment(id uint32, groupID string) error {
+	if kerneltype.IsNextGen() && id == constant.SystemKeyspaceID && groupID != "" {
+		return errs.ErrSystemKeyspaceMetaServiceGroup
+	}
+	return nil
+}
+
 // regionBoundType represents a keyspace region boundary's mode, raw or txn.
 type regionBoundType int
 

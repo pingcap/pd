@@ -274,6 +274,8 @@ var (
 	ErrGroupHasAssignedKeyspaces = errors.Normalize("cannot delete meta-service group with assigned keyspaces", errors.RFCCodeText("PD:keyspace:ErrGroupHasAssignedKeyspaces"))
 	// ErrMetaServiceGroupUnhealthy indicates that a group's etcd server failed the health check.
 	ErrMetaServiceGroupUnhealthy = errors.Normalize("meta-service group etcd server is unhealthy", errors.RFCCodeText("PD:keyspace:ErrMetaServiceGroupUnhealthy"))
+	// ErrSystemKeyspaceMetaServiceGroup indicates that the system keyspace cannot be assigned to a meta-service group.
+	ErrSystemKeyspaceMetaServiceGroup = errors.Normalize("system keyspace cannot be assigned to a meta-service group", errors.RFCCodeText("PD:keyspace:ErrSystemKeyspaceMetaServiceGroup"))
 )
 
 // diagnostic errors

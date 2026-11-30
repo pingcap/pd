@@ -721,6 +721,11 @@ error = '''
 region split timeout
 '''
 
+["PD:keyspace:ErrSystemKeyspaceMetaServiceGroup"]
+error = '''
+system keyspace cannot be assigned to a meta-service group
+'''
+
 ["PD:keyspace:ErrUnknownMetaServiceGroup"]
 error = '''
 unknown meta-service group
