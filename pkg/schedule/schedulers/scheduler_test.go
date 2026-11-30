@@ -34,6 +34,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/hbstream"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
+	"github.com/tikv/pd/pkg/schedule/preparecheck"
 	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/statistics/utils"
 	"github.com/tikv/pd/pkg/storage"
@@ -65,6 +66,12 @@ func prepareSchedulersTest(needToRunStream ...bool) (func(), config.SchedulerCon
 	return clean, opt, tc, oc
 }
 
+func newPreparedChecker(cluster *mockcluster.Cluster) *preparecheck.Checker {
+	checker := preparecheck.NewChecker(cluster.GetPrepareRegionCount)
+	checker.SetPrepared()
+	return checker
+}
+
 func exhaustTransferLeaderInLimit(t *testing.T, cluster *mockcluster.Cluster, storeIDs ...uint64) {
 	t.Helper()
 	// One token takes long enough to refill that no sleeps or timing assertions are needed.
@@ -82,7 +89,7 @@ func TestReloadSchedulerConfigWithoutSchedulerDoesNotPanic(t *testing.T) {
 	cancel, _, tc, oc := prepareSchedulersTest()
 	defer cancel()
 
-	c := NewController(context.Background(), tc, storage.NewStorageWithMemoryBackend(), oc)
+	c := NewController(context.Background(), tc, storage.NewStorageWithMemoryBackend(), oc, newPreparedChecker(tc))
 	c.schedulerHandlers["test-scheduler"] = nil
 
 	re.NotPanics(func() {

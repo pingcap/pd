@@ -127,6 +127,7 @@ func (checker *Checker) IsPrepared() bool {
 }
 
 // RunIfPrepared runs fn while the checker remains prepared.
+// fn runs under the read lock and must not re-enter locking methods on this checker.
 func (checker *Checker) RunIfPrepared(fn func()) bool {
 	if checker == nil {
 		return false
@@ -156,6 +157,7 @@ func (checker *Checker) ResetPrepared() {
 // ResetPreparedAndRun resets the checker and runs fn while scheduling is
 // fenced. It is used to keep the prepared state and the region cache reset
 // atomic with respect to prepare checks and scheduling.
+// fn runs under the write lock and must not re-enter locking methods on this checker.
 func (checker *Checker) ResetPreparedAndRun(fn func()) {
 	checker.Lock()
 	defer checker.Unlock()

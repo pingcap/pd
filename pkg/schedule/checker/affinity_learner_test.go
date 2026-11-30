@@ -34,6 +34,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/hbstream"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
+	"github.com/tikv/pd/pkg/schedule/preparecheck"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 )
 
@@ -51,7 +52,9 @@ func newLearnerConflictController(t *testing.T) (*Controller, *mockcluster.Clust
 	stream := hbstream.NewTestHeartbeatStreams(t.Context(), tc, false)
 	t.Cleanup(stream.Close)
 	oc := operator.NewController(t.Context(), tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
-	c := NewController(t.Context(), tc, tc.GetCheckerConfig(), oc)
+	prepareChecker := preparecheck.NewChecker(tc.GetPrepareRegionCount)
+	prepareChecker.SetPrepared()
+	c := NewController(t.Context(), tc, tc.GetCheckerConfig(), oc, prepareChecker)
 	c.affinityChecker.startTime = time.Now().Add(-2 * recentMergeTTL)
 	return c, tc, oc
 }

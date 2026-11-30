@@ -465,6 +465,8 @@ func (u *Controller) startRegionCacheReset() bool {
 	return true
 }
 
+// resetRegionCacheAndFinish must be called without the controller lock:
+// scheduling holds the prepare-checker read lock while calling IsRunning.
 func (u *Controller) resetRegionCacheAndFinish() {
 	parentCtx := u.cluster.Context()
 	if parentCtx == nil {

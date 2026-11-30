@@ -64,13 +64,8 @@ type Controller struct {
 }
 
 // NewController creates a scheduler controller.
-func NewController(ctx context.Context, cluster sche.SchedulerCluster, storage endpoint.ConfigStorage, opController *operator.Controller, prepareCheckers ...*preparecheck.Checker) *Controller {
-	prepareChecker := preparecheck.NewChecker(cluster.GetPrepareRegionCount)
-	if len(prepareCheckers) > 0 && prepareCheckers[0] != nil {
-		prepareChecker = prepareCheckers[0]
-	} else {
-		prepareChecker.SetPrepared()
-	}
+// prepareChecker must be the cluster's shared readiness checker.
+func NewController(ctx context.Context, cluster sche.SchedulerCluster, storage endpoint.ConfigStorage, opController *operator.Controller, prepareChecker *preparecheck.Checker) *Controller {
 	return &Controller{
 		ctx:               ctx,
 		cluster:           cluster,
@@ -541,25 +536,18 @@ func (c *Controller) runScheduler(s *ScheduleController) {
 			if s.Ctx().Err() != nil {
 				return
 			}
-			shouldResetTicker := false
-			if !c.prepareChecker.RunIfPrepared(func() {
+			c.prepareChecker.RunIfPrepared(func() {
 				diagnosable := s.IsDiagnosticAllowed()
 				if !s.AllowSchedule(diagnosable) {
 					return
 				}
-				shouldResetTicker = true
 				if op := s.Schedule(diagnosable); len(op) > 0 {
 					added := c.opController.AddWaitingOperator(op...)
 					log.Debug("add operator", zap.Int("added", added), zap.Int("total", len(op)), zap.String("scheduler", s.GetName()))
 				}
-			}) {
-				continue
-			}
-			if !shouldResetTicker {
-				continue
-			}
-			// Note: we reset the ticker here to support updating configuration dynamically.
-			ticker.Reset(s.GetInterval())
+				// Reset the ticker to support updating configuration dynamically.
+				ticker.Reset(s.GetInterval())
+			})
 		case <-s.Ctx().Done():
 			log.Info("scheduler has been stopped",
 				zap.String("scheduler-name", s.GetName()),

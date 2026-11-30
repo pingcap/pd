@@ -42,6 +42,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
+	"github.com/tikv/pd/pkg/schedule/preparecheck"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
@@ -616,11 +617,13 @@ func newRuleWatcherTestFixture(ctx context.Context, t testing.TB) *ruleWatcherTe
 	re.NoError(ruleManager.Initialize(3, nil, "", false))
 	cluster.RuleManager = ruleManager
 	opController := operator.NewController(ctx, cluster.GetBasicCluster(), cluster.GetSharedConfig(), nil)
+	prepareChecker := preparecheck.NewChecker(cluster.GetPrepareRegionCount)
+	prepareChecker.SetPrepared()
 	return &ruleWatcherTestFixture{
 		storage:           storage,
 		cluster:           cluster,
 		ruleManager:       ruleManager,
-		checkerController: checker.NewController(ctx, cluster, cluster.GetCheckerConfig(), opController),
+		checkerController: checker.NewController(ctx, cluster, cluster.GetCheckerConfig(), opController, prepareChecker),
 	}
 }
 
