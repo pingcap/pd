@@ -68,9 +68,9 @@ const (
 	watchGCStatesRegisteredFailpoint  = "github.com/tikv/pd/pkg/gc/watchGCStatesRegistered"
 )
 
-func TestStarterGCMigrationStartupRetry(t *testing.T) {
+func TestGCMigrationStartupRetry(t *testing.T) {
 	if !kerneltype.IsNextGen() {
-		t.Skip("only NextGen PD reads the Starter GC migration cutoff")
+		t.Skip("only NextGen PD reads the GC migration cutoff")
 	}
 	re := require.New(t)
 	ctx := t.Context()
@@ -98,7 +98,7 @@ func TestStarterGCMigrationStartupRetry(t *testing.T) {
 	re.NoError(err)
 	failed, err := tests.NewTestServer(ctx, cfg.Clone(), nil)
 	re.NoError(err)
-	re.ErrorContains(failed.Run(), "invalid starter GC migration cutoff")
+	re.ErrorContains(failed.Run(), "invalid GC migration cutoff")
 
 	// The live quorum can repair the cutoff while this member is down.
 	_, err = client.Delete(ctx, key)
@@ -126,9 +126,9 @@ func TestStarterGCMigrationStartupRetry(t *testing.T) {
 	re.EqualValues(120, points.MinServiceGcSafepoint)
 }
 
-func TestStarterGCMigrationWriteRPCsAfterLeaderLoss(t *testing.T) {
+func TestGCMigrationWriteRPCsAfterLeaderLoss(t *testing.T) {
 	if !kerneltype.IsNextGen() {
-		t.Skip("only NextGen PD reads the Starter GC migration cutoff")
+		t.Skip("only NextGen PD reads the GC migration cutoff")
 	}
 	re := require.New(t)
 	ctx := t.Context()

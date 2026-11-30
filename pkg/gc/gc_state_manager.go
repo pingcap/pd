@@ -215,8 +215,10 @@ type GCStateManager struct {
 	generation       *gcStateGeneration
 	etcdClient       *clientv3.Client
 
-	// migrationCutoff is the CreateRevision of the Starter upgrade cutoff key in PD etcd.
-	// Keyspaces with a txn safe point revision at or below the cutoff need verification. Zero disables the check.
+	// migrationCutoff is the CreateRevision of the GC migration cutoff key in PD etcd.
+	// An existing per-keyspace txn safe point needs verification if its
+	// ModRevision is at or below the cutoff.
+	// Zero disables the check.
 	migrationCutoff int64
 
 	watchers      map[uint64]*GCStateWatcher
@@ -224,7 +226,8 @@ type GCStateManager struct {
 }
 
 // NewGCStateManager creates the GC state manager. A non-nil etcd client enables
-// the keyspace index and warmup. A positive migration cutoff enables Starter GC migration.
+// the keyspace index and warmup. A positive migration cutoff enables on-demand
+// transaction safe point migration.
 func NewGCStateManager(
 	store endpoint.GCStateProvider,
 	cfg config.PDServerConfig,
@@ -327,8 +330,9 @@ func gcKeyspaceScope(keyspaceID uint32, meta *keyspacepb.KeyspaceMeta, isUserAPI
 	return keyspaceID, meta.GetName(), nil
 }
 
-// lockForTxnSafePoint verifies a pending Starter safe point before taking the
-// manager lock, so a slow source does not block unrelated GC operations.
+// lockForTxnSafePoint completes any pending transaction safe point migration
+// before acquiring the caller's lock. The migration reads its source outside
+// the manager lock.
 func (m *GCStateManager) lockForTxnSafePoint(ctx context.Context, id uint32, lock sync.Locker) error {
 	if m.migrationCutoff == 0 {
 		lock.Lock()

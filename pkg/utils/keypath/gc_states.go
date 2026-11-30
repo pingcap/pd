@@ -25,7 +25,7 @@ func GCStateRevisionPath() string {
 	return fmt.Sprintf(gcStateRevisionPathFormat, ClusterID())
 }
 
-// GCMigrationCutoffPath returns the key whose creation revision is the cutoff for Starter GC migration.
+// GCMigrationCutoffPath returns the key whose creation revision is the GC migration cutoff.
 func GCMigrationCutoffPath() string {
 	return fmt.Sprintf("/pd/%d/gc/migration_cutoff", ClusterID())
 }

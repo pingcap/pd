@@ -42,14 +42,14 @@ import (
 
 // Only revisions in PD etcd can be compared with the cutoff. A legacy local
 // transaction safe point may be behind G until its source has been checked.
-func needsStarterMigration(pair endpoint.GCSafePointReadResult, cutoff int64) (bool, error) {
+func needsTxnSafePointMigration(pair endpoint.GCSafePointReadResult, cutoff int64) (bool, error) {
 	if pair.Err != nil || cutoff == 0 || pair.KeyspaceID == constant.NullKeyspaceID {
 		return false, pair.Err
 	}
 	if !pair.TxnSafePointEmpty && pair.TxnSafePointRevision <= cutoff {
 		return true, nil
 	}
-	return false, validateStarterGCState(pair)
+	return false, validateGCSafePointPair(pair)
 }
 
 // Call outside the manager lock. Competing first uses are resolved by the
@@ -73,9 +73,9 @@ func (m *GCStateManager) ensureMigratedTxnSafePoint(ctx context.Context, generat
 	if err == nil {
 		item := migrationItem{localRead: pairs[0]}
 		var pending bool
-		pending, err = needsStarterMigration(item.localRead, m.migrationCutoff)
+		pending, err = needsTxnSafePointMigration(item.localRead, m.migrationCutoff)
 		if pending {
-			m.migrateStarterBatch(ctx, generation, []*migrationItem{&item}, 0, nil)
+			m.migrateTxnSafePointBatch(ctx, generation, []*migrationItem{&item}, 0, nil)
 			err = item.err
 		}
 	}
@@ -95,8 +95,8 @@ type migrationItem struct {
 
 // Process one source group at a time so each warmup worker has at most one
 // group read in flight. Publish each group as soon as its writes finish.
-func (m *GCStateManager) migrateStarterBatch(ctx context.Context, generation *gcStateGeneration, pending []*migrationItem, attempt int, finish func([]*migrationItem)) {
-	metaRows, err := readStarterKeys(ctx, m.etcdClient, pending, keypath.KeyspaceMetaPath)
+func (m *GCStateManager) migrateTxnSafePointBatch(ctx context.Context, generation *gcStateGeneration, pending []*migrationItem, attempt int, finish func([]*migrationItem)) {
+	metaRows, err := readMigrationKeys(ctx, m.etcdClient, pending, keypath.KeyspaceMetaPath)
 	if err != nil {
 		for _, item := range pending {
 			item.err = err
@@ -118,7 +118,7 @@ func (m *GCStateManager) migrateStarterBatch(ctx context.Context, generation *gc
 	}
 
 	for groupID, items := range groups {
-		m.migrateStarterGroup(ctx, generation, groupID, items, attempt)
+		m.migrateSourceGroupBatch(ctx, generation, groupID, items, attempt)
 		if finish != nil {
 			finish(items)
 		}
@@ -127,7 +127,7 @@ func (m *GCStateManager) migrateStarterBatch(ctx context.Context, generation *gc
 
 // Each source group is a subset of the bounded loader batch. Retry its pending
 // items together after refreshing local revisions and resolving their routes.
-func (m *GCStateManager) migrateStarterGroup(ctx context.Context, generation *gcStateGeneration, groupID string, items []*migrationItem, attempt int) {
+func (m *GCStateManager) migrateSourceGroupBatch(ctx context.Context, generation *gcStateGeneration, groupID string, items []*migrationItem, attempt int) {
 	configRevision, err := m.loadSourceTxnSafePoints(ctx, groupID, items)
 	ready := make([]*migrationItem, 0, len(items))
 	for _, item := range items {
@@ -137,7 +137,7 @@ func (m *GCStateManager) migrateStarterGroup(ctx context.Context, generation *gc
 			ready = append(ready, item)
 		}
 	}
-	if err := m.commitStarterBatch(ctx, generation, ready, groupID, configRevision); err != nil {
+	if err := m.commitTxnSafePointMigration(ctx, generation, ready, groupID, configRevision); err != nil {
 		// A failed CAS invalidates data conflicts observed before the commit too.
 		for _, item := range ready {
 			item.err = err
@@ -146,7 +146,7 @@ func (m *GCStateManager) migrateStarterGroup(ctx context.Context, generation *gc
 	// The last commit can also succeed without a reply. Recheck its revision
 	// even when there are no more write attempts.
 	if retry := m.reloadRetryableItems(ctx, items); attempt < 2 && len(retry) > 0 {
-		m.migrateStarterBatch(ctx, generation, retry, attempt+1, nil)
+		m.migrateTxnSafePointBatch(ctx, generation, retry, attempt+1, nil)
 	}
 }
 
@@ -173,7 +173,7 @@ func (m *GCStateManager) reloadRetryableItems(ctx context.Context, items []*migr
 			continue
 		}
 		item.localRead = pairs[i]
-		needsMigration, err := needsStarterMigration(item.localRead, m.migrationCutoff)
+		needsMigration, err := needsTxnSafePointMigration(item.localRead, m.migrationCutoff)
 		if needsMigration {
 			pending = append(pending, item)
 		} else {
@@ -183,8 +183,8 @@ func (m *GCStateManager) reloadRetryableItems(ctx context.Context, items []*migr
 	return pending
 }
 
-// readStarterKeys fetches one exact key per item at the same etcd revision.
-func readStarterKeys(ctx context.Context, client *clientv3.Client, items []*migrationItem, path func(uint32) string) ([]*mvccpb.KeyValue, error) {
+// readMigrationKeys fetches one exact key per item at the same etcd revision.
+func readMigrationKeys(ctx context.Context, client *clientv3.Client, items []*migrationItem, path func(uint32) string) ([]*mvccpb.KeyValue, error) {
 	ctx, cancel := context.WithTimeout(ctx, etcdutil.DefaultRequestTimeout)
 	defer cancel()
 	ops := make([]clientv3.Op, len(items))
@@ -196,18 +196,18 @@ func readStarterKeys(ctx context.Context, client *clientv3.Client, items []*migr
 		return nil, err
 	}
 	if len(resp.Responses) != len(ops) {
-		return nil, errors.New("incomplete starter GC batch response")
+		return nil, errors.New("incomplete GC migration batch read response")
 	}
 	rows := make([]*mvccpb.KeyValue, len(items))
 	for i, op := range resp.Responses {
 		data := op.GetResponseRange()
 		if data == nil || len(data.Kvs) > 1 {
-			return nil, fmt.Errorf("invalid starter GC range response for %q", ops[i].KeyBytes())
+			return nil, fmt.Errorf("invalid GC migration range response for %q", ops[i].KeyBytes())
 		}
 		if len(data.Kvs) == 1 {
 			row := data.Kvs[0]
 			if row == nil || !bytes.Equal(row.Key, ops[i].KeyBytes()) || row.ModRevision <= 0 {
-				return nil, fmt.Errorf("invalid starter GC key for %q", ops[i].KeyBytes())
+				return nil, fmt.Errorf("invalid key-value entry for GC migration key %q", ops[i].KeyBytes())
 			}
 			rows[i] = row
 		}
@@ -262,7 +262,7 @@ func (m *GCStateManager) loadSourceTxnSafePoints(ctx context.Context, groupID st
 		}
 		return 0, err
 	}
-	rows, err := readStarterKeys(ctx, client, items, keypath.TxnSafePointPath)
+	rows, err := readMigrationKeys(ctx, client, items, keypath.TxnSafePointPath)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return 0, ctxErr
@@ -283,7 +283,7 @@ func (m *GCStateManager) loadSourceTxnSafePoints(ctx context.Context, groupID st
 	return configRevision, nil
 }
 
-func (m *GCStateManager) commitStarterBatch(ctx context.Context, generation *gcStateGeneration, items []*migrationItem, groupID string, configRevision int64) error {
+func (m *GCStateManager) commitTxnSafePointMigration(ctx context.Context, generation *gcStateGeneration, items []*migrationItem, groupID string, configRevision int64) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -291,7 +291,7 @@ func (m *GCStateManager) commitStarterBatch(ctx context.Context, generation *gcS
 	for i, item := range items {
 		ids[i] = item.localRead.KeyspaceID
 	}
-	failpoint.InjectCall("starterGCMigrationSourceLoaded", ids[0])
+	failpoint.InjectCall("gcMigrationSourceLoaded", ids[0])
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -356,9 +356,9 @@ func (m *GCStateManager) commitStarterBatch(ctx context.Context, generation *gcS
 	if err != nil && !errors.Is(err, errs.ErrEtcdTxnInternal) {
 		return err
 	}
-	message := "Starter GC migration conflict"
+	message := "local transaction safe point exceeds migration source value"
 	if err != nil {
-		message = "Starter GC migration conflict with uncertain commit outcome"
+		message = "local transaction safe point exceeds migration source value (commit outcome uncertain)"
 	}
 	for _, conflict := range conflicts {
 		local := conflict.item.localRead

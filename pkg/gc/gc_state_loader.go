@@ -118,8 +118,8 @@ func (m *GCStateManager) loadGCStateBatch(ctx context.Context, generation *gcSta
 		return gcStateLoadResult{}, err
 	}
 	if len(pending) != 0 {
-		m.migrateStarterBatch(ctx, generation, pending, 0, func(items []*migrationItem) {
-			m.publishStarterGroup(ctx, generation, batch, items)
+		m.migrateTxnSafePointBatch(ctx, generation, pending, 0, func(items []*migrationItem) {
+			m.publishMigrationResults(ctx, generation, batch, items)
 		})
 	}
 	return batch.result, nil
@@ -127,7 +127,7 @@ func (m *GCStateManager) loadGCStateBatch(ctx context.Context, generation *gcSta
 
 // Hold the read lock from the group's final local read through publication.
 // An ordinary GC write may already have advanced beyond the frozen T.
-func (m *GCStateManager) publishStarterGroup(ctx context.Context, generation *gcStateGeneration, batch *gcStateLoadBatch, items []*migrationItem) {
+func (m *GCStateManager) publishMigrationResults(ctx context.Context, generation *gcStateGeneration, batch *gcStateLoadBatch, items []*migrationItem) {
 	ids := make([]uint32, 0, len(items))
 	for _, item := range items {
 		if item.err == nil {
@@ -146,7 +146,7 @@ func (m *GCStateManager) publishStarterGroup(ctx context.Context, generation *gc
 			if err == nil {
 				pair, pairs = pairs[0], pairs[1:]
 				if pair.Err == nil {
-					pair.Err = validateStarterGCState(pair)
+					pair.Err = validateGCSafePointPair(pair)
 				}
 			}
 		}
@@ -225,7 +225,7 @@ func (m *GCStateManager) loadLocalGCStateBatch(ctx context.Context, generation *
 		if err == nil {
 			pair = values[i]
 			var needsMigration bool
-			needsMigration, pair.Err = needsStarterMigration(pair, m.migrationCutoff)
+			needsMigration, pair.Err = needsTxnSafePointMigration(pair, m.migrationCutoff)
 			if needsMigration {
 				pending = append(pending, &migrationItem{index: i, localRead: pair})
 				continue
@@ -263,7 +263,7 @@ func (m *GCStateManager) finishGCStateFlight(ctx context.Context, generation *gc
 	}
 }
 
-func validateStarterGCState(pair endpoint.GCSafePointReadResult) error {
+func validateGCSafePointPair(pair endpoint.GCSafePointReadResult) error {
 	if pair.TxnSafePointEmpty {
 		return &keyspaceGCStateLoadError{fmt.Errorf("empty transaction safe point for keyspace %d", pair.KeyspaceID)}
 	}
@@ -381,7 +381,7 @@ func (m *GCStateManager) readGCStateDirect(ctx context.Context, generation *gcSt
 	}
 	result := values[0]
 	if m.migrationCutoff > 0 && id != constant.NullKeyspaceID && result.Err == nil {
-		result.Err = validateStarterGCState(result)
+		result.Err = validateGCSafePointPair(result)
 	}
 	return result
 }

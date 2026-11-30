@@ -61,13 +61,15 @@ func (g *gcStateGeneration) retire() {
 	}
 }
 
-// LoadMigrationCutoff returns the revision of the Starter upgrade cutoff, or zero
-// if the cluster has no cutoff. The upgrade script creates it before PD starts.
+// LoadMigrationCutoff returns the creation revision of the GC migration cutoff,
+// or zero if it is absent. During a Starter upgrade, the upgrade process creates
+// this key before upgraded PD starts. PD uses the revision to identify legacy
+// per-keyspace transaction safe points that may need migration.
 func LoadMigrationCutoff(ctx context.Context, client *clientv3.Client) (int64, error) {
 	key := keypath.GCMigrationCutoffPath()
 	resp, err := etcdutil.EtcdKVGetWithContext(ctx, client, key)
 	if err != nil {
-		return 0, errors.Annotate(err, "read starter GC migration cutoff")
+		return 0, errors.Annotate(err, "read GC migration cutoff")
 	}
 	if len(resp.Kvs) == 0 {
 		return 0, nil
@@ -75,7 +77,7 @@ func LoadMigrationCutoff(ctx context.Context, client *clientv3.Client) (int64, e
 	entry := resp.Kvs[0]
 	if string(entry.Value) != "1" || entry.Version != 1 || entry.Lease != 0 ||
 		entry.CreateRevision <= 0 || entry.CreateRevision != entry.ModRevision {
-		return 0, errors.Errorf("invalid starter GC migration cutoff %s (version %d, create revision %d, mod revision %d, lease %d)",
+		return 0, errors.Errorf("invalid GC migration cutoff %s (version %d, create revision %d, mod revision %d, lease %d)",
 			key, entry.Version, entry.CreateRevision, entry.ModRevision, entry.Lease)
 	}
 	return entry.CreateRevision, nil
