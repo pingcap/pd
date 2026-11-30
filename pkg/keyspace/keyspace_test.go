@@ -1164,6 +1164,70 @@ func TestAssignGroupAndSaveKeyspace(t *testing.T) {
 	re.NotContains(ks3.GetConfig(), MetaServiceGroupIDKey)
 }
 
+func TestSystemKeyspaceRejectsMetaServiceGroup(t *testing.T) {
+	re := require.New(t)
+	const (
+		nextGenFlag    = "github.com/tikv/pd/pkg/versioninfo/kerneltype/mockNextGenBuildFlag"
+		skipSplitPoint = "github.com/tikv/pd/pkg/keyspace/skipSplitRegion"
+		groupID        = "etcd-group-0"
+	)
+	re.NoError(failpoint.Enable(nextGenFlag, `return(true)`))
+	defer func() {
+		re.NoError(failpoint.Disable(nextGenFlag))
+	}()
+	re.NoError(failpoint.Enable(skipSplitPoint, `return(true)`))
+	defer func() {
+		re.NoError(failpoint.Disable(skipSplitPoint))
+	}()
+
+	ctx := t.Context()
+	store := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
+	kgm := NewKeyspaceGroupManager(ctx, store, nil)
+	re.NoError(kgm.Bootstrap(ctx))
+	mgm := NewMetaServiceGroupManager(store, map[string]string{groupID: "addr"}, nil)
+	enabled := true
+	re.NoError(mgm.PatchStatus(ctx, groupID, &MetaServiceGroupStatusPatch{Enabled: &enabled}))
+	manager := NewKeyspaceManager(
+		ctx,
+		store,
+		nil,
+		mockid.NewIDAllocator(),
+		&mockConfig{MetaServiceGroups: map[string]string{groupID: "addr"}},
+		kgm,
+		mgm,
+	)
+	re.NoError(manager.Bootstrap())
+
+	system, err := manager.LoadKeyspace(constant.SystemKeyspaceName)
+	re.NoError(err)
+	re.NotContains(system.GetConfig(), MetaServiceGroupIDKey)
+
+	_, err = manager.UpdateKeyspaceConfig(constant.SystemKeyspaceName, []*Mutation{{
+		Op:    OpPut,
+		Key:   MetaServiceGroupIDKey,
+		Value: groupID,
+	}})
+	re.ErrorIs(err, errs.ErrSystemKeyspaceMetaServiceGroup)
+
+	system, err = manager.LoadKeyspace(constant.SystemKeyspaceName)
+	re.NoError(err)
+	re.NotContains(system.GetConfig(), MetaServiceGroupIDKey)
+	counts, err := mgm.GetAssignmentCounts(ctx)
+	re.NoError(err)
+	re.Zero(counts[groupID])
+
+	systemCopy := &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: constant.SystemKeyspaceID},
+		Name:     "system-copy",
+		Config:   map[string]string{},
+	}
+	err = manager.assignGroupAndSaveKeyspace(true, systemCopy)
+	re.ErrorIs(err, errs.ErrSystemKeyspaceMetaServiceGroup)
+	counts, err = mgm.GetAssignmentCounts(ctx)
+	re.NoError(err)
+	re.Zero(counts[groupID])
+}
+
 func (suite *keyspaceTestSuite) TestTombstoneKeyspaceUnassignsMetaServiceGroup() {
 	re := suite.Require()
 	manager := suite.manager
