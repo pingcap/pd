@@ -570,7 +570,13 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 					zap.Int64("revision", revision), zap.String("name", lw.name), zap.String("key", lw.key))
 				continue
 			}
-		case wresp := <-watchChan:
+		case wresp, ok := <-watchChan:
+			if !ok {
+				if ctx.Err() != nil {
+					return revision, nil
+				}
+				return revision, errs.ErrEtcdWatcherCancel.FastGen("watch channel closed")
+			}
 			failpoint.Inject("watchChanBlock", func() {
 				// watchChanBlock is used to simulate the case that the watchChan is blocked for a long time.
 				// So we discard these responses when the failpoint is injected.
@@ -587,9 +593,19 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 				log.Error("watcher is canceled in watch loop", errs.ZapError(errs.ErrEtcdWatcherCancel, err),
 					zap.Int64("revision", revision), zap.String("name", lw.name), zap.String("key", lw.key))
 				return revision, err
+<<<<<<< HEAD
 			} else if wresp.IsProgressNotify() {
 				log.Debug("watcher receives progress notify in watch loop",
 					zap.Int64("revision", revision), zap.String("name", lw.name), zap.String("key", lw.key))
+=======
+			}
+			if len(wresp.Events) == 0 {
+				revision = max(revision, wresp.Header.Revision+1)
+				if wresp.IsProgressNotify() {
+					log.Debug("watcher receives progress notify in watch loop",
+						zap.Int64("revision", revision), zap.String("name", lw.name), zap.String("key", lw.key))
+				}
+>>>>>>> 56b3111a68 (etcdutil: resume batched watches after the last event (#11683))
 				goto watchChanLoop
 			}
 			if err := lw.preEventsFn(wresp.Events); err != nil {
@@ -623,7 +639,10 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 				log.Error("run post event failed in watch loop", zap.Error(err),
 					zap.Int64("revision", revision), zap.String("name", lw.name), zap.String("key", lw.key))
 			}
-			revision = wresp.Header.Revision + 1
+			// For batched history, the header can be ahead of the last event.
+			// Resume after the last event so a new watch still sees later batches.
+			lastEvent := wresp.Events[len(wresp.Events)-1]
+			revision = max(revision, lastEvent.Kv.ModRevision+1)
 		}
 		goto watchChanLoop // Use goto to avoid creating a new watchChan
 	}
