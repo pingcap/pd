@@ -102,6 +102,19 @@ func TestAffinityCommandsRejectPositionalArgs(t *testing.T) {
 	}
 }
 
+func TestAffinityPolicyHelp(t *testing.T) {
+	cmd := NewAffinityCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"policy", "--help"})
+
+	require.NoError(t, cmd.Execute())
+	help := out.String()
+	require.Contains(t, help, "auto: Conditional observations can replace the target leader while the group is degraded.")
+	require.Contains(t, help, "fixed: Keeps the target leader while the group is degraded until the group expires.")
+	require.Contains(t, help, "The group can learn a new target when it has no target yet or after it expires.")
+}
+
 func TestTiDBGroupKeyRange(t *testing.T) {
 	re := require.New(t)
 	// The expected keys are TiDB table prefixes t{id} encoded like Region keys,

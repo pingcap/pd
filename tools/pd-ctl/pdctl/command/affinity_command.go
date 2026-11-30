@@ -170,8 +170,13 @@ func newAffinityUpdatePolicyCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "policy",
 		Short: "set the balance policy for a specific affinity group",
-		Args:  cobra.NoArgs,
-		RunE:  affinityUpdatePolicyCommandFunc,
+		Long: `Set the balance policy for a specific affinity group.
+
+auto: Conditional observations can replace the target leader while the group is degraded.
+fixed: Keeps the target leader while the group is degraded until the group expires.
+       The group can learn a new target when it has no target yet or after it expires.`,
+		Args: cobra.NoArgs,
+		RunE: affinityUpdatePolicyCommandFunc,
 	}
 	cmd.Flags().String("balance-policy", "", "balance policy: auto or fixed")
 	_ = cmd.MarkFlagRequired("balance-policy")

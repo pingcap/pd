@@ -713,32 +713,39 @@ func (suite *affinityHandlerTestSuite) TestAffinityUpdatePolicy() {
 	suite.env.RunTest(func(cluster *tests.TestCluster) {
 		re := suite.Require()
 		serverAddr := cluster.GetLeaderServer().GetAddr()
+		const groupID = "policy"
 		keyRange := testutil.TxnKeyspaceRange([]byte{0x00}, []byte{0x10})
 		createReq := handlers.CreateAffinityGroupsRequest{
 			AffinityGroups: map[string]handlers.CreateAffinityGroupInput{
-				"policy": {Ranges: []handlers.AffinityKeyRange{handlers.AffinityKeyRange(keyRange)}},
+				groupID: {Ranges: []handlers.AffinityKeyRange{handlers.AffinityKeyRange(keyRange)}},
 			},
 		}
 		mustCreateAffinityGroups(re, serverAddr, &createReq)
 		mustPutHealthyStore(re, cluster, &metapb.Store{Id: 1, State: metapb.StoreState_Up, NodeState: metapb.NodeState_Serving})
-		mustUpdateAffinityGroupPeers(re, serverAddr, "policy", &handlers.UpdateAffinityGroupPeersRequest{LeaderStoreID: 1, VoterStoreIDs: []uint64{1}})
+		mustUpdateAffinityGroupPeers(re, serverAddr, groupID, &handlers.UpdateAffinityGroupPeersRequest{LeaderStoreID: 1, VoterStoreIDs: []uint64{1}})
 
 		for _, policy := range []affinity.BalancePolicy{affinity.BalancePolicyAuto, affinity.BalancePolicyFixed} {
-			statusCode, state, errorMsg := doUpdateAffinityGroupPolicy(re, serverAddr, "policy", policy)
+			statusCode, state, errorMsg := doUpdateAffinityGroupPolicy(re, serverAddr, groupID, policy)
 			re.Equal(http.StatusOK, statusCode, errorMsg)
 			re.Equal(policy, state.BalancePolicy)
 			re.Equal(uint64(1), state.LeaderStoreID, "a policy update keeps the target")
 			re.Equal([]uint64{1}, state.VoterStoreIDs)
-			re.Equal(policy, mustGetAffinityGroup(re, serverAddr, "policy").BalancePolicy)
+			re.Equal(policy, mustGetAffinityGroup(re, serverAddr, groupID).BalancePolicy)
 		}
 
-		// A body without the policy, for example with a misspelled field, does not reset it.
-		for _, policy := range []affinity.BalancePolicy{"", affinity.BalancePolicy("manual")} {
-			statusCode, _, errorMsg := doUpdateAffinityGroupPolicy(re, serverAddr, "policy", policy)
+		for _, policy := range []affinity.BalancePolicy{"", "invalid"} {
+			statusCode, _, errorMsg := doUpdateAffinityGroupPolicy(re, serverAddr, groupID, policy)
 			re.Equal(http.StatusBadRequest, statusCode)
 			re.Contains(errorMsg, "invalid balance policy")
+			re.Equal(affinity.BalancePolicyFixed, mustGetAffinityGroup(re, serverAddr, groupID).BalancePolicy)
 		}
-		re.Equal(affinity.BalancePolicyFixed, mustGetAffinityGroup(re, serverAddr, "policy").BalancePolicy)
+
+		url := getAffinityGroupURL(serverAddr, groupID, "policy")
+		for _, payload := range []string{`{}`, `{"balancePolicy":"auto"}`} {
+			err := testutil.CheckPatchJSON(tests.TestDialClient, url, []byte(payload), testutil.Status(re, http.StatusBadRequest))
+			re.NoError(err, "payload: %s", payload)
+			re.Equal(affinity.BalancePolicyFixed, mustGetAffinityGroup(re, serverAddr, groupID).BalancePolicy, "payload: %s", payload)
+		}
 		statusCode, _, _ := doUpdateAffinityGroupPolicy(re, serverAddr, "missing", affinity.BalancePolicyFixed)
 		re.Equal(http.StatusNotFound, statusCode)
 	})
