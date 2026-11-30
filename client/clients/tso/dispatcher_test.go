@@ -536,16 +536,19 @@ func newTSOHealthTestConn(t *testing.T, url string, servingStatus healthpb.Healt
 
 func TestTSOReconnectForwardingBudget(t *testing.T) {
 	for _, tt := range []struct {
-		name            string
-		obsoleteLookup  bool
-		obsoleteLookups int
-		lookupFailed    bool
-		supersededBuild bool
-		switchBack      bool
-		canceled        bool
+		name                  string
+		obsoleteLookup        bool
+		obsoleteLookups       int
+		lookupFailed          bool
+		supersededBuild       bool
+		switchBack            bool
+		canceled              bool
+		publishedDuringLookup bool
 	}{
 		{name: "build-timeout"},
 		{name: "canceled-build", canceled: true},
+		{name: "published-stream-during-final-lookup", publishedDuringLookup: true},
+		{name: "published-stream-during-failed-final-lookup", publishedDuringLookup: true, lookupFailed: true},
 		{name: "leader-switch-away-and-back", supersededBuild: true, switchBack: true},
 		{name: "superseded-successful-build-before-timeouts", supersededBuild: true},
 		{name: "obsolete-lookup-before-build-timeouts", obsoleteLookup: true},
@@ -625,6 +628,26 @@ func TestTSOReconnectForwardingBudget(t *testing.T) {
 				}
 			}
 
+			var publishedStream *tsoStream
+			if tt.publishedDuringLookup {
+				var lookups int
+				svc.onGetConn = func(_ context.Context, url string) {
+					if url != leaderURL {
+						return
+					}
+					lookups++
+					if lookups != constants.MaxRetryTimes {
+						return
+					}
+					ctx, cancel := context.WithCancel(client.ctx)
+					publishedStream = newTSOStream(ctx, leaderURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
+					require.True(t, client.conCtxMgr.CleanAllAndStore(ctx, cancel, leaderURL, publishedStream))
+					if tt.lookupFailed {
+						svc.conns[leaderURL] = nil
+					}
+				}
+			}
+
 			err := client.tryConnectToTSO(client.ctx)
 			if tt.canceled {
 				require.Equal(t, codes.Canceled, status.Code(err))
@@ -633,9 +656,18 @@ func TestTSOReconnectForwardingBudget(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, constants.MaxRetryTimes, directBuilds)
-			require.False(t, client.conCtxMgr.Exist(leaderURL))
-			require.True(t, client.conCtxMgr.Exist(backupURL))
+			if tt.publishedDuringLookup {
+				require.Equal(t, constants.MaxRetryTimes-1, directBuilds)
+				current := client.conCtxMgr.GetConnectionCtx(leaderURL)
+				require.NotNil(t, current)
+				require.Same(t, publishedStream, current.Stream)
+				require.NoError(t, current.Ctx.Err(), "lookup recovery must not evict the published leader stream")
+				require.False(t, client.conCtxMgr.Exist(backupURL))
+			} else {
+				require.Equal(t, constants.MaxRetryTimes, directBuilds)
+				require.False(t, client.conCtxMgr.Exist(leaderURL))
+				require.True(t, client.conCtxMgr.Exist(backupURL))
+			}
 			_, req := startRecoveryDispatcher(t, client)
 			physical, _, err := req.waitTimeout(time.Second)
 			require.NoError(t, err)

@@ -456,7 +456,9 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 			return nil
 		}
 		cc = c.getTSOLeaderClientConn(cctx, url)
-		if cc != nil && cctx.Err() == nil {
+		// Another recovery can publish a leader stream while the lookup is blocked.
+		streamExists := c.conCtxMgr.Exist(url)
+		if cc != nil && !streamExists && cctx.Err() == nil {
 			stream, err = c.tsoStreamBuilderFactory.makeBuilder(cc).build(cctx, cancel, c.option.Timeout)
 		}
 		valid, superseded := c.finishRecovery(cctx, recovery)
@@ -466,6 +468,10 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 			err = context.Canceled
 			c.svcDiscovery.ScheduleCheckMemberChanged()
 			continue
+		}
+		if valid && streamExists {
+			cancel()
+			return nil
 		}
 		if !valid {
 			cancel()
