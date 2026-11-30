@@ -1712,7 +1712,7 @@ func TestDeleteAllRegionCacheScheduling(t *testing.T) {
 	rc := leaderServer.GetRaftCluster()
 	re.NotNil(rc)
 
-	// Add 3 storage nodes
+	// Both Regions have peers on stores 1 and 2; store 3 is empty.
 	for i := uint64(1); i <= 3; i++ {
 		store := &metapb.Store{
 			Id:            i,
@@ -1722,30 +1722,41 @@ func TestDeleteAllRegionCacheScheduling(t *testing.T) {
 			LastHeartbeat: time.Now().UnixNano(),
 		}
 		tests.MustPutStore(re, cluster, store)
+		if i <= 2 {
+			stats := rc.GetStore(i).CloneStoreStats()
+			stats.StoreId = i
+			stats.RegionCount = 2
+			tests.MustHandleStoreHeartbeat(re, cluster, &pdpb.StoreHeartbeatRequest{Stats: stats})
+		}
 	}
 
-	// Create a test region
-	region := &metapb.Region{
-		Id:       2,
-		StartKey: []byte(""),
-		EndKey:   []byte(""),
-		RegionEpoch: &metapb.RegionEpoch{
-			ConfVer: 1,
-			Version: 1,
-		},
-		Peers: []*metapb.Peer{
-			{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
-			{Id: 12, StoreId: 2, Role: metapb.PeerRole_Voter},
-		},
+	// The first Region spans the default keyspace boundaries and needs a split.
+	boundaries := [][]byte{nil, []byte("z"), nil}
+	regions := make([]*core.RegionInfo, 2)
+	for i := range regions {
+		region := &metapb.Region{
+			Id:       uint64(i + 2),
+			StartKey: boundaries[i],
+			EndKey:   boundaries[i+1],
+			RegionEpoch: &metapb.RegionEpoch{
+				ConfVer: 1,
+				Version: 1,
+			},
+			Peers: []*metapb.Peer{
+				{Id: uint64(10*i + 11), StoreId: 1, Role: metapb.PeerRole_Voter},
+				{Id: uint64(10*i + 12), StoreId: 2, Role: metapb.PeerRole_Voter},
+			},
+		}
+		regions[i] = core.NewRegionInfo(region, region.Peers[0], core.SetSource(core.Heartbeat))
 	}
-	regionInfo := core.NewRegionInfo(region, region.Peers[0], core.SetSource(core.Heartbeat))
 
 	// Wait for the cluster to be ready
 	testutil.Eventually(re, func() bool {
 		return rc.GetCoordinator() != nil
 	})
-	err = rc.HandleRegionHeartbeat(regionInfo)
-	re.NoError(err)
+	for _, region := range regions {
+		re.NoError(rc.HandleRegionHeartbeat(region))
+	}
 	testutil.Eventually(re, func() bool {
 		return rc.GetCoordinator().GetPrepareChecker().IsPrepared()
 	})
@@ -1761,11 +1772,21 @@ func TestDeleteAllRegionCacheScheduling(t *testing.T) {
 	re.Contains(string(output), "All regions are removed from server cache")
 	re.False(rc.GetCoordinator().GetPrepareChecker().IsPrepared())
 	rc.GetOperatorController().RemoveOperators()
-	re.Equal(0, int(rc.GetOperatorController().OperatorCount(operator.OpSplit)))
+	re.Empty(rc.GetOperatorController().GetOperators())
+	re.False(rc.GetCoordinator().ShouldRun(), "an empty cache must not satisfy the store-reported Region counts")
 
-	// Simulate continuous heartbeat and verify scheduling recovery
-	err = rc.HandleRegionHeartbeat(regionInfo)
-	re.NoError(err)
+	// One of two Regions is below the prepare threshold on both stores.
+	re.NoError(rc.HandleRegionHeartbeat(regions[0]))
+	re.False(rc.GetCoordinator().ShouldRun())
+	// Keep the partial cache through the three-second periodic prepare check.
+	re.Never(func() bool {
+		return rc.GetCoordinator().GetPrepareChecker().IsPrepared() ||
+			len(rc.GetOperatorController().GetOperators()) > 0 ||
+			len(rc.GetOperatorController().GetWaitingOperators()) > 0
+	}, 4*time.Second, 10*time.Millisecond)
+
+	// Scheduling resumes only after the remaining Region reports its heartbeat.
+	re.NoError(rc.HandleRegionHeartbeat(regions[1]))
 
 	testutil.Eventually(re, func() bool {
 		count := rc.GetOperatorController().OperatorCount(operator.OpSplit)
