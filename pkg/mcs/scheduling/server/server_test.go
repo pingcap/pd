@@ -33,6 +33,7 @@ import (
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/config"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
+	"github.com/tikv/pd/pkg/ratelimit"
 	sc "github.com/tikv/pd/pkg/schedule/config"
 	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/hbstream"
@@ -131,6 +132,41 @@ func TestRegionStatisticsExternalChanges(t *testing.T) {
 					basicCluster.PutStore(basicCluster.GetStore(1).Clone(core.SetStoreState(state, false)))
 					assertStats(t, false, false, state == metapb.StoreState_Offline)
 				}
+			})
+			t.Run("queued-store-state", func(t *testing.T) {
+				re := require.New(t)
+				limiter := ratelimit.NewConcurrencyLimiter(1)
+				runner := ratelimit.NewConcurrentRunner("region-statistics-test", limiter, time.Minute)
+				runner.Start(t.Context())
+				release := make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				t.Cleanup(func() {
+					unblock()
+					runner.Stop()
+				})
+				t.Cleanup(func() { setReplicas(3) })
+				re.NoError(runner.RunTask(0, "block", func(context.Context) { <-release }))
+				testutil.Eventually(re, func() bool { return limiter.GetRunningTasksNum() == 1 })
+
+				basicCluster.PutStore(basicCluster.GetStore(1).Clone(core.SetStoreState(metapb.StoreState_Offline, false)))
+				ctx := core.ContextTODO()
+				ctx.TaskRunner = runner
+				saveKV, saveCache, _, _ := core.GenerateRegionGuideFunc(false)(ctx, region, cluster.GetRegion(region.GetID()))
+				re.False(saveKV)
+				re.False(saveCache)
+				re.NoError(cluster.processRegionHeartbeat(ctx, region.Clone()))
+				testutil.Eventually(re, func() bool { return limiter.GetWaitingTasksNum() == 1 })
+				re.False(cluster.regionStats.IsRegionStatsType(region.GetID(), statistics.OfflinePeer))
+
+				// Recover before collection. The replica change also proves that
+				// the queued observation ran.
+				basicCluster.PutStore(basicCluster.GetStore(1).Clone(core.SetStoreState(metapb.StoreState_Up)))
+				setReplicas(4)
+				unblock()
+				testutil.Eventually(re, func() bool {
+					return cluster.regionStats.IsRegionStatsType(region.GetID(), statistics.MissPeer) &&
+						!cluster.regionStats.IsRegionStatsType(region.GetID(), statistics.OfflinePeer)
+				})
 			})
 		})
 	}

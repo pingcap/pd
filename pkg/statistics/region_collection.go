@@ -32,10 +32,15 @@ import (
 	"github.com/tikv/pd/pkg/utils/syncutil"
 )
 
-// RegionInfoProvider provides region and store information for region statistics.
+// RegionInfoProvider provides region information.
 type RegionInfoProvider interface {
 	// GetRegion returns the region information according to the given region ID.
 	GetRegion(regionID uint64) *core.RegionInfo
+}
+
+// RegionStatisticsProvider provides region and store information for region statistics.
+type RegionStatisticsProvider interface {
+	RegionInfoProvider
 	// GetStore returns the store information according to the given store ID.
 	GetStore(storeID uint64) *core.StoreInfo
 }
@@ -97,7 +102,7 @@ type RegionInfoWithTS struct {
 // RegionStatistics is used to record the status of regions.
 type RegionStatistics struct {
 	syncutil.RWMutex
-	rip         RegionInfoProvider
+	provider    RegionStatisticsProvider
 	conf        sc.CheckerConfigProvider
 	stats       map[RegionStatisticType]map[uint64]any
 	index       map[uint64]RegionStatisticType
@@ -106,12 +111,12 @@ type RegionStatistics struct {
 
 // NewRegionStatistics creates a new RegionStatistics.
 func NewRegionStatistics(
-	rip RegionInfoProvider,
+	provider RegionStatisticsProvider,
 	conf sc.CheckerConfigProvider,
 	ruleManager *placement.RuleManager,
 ) *RegionStatistics {
 	r := &RegionStatistics{
-		rip:         rip,
+		provider:    provider,
 		conf:        conf,
 		ruleManager: ruleManager,
 		stats:       make(map[RegionStatisticType]map[uint64]any),
@@ -130,7 +135,7 @@ func (r *RegionStatistics) GetRegionStatsByType(typ RegionStatisticType) []*core
 	defer r.RUnlock()
 	res := make([]*core.RegionInfo, 0, len(r.stats[typ]))
 	for regionID := range r.stats[typ] {
-		region := r.rip.GetRegion(regionID)
+		region := r.provider.GetRegion(regionID)
 		if region == nil {
 			continue
 		}
@@ -173,7 +178,7 @@ func (r *RegionStatistics) RegionStatsNeedUpdate(region *core.RegionInfo) bool {
 	}
 	offline := false
 	for _, peer := range region.GetPeers() {
-		if store := r.rip.GetStore(peer.GetStoreId()); store != nil && store.IsRemoving() {
+		if store := r.provider.GetStore(peer.GetStoreId()); store != nil && store.IsRemoving() {
 			offline = true
 			break
 		}
