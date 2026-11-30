@@ -60,9 +60,10 @@ type tsoObject struct {
 
 // timestampOracle is used to maintain the logic of TSO.
 type timestampOracle struct {
-	keyspaceGroupID uint32
-	member          member.Election
-	storage         endpoint.TSOStorage
+	keyspaceGroupID        uint32
+	expectedCreateRevision uint64
+	member                 member.Election
+	storage                endpoint.TSOStorage
 	// TODO: remove saveInterval
 	saveInterval           time.Duration
 	updatePhysicalInterval time.Duration
@@ -87,7 +88,7 @@ func (t *timestampOracle) getStorageTimeout() time.Duration {
 func (t *timestampOracle) saveTimestamp(ts time.Time) error {
 	ctx, cancel := context.WithTimeout(context.Background(), t.getStorageTimeout())
 	defer cancel()
-	return t.storage.SaveTimestamp(ctx, t.keyspaceGroupID, ts, t.member.GetLeadership())
+	return t.storage.SaveTimestamp(ctx, t.keyspaceGroupID, t.expectedCreateRevision, ts, t.member.GetLeadership())
 }
 
 // setTSOCondition is the condition for updating physical time.

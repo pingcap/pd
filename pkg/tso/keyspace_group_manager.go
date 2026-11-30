@@ -590,6 +590,7 @@ func (kgm *KeyspaceGroupManager) InitializeGroupWatchLoop() error {
 				failpoint.Return(nil)
 			}
 		})
+		group.CreateRevision = uint64(kv.CreateRevision)
 		maxLoadedModRevision = max(maxLoadedModRevision, uint64(kv.ModRevision))
 		kgm.updateKeyspaceGroup(group)
 		if group.ID == constant.DefaultKeyspaceGroupID {
@@ -782,6 +783,17 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroup(group *endpoint.KeyspaceGro
 		}}
 	}
 
+	oldAM, oldGroup := kgm.getKeyspaceGroupMeta(group.ID)
+	if group.ID != constant.DefaultKeyspaceGroupID {
+		delete(kgm.groupUpdateRetryList, group.ID)
+		// A put can reveal a new generation if the watch missed the delete.
+		if oldGroup != nil && oldGroup.CreateRevision != 0 && group.CreateRevision != 0 &&
+			oldGroup.CreateRevision != group.CreateRevision {
+			kgm.deleteKeyspaceGroup(group.ID)
+			oldAM, oldGroup = nil, nil
+		}
+	}
+
 	if !kgm.isAssignedToMe(group) {
 		// Not assigned to me. If this host/pod owns a replica of this keyspace group,
 		// it should resign the election membership now.
@@ -789,7 +801,6 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroup(group *endpoint.KeyspaceGro
 		return
 	}
 
-	oldAM, oldGroup := kgm.getKeyspaceGroupMeta(group.ID)
 	// If this host owns a replica of the keyspace group which is the merge target,
 	// it should run the merging checker when the merge state first time changes.
 	if !oldGroup.IsMergeTarget() && group.IsMergeTarget() {
@@ -863,7 +874,7 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroup(group *endpoint.KeyspaceGro
 		})
 	}
 	// Initialize all kinds of maps.
-	allocator := NewAllocator(kgm.ctx, group.ID, participant, kgm.storage, kgm.cfg)
+	allocator := newAllocatorWithCreateRevision(kgm.ctx, group.ID, group.CreateRevision, participant, kgm.storage, kgm.cfg)
 	allocator.startPrimaryElectionLoop()
 	log.Info("created tso allocator",
 		zap.Uint32("keyspace-group-id", group.ID))
@@ -875,6 +886,7 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroup(group *endpoint.KeyspaceGro
 	}
 	kgm.kgs[group.ID] = group
 	kgm.allocators[group.ID] = allocator
+	delete(kgm.deletedGroups, group.ID)
 	// If the group is the split target, add it to the splitting group map.
 	if group.IsSplitTarget() {
 		kgm.splittingGroups[group.ID] = time.Now()
@@ -1033,6 +1045,15 @@ func (kgm *KeyspaceGroupManager) checkReserveKeyspace(newGroup *endpoint.Keyspac
 	}
 }
 
+// removeKeyspaceGroupAssignmentsLocked removes assignments that still belong to group.
+func (s *state) removeKeyspaceGroupAssignmentsLocked(group *endpoint.KeyspaceGroup) {
+	for _, keyspaceID := range group.Keyspaces {
+		if owner, ok := s.keyspaceLookupTable[keyspaceID]; ok && owner == group.ID {
+			delete(s.keyspaceLookupTable, keyspaceID)
+		}
+	}
+}
+
 // deleteKeyspaceGroup deletes the given keyspace group.
 func (kgm *KeyspaceGroupManager) deleteKeyspaceGroup(groupID uint32) {
 	log.Info("delete keyspace group", zap.Uint32("keyspace-group-id", groupID))
@@ -1045,24 +1066,25 @@ func (kgm *KeyspaceGroupManager) deleteKeyspaceGroup(groupID uint32) {
 		return
 	}
 
+	delete(kgm.groupUpdateRetryList, groupID)
 	kgm.Lock()
 	defer kgm.Unlock()
 
 	kg := kgm.kgs[groupID]
 	if kg != nil {
-		for _, kid := range kg.Keyspaces {
-			// if kid == kg.ID, it means the keyspace still belongs to this keyspace group,
-			//     so we decouple the relationship in the global keyspace lookup table.
-			// if kid != kg.ID, it means the keyspace has been moved to another keyspace group
-			//     which has already declared the ownership of the keyspace, so we don't need
-			//     delete it from the global keyspace lookup table and overwrite the ownership.
-			if kid == kg.ID {
-				delete(kgm.keyspaceLookupTable, kid)
-			}
+		if cancel, loaded := kgm.mergeCheckerCancelMap.LoadAndDelete(groupID); loaded {
+			cancel.(context.CancelFunc)()
+			kgm.metrics.mergeTargetGauge.Dec()
 		}
+		if _, splitting := kgm.splittingGroups[groupID]; splitting {
+			delete(kgm.splittingGroups, groupID)
+			kgm.metrics.splitTargetGauge.Dec()
+		}
+		kgm.removeKeyspaceGroupAssignmentsLocked(kg)
 		kgm.kgs[groupID] = nil
 		DeleteKeyspaceListLengthMetric(groupID)
 	}
+	delete(kgm.requestedGroups, groupID)
 
 	allocator := kgm.allocators[groupID]
 	if allocator != nil {
