@@ -1372,6 +1372,7 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 		proxyChange
 		membershipChange
 		leaderRoundTrip
+		memberAddition
 	)
 	type recoveryStage int
 	const (
@@ -1396,6 +1397,8 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 		{name: "disable-proxy-during-health", proxy: true, change: proxyChange, stage: healthStage},
 		{name: "disable-proxy-during-build", proxy: true, change: proxyChange, stage: buildStage},
 		{name: "new-leader-during-dial", stage: dialStage},
+		{name: "added-follower-during-direct-dial", stage: dialStage, change: memberAddition},
+		{name: "added-follower-during-direct-build", stage: buildStage, change: memberAddition},
 		{name: "wrapped-discovery-new-leader-during-dial", stage: dialStage, wrapped: true},
 		{name: "wrapped-discovery-leader-switch-away-and-back", stage: dialStage, wrapped: true, change: leaderRoundTrip},
 		{name: "new-leader-during-proxy-build", proxy: true, stage: buildStage},
@@ -1418,8 +1421,20 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 			defer releaseWait()
 			var startOnce sync.Once
 			var changed atomic.Bool
+			var directCanceled atomic.Bool
 			block := func(ctx context.Context) error {
 				startOnce.Do(func() { close(started) })
+				if tc.change == memberAddition {
+					select {
+					case <-ctx.Done():
+					case <-release:
+					}
+					if err := ctx.Err(); err != nil {
+						directCanceled.Store(true)
+						return status.FromContextError(err).Err()
+					}
+					return nil
+				}
 				<-ctx.Done()
 				return status.FromContextError(ctx.Err()).Err()
 			}
@@ -1457,7 +1472,9 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 			}
 			svc.getConn = func(ctx context.Context, url string) (*grpc.ClientConn, error) {
 				if url == blockedURL && tc.stage == dialStage && !changed.Load() {
-					return nil, block(ctx)
+					if err := block(ctx); err != nil {
+						return nil, err
+					}
 				}
 				return svc.conns[url], nil
 			}
@@ -1482,9 +1499,12 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 				forwarded := grpcutil.GetForwardedHost(ctx, metadata.FromOutgoingContext) != ""
 				if !changed.Load() {
 					if tc.stage == buildStage || tc.stage == forwardStage && forwarded {
-						return nil, block(ctx)
+						if err := block(ctx); err != nil {
+							return nil, err
+						}
+					} else {
+						return nil, status.Error(codes.Unavailable, "old route unavailable")
 					}
-					return nil, status.Error(codes.Unavailable, "old route unavailable")
 				}
 				if tc.stage == newLeaderRetryStage && newAttempts.Add(1) == 1 {
 					return nil, status.Error(codes.Unavailable, "transient new leader failure")
@@ -1517,6 +1537,9 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 			waitForRecovery(t, started, 5*time.Second, "recovery did not reach the blocked operation")
 			changed.Store(true)
 			switch tc.change {
+			case memberAddition:
+				svc.members.Store([]string{oldLeader, newLeader, follower, "added-follower"})
+				svc.onMembers()
 			case membershipChange:
 				svc.members.Store([]string{oldLeader, newLeader})
 				svc.backups.Store([]string{newLeader})
@@ -1546,6 +1569,9 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 				require.Equal(t, int32(2), newAttempts.Load())
 			}
 			require.Positive(t, physical)
+			if tc.change == memberAddition {
+				require.False(t, directCanceled.Load(), "adding a follower must preserve direct recovery to the unchanged leader")
+			}
 			if tc.published {
 				require.NoError(t, client.conCtxMgr.GetConnectionCtx(oldLeader).Ctx.Err())
 			}

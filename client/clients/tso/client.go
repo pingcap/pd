@@ -71,9 +71,17 @@ type Client interface {
 	GetLocalTSAsync(ctx context.Context, _ string) TSFuture
 }
 
+type recoveryKind uint8
+
+const (
+	directRecovery recoveryKind = iota
+	forwardingRecovery
+	proxyRecovery
+)
+
 type pendingRecovery struct {
 	url        string
-	proxy      bool
+	kind       recoveryKind
 	cancel     context.CancelFunc
 	superseded bool
 }
@@ -239,10 +247,10 @@ func (c *Cli) updateTSOLeaderURL(url string) error {
 	return nil
 }
 
-// updateTSOMembers interrupts recovery using the previous membership snapshot.
+// updateTSOMembers interrupts recovery that depends on the previous membership snapshot.
 func (c *Cli) updateTSOMembers() {
 	c.recoveryMu.Lock()
-	if recovery := c.pendingRecovery; recovery != nil {
+	if recovery := c.pendingRecovery; recovery != nil && recovery.kind != directRecovery {
 		recovery.superseded = true
 		recovery.cancel()
 	}
@@ -259,7 +267,7 @@ func (c *Cli) notifyRecoveryChanged() {
 	defer c.recoveryMu.Unlock()
 	leaderURL := c.getLeaderURL()
 	if recovery := c.pendingRecovery; recovery != nil &&
-		(recovery.url != leaderURL || recovery.proxy != c.option.GetEnableTSOFollowerProxy()) {
+		(recovery.url != leaderURL || (recovery.kind == proxyRecovery) != c.option.GetEnableTSOFollowerProxy()) {
 		recovery.superseded = true
 		recovery.cancel()
 	}
@@ -267,13 +275,13 @@ func (c *Cli) notifyRecoveryChanged() {
 	c.recoveryChangedCh = make(chan struct{})
 }
 
-func (c *Cli) trackRecovery(cancel context.CancelFunc, url string, proxy bool) *pendingRecovery {
+func (c *Cli) trackRecovery(cancel context.CancelFunc, url string, kind recoveryKind) *pendingRecovery {
 	c.recoveryMu.Lock()
 	defer c.recoveryMu.Unlock()
-	if c.getLeaderURL() != url || c.option.GetEnableTSOFollowerProxy() != proxy {
+	if c.getLeaderURL() != url || c.option.GetEnableTSOFollowerProxy() != (kind == proxyRecovery) {
 		return nil
 	}
-	recovery := &pendingRecovery{url: url, proxy: proxy, cancel: cancel}
+	recovery := &pendingRecovery{url: url, kind: kind, cancel: cancel}
 	c.pendingRecovery = recovery
 	return recovery
 }
@@ -284,7 +292,7 @@ func (c *Cli) finishRecovery(ctx context.Context, recovery *pendingRecovery) (va
 	if c.pendingRecovery == recovery {
 		c.pendingRecovery = nil
 	}
-	superseded = recovery.superseded || c.getLeaderURL() != recovery.url || c.option.GetEnableTSOFollowerProxy() != recovery.proxy
+	superseded = recovery.superseded || c.getLeaderURL() != recovery.url || c.option.GetEnableTSOFollowerProxy() != (recovery.kind == proxyRecovery)
 	return ctx.Err() == nil && !superseded, superseded
 }
 
@@ -438,7 +446,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 		timer.Reset(constants.RetryInterval)
 		recoveryChanged := c.recoveryChanged()
 		cctx, cancel := context.WithCancel(ctx)
-		recovery := c.trackRecovery(cancel, c.getLeaderURL(), false)
+		recovery := c.trackRecovery(cancel, c.getLeaderURL(), directRecovery)
 		if recovery == nil {
 			cancel()
 			continue
@@ -522,7 +530,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 	if networkErrNum == constants.MaxRetryTimes {
 		cctx, cancel := context.WithCancel(ctx)
 		// Only forward for the leader whose direct attempts exhausted the retry budget.
-		recovery := c.trackRecovery(cancel, url, false)
+		recovery := c.trackRecovery(cancel, url, forwardingRecovery)
 		if recovery == nil {
 			cancel()
 			return nil
@@ -625,7 +633,7 @@ func (c *Cli) tryConnectToTSOWithProxy(ctx context.Context) error {
 		return errors.Errorf("cannot find the tso leader")
 	}
 	recoveryCtx, recoveryCancel := context.WithCancel(ctx)
-	recovery := c.trackRecovery(recoveryCancel, forwardedHost, true)
+	recovery := c.trackRecovery(recoveryCancel, forwardedHost, proxyRecovery)
 	if recovery == nil {
 		recoveryCancel()
 		return nil

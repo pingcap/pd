@@ -662,17 +662,21 @@ func (c *serviceDiscovery) Close() {
 	}
 	c.closeOnce.Do(func() {
 		log.Info("[pd] close service discovery client")
-		// Cancel before taking the write lock so blocked probes can release their read locks.
+		// Drain canceled probes before connection callbacks can reenter discovery.
 		c.memberProbeCancel()
 		c.memberProbeMu.Lock()
-		defer c.memberProbeMu.Unlock()
+		var conns []*grpc.ClientConn
 		c.clientConns.Range(func(key, cc any) bool {
-			if err := cc.(*grpc.ClientConn).Close(); err != nil {
-				log.Warn("[pd] failed to close grpc clientConn", errs.ZapError(errs.ErrCloseGRPCConn, err))
-			}
+			conns = append(conns, cc.(*grpc.ClientConn))
 			c.clientConns.Delete(key)
 			return true
 		})
+		c.memberProbeMu.Unlock()
+		for _, cc := range conns {
+			if err := cc.Close(); err != nil {
+				log.Warn("[pd] failed to close grpc clientConn", errs.ZapError(errs.ErrCloseGRPCConn, err))
+			}
+		}
 	})
 }
 
@@ -931,9 +935,12 @@ func (c *serviceDiscovery) updateMember() error {
 				continue
 			}
 		}
-		c.updateURLs(members.GetMembers())
-
-		return c.updateServiceClient(members.GetMembers(), members.GetLeader())
+		membersChanged := c.updateURLs(members.GetMembers())
+		err = c.updateServiceClient(members.GetMembers(), members.GetLeader())
+		if membersChanged {
+			c.callbacks.onMembersChanged()
+		}
+		return err
 	}
 	return errs.ErrClientGetMember.FastGenByArgs()
 }
@@ -1022,7 +1029,7 @@ func (c *serviceDiscovery) getMembers(ctx context.Context, url string, timeout t
 	}
 }
 
-func (c *serviceDiscovery) updateURLs(members []*pdpb.Member) {
+func (c *serviceDiscovery) updateURLs(members []*pdpb.Member) bool {
 	urls := make([]string, 0, len(members))
 	for _, m := range members {
 		urls = append(urls, m.GetClientUrls()...)
@@ -1032,12 +1039,11 @@ func (c *serviceDiscovery) updateURLs(members []*pdpb.Member) {
 	oldURLs := c.GetServiceURLs()
 	// the url list is same.
 	if reflect.DeepEqual(oldURLs, urls) {
-		return
+		return false
 	}
 	c.urls.Store(urls)
-	// Run callbacks to reflect the membership changes in the leader and followers.
-	c.callbacks.onMembersChanged()
 	log.Info("[pd] update member urls", zap.Strings("old-sorted-urls", oldURLs), zap.Strings("new-sorted-urls", urls))
+	return true
 }
 
 func (c *serviceDiscovery) switchLeader(url string) (bool, error) {

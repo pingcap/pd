@@ -37,6 +37,7 @@ import (
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/failpoint"
@@ -556,6 +557,9 @@ func TestUpdateMemberEndpointSelection(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			leaderURL := startMemberProbeTestLeader(t)
+			unused := startMemberProbeTestServer(t, func(context.Context) (*pdpb.GetMembersResponse, error) {
+				return nil, status.Error(codes.Unavailable, "unavailable")
+			})
 			first := startMemberProbeTestServer(t, func(ctx context.Context) (*pdpb.GetMembersResponse, error) {
 				if tc.timeout {
 					<-ctx.Done()
@@ -575,7 +579,8 @@ func TestUpdateMemberEndpointSelection(t *testing.T) {
 				}
 				leader := &pdpb.Member{MemberId: 1, ClientUrls: []string{leaderURL}}
 				response := &pdpb.GetMembersResponse{
-					Header: &pdpb.ResponseHeader{ClusterId: 42}, Members: []*pdpb.Member{leader}, Leader: leader,
+					Header: &pdpb.ResponseHeader{ClusterId: 42}, Leader: leader,
+					Members: []*pdpb.Member{leader, {MemberId: 2, ClientUrls: []string{unused}}},
 				}
 				if tc.foreign {
 					response.Header.ClusterId = 99
@@ -584,10 +589,9 @@ func TestUpdateMemberEndpointSelection(t *testing.T) {
 				}
 				return response, nil
 			})
-			unused := startMemberProbeTestServer(t, func(context.Context) (*pdpb.GetMembersResponse, error) {
-				return nil, status.Error(codes.Unavailable, "unavailable")
-			})
 			cli := newMemberProbeTestDiscovery(t, []string{first, leaderURL, unused}, first)
+			var observedBackups []string
+			cli.AddMembersChangedCallback(func() { observedBackups = cli.GetBackupURLs() })
 			var probes atomic.Int32
 			cli.option.GRPCDialOptions = []grpc.DialOption{grpc.WithUnaryInterceptor(func(
 				ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption,
@@ -601,9 +605,27 @@ func TestUpdateMemberEndpointSelection(t *testing.T) {
 				require.GreaterOrEqual(t, time.Since(start), UpdateMemberTimeout)
 			}
 			require.Equal(t, leaderURL, cli.getLeaderURL())
+			require.ElementsMatch(t, cli.GetBackupURLs(), observedBackups, "membership callbacks must see the applied follower snapshot")
 			cli.Close()
 			require.Equal(t, tc.probes, probes.Load(), "stop probing after the first valid response")
 		})
+	}
+}
+
+type memberProbeTestStatsHandler struct {
+	onConnEnd func()
+}
+
+func (*memberProbeTestStatsHandler) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	return ctx
+}
+func (*memberProbeTestStatsHandler) HandleRPC(context.Context, stats.RPCStats) {}
+func (*memberProbeTestStatsHandler) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+func (h *memberProbeTestStatsHandler) HandleConn(_ context.Context, event stats.ConnStats) {
+	if _, ok := event.(*stats.ConnEnd); ok {
+		h.onConnEnd()
 	}
 }
 
@@ -618,6 +640,20 @@ func TestUpdateMemberConcurrentRefreshAndClose(t *testing.T) {
 		return nil, ctx.Err()
 	})
 	cli := newMemberProbeTestDiscovery(t, []string{blocked}, blocked)
+	checked := make(chan bool, 1)
+	cli.option.GRPCDialOptions = []grpc.DialOption{grpc.WithStatsHandler(&memberProbeTestStatsHandler{onConnEnd: func() {
+		// Bound a deadlock failure so connection shutdown and test cleanup can finish.
+		done := make(chan error, 1)
+		go func() { done <- cli.CheckMemberChanged() }()
+		select {
+		case err := <-done:
+			checked <- err != nil
+		case <-time.After(time.Second):
+			checked <- false
+		}
+	}})}
+	_, err := cli.GetOrCreateGRPCConn(blocked)
+	require.NoError(t, err)
 	finished := make(chan error, 2)
 	for range cap(finished) {
 		go func() { finished <- cli.updateMember() }()
@@ -628,6 +664,7 @@ func TestUpdateMemberConcurrentRefreshAndClose(t *testing.T) {
 		t.Fatal("the slow shared RPC was not reached")
 	}
 	cli.Close()
+	require.True(t, <-checked, "member refresh from ConnEnd must finish during Close")
 	require.NoError(t, cli.ctx.Err(), "closing discovery must not cancel its owner's context")
 	for range cap(finished) {
 		select {
