@@ -14,22 +14,12 @@
 
 package affinity
 
-import "strings"
+import (
+	"regexp"
+	"strings"
 
-type groupStateProvider interface {
-	GetAllAffinityGroupStates() []*GroupState
-	GetAffinityGroupState(id string) *GroupState
-}
-
-// CollectAllGroupStates returns all affinity group states mapped by ID.
-func CollectAllGroupStates(provider groupStateProvider) map[string]*GroupState {
-	allGroupStates := provider.GetAllAffinityGroupStates()
-	result := make(map[string]*GroupState, len(allGroupStates))
-	for _, state := range allGroupStates {
-		result[state.ID] = state
-	}
-	return result
-}
+	"github.com/tikv/pd/pkg/errs"
+)
 
 // ParseGroupIDs parses and validates affinity group IDs from query values.
 // It trims whitespace, removes duplicates, and skips empty entries.
@@ -57,24 +47,50 @@ func ParseGroupIDs(rawIDs []string) ([]string, error) {
 	return ids, nil
 }
 
-// CollectGroupStates returns affinity group states for the specified ids.
-// When rawIDs is empty, it returns all affinity group states.
-func CollectGroupStates(provider groupStateProvider, rawIDs []string) (map[string]*GroupState, error) {
-	if len(rawIDs) == 0 {
-		return CollectAllGroupStates(provider), nil
-	}
+// idPrefixRegexp matches a prefix of a valid group ID. An empty prefix selects every group.
+var idPrefixRegexp = regexp.MustCompile("^[-A-Za-z0-9_]{0,64}$")
 
+// ValidateGroupIDPrefix checks that prefix can start a valid group ID.
+func ValidateGroupIDPrefix(prefix string) error {
+	if !idPrefixRegexp.MatchString(prefix) {
+		return errs.ErrAffinityGroupContent.FastGenByArgs("invalid group ID prefix " + prefix)
+	}
+	return nil
+}
+
+// CollectGroupStatesByQuery returns the affinity group states that a list
+// request selects. rawIDs selects groups by ID and prefix selects the groups
+// whose IDs start with it; when both are given, a group must match both. With
+// neither, it returns all groups.
+func CollectGroupStatesByQuery(manager *Manager, rawIDs []string, prefix string) (map[string]*GroupState, error) {
+	if err := ValidateGroupIDPrefix(prefix); err != nil {
+		return nil, err
+	}
 	ids, err := ParseGroupIDs(rawIDs)
 	if err != nil {
 		return nil, err
 	}
+	return manager.GetAffinityGroupStates(ids, prefix), nil
+}
 
+// GetAffinityGroupStates returns a snapshot of the groups matching ids and prefix.
+// A nil ids slice selects all IDs; an empty non-nil slice selects none.
+func (m *Manager) GetAffinityGroupStates(ids []string, prefix string) map[string]*GroupState {
+	m.RLock()
+	defer m.RUnlock()
 	result := make(map[string]*GroupState, len(ids))
-	for _, id := range ids {
-		state := provider.GetAffinityGroupState(id)
-		if state != nil {
-			result[id] = state
+	if ids != nil {
+		for _, id := range ids {
+			if group, ok := m.groups[id]; ok && strings.HasPrefix(id, prefix) {
+				result[id] = newGroupState(group)
+			}
+		}
+		return result
+	}
+	for id, group := range m.groups {
+		if strings.HasPrefix(id, prefix) {
+			result[id] = newGroupState(group)
 		}
 	}
-	return result, nil
+	return result
 }

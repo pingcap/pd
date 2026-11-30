@@ -90,7 +90,7 @@ func (w *Watcher) initializeGroupWatcher(ctx context.Context) error {
 			log.Warn("failed to unmarshal affinity group", zap.String("key", string(kv.Key)), zap.Error(err))
 			return err
 		}
-		w.affinityManager.SyncGroupFromEtcd(group)
+		w.affinityManager.SyncGroupFromEtcdWithRevision(group, kv.ModRevision)
 		return nil
 	}
 
@@ -109,7 +109,7 @@ func (w *Watcher) initializeGroupWatcher(ctx context.Context) error {
 		strings.TrimSuffix(keypath.AffinityGroupsPrefix(), "/"),
 		func([]*clientv3.Event) error { return nil },
 		putFn, deleteFn,
-		func([]*clientv3.Event) error { return nil },
+		w.reconcileRangeConflicts,
 		true, /* withPrefix */
 	)
 	w.groupWatcher.SetReconcileDeletedKeys()
@@ -120,9 +120,6 @@ func (w *Watcher) initializeGroupWatcher(ctx context.Context) error {
 // initializeAffinityLabelWatcher initializes the watcher for affinity label rule changes.
 // It watches the region_label path but only processes rules with affinity group prefix.
 func (w *Watcher) initializeAffinityLabelWatcher(ctx context.Context) error {
-	// Note: labelWatcher does not need preEventsFn/postEventsFn locking
-	// because the sync methods will handle locking internally
-
 	putFn := func(kv *mvccpb.KeyValue) error {
 		key := string(kv.Key)
 		log.Info("update affinity label rule", zap.String("key", key), logutil.ZapRedactByteString("value", kv.Value))
@@ -147,14 +144,28 @@ func (w *Watcher) initializeAffinityLabelWatcher(ctx context.Context) error {
 		w.etcdClient,
 		"scheduling-affinity-label-watcher",
 		strings.TrimSuffix(keypath.RegionLabelKeyPath(affinity.LabelRuleIDPrefix), "/"), // Filter: only process affinity group label rules
-		func([]*clientv3.Event) error { return nil },
+		func([]*clientv3.Event) error {
+			w.affinityManager.SetLabelRuleBatchInProgress(true)
+			return nil
+		},
 		putFn, deleteFn,
-		func([]*clientv3.Event) error { return nil },
+		func(events []*clientv3.Event) error {
+			w.affinityManager.SetLabelRuleBatchInProgress(false)
+			return w.reconcileRangeConflicts(events)
+		},
 		true, /* withPrefix */
 	)
 	w.labelWatcher.SetReconcileDeletedKeys()
 	w.labelWatcher.StartWatchLoop()
 	return w.labelWatcher.WaitLoad()
+}
+
+// reconcileRangeConflicts is the postEventsFn of both watchers. It runs after
+// the events of each watch response and after each full load, so range
+// conflicts are recomputed once per batch instead of once per event.
+func (w *Watcher) reconcileRangeConflicts([]*clientv3.Event) error {
+	w.affinityManager.ReconcileRangeConflicts()
+	return nil
 }
 
 // Close closes the watcher.

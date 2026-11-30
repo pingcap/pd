@@ -212,7 +212,7 @@ func (s *Server) updatePDMemberLoop() {
 					return true
 				}
 				cluster := s.GetCluster()
-				if cluster == nil || !cluster.SwitchPDLeader(pdpb.NewPDClient(cc)) {
+				if cluster == nil || !cluster.SwitchPDLeader(pdpb.NewPDClient(cc), ep.ClientURLs[0]) {
 					return false
 				}
 				if status.Leader != curLeader {
@@ -623,7 +623,7 @@ func (s *Server) startMetaConfWatcher(
 	if err != nil {
 		return nil, nil, err
 	}
-	configWatcher, err = config.NewWatcher(ctx, s.GetClient(), s.persistConfig, storage)
+	configWatcher, err = config.NewWatcher(ctx, s.GetClient(), s.persistConfig, basicCluster, storage)
 	if err != nil {
 		metaWatcher.Close()
 		return nil, nil, err

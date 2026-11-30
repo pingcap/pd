@@ -21,11 +21,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"go.etcd.io/etcd/client/pkg/v3/types"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/raft/v3/raftpb"
 	"go.etcd.io/etcd/server/v3/embed"
+	"go.etcd.io/etcd/server/v3/etcdserver"
 	"go.uber.org/zap"
 
 	"github.com/pingcap/errors"
@@ -51,8 +55,12 @@ const (
 
 // Member is used for the election related logic. It implements Member interface.
 type Member struct {
-	leadership *election.Leadership
-	leader     atomic.Value // stored as *pdpb.Member
+	leadership   *election.Leadership
+	leader       atomic.Value // stored as *pdpb.Member
+	leaderMu     sync.Mutex
+	leaderCancel context.CancelFunc
+	// withdrawnLease fences serving and publication before Reset detaches the lease.
+	withdrawnLease atomic.Pointer[election.Lease]
 	// etcd and cluster information.
 	etcd   *embed.Etcd
 	client *clientv3.Client
@@ -64,6 +72,8 @@ type Member struct {
 	memberValue string
 	// lastLeaderUpdatedTime is the last time when the leader is updated.
 	lastLeaderUpdatedTime atomic.Value
+	// campaignTerm scopes the retry history to the current etcd term.
+	campaignTerm uint64
 }
 
 // NewMember create a new Member.
@@ -160,7 +170,46 @@ func (m *Member) unsetLeader() {
 
 // PromoteSelf sets the member itself to a PD leader.
 func (m *Member) PromoteSelf() {
+	m.leaderMu.Lock()
+	defer m.leaderMu.Unlock()
 	m.setLeader(m.member)
+}
+
+// TryPromoteSelf publishes this member only while its leadership is live and
+// has not been withdrawn by Resign.
+func (m *Member) TryPromoteSelf() bool {
+	m.leaderMu.Lock()
+	defer m.leaderMu.Unlock()
+	lease := m.leadership.GetLease()
+	if !m.IsLeaseValid(lease) {
+		return false
+	}
+	m.setLeader(m.member)
+	return true
+}
+
+// IsLeaseValid reports whether a captured lease still belongs to this member
+// and has not expired or been withdrawn. It does not require full PD readiness.
+func (m *Member) IsLeaseValid(lease *election.Lease) bool {
+	return lease != nil && lease == m.leadership.GetLease() &&
+		!lease.IsExpired() && lease != m.withdrawnLease.Load()
+}
+
+// SetLeadershipCancel binds the cluster's cancellation to a captured lease.
+// Replacing the cluster context cancels its predecessor. A withdrawn lease
+// cannot install work after Resign has canceled the previous context.
+func (m *Member) SetLeadershipCancel(lease *election.Lease, cancel context.CancelFunc) bool {
+	m.leaderMu.Lock()
+	defer m.leaderMu.Unlock()
+	if !m.IsLeaseValid(lease) {
+		cancel()
+		return false
+	}
+	if m.leaderCancel != nil {
+		m.leaderCancel()
+	}
+	m.leaderCancel = cancel
+	return true
 }
 
 // GetElectionPath returns the path of the PD leader.
@@ -186,6 +235,10 @@ func (m *Member) GetLastLeaderUpdatedTime() time.Time {
 // and make it become a PD leader.
 // leader should be changed when campaign leader frequently.
 func (m *Member) Campaign(ctx context.Context, leaseTimeout int64) error {
+	if term := m.etcd.Server.Term(); term != m.campaignTerm {
+		m.leadership.ResetCampaignTimes()
+		m.campaignTerm = term
+	}
 	m.leadership.AddCampaignTimes()
 	failpoint.Inject("skipCampaignLeaderCheck", func() {
 		failpoint.Return(m.leadership.Campaign(leaseTimeout, m.MemberValue()))
@@ -284,7 +337,17 @@ func (m *Member) WatchLeader(ctx context.Context, leader *pdpb.Member, revision 
 // the identity before anything that can block is what keeps a member that is no
 // longer serving from still answering as the leader.
 func (m *Member) Resign() {
+	m.leaderMu.Lock()
+	m.withdrawnLease.Store(m.leadership.GetLease())
 	m.unsetLeader()
+	if m.leaderCancel != nil {
+		m.leaderCancel()
+		m.leaderCancel = nil
+	}
+	m.leaderMu.Unlock()
+	// Reset can block on etcd or logging. Promotions already reject this lease
+	// without waiting for its revocation or holding leaderMu across that work.
+	failpoint.InjectCall("afterMemberLeaderWithdrawn", m.ID())
 	m.leadership.Reset()
 }
 
@@ -371,29 +434,83 @@ func (m *Member) InitMemberInfo(advertiseClientUrls, advertisePeerUrls, name str
 // ResignEtcdLeader resigns current PD's etcd leadership. If nextLeader is empty, all
 // other pd-servers can campaign.
 func (m *Member) ResignEtcdLeader(ctx context.Context, from string, nextEtcdLeader string) error {
+	// Read the applied term before the cached leader: etcd publishes a new
+	// leader before applying that leader's entries. A lagging term may reject
+	// a transfer, but must never turn it into a request for a successor's term.
+	term := m.etcd.Server.Term()
+	if term == 0 || m.etcd.Server.Lead() != m.ID() {
+		return errs.ErrNotLeader
+	}
 	log.Info("try to resign etcd leader to next pd-server", zap.String("from", from), zap.String("to", nextEtcdLeader))
 	// Determine next etcd leader candidates.
 	var etcdLeaderIDs []uint64
-	res, err := etcdutil.ListEtcdMembers(ctx, m.client)
-	if err != nil {
-		return err
-	}
+	members := m.etcd.Server.Cluster().Members()
 
-	// Do nothing when I am the only member of cluster.
-	if len(res.Members) == 1 && res.Members[0].ID == m.id && nextEtcdLeader == "" {
-		return nil
-	}
-
-	for _, member := range res.Members {
-		if (nextEtcdLeader == "" && member.ID != m.id) || (nextEtcdLeader != "" && member.Name == nextEtcdLeader) {
-			etcdLeaderIDs = append(etcdLeaderIDs, member.GetID())
+	voters := 0
+	for _, member := range members {
+		if nextEtcdLeader == "" {
+			if member.IsLearner {
+				continue
+			}
+			voters++
+			if uint64(member.ID) == m.id {
+				continue
+			}
+		} else if member.Name != nextEtcdLeader {
+			continue
 		}
+		etcdLeaderIDs = append(etcdLeaderIDs, uint64(member.ID))
+	}
+	// A learner cannot take over from the only voter.
+	if voters == 1 && len(etcdLeaderIDs) == 0 && nextEtcdLeader == "" {
+		return nil
 	}
 	if len(etcdLeaderIDs) == 0 {
 		return errors.New("no valid pd to transfer etcd leader")
 	}
 	nextEtcdLeaderID := etcdLeaderIDs[rand.IntN(len(etcdLeaderIDs))]
-	return m.MoveEtcdLeader(ctx, m.ID(), nextEtcdLeaderID)
+	failpoint.InjectCall("beforeResignEtcdLeader", m.ID(), nextEtcdLeaderID)
+	moveCtx, cancel := context.WithTimeout(ctx, moveLeaderTimeout)
+	defer cancel()
+	transferee := m.etcd.Server.Cluster().Member(types.ID(nextEtcdLeaderID))
+	if transferee == nil || transferee.IsLearner {
+		return errs.ErrEtcdMoveLeader.Wrap(etcdserver.ErrBadLeaderTransferee).GenWithStackByCause()
+	}
+	// MoveLeader submits a term-zero message, which a follower can forward to
+	// its new leader. Bind this resignation to the observed term so Raft drops
+	// it if leadership changes before the message is processed.
+	err := m.etcd.Server.Process(moveCtx, raftpb.Message{
+		Type: raftpb.MsgTransferLeader,
+		From: nextEtcdLeaderID,
+		To:   m.ID(),
+		Term: term,
+	})
+	if err != nil {
+		return errs.ErrEtcdMoveLeader.Wrap(err).GenWithStackByCause()
+	}
+	return waitForEtcdLeader(moveCtx, m.etcd.Server, term, nextEtcdLeaderID, time.Duration(m.etcd.Config().TickMs)*time.Millisecond)
+}
+
+func waitForEtcdLeader(ctx context.Context, status etcdserver.RaftStatusGetter, term, target uint64, interval time.Duration) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		currentTerm := status.Term()
+		leader := uint64(status.Leader())
+		if leader == target {
+			return nil
+		}
+		// The transferee's vote can clear the old leader before the election
+		// finishes. Keep waiting while no successor is known.
+		if leader != 0 && (currentTerm != term || leader != uint64(status.ID())) {
+			return errs.ErrNotLeader
+		}
+		select {
+		case <-ctx.Done():
+			return errs.ErrEtcdMoveLeader.Wrap(ctx.Err()).GenWithStackByCause()
+		case <-ticker.C:
+		}
+	}
 }
 
 // SetMemberLeaderPriority saves a member's priority to be elected as the etcd leader.

@@ -130,12 +130,32 @@ type Txn interface {
 	BaseReadWrite
 }
 
+// Prefetch batches point reads when the transaction supports it. Later loads
+// use the same values and retain their commit comparisons.
+func Prefetch(txn Txn, keys []string) error {
+	if batch, ok := txn.(interface{ Prefetch([]string) error }); ok && len(keys) > 0 {
+		return batch.Prefetch(keys)
+	}
+	return nil
+}
+
 // RevisionTxn is a transaction that can guard a point read by the key's mod revision
 // instead of its value. It avoids copying a large value into the commit request and
 // detects same-value rewrites as conflicts.
 type RevisionTxn interface {
 	Txn
-	LoadWithRevision(key string) (string, error)
+	// LoadWithRevision returns the value and its mod revision, or revision zero if absent.
+	LoadWithRevision(key string) (string, int64, error)
+}
+
+// LoadWithRevision loads a value and its modification revision when supported by txn.
+// Transactions without revision support return revision zero.
+func LoadWithRevision(txn Txn, key string) (string, int64, error) {
+	if revisionTxn, ok := txn.(RevisionTxn); ok {
+		return revisionTxn.LoadWithRevision(key)
+	}
+	value, err := txn.Load(key)
+	return value, 0, err
 }
 
 // CommittedRevisionTxn exposes the revision of a successfully committed transaction.
