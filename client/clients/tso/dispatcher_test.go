@@ -532,18 +532,18 @@ func newTSOHealthTestConn(t *testing.T, url string, servingStatus healthpb.Healt
 	return conn
 }
 
-func TestTSOReconnectTimeoutFallsBackToFollower(t *testing.T) {
+func TestTSOReconnectForwardingBudget(t *testing.T) {
 	for _, tt := range []struct {
-		name              string
-		obsoleteLookup    bool
-		obsoleteLookups   int
-		lookupFailed      bool
-		supersededBuild   bool
-		switchBack        bool
-		successfulTimeout bool
+		name            string
+		obsoleteLookup  bool
+		obsoleteLookups int
+		lookupFailed    bool
+		supersededBuild bool
+		switchBack      bool
+		canceled        bool
 	}{
 		{name: "build-timeout"},
-		{name: "successful-build-at-timeout", successfulTimeout: true},
+		{name: "canceled-build", canceled: true},
 		{name: "leader-switch-away-and-back", supersededBuild: true, switchBack: true},
 		{name: "superseded-successful-build-before-timeouts", supersededBuild: true},
 		{name: "obsolete-lookup-before-build-timeouts", obsoleteLookup: true},
@@ -581,16 +581,13 @@ func TestTSOReconnectTimeoutFallsBackToFollower(t *testing.T) {
 					return stream, nil
 				}
 				directBuilds++
-				// Trigger the production build timeout immediately, then return the same
-				// gRPC cancellation error as a connection that remains unavailable.
-				done := make(chan struct{})
-				go checkStreamTimeout(ctx, cancel, done, 0)
-				<-ctx.Done()
-				done <- struct{}{}
-				if tt.successfulTimeout {
-					return newTSOStream(ctx, leaderURL, newMockTSOStreamImpl(ctx, resultModeGenerated)), nil
+				if tt.canceled {
+					return nil, status.Error(codes.Canceled, "build canceled")
 				}
-				return nil, status.FromContextError(ctx.Err()).Err()
+				return buildStreamWithTimeout(ctx, cancel, 0, func(ctx context.Context, _ ...grpc.CallOption) (*tsoStream, error) {
+					<-ctx.Done()
+					return nil, status.FromContextError(ctx.Err()).Err()
+				})
 			})
 			option := opt.NewOption()
 			option.EnableForwarding = true
@@ -626,7 +623,14 @@ func TestTSOReconnectTimeoutFallsBackToFollower(t *testing.T) {
 				}
 			}
 
-			require.NoError(t, client.tryConnectToTSO(client.ctx))
+			err := client.tryConnectToTSO(client.ctx)
+			if tt.canceled {
+				require.Equal(t, codes.Canceled, status.Code(err))
+				require.Zero(t, client.conCtxMgr.Size(), "active cancellation must not trigger forwarding")
+				require.Equal(t, constants.MaxRetryTimes, directBuilds)
+				return
+			}
+			require.NoError(t, err)
 			require.Equal(t, constants.MaxRetryTimes, directBuilds)
 			require.False(t, client.conCtxMgr.Exist(leaderURL))
 			require.True(t, client.conCtxMgr.Exist(backupURL))
@@ -977,19 +981,6 @@ func BenchmarkTSODispatcherHandleRequests(b *testing.B) {
 	b.StopTimer()
 }
 
-type recoveringTSOServiceProvider struct {
-	*mockTSOServiceProvider
-	update    func(context.Context)
-	scheduled chan struct{}
-}
-
-func (p *recoveringTSOServiceProvider) scheduleUpdateTSOConnectionCtxs() {
-	select {
-	case p.scheduled <- struct{}{}:
-	default:
-	}
-}
-
 func waitForRecovery(t *testing.T, signal <-chan struct{}, timeout time.Duration, message string) {
 	t.Helper()
 	select {
@@ -1033,19 +1024,7 @@ func startRecoveryDispatcher(t *testing.T, provider tsoServiceProvider) (*tsoDis
 		}()
 	}
 	td := newTSODispatcher(ctx, provider)
-	if p, ok := provider.(*recoveringTSOServiceProvider); ok {
-		p.scheduled = make(chan struct{}, 1)
-		wg.Go(func() {
-			for {
-				select {
-				case <-td.ctx.Done():
-					return
-				case <-p.scheduled:
-					p.update(td.ctx)
-				}
-			}
-		})
-	}
+
 	if realClient {
 		client.dispatcher.Store(td)
 	}
@@ -1063,63 +1042,14 @@ func startRecoveryDispatcher(t *testing.T, provider tsoServiceProvider) (*tsoDis
 	return td, req
 }
 
-func TestDispatcherUsesBackgroundStream(t *testing.T) {
-	for _, duringRefresh := range []bool{true, false} {
-		name := "after-refresh"
-		if duringRefresh {
-			name = "during-refresh"
-		}
-		t.Run(name, func(t *testing.T) {
-			refreshStarted := make(chan struct{})
-			refreshFinished := make(chan struct{})
-			releaseRefresh := make(chan struct{})
-			var once sync.Once
-			provider := &recoveringTSOServiceProvider{
-				mockTSOServiceProvider: newMockTSOServiceProvider(opt.NewOption(), nil),
-				update: func(ctx context.Context) {
-					once.Do(func() { close(refreshStarted) })
-					select {
-					case <-ctx.Done():
-					case <-releaseRefresh:
-					}
-					select {
-					case <-refreshFinished:
-					default:
-						close(refreshFinished)
-					}
-				},
-			}
-			td, req := startRecoveryDispatcher(t, provider)
-			waitForRecovery(t, refreshStarted, time.Second, "dispatcher did not attempt stream recovery")
-			if !duringRefresh {
-				close(releaseRefresh)
-				waitForRecovery(t, refreshFinished, time.Second, "stream recovery did not return")
-			}
-
-			// A concurrent publisher has established the new leader's stream while
-			// the requested background refresh still reports failure.
-			ctx, cancel := context.WithCancel(td.ctx)
-			inner := newMockTSOStreamImpl(ctx, resultModeGenerated)
-			stream := newTSOStream(ctx, mockStreamURL, inner)
-			require.True(t, provider.conCtxMgr.CleanAllAndStore(ctx, cancel, mockStreamURL, stream))
-			if duringRefresh {
-				close(releaseRefresh)
-			}
-
-			// Readiness must resume this request before the 500ms polling fallback.
-			physical, _, err := req.waitTimeout(constants.RetryInterval / 2)
-			require.NoError(t, err)
-			require.Positive(t, physical)
-		})
-	}
-}
-
-func TestDispatcherUsesBackgroundStreamDuringReconnect(t *testing.T) {
+func TestDispatcherUsesPublishedStreamDuringRecovery(t *testing.T) {
 	for _, tt := range []struct {
-		name       string
-		beforeWait bool
-		forwarded  bool
+		name         string
+		beforeWait   bool
+		forwarded    bool
+		blockedBuild bool
 	}{
+		{name: "during-build", blockedBuild: true},
 		{name: "direct-before-retry-wait", beforeWait: true},
 		{name: "direct-during-retry-wait"},
 		{name: "forwarded-before-retry-wait", beforeWait: true, forwarded: true},
@@ -1132,15 +1062,19 @@ func TestDispatcherUsesBackgroundStreamDuringReconnect(t *testing.T) {
 			var once sync.Once
 			var client *Cli
 			publish := func() error {
-				if !tt.forwarded {
+				if !tt.forwarded && !tt.blockedBuild {
 					return client.tryConnectToTSO(client.ctx)
 				}
 				ctx, cancel := context.WithCancel(client.ctx)
-				ctx = grpcutil.BuildForwardContext(ctx, "leader")
-				stream := newTSOStream(ctx, "follower", newMockTSOStreamImpl(ctx, resultModeGenerated))
-				if !client.conCtxMgr.CleanAllAndStore(ctx, cancel, "follower", stream) {
+				url := "leader"
+				if tt.forwarded {
+					ctx = grpcutil.BuildForwardContext(ctx, url)
+					url = "follower"
+				}
+				stream := newTSOStream(ctx, url, newMockTSOStreamImpl(ctx, resultModeGenerated))
+				if !client.conCtxMgr.CleanAllAndStore(ctx, cancel, url, stream) {
 					cancel()
-					return errors.New("forwarded stream was not stored")
+					return errors.New("stream was not stored")
 				}
 				return nil
 			}
@@ -1156,6 +1090,11 @@ func TestDispatcherUsesBackgroundStreamDuringReconnect(t *testing.T) {
 			}
 			builder := reconnectTestBuilder(func(ctx context.Context, _ context.CancelFunc, _ time.Duration) (*tsoStream, error) {
 				if builds.Add(1) == 1 {
+					if tt.blockedBuild {
+						once.Do(func() { close(scheduled) })
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
 					return nil, errors.New("temporary stream creation failure")
 				}
 				return newTSOStream(ctx, "leader", newMockTSOStreamImpl(ctx, resultModeGenerated)), nil
@@ -1177,7 +1116,7 @@ func TestDispatcherUsesBackgroundStreamDuringReconnect(t *testing.T) {
 			require.NoError(t, err, "a ready background stream must wake the dispatcher before polling")
 			require.Positive(t, physical)
 			expectedBuilds := int32(2)
-			if tt.forwarded {
+			if tt.forwarded || tt.blockedBuild {
 				expectedBuilds = 1
 			}
 			require.Equal(t, expectedBuilds, builds.Load())
@@ -1186,10 +1125,7 @@ func TestDispatcherUsesBackgroundStreamDuringReconnect(t *testing.T) {
 }
 
 func TestDispatcherFindsStreamPublishedBeforeSubscription(t *testing.T) {
-	provider := &recoveringTSOServiceProvider{
-		mockTSOServiceProvider: newMockTSOServiceProvider(opt.NewOption(), nil),
-		update:                 func(context.Context) {},
-	}
+	provider := newMockTSOServiceProvider(opt.NewOption(), func(context.Context) *tsoStream { return nil })
 	published := make(chan bool, 1)
 	var once sync.Once
 	const injection = "github.com/tikv/pd/client/clients/tso/beforeSubscribeTSOStreamUpdates"
@@ -1216,16 +1152,12 @@ func TestDispatcherFindsStreamPublishedBeforeSubscription(t *testing.T) {
 
 func TestDispatcherStreamRecoveryPollingFallback(t *testing.T) {
 	var attempts atomic.Int32
-	mock := newMockTSOServiceProvider(opt.NewOption(), nil)
-	provider := &recoveringTSOServiceProvider{
-		mockTSOServiceProvider: mock,
-		update: func(ctx context.Context) {
-			if attempts.Add(1) == 1 {
-				return
-			}
-			mock.updateConnectionCtxs(ctx)
-		},
-	}
+	provider := newMockTSOServiceProvider(opt.NewOption(), func(ctx context.Context) *tsoStream {
+		if attempts.Add(1) == 1 {
+			return nil
+		}
+		return newTSOStream(ctx, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
+	})
 	_, req := startRecoveryDispatcher(t, provider)
 	physical, _, err := req.waitTimeout(2 * time.Second)
 	require.NoError(t, err)
@@ -1236,12 +1168,10 @@ func TestDispatcherStreamRecoveryPollingFallback(t *testing.T) {
 func TestDispatcherStreamRecoveryShutdown(t *testing.T) {
 	started := make(chan struct{})
 	var once sync.Once
-	provider := &recoveringTSOServiceProvider{
-		mockTSOServiceProvider: newMockTSOServiceProvider(opt.NewOption(), nil),
-		update: func(context.Context) {
-			once.Do(func() { close(started) })
-		},
-	}
+	provider := newMockTSOServiceProvider(opt.NewOption(), func(context.Context) *tsoStream {
+		once.Do(func() { close(started) })
+		return nil
+	})
 	td, req := startRecoveryDispatcher(t, provider)
 	waitForRecovery(t, started, time.Second, "dispatcher did not attempt stream recovery")
 	td.close()
@@ -1276,10 +1206,7 @@ func TestDispatcherStreamRecoveryTimeout(t *testing.T) {
 	t.Run("unavailable", func(t *testing.T) {
 		option := opt.NewOption()
 		option.Timeout = 50 * time.Millisecond
-		provider := &recoveringTSOServiceProvider{
-			mockTSOServiceProvider: newMockTSOServiceProvider(option, nil),
-			update:                 func(context.Context) {},
-		}
+		provider := newMockTSOServiceProvider(option, func(context.Context) *tsoStream { return nil })
 		td, req := startRecoveryDispatcher(t, provider)
 		_, _, err := req.waitTimeout(time.Second)
 		require.Error(t, err)

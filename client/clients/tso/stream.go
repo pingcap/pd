@@ -27,6 +27,7 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -73,11 +74,7 @@ type pdStreamBuilder struct {
 }
 
 func (b *pdStreamBuilder) build(ctx context.Context, cancel context.CancelFunc, timeout time.Duration) (*tsoStream, error) {
-	done := make(chan struct{})
-	// TODO: we need to handle a corner case that this goroutine is timeout while the stream is successfully created.
-	go checkStreamTimeout(ctx, cancel, done, timeout)
-	stream, err := b.client.Tso(ctx)
-	done <- struct{}{}
+	stream, err := buildStreamWithTimeout(ctx, cancel, timeout, b.client.Tso)
 	if err == nil {
 		return newTSOStream(ctx, b.serverURL, pdTSOStreamAdapter{stream}), nil
 	}
@@ -92,11 +89,7 @@ type msStreamBuilder struct {
 func (b *msStreamBuilder) build(
 	ctx context.Context, cancel context.CancelFunc, timeout time.Duration,
 ) (*tsoStream, error) {
-	done := make(chan struct{})
-	// TODO: we need to handle a corner case that this goroutine is timeout while the stream is successfully created.
-	go checkStreamTimeout(ctx, cancel, done, timeout)
-	stream, err := b.client.Tso(ctx)
-	done <- struct{}{}
+	stream, err := buildStreamWithTimeout(ctx, cancel, timeout, b.client.Tso)
 	if err == nil {
 		return newTSOStream(ctx, b.serverURL, tsoTSOStreamAdapter{
 			stream:   stream,
@@ -106,17 +99,20 @@ func (b *msStreamBuilder) build(
 	return nil, err
 }
 
-func checkStreamTimeout(ctx context.Context, cancel context.CancelFunc, done chan struct{}, timeout time.Duration) {
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-done:
-		return
-	case <-timer.C:
+func buildStreamWithTimeout[T any](ctx context.Context, cancel context.CancelFunc, timeout time.Duration,
+	build func(context.Context, ...grpc.CallOption) (T, error),
+) (T, error) {
+	buildCtx, cancelBuild := context.WithTimeout(ctx, timeout)
+	defer cancelBuild()
+	// Only construction has a deadline. A published stream keeps the caller's context.
+	stopCancel := context.AfterFunc(buildCtx, cancel)
+	stream, err := build(ctx)
+	stopCancel()
+	if ctxErr := buildCtx.Err(); ctxErr != nil {
 		cancel()
-	case <-ctx.Done():
+		return stream, status.FromContextError(ctxErr).Err()
 	}
-	<-done
+	return stream, err
 }
 
 type tsoRequestResult struct {

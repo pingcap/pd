@@ -491,12 +491,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 			}
 
 			if err != nil && c.option.EnableForwarding {
-				// The reason we need to judge if the error code is equal to "Canceled" here is that
-				// when we create a stream we use a goroutine to manually control the timeout of the connection.
-				// There is no need to wait for the transport layer timeout which can reduce the time of unavailability.
-				// But it conflicts with the retry mechanism since we use the error code to decide if it is caused by network error.
-				// And actually the `Canceled` error can be regarded as a kind of network error in some way.
-				if rpcErr, ok := status.FromError(err); ok && (errs.IsNetworkError(rpcErr.Code()) || rpcErr.Code() == codes.Canceled) {
+				if rpcErr, ok := status.FromError(err); ok && errs.IsNetworkError(rpcErr.Code()) {
 					networkErrNum++
 				}
 			}
