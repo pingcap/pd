@@ -59,7 +59,10 @@ const (
 	checkMemberMaxRetryTimes    = 10
 )
 
-var _ ServiceDiscovery = (*tsoServiceDiscovery)(nil)
+var (
+	_ ServiceDiscovery            = (*tsoServiceDiscovery)(nil)
+	_ GRPCConnProviderWithContext = (*tsoServiceDiscovery)(nil)
+)
 
 // errNoPrimaryURL is returned when the queried TSO node knows the keyspace group meta
 // but does not serve its allocator, so no primary URL is available from that node.

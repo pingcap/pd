@@ -222,17 +222,18 @@ func (c *Cli) getTSOLeaderClientConn(ctx context.Context, url string) *grpc.Clie
 }
 
 func (c *Cli) getOrCreateGRPCConn(ctx context.Context, url string) (*grpc.ClientConn, error) {
-	// Built-in discovery uses the recovery context.
-	if discovery, ok := c.svcDiscovery.(interface {
-		GetOrCreateGRPCConnWithContext(context.Context, string) (*grpc.ClientConn, error)
-	}); ok {
+	if discovery, ok := c.svcDiscovery.(sd.GRPCConnProviderWithContext); ok {
 		return discovery.GetOrCreateGRPCConnWithContext(ctx, url)
 	}
+	return c.getOrCreateLegacyGRPCConn(ctx, url)
+}
+
+// getOrCreateLegacyGRPCConn lets recovery stop waiting for a lookup that cannot
+// accept a context. Close still joins the lookup, and discovery owns any late connection.
+func (c *Cli) getOrCreateLegacyGRPCConn(ctx context.Context, url string) (*grpc.ClientConn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// Legacy discovery cannot cancel a lookup. Let recovery stop waiting while
-	// Close still joins the invocation. Discovery owns any late connection.
 	type result struct {
 		conn *grpc.ClientConn
 		err  error

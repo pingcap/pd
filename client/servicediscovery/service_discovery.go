@@ -147,6 +147,14 @@ type ServiceDiscovery interface {
 	AddMembersChangedCallback(cb func())
 }
 
+// GRPCConnProviderWithContext is an optional capability for service discovery
+// implementations that support context-bounded gRPC connection setup.
+type GRPCConnProviderWithContext interface {
+	// GetOrCreateGRPCConnWithContext bounds connection setup by the caller's context.
+	// Returned connections remain owned by the service discovery implementation.
+	GetOrCreateGRPCConnWithContext(context.Context, string) (*grpc.ClientConn, error)
+}
+
 // ServiceClient is an interface that defines a set of operations for a raw PD gRPC client to specific PD server.
 type ServiceClient interface {
 	// GetURL returns the client url of the PD/etcd server.
@@ -417,7 +425,10 @@ func (c *serviceBalancer) clean() {
 // UpdateKeyspaceIDFunc is the function type for updating the keyspace ID.
 type UpdateKeyspaceIDFunc func() error
 
-var _ ServiceDiscovery = (*serviceDiscovery)(nil)
+var (
+	_ ServiceDiscovery            = (*serviceDiscovery)(nil)
+	_ GRPCConnProviderWithContext = (*serviceDiscovery)(nil)
+)
 
 // serviceDiscovery is the service discovery client of PD which is quorum based
 type serviceDiscovery struct {
