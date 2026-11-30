@@ -15,7 +15,6 @@
 package filter
 
 import (
-	"context"
 	"fmt"
 	"testing"
 
@@ -29,6 +28,7 @@ import (
 	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/schedule/affinity"
 	"github.com/tikv/pd/pkg/utils/keyutil"
+	"github.com/tikv/pd/pkg/utils/testutil"
 )
 
 func TestRegionPendingFilter(t *testing.T) {
@@ -65,8 +65,7 @@ func TestRegionDownFilter(t *testing.T) {
 
 func TestRegionReplicatedFilter(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	opt := mockconfig.NewTestOptions()
 	opt.SetPlacementRuleEnabled(false)
 	opt.SetMaxReplicas(3)
@@ -87,8 +86,7 @@ func TestRegionReplicatedFilter(t *testing.T) {
 
 func TestRegionEmptyFilter(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	opt := mockconfig.NewTestOptions()
 	opt.SetPlacementRuleEnabled(false)
 	opt.SetMaxReplicas(3)
@@ -107,10 +105,14 @@ func TestRegionEmptyFilter(t *testing.T) {
 			Id: i,
 			Peers: []*metapb.Peer{
 				{StoreId: i + 1, Id: i + 1}},
-			StartKey: []byte(fmt.Sprintf("%3da", i+1)),
-			EndKey:   []byte(fmt.Sprintf("%3dz", i+1)),
+			StartKey: fmt.Appendf(nil, "%3da", i+1),
+			EndKey:   fmt.Appendf(nil, "%3dz", i+1),
 		}, &metapb.Peer{StoreId: i + 1, Id: i + 1}))
 	}
+	re.Equal(filter.Select(region), statusRegionEmpty)
+
+	// balance-region only considers the size, so a small region with keys is still filtered.
+	region = region.Clone(core.SetApproximateSize(1), core.SetApproximateKeys(2))
 	re.Equal(filter.Select(region), statusRegionEmpty)
 }
 
@@ -134,8 +136,7 @@ func TestRegionWitnessFilter(t *testing.T) {
 
 func TestAffinitySelect(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	opt := mockconfig.NewTestOptions()
 	cfg := opt.GetScheduleConfig().Clone()
@@ -165,11 +166,8 @@ func TestAffinitySelect(t *testing.T) {
 func createAffinityGroup(re *require.Assertions, cluster *mockcluster.Cluster, groupID string, startKey, endKey string) {
 	manager := cluster.GetAffinityManager()
 	re.NoError(manager.CreateAffinityGroups([]affinity.GroupKeyRanges{{
-		GroupID: groupID,
-		KeyRanges: []keyutil.KeyRange{{
-			StartKey: []byte(startKey),
-			EndKey:   []byte(endKey),
-		}},
+		GroupID:   groupID,
+		KeyRanges: []keyutil.KeyRange{testutil.TxnKeyspaceRange([]byte(startKey), []byte(endKey))},
 	}}))
 	_, err := manager.UpdateAffinityGroupPeers(groupID, 1, []uint64{1, 2, 3})
 	re.NoError(err)
@@ -180,10 +178,11 @@ func newRegionWithPeers(id uint64, startKey, endKey string, peers []uint64, opts
 	for i, storeID := range peers {
 		metaPeers[i] = &metapb.Peer{Id: id*10 + uint64(i), StoreId: storeID}
 	}
+	keyRange := testutil.TxnKeyspaceRange([]byte(startKey), []byte(endKey))
 	return core.NewRegionInfo(&metapb.Region{
 		Id:       id,
-		StartKey: []byte(startKey),
-		EndKey:   []byte(endKey),
+		StartKey: keyRange.StartKey,
+		EndKey:   keyRange.EndKey,
 		Peers:    metaPeers,
 	}, metaPeers[0], opts...)
 }

@@ -16,9 +16,9 @@ package config
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"reflect"
 	"testing"
@@ -27,6 +27,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/goleak"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+
+	"github.com/pingcap/log"
 
 	cfg "github.com/tikv/pd/pkg/mcs/scheduling/server/config"
 	"github.com/tikv/pd/pkg/ratelimit"
@@ -34,18 +38,18 @@ import (
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 	"github.com/tikv/pd/pkg/versioninfo"
+	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
 )
 
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m, testutil.LeakOptions...)
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
 }
 
 func TestRateLimitConfigReload(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 3)
 	re.NoError(err)
 	defer cluster.Destroy()
@@ -79,6 +83,98 @@ func TestRateLimitConfigReload(t *testing.T) {
 	re.NotNil(leader)
 	re.True(leader.GetServer().GetServiceMiddlewarePersistOptions().IsRateLimitEnabled())
 	re.Len(leader.GetServer().GetServiceMiddlewarePersistOptions().GetRateLimitConfig().LimiterConfig, 1)
+}
+
+func TestGCConcurrencyConfigUpdateAndReload(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	cluster, err := tests.NewTestCluster(ctx, 3, func(cfg *config.Config, _ string) {
+		cfg.Keyspace.WaitRegionSplit = false
+	})
+	re.NoError(err)
+	defer cluster.Destroy()
+	re.NoError(cluster.RunInitialServers())
+	re.NotEmpty(cluster.WaitLeader())
+	leader := cluster.GetLeaderServer()
+	re.NoError(leader.BootstrapCluster())
+	configURL := leader.GetAddr() + "/pd/api/v1/config"
+	getConfig := func() *config.PDServerConfig {
+		result := &config.PDServerConfig{}
+		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, configURL+"/pd-server", result))
+		return result
+	}
+	re.Equal(4, getConfig().GCKeyspaceIndexLoadConcurrency)
+	re.Equal(4, getConfig().GCStateCacheWarmupConcurrency)
+	data := []byte(`{"gc-keyspace-index-load-concurrency":16,"pd-server.gc-state-cache-warmup-concurrency":16}`)
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, configURL, data, testutil.StatusOK(re)))
+	re.Equal(16, getConfig().GCKeyspaceIndexLoadConcurrency)
+	re.Equal(16, getConfig().GCStateCacheWarmupConcurrency)
+	data = []byte(`{"gc-keyspace-index-load-concurrency":1,"pd-server.gc-state-cache-warmup-concurrency":2}`)
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, configURL, data, testutil.StatusOK(re)))
+	for _, name := range []string{"gc-keyspace-index-load-concurrency", "gc-state-cache-warmup-concurrency"} {
+		for _, value := range []int{0, -1, 17, 128, 1 << 30} {
+			data, err := json.Marshal(map[string]int{name: value})
+			re.NoError(err)
+			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, configURL, data,
+				testutil.StatusNotOK(re), testutil.StringContain(re, name)))
+			re.Equal(1, getConfig().GCKeyspaceIndexLoadConcurrency)
+			re.Equal(2, getConfig().GCStateCacheWarmupConcurrency)
+		}
+	}
+	// Leadership reload must retain successful updates and exclude rejected ones.
+	core, logs := observer.New(zap.InfoLevel)
+	restore := log.ReplaceGlobals(zap.New(core), nil)
+	defer restore()
+	oldLeader := leader.GetServer().Name()
+	re.NoError(leader.GetServer().GetMember().ResignEtcdLeader(leader.GetServer().Context(), oldLeader, ""))
+	re.NotEmpty(cluster.WaitLeader())
+	leader = cluster.GetLeaderServer()
+	re.NotEqual(oldLeader, leader.GetServer().Name())
+	configURL = leader.GetAddr() + "/pd/api/v1/config"
+	re.Equal(1, getConfig().GCKeyspaceIndexLoadConcurrency)
+	re.Equal(2, getConfig().GCStateCacheWarmupConcurrency)
+	if kerneltype.IsNextGen() {
+		// These executions must consume the reloaded options through the server's
+		// manager wiring, even though its original startup configuration was 4.
+		testutil.Eventually(re, func() bool {
+			return logs.FilterMessage("start loading GC keyspace index").FilterField(zap.Int("concurrency", 1)).Len() > 0 &&
+				logs.FilterMessage("start warming GC state cache").FilterField(zap.Int("concurrency", 2)).Len() > 0
+		})
+	}
+}
+
+func TestMetricStorageValidationAtQueryTime(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	cluster, err := tests.NewTestCluster(ctx, 1)
+	re.NoError(err)
+	defer cluster.Destroy()
+	re.NoError(cluster.RunInitialServers())
+	re.NotEmpty(cluster.WaitLeader())
+	leader := cluster.GetLeaderServer()
+	re.NotNil(leader)
+
+	configURL := leader.GetAddr() + "/pd/api/v1/config"
+	queryURL := leader.GetAddr() + "/pd/api/v1/metric/query"
+	for _, metricStorage := range []string{
+		"file:///tmp/metrics",
+		"http://127.0.0.1:9090",
+		"http://user:pass@metrics.example",
+		"not a URL",
+	} {
+		postData, err := json.Marshal(map[string]any{"metric-storage": metricStorage})
+		re.NoError(err)
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, configURL, postData, testutil.StatusOK(re)))
+		re.Equal(metricStorage, leader.GetServer().GetConfig().PDServerCfg.MetricStorage)
+
+		queryResp, err := tests.TestDialClient.Get(queryURL)
+		re.NoError(err)
+		queryBody, err := io.ReadAll(queryResp.Body)
+		re.NoError(err)
+		re.NoError(queryResp.Body.Close())
+		re.Equal(http.StatusBadGateway, queryResp.StatusCode)
+		re.JSONEq(`{"status":"error","errorType":"proxy","error":"metric query failed"}`, string(queryBody))
+	}
 }
 
 type configTestSuite struct {
@@ -269,6 +365,128 @@ func (suite *configTestSuite) checkConfigSchedule(cluster *tests.TestCluster) {
 		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, addr, scheduleConfig1))
 		return reflect.DeepEqual(*scheduleConfig1, *scheduleConfig)
 	})
+
+	invalidDefaultStoreLimit := map[string]any{
+		"default-store-limit": map[string]any{
+			"add-peer":    -1,
+			"remove-peer": scheduleConfig.DefaultStoreLimit.RemovePeer,
+		},
+	}
+	postData, err = json.Marshal(invalidDefaultStoreLimit)
+	re.NoError(err)
+	err = testutil.CheckPostJSON(tests.TestDialClient, addr, postData,
+		testutil.StatusNotOK(re),
+		testutil.StringContain(re, "default-store-limit.add-peer should be finite and non-negative"))
+	re.NoError(err)
+	re.Equal(scheduleConfig.DefaultStoreLimit, leaderServer.GetPersistOptions().GetScheduleConfig().DefaultStoreLimit)
+
+	for _, endpoint := range []string{"config", "config/schedule"} {
+		addr := fmt.Sprintf("%s/pd/api/v1/%s", urlPrefix, endpoint)
+		postData = []byte(`{"store-limit":{"1":{"add-peer":0,"remove-peer":0,"transfer-leader-in":0},"2":{"add-peer":10,"remove-peer":20,"transfer-leader-in":30}}}`)
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, postData, testutil.StatusOK(re)))
+		current := leaderServer.GetPersistOptions().GetScheduleConfig().Clone()
+		re.Equal(sc.StoreLimitConfig{}, current.StoreLimit[1])
+		re.Equal(sc.StoreLimitConfig{AddPeer: 10, RemovePeer: 20, TransferLeaderIn: 30}, current.StoreLimit[2])
+		re.Equal(scheduleConfig.DefaultStoreLimit, current.DefaultStoreLimit)
+		re.Equal(scheduleConfig.MaxStoreDownTime, current.MaxStoreDownTime)
+		persisted := &config.Config{}
+		exists, err := leaderServer.GetServer().GetStorage().LoadConfig(persisted)
+		re.NoError(err)
+		re.True(exists)
+		re.Equal(current.StoreLimit, persisted.Schedule.StoreLimit)
+
+		for _, field := range []string{"add-peer", "remove-peer", "transfer-leader-in"} {
+			postData, err = json.Marshal(map[string]any{
+				"store-limit": map[string]any{"1": map[string]float64{field: -1}},
+			})
+			re.NoError(err)
+			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, postData,
+				testutil.StatusNotOK(re),
+				testutil.StringContain(re, "store-limit[1]."+field+" should be finite and non-negative")))
+			re.Equal(current, leaderServer.GetPersistOptions().GetScheduleConfig())
+			after := &config.Config{}
+			exists, err = leaderServer.GetServer().GetStorage().LoadConfig(after)
+			re.NoError(err)
+			re.True(exists)
+			re.Equal(persisted.Schedule, after.Schedule)
+		}
+	}
+}
+
+func (suite *configTestSuite) TestStoreLimitPartialUpdates() {
+	suite.env.RunTest(suite.checkStoreLimitPartialUpdates)
+}
+
+func (suite *configTestSuite) checkStoreLimitPartialUpdates(cluster *tests.TestCluster) {
+	re := suite.Require()
+	leader := cluster.GetLeaderServer()
+	for _, endpoint := range []string{"config", "config/schedule"} {
+		addr := leader.GetAddr() + "/pd/api/v1/" + endpoint
+		for _, testCase := range []struct {
+			patch    string
+			expected sc.StoreLimitConfig
+		}{
+			{`{"add-peer":30,"remove-peer":40}`, sc.StoreLimitConfig{AddPeer: 30, RemovePeer: 40, TransferLeaderIn: 300}},
+			{`{"transfer-leader-in":120}`, sc.StoreLimitConfig{AddPeer: 10, RemovePeer: 20, TransferLeaderIn: 120}},
+			{`{"transfer-leader-in":0}`, sc.StoreLimitConfig{AddPeer: 10, RemovePeer: 20}},
+			{`{"TRANSFER-LEADER-IN":120}`, sc.StoreLimitConfig{AddPeer: 10, RemovePeer: 20, TransferLeaderIn: 120}},
+			{`{"add-peer":null,"remove-peer":null,"transfer-leader-in":null}`, sc.StoreLimitConfig{AddPeer: 10, RemovePeer: 20, TransferLeaderIn: 300}},
+			{`{}`, sc.StoreLimitConfig{AddPeer: 10, RemovePeer: 20, TransferLeaderIn: 300}},
+			{`null`, sc.StoreLimitConfig{AddPeer: 10, RemovePeer: 20, TransferLeaderIn: 300}},
+		} {
+			seed := []byte(`{"store-limit":{"1":{"add-peer":10,"remove-peer":20,"transfer-leader-in":300}}}`)
+			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, seed, testutil.StatusOK(re)))
+			before := leader.GetPersistOptions().GetScheduleConfig().Clone()
+			patch := []byte(`{"store-limit":{"1":` + testCase.patch + `}}`)
+			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, patch, testutil.StatusOK(re)))
+			before.StoreLimit[1] = testCase.expected
+			re.Equal(before, leader.GetPersistOptions().GetScheduleConfig())
+			persisted := &config.Config{}
+			exists, err := leader.GetServer().GetStorage().LoadConfig(persisted)
+			re.NoError(err)
+			re.True(exists)
+			re.Equal(before.StoreLimit, persisted.Schedule.StoreLimit)
+		}
+
+		// Each request adds a fresh store so an earlier iteration cannot mask a
+		// default/store ordering bug. Exercise both legacy key spellings as well.
+		for i := range 20 {
+			prefix := ""
+			if endpoint == "config" && i%2 == 0 {
+				prefix = "schedule."
+			}
+			storeID := uint64(9000 + i)
+			if endpoint == "config/schedule" {
+				storeID += 1000
+			}
+			patch := fmt.Appendf(nil, `{"%sstore-limit":{"%d":{"transfer-leader-in":300},"%d":{}},"%sdefault-store-limit":{"add-peer":%d,"remove-peer":70,"transfer-leader-in":120}}`,
+				prefix, storeID, storeID+100, prefix, 60+i)
+			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, patch, testutil.StatusOK(re)))
+			current := leader.GetPersistOptions().GetScheduleConfig()
+			re.Equal(sc.StoreLimitConfig{AddPeer: float64(60 + i), RemovePeer: 70, TransferLeaderIn: 300}, current.StoreLimit[storeID])
+			re.Equal(current.DefaultStoreLimit, current.StoreLimit[storeID+100])
+		}
+		before := leader.GetPersistOptions().GetScheduleConfig().Clone()
+		invalidPatches := []string{
+			`{"default-store-limit":{"add-peer":99},"store-limit":{"1":{"transfer-leader-in":-1}}}`,
+			`{"default-store-limit":{"add-peer":99},"store-limit":{"1":{"transfer-leader-in":"invalid"}}}`,
+		}
+		if endpoint == "config" {
+			invalidPatches = append(invalidPatches,
+				`{"default-store-limit":{"add-peer":99},"schedule.unknown-option":1}`,
+				`{"default-store-limit":{"add-peer":99},"schedule.default-store-limit":{"add-peer":100}}`)
+		}
+		for _, patch := range invalidPatches {
+			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, []byte(patch), testutil.StatusNotOK(re)))
+			re.Equal(before, leader.GetPersistOptions().GetScheduleConfig())
+			persisted := &config.Config{}
+			exists, err := leader.GetServer().GetStorage().LoadConfig(persisted)
+			re.NoError(err)
+			re.True(exists)
+			re.Equal(before.StoreLimit, persisted.Schedule.StoreLimit)
+			re.Equal(before.DefaultStoreLimit, persisted.Schedule.DefaultStoreLimit)
+		}
+	}
 }
 
 func (suite *configTestSuite) TestConfigReplication() {
@@ -563,7 +781,26 @@ func (suite *configTestSuite) checkConfigTTL(cluster *tests.TestCluster) {
 	err = testutil.CheckPostJSON(tests.TestDialClient, createTTLUrl(urlPrefix, 5), postData, testutil.StatusOK(re))
 	re.NoError(err)
 	assertTTLConfig(re, cluster, true)
-	time.Sleep(5 * time.Second)
+	expired := func(options ttlConfigInterface) bool {
+		return options.GetMaxSnapshotCount() != 999 &&
+			options.GetMaxMergeRegionSize() != 999 &&
+			options.GetMaxMergeRegionKeys() != 999 &&
+			options.GetSchedulerMaxWaitingOperator() != 999 &&
+			options.GetLeaderScheduleLimit() != 999 &&
+			options.GetRegionScheduleLimit() != 999 &&
+			options.GetHotRegionScheduleLimit() != 999 &&
+			options.GetReplicaScheduleLimit() != 999 &&
+			options.GetMergeScheduleLimit() != 999 &&
+			options.GetSplitScatterScheduleLimit() != 999 &&
+			options.IsLocationReplacementEnabled() && options.IsTikvRegionSplitEnabled()
+	}
+	testutil.Eventually(re, func() bool {
+		if !expired(leaderServer.GetServer().GetPersistOptions()) {
+			return false
+		}
+		primary := cluster.GetSchedulingPrimaryServer()
+		return primary == nil || expired(primary.GetPersistConfig())
+	})
 	assertTTLConfig(re, cluster, false)
 
 	// test cleaning up

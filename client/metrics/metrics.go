@@ -24,7 +24,7 @@ import (
 )
 
 // make sure register metrics only once
-var initialized int32
+var initialized atomic.Int32
 
 func init() {
 	initMetrics(prometheus.Labels{})
@@ -55,7 +55,7 @@ func initRegisteredConsumers() {
 
 // InitAndRegisterMetrics initializes and registers the metrics manually.
 func InitAndRegisterMetrics(constLabels prometheus.Labels) {
-	if atomic.CompareAndSwapInt32(&initialized, 0, 1) {
+	if initialized.CompareAndSwap(0, 1) {
 		// init metrics with constLabels
 		initMetrics(constLabels)
 		initLabelValues()
@@ -275,6 +275,7 @@ var (
 	CmdDurationSplitRegions             prometheus.Observer
 	CmdDurationSplitAndScatterRegions   prometheus.Observer
 	CmdDurationLoadKeyspace             prometheus.Observer
+	CmdDurationLoadKeyspaceByID         prometheus.Observer
 	CmdDurationUpdateKeyspaceState      prometheus.Observer
 	CmdDurationGetAllKeyspaces          prometheus.Observer
 	CmdDurationGet                      prometheus.Observer
@@ -306,6 +307,7 @@ var (
 	CmdFailedDurationUpdateGCSafePoint        prometheus.Observer
 	CmdFailedDurationUpdateServiceGCSafePoint prometheus.Observer
 	CmdFailedDurationLoadKeyspace             prometheus.Observer
+	CmdFailedDurationLoadKeyspaceByID         prometheus.Observer
 	CmdFailedDurationUpdateKeyspaceState      prometheus.Observer
 	CmdFailedDurationGet                      prometheus.Observer
 	CmdFailedDurationPut                      prometheus.Observer
@@ -365,6 +367,7 @@ func initLabelValues() {
 	CmdDurationSplitRegions = cmdDuration.WithLabelValues("split_regions")
 	CmdDurationSplitAndScatterRegions = cmdDuration.WithLabelValues("split_and_scatter_regions")
 	CmdDurationLoadKeyspace = cmdDuration.WithLabelValues("load_keyspace")
+	CmdDurationLoadKeyspaceByID = cmdDuration.WithLabelValues("load_keyspace_by_id")
 	CmdDurationUpdateKeyspaceState = cmdDuration.WithLabelValues("update_keyspace_state")
 	CmdDurationGetAllKeyspaces = cmdDuration.WithLabelValues("get_all_keyspaces")
 	CmdDurationGet = cmdDuration.WithLabelValues("get")
@@ -396,6 +399,7 @@ func initLabelValues() {
 	CmdFailedDurationUpdateGCSafePoint = cmdFailedDuration.WithLabelValues("update_gc_safe_point")
 	CmdFailedDurationUpdateServiceGCSafePoint = cmdFailedDuration.WithLabelValues("update_service_gc_safe_point")
 	CmdFailedDurationLoadKeyspace = cmdFailedDuration.WithLabelValues("load_keyspace")
+	CmdFailedDurationLoadKeyspaceByID = cmdFailedDuration.WithLabelValues("load_keyspace_by_id")
 	CmdFailedDurationUpdateKeyspaceState = cmdFailedDuration.WithLabelValues("update_keyspace_state")
 	CmdFailedDurationGet = cmdFailedDuration.WithLabelValues("get")
 	CmdFailedDurationPut = cmdFailedDuration.WithLabelValues("put")
@@ -411,7 +415,7 @@ func initLabelValues() {
 	CmdFailedDurationGetGCState = cmdFailedDuration.WithLabelValues("get_gc_state")
 	CmdFailedDurationSetGlobalGCBarrier = cmdFailedDuration.WithLabelValues("set_global_gc_barrier")
 	CmdFailedDurationDeleteGlobalGCBarrier = cmdFailedDuration.WithLabelValues("delete_global_gc_barrier")
-	CmdFailedDurationGetAllKeyspacesGCStates = cmdDuration.WithLabelValues("get_all_keyspaces_gc_states")
+	CmdFailedDurationGetAllKeyspacesGCStates = cmdFailedDuration.WithLabelValues("get_all_keyspaces_gc_states")
 
 	InternalCmdDurationGetClusterInfo = internalCmdDuration.WithLabelValues("get_cluster_info")
 	InternalCmdDurationGetMembers = internalCmdDuration.WithLabelValues("get_members")

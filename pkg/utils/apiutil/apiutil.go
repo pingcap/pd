@@ -17,6 +17,7 @@ package apiutil
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 	"net/url"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,12 +39,10 @@ import (
 	"github.com/unrolled/render"
 	"go.uber.org/zap"
 
-	"github.com/pingcap/errcode"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/errs"
-	"github.com/tikv/pd/pkg/slice"
 )
 
 const (
@@ -112,24 +112,35 @@ func TagJSONError(err error) error {
 	return err
 }
 
-// ErrorResp Respond to the client about the given error, integrating with errcode.ErrorCode.
-//
-// Important: if the `err` is just an error and not an errcode.ErrorCode (given by errors.Cause),
-// then by default an error is assumed to be a 500 Internal Error.
-//
-// If the error is nil, this also responds with a 500 and logs at the error level.
+// ErrorResp writes a structured response for HTTP errors in a Cause or Unwrap chain.
+// Other errors produce HTTP status 500 and a JSON string.
+// A nil error also produces HTTP status 500 and is logged at the error level.
 func ErrorResp(rd *render.Render, w http.ResponseWriter, err error) {
 	if err == nil {
 		log.Error("nil is given to errorResp")
 		rd.JSON(w, http.StatusInternalServerError, "nil error")
 		return
 	}
-	if errCode := errcode.CodeChain(err); errCode != nil {
-		w.Header().Set("TiDB-Error-Code", errCode.Code().CodeStr().String())
-		rd.JSON(w, errCode.Code().HTTPCode(), errcode.NewJSONFormat(errCode))
-	} else {
+	httpErr := errs.FindHTTPError(err)
+	if httpErr == nil {
 		rd.JSON(w, http.StatusInternalServerError, err.Error())
+		return
 	}
+	w.Header().Set("TiDB-Error-Code", httpErr.Code())
+	response := httpErrorResponse{Code: httpErr.Code(), Msg: err.Error(), Data: httpErr.GetClientData()}
+	if errs.IsInternalHTTPError(httpErr) {
+		if tracer := errs.GetStackTracer(err); tracer != nil {
+			response.Stack = tracer.StackTrace()
+		}
+	}
+	rd.JSON(w, httpErr.HTTPCode(), response)
+}
+
+type httpErrorResponse struct {
+	Code  string            `json:"code"`
+	Msg   string            `json:"msg"`
+	Data  any               `json:"data"`
+	Stack errors.StackTrace `json:"stack,omitempty"`
 }
 
 // GetIPPortFromHTTPRequest returns http client host IP and port from context.
@@ -221,7 +232,12 @@ func NewAccessPath(path, method string) AccessPath {
 
 // PostJSON is used to send the POST request to a specific URL
 func PostJSON(client *http.Client, url string, data []byte) (*http.Response, error) {
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewBuffer(data))
+	return PostJSONWithContext(context.Background(), client, url, data)
+}
+
+// PostJSONWithContext is used to send the POST request to a specific URL with the given context.
+func PostJSONWithContext(ctx context.Context, client *http.Client, url string, data []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewBuffer(data))
 	if err != nil {
 		return nil, err
 	}
@@ -276,6 +292,15 @@ func PostJSONIgnoreResp(client *http.Client, url string, data []byte) error {
 // DoDelete is used to send delete request and return http response code.
 func DoDelete(client *http.Client, url string) (*http.Response, error) {
 	req, err := http.NewRequest(http.MethodDelete, url, http.NoBody)
+	if err != nil {
+		return nil, err
+	}
+	return client.Do(req)
+}
+
+// DoDeleteWithContext is used to send delete request with context and return http response.
+func DoDeleteWithContext(ctx context.Context, client *http.Client, url string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, http.NoBody)
 	if err != nil {
 		return nil, err
 	}
@@ -415,13 +440,13 @@ func ReadJSONRespondError(rd *render.Render, w http.ResponseWriter, body io.Read
 	if err == nil {
 		return nil
 	}
-	var errCode errcode.ErrorCode
+	var responseErr error
 	if jsonErr, ok := errors.Cause(err).(JSONError); ok {
-		errCode = errcode.NewInvalidInputErr(jsonErr.Err)
+		responseErr = errs.NewInvalidInputErr(jsonErr.Err)
 	} else {
-		errCode = errcode.NewInternalErr(err)
+		responseErr = errs.NewInternalErr(err)
 	}
-	ErrorResp(rd, w, errCode)
+	ErrorResp(rd, w, responseErr)
 	return err
 }
 
@@ -490,6 +515,7 @@ func (p *customReverseProxies) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		r.URL.Host = url.Host
 		r.URL.Scheme = url.Scheme
 
+		// #nosec G704 -- Callers pass parsed PD member or service-discovery endpoints.
 		resp, err := p.client.Do(r)
 		if err != nil {
 			log.Warn("request failed", errs.ZapError(errs.ErrSendRequest, err))
@@ -549,7 +575,7 @@ func copyHeader(dst, src http.Header) {
 		}
 		values := dst[k]
 		for _, v := range vv {
-			if !slice.Contains(values, v) {
+			if !slices.Contains(values, v) {
 				dst.Add(k, v)
 			}
 		}

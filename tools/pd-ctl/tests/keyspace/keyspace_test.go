@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -37,6 +38,7 @@ import (
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 	api "github.com/tikv/pd/server/apiv2/handlers"
 	"github.com/tikv/pd/server/config"
 	pdTests "github.com/tikv/pd/tests"
@@ -48,8 +50,7 @@ import (
 // So we need another cluster to run this test.
 func TestKeyspace(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/keyspace/acceleratedAllocNodes", `return(true)`))
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/tso/fastGroupSplitPatroller", `return(true)`))
 	re.NoError(failpoint.Enable("github.com/tikv/pd/server/delayStartServerLoop", `return(true)`))
@@ -418,50 +419,29 @@ func (suite *keyspaceTestSuite) TestSetPlacement() {
 	re.Equal(100, bundle.Index)
 	re.True(bundle.Override, "Override should be true to override default rules")
 
-	// Verify rules
+	// Verify txn rule
 	rules := bundle.Rules
-	re.Len(rules, 2, "should have 2 rules (raw and txn)")
+	re.Len(rules, 1, "should have 1 txn rule")
 
-	// Check first rule (raw key space)
-	rule1 := rules[0]
-	re.Equal(groupID, rule1.GroupID)
-	re.Equal(fmt.Sprintf("keyspace-%d-rule", keyspaceID), rule1.ID)
-	re.Equal("voter", string(rule1.Role))
-	re.Equal(3, rule1.Count)
-	// Verify StartKey and EndKey match the keyspace boundaries
-	regionBound := keyspace.MakeRegionBound(keyspaceID)
-	expectedStartKey := hex.EncodeToString(regionBound.RawLeftBound)
-	expectedEndKey := hex.EncodeToString(regionBound.RawRightBound)
-	actualStartKey := hex.EncodeToString(rule1.StartKey)
-	actualEndKey := hex.EncodeToString(rule1.EndKey)
-	re.Equal(expectedStartKey, actualStartKey, "raw rule StartKey should match keyspace boundary")
-	re.Equal(expectedEndKey, actualEndKey, "raw rule EndKey should match keyspace boundary")
-
-	// Verify label constraints
-	re.Len(rule1.LabelConstraints, 1)
-	re.Equal(labelKey, rule1.LabelConstraints[0].Key)
-	re.Equal("in", string(rule1.LabelConstraints[0].Op))
-	re.Equal([]string{labelValue}, rule1.LabelConstraints[0].Values)
-
-	// Check second rule (txn key space)
-	rule2 := rules[1]
-	re.Equal(groupID, rule2.GroupID)
-	re.Equal(fmt.Sprintf("keyspace-%d-rule-txn", keyspaceID), rule2.ID)
-	re.Equal("voter", string(rule2.Role))
-	re.Equal(3, rule2.Count)
+	rule := rules[0]
+	re.Equal(groupID, rule.GroupID)
+	re.Equal(fmt.Sprintf("keyspace-%d-rule-txn", keyspaceID), rule.ID)
+	re.Equal("voter", string(rule.Role))
+	re.Equal(3, rule.Count)
 	// Verify txn key space StartKey and EndKey
+	regionBound := keyspace.MakeRegionBound(keyspaceID)
 	expectedTxnStartKey := hex.EncodeToString(regionBound.TxnLeftBound)
 	expectedTxnEndKey := hex.EncodeToString(regionBound.TxnRightBound)
-	actualTxnStartKey := hex.EncodeToString(rule2.StartKey)
-	actualTxnEndKey := hex.EncodeToString(rule2.EndKey)
+	actualTxnStartKey := hex.EncodeToString(rule.StartKey)
+	actualTxnEndKey := hex.EncodeToString(rule.EndKey)
 	re.Equal(expectedTxnStartKey, actualTxnStartKey, "txn rule StartKey should match keyspace boundary")
 	re.Equal(expectedTxnEndKey, actualTxnEndKey, "txn rule EndKey should match keyspace boundary")
 
 	// Verify label constraints
-	re.Len(rule2.LabelConstraints, 1)
-	re.Equal("keyspace", rule2.LabelConstraints[0].Key)
-	re.Equal("in", string(rule2.LabelConstraints[0].Op))
-	re.Equal([]string{labelValue}, rule2.LabelConstraints[0].Values)
+	re.Len(rule.LabelConstraints, 1)
+	re.Equal(labelKey, rule.LabelConstraints[0].Key)
+	re.Equal("in", string(rule.LabelConstraints[0].Op))
+	re.Equal([]string{labelValue}, rule.LabelConstraints[0].Values)
 
 	// Verify rules are applied to the region we created earlier
 	re.NotNil(region, "region should exist")
@@ -476,7 +456,7 @@ func (suite *keyspaceTestSuite) TestSetPlacement() {
 	re.Len(regionFit.RuleFits, 1, "should only have one rule fit due to Override=true")
 	appliedRule := regionFit.RuleFits[0]
 	re.Equal(groupID, appliedRule.Rule.GroupID, "applied rule should be from our custom keyspace group")
-	re.Equal(rule2.ID, appliedRule.Rule.ID, "applied rule should be the txn rule")
+	re.Equal(rule.ID, appliedRule.Rule.ID, "applied rule should be the txn rule")
 	re.Len(appliedRule.Rule.LabelConstraints, 1)
 	re.Equal(labelKey, appliedRule.Rule.LabelConstraints[0].Key)
 	re.Equal(labelValue, appliedRule.Rule.LabelConstraints[0].Values[0])
@@ -530,7 +510,7 @@ func (suite *keyspaceTestSuite) TestRevertPlacement() {
 	groupID := fmt.Sprintf("keyspace-%d", keyspaceID)
 	bundle := leaderServer.GetRaftCluster().GetRuleManager().GetGroupBundle(groupID)
 	re.Equal(groupID, bundle.ID)
-	re.Len(bundle.Rules, 2)
+	re.Len(bundle.Rules, 1)
 	// Verify the label constraints
 	re.Equal(labelKey, bundle.Rules[0].LabelConstraints[0].Key)
 	re.Equal(labelValue, bundle.Rules[0].LabelConstraints[0].Values[0])
@@ -607,8 +587,8 @@ func (suite *keyspaceTestSuite) TestSetPlacementWithTiFlash() {
 	meta := suite.mustCreateKeyspace(api.CreateKeyspaceParams{Name: "tiflash_test"})
 	keyspaceID := meta.GetId()
 	bound := keyspace.MakeRegionBound(keyspaceID)
-	regionStartKey := append([]byte(nil), bound.TxnLeftBound...)
-	regionEndKey := append([]byte(nil), bound.TxnRightBound...)
+	regionStartKey := slices.Clone(bound.TxnLeftBound)
+	regionEndKey := slices.Clone(bound.TxnRightBound)
 	regionStartKeyHex := hex.EncodeToString(regionStartKey)
 	regionEndKeyHex := hex.EncodeToString(regionEndKey)
 
@@ -641,7 +621,7 @@ func (suite *keyspaceTestSuite) TestSetPlacementWithTiFlash() {
 	// Verify keyspace bundle exists and targets TiKV stores
 	groupID := fmt.Sprintf("keyspace-%d", keyspaceID)
 	bundle := leaderServer.GetRaftCluster().GetRuleManager().GetGroupBundle(groupID)
-	re.Len(bundle.Rules, 2, "keyspace should have 2 voter rules (raw + txn)")
+	re.Len(bundle.Rules, 1, "keyspace should have 1 txn voter rule")
 	re.True(bundle.Override)
 	for _, rule := range bundle.Rules {
 		re.Equal(placement.Voter, rule.Role, "keyspace rules should be voter role")
@@ -681,13 +661,13 @@ func (suite *keyspaceTestSuite) TestSetPlacementWithTiFlash() {
 	region := core.NewRegionInfo(
 		&metapb.Region{
 			Id:       uint64(1000),
-			StartKey: append([]byte(nil), regionStartKey...),
-			EndKey:   append([]byte(nil), regionEndKey...),
+			StartKey: slices.Clone(regionStartKey),
+			EndKey:   slices.Clone(regionEndKey),
 			Peers:    peers,
 		},
 		peers[0],
 	)
-	leaderServer.GetRaftCluster().HandleRegionHeartbeat(region)
+	re.NoError(leaderServer.GetRaftCluster().HandleRegionHeartbeat(region))
 
 	// Wait for bundles to apply and ensure both rules match the region
 	testutil.Eventually(re, func() bool {
@@ -790,7 +770,7 @@ func (suite *keyspaceTestSuite) TestSetPlacementMultipleLabels() {
 	bundle := leaderServer.GetRaftCluster().GetRuleManager().GetGroupBundle(groupID)
 	re.Equal(groupID, bundle.ID)
 	re.True(bundle.Override, "Override should be true to override default rules")
-	re.Len(bundle.Rules, 2, "should have 2 rules (raw and txn)")
+	re.Len(bundle.Rules, 1, "should have 1 txn rule")
 
 	// Check both rules have both label constraints
 	for _, rule := range bundle.Rules {
@@ -913,4 +893,40 @@ func (suite *keyspaceTestSuite) TestShowKeyspaceRange() {
 	output, err = tests.ExecuteCommand(ctl.GetRootCmd(), args...)
 	re.NoError(err)
 	re.Contains(string(output), "Fail")
+}
+
+func (suite *keyspaceTestSuite) TestGCModePolicy() {
+	re := suite.Require()
+	mode, opposite := "unified", "keyspace_level"
+	if kerneltype.IsNextGen() {
+		mode, opposite = opposite, mode
+	}
+	meta := suite.mustCreateKeyspace(api.CreateKeyspaceParams{Name: "gc_policy"})
+	re.Equal(mode, meta.Config[keyspace.GCManagementType])
+	output, err := tests.ExecuteCommand(ctl.GetRootCmd(), "-u", suite.pdAddr, "keyspace", "update-config", meta.Name, "--update", "gc_management_type="+mode)
+	re.NoError(err)
+	re.NoError(json.Unmarshal(output, &meta))
+	re.Equal(mode, meta.Config[keyspace.GCManagementType])
+	for _, flags := range [][]string{{"--update", "gc_management_type=" + opposite}, {"--update", "gc_management_type=invalid"}, {"--update", "safe_point_version=v2"}, {"--remove", "safe_point_version"}} {
+		args := append([]string{"-u", suite.pdAddr, "keyspace", "update-config", meta.Name}, flags...)
+		output, err = tests.ExecuteCommand(ctl.GetRootCmd(), args...)
+		re.NoError(err)
+		re.Contains(string(output), "400")
+	}
+	// Repeat a grandfathered mode and reject the reverse conversion as well.
+	historical, err := pdTests.CreateKeyspaceWithHistoricalGCMode(suite.ctx, suite.cluster.GetLeaderServer().GetServer(), &keyspace.CreateKeyspaceRequest{Name: "gc_history", Config: map[string]string{keyspace.GCManagementType: opposite}})
+	re.NoError(err)
+	output, err = tests.ExecuteCommand(ctl.GetRootCmd(), "-u", suite.pdAddr, "keyspace", "update-config", historical.Name, "--update", "gc_management_type="+opposite)
+	re.NoError(err)
+	re.NoError(json.Unmarshal(output, &meta))
+	re.Equal(opposite, meta.Config[keyspace.GCManagementType])
+	output, err = tests.ExecuteCommand(ctl.GetRootCmd(), "-u", suite.pdAddr, "keyspace", "update-config", historical.Name, "--update", "gc_management_type="+mode)
+	re.NoError(err)
+	re.Contains(string(output), "400")
+
+	for index, config := range []string{"gc_management_type=" + opposite, "gc_management_type=invalid", "safe_point_version=v2"} {
+		output, err = tests.ExecuteCommand(ctl.GetRootCmd(), "-u", suite.pdAddr, "keyspace", "create", fmt.Sprintf("gc_rejected_%d", index), "--config", config)
+		re.NoError(err)
+		re.Contains(string(output), "400")
+	}
 }

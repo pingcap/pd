@@ -20,18 +20,23 @@ import (
 	"fmt"
 	"math"
 	mrand "math/rand/v2"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
 
+	"github.com/docker/go-units"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
+	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/utils/keyutil"
@@ -72,6 +77,44 @@ func TestNeedMerge(t *testing.T) {
 		}
 		re.Equal(v.expect, r.NeedMerge(mererSize, mergeKeys))
 	}
+}
+
+func TestIsEmptyRegion(t *testing.T) {
+	tests := []struct {
+		size  int64
+		keys  int64
+		empty bool
+	}{
+		{size: 1, keys: 0, empty: true},
+		{size: 1, keys: 1, empty: false},
+		{size: 1, keys: 2, empty: false},
+		{size: 2, keys: 1, empty: false},
+		{size: 2, keys: 0, empty: false},
+		{size: 0, keys: 0, empty: true},
+	}
+	for _, tt := range tests {
+		require.Equal(t, tt.empty, IsEmptyRegion(tt.size, tt.keys))
+	}
+}
+
+func TestRegionFromHeartbeatIAKVSize(t *testing.T) {
+	re := require.New(t)
+	heartbeat := &pdpb.RegionHeartbeatRequest{
+		Region:              &metapb.Region{},
+		ApproximateKvSize:   100 * units.MiB,
+		ApproximateIaKvSize: 40 * units.MiB,
+	}
+
+	region := RegionFromHeartbeat(heartbeat, 1)
+	re.Equal(int64(100), region.GetApproximateKvSize())
+	re.Equal(int64(40), region.GetApproximateIAKvSize())
+	re.Equal(int64(40), region.Clone().GetApproximateIAKvSize())
+
+	oldHeartbeat := &pdpb.RegionHeartbeatRequest{
+		Region:            &metapb.Region{},
+		ApproximateKvSize: 100 * units.MiB,
+	}
+	re.Zero(RegionFromHeartbeat(oldHeartbeat, 1).GetApproximateIAKvSize())
 }
 
 func TestSortedEqual(t *testing.T) {
@@ -431,6 +474,72 @@ func TestNeedSync(t *testing.T) {
 	}
 }
 
+func TestRegionGuideTermChanged(t *testing.T) {
+	regionGuide := GenerateRegionGuideFunc(false)
+	for _, tc := range []struct {
+		name             string
+		originTerm, term uint64
+		saveCache        bool
+	}{
+		{name: "unknown-terms"},
+		{name: "first-known-term", term: 10, saveCache: true},
+		{name: "unchanged-term", originTerm: 10, term: 10},
+		{name: "new-term", originTerm: 10, term: 12, saveCache: true},
+		{name: "unknown-current-term", originTerm: 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origin := NewRegionInfo(&metapb.Region{Id: 1}, &metapb.Peer{Id: 1, StoreId: 1})
+			origin.term = tc.originTerm
+			region := origin.Clone()
+			region.term = tc.term
+			saveKV, saveCache, needSync, retained := regionGuide(ContextTODO(), region, origin)
+			require.False(t, saveKV)
+			require.Equal(t, tc.saveCache, saveCache)
+			require.False(t, needSync)
+			require.False(t, retained)
+		})
+	}
+}
+
+func TestRegionGuideLogicalStorageSizeChanged(t *testing.T) {
+	regionGuide := GenerateRegionGuideFunc(false)
+	origin := NewRegionInfo(&metapb.Region{Id: 1}, nil)
+	testCases := []struct {
+		name   string
+		update func(*RegionInfo)
+	}{
+		{
+			name: "row-based storage size",
+			update: func(region *RegionInfo) {
+				region.approximateKvSize = 1
+			},
+		},
+		{
+			name: "IA row-based storage size",
+			update: func(region *RegionInfo) {
+				region.approximateIAKvSize = 1
+			},
+		},
+		{
+			name: "columnar storage size",
+			update: func(region *RegionInfo) {
+				region.approximateColumnarKvSize = 1
+			},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			region := origin.Clone()
+			testCase.update(region)
+			saveKV, saveCache, needSync, _ := regionGuide(ContextTODO(), region, origin)
+			require.False(t, saveKV)
+			require.True(t, saveCache)
+			require.False(t, needSync)
+		})
+	}
+}
+
 func TestRegionMap(t *testing.T) {
 	re := require.New(t)
 	rm := make(map[uint64]*regionItem)
@@ -521,12 +630,14 @@ func TestSetRegionConcurrence(t *testing.T) {
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/core/UpdateSubTree", `return()`))
 	regions := NewRegionsInfo()
 	region := NewTestRegionInfo(1, 1, []byte("a"), []byte("b"))
-	go func() {
+	wg := &sync.WaitGroup{}
+	wg.Go(func() {
 		_, err := regions.AtomicCheckAndPutRegion(ContextTODO(), region)
-		re.NoError(err)
-	}()
+		assert.NoError(t, err)
+	})
 	_, err := regions.AtomicCheckAndPutRegion(ContextTODO(), region)
 	re.NoError(err)
+	wg.Wait()
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/core/UpdateSubTree"))
 }
 
@@ -543,8 +654,8 @@ func TestSetRegion(t *testing.T) {
 		region := NewRegionInfo(&metapb.Region{
 			Id:       uint64(i + 1),
 			Peers:    []*metapb.Peer{peer1, peer2, peer3},
-			StartKey: []byte(fmt.Sprintf("%20d", i*10)),
-			EndKey:   []byte(fmt.Sprintf("%20d", (i+1)*10)),
+			StartKey: fmt.Appendf(nil, "%20d", i*10),
+			EndKey:   fmt.Appendf(nil, "%20d", (i+1)*10),
 		}, peer1)
 		origin, overlaps, rangeChanged := regions.SetRegion(region)
 		regions.UpdateSubTree(region, origin, overlaps, rangeChanged)
@@ -556,8 +667,8 @@ func TestSetRegion(t *testing.T) {
 	region := NewRegionInfo(&metapb.Region{
 		Id:       uint64(21),
 		Peers:    []*metapb.Peer{peer1, peer2, peer3},
-		StartKey: []byte(fmt.Sprintf("%20d", 184)),
-		EndKey:   []byte(fmt.Sprintf("%20d", 211)),
+		StartKey: fmt.Appendf(nil, "%20d", 184),
+		EndKey:   fmt.Appendf(nil, "%20d", 211),
 	}, peer1)
 	region.pendingPeers = append(region.pendingPeers, peer3)
 	origin, overlaps, rangeChanged := regions.SetRegion(region)
@@ -574,8 +685,8 @@ func TestSetRegion(t *testing.T) {
 	region = NewRegionInfo(&metapb.Region{
 		Id:       uint64(21),
 		Peers:    []*metapb.Peer{peer1, peer2, peer3},
-		StartKey: []byte(fmt.Sprintf("%20d", 184)),
-		EndKey:   []byte(fmt.Sprintf("%20d", 212)),
+		StartKey: fmt.Appendf(nil, "%20d", 184),
+		EndKey:   fmt.Appendf(nil, "%20d", 212),
 	}, peer1)
 	region.pendingPeers = append(region.pendingPeers, peer3)
 	origin, overlaps, rangeChanged = regions.SetRegion(region)
@@ -585,7 +696,7 @@ func TestSetRegion(t *testing.T) {
 	re.Len(regions.GetRegions(), 97)
 
 	// Test remove overlaps.
-	region = region.Clone(WithStartKey([]byte(fmt.Sprintf("%20d", 175))), WithNewRegionID(201))
+	region = region.Clone(WithStartKey(fmt.Appendf(nil, "%20d", 175)), WithNewRegionID(201))
 	re.NotNil(regions.GetRegion(21))
 	re.NotNil(regions.GetRegion(18))
 	origin, overlaps, rangeChanged = regions.SetRegion(region)
@@ -625,15 +736,15 @@ func TestShouldRemoveFromSubTree(t *testing.T) {
 	region := NewRegionInfo(&metapb.Region{
 		Id:       uint64(1),
 		Peers:    []*metapb.Peer{peer1, peer2, peer4},
-		StartKey: []byte(fmt.Sprintf("%20d", 10)),
-		EndKey:   []byte(fmt.Sprintf("%20d", 20)),
+		StartKey: fmt.Appendf(nil, "%20d", 10),
+		EndKey:   fmt.Appendf(nil, "%20d", 20),
 	}, peer1)
 
 	origin := NewRegionInfo(&metapb.Region{
 		Id:       uint64(1),
 		Peers:    []*metapb.Peer{peer1, peer2, peer3},
-		StartKey: []byte(fmt.Sprintf("%20d", 10)),
-		EndKey:   []byte(fmt.Sprintf("%20d", 20)),
+		StartKey: fmt.Appendf(nil, "%20d", 10),
+		EndKey:   fmt.Appendf(nil, "%20d", 20),
 	}, peer1)
 	re.True(region.peersEqualTo(origin))
 
@@ -714,21 +825,21 @@ func BenchmarkRandomRegion(b *testing.B) {
 			region := NewRegionInfo(&metapb.Region{
 				Id:       uint64(i + 1),
 				Peers:    []*metapb.Peer{peer},
-				StartKey: []byte(fmt.Sprintf("%20d", i)),
-				EndKey:   []byte(fmt.Sprintf("%20d", i+1)),
+				StartKey: fmt.Appendf(nil, "%20d", i),
+				EndKey:   fmt.Appendf(nil, "%20d", i+1),
 			}, peer)
 			origin, overlaps, rangeChanged := regions.SetRegion(region)
 			regions.UpdateSubTree(region, origin, overlaps, rangeChanged)
 		}
 		b.Run(fmt.Sprintf("random region whole range with size %d", size), func(b *testing.B) {
 			b.ResetTimer()
-			for range b.N {
+			for b.Loop() {
 				regions.randLeaderRegion(1, nil)
 			}
 		})
 		b.Run(fmt.Sprintf("random regions whole range with size %d", size), func(b *testing.B) {
 			b.ResetTimer()
-			for range b.N {
+			for b.Loop() {
 				regions.RandLeaderRegions(1, nil)
 			}
 		})
@@ -737,13 +848,13 @@ func BenchmarkRandomRegion(b *testing.B) {
 		}
 		b.Run(fmt.Sprintf("random region single range with size %d", size), func(b *testing.B) {
 			b.ResetTimer()
-			for range b.N {
+			for b.Loop() {
 				regions.randLeaderRegion(1, ranges)
 			}
 		})
 		b.Run(fmt.Sprintf("random regions single range with size %d", size), func(b *testing.B) {
 			b.ResetTimer()
-			for range b.N {
+			for b.Loop() {
 				regions.RandLeaderRegions(1, ranges)
 			}
 		})
@@ -755,13 +866,13 @@ func BenchmarkRandomRegion(b *testing.B) {
 		}
 		b.Run(fmt.Sprintf("random region multiple ranges with size %d", size), func(b *testing.B) {
 			b.ResetTimer()
-			for range b.N {
+			for b.Loop() {
 				regions.randLeaderRegion(1, ranges)
 			}
 		})
 		b.Run(fmt.Sprintf("random regions multiple ranges with size %d", size), func(b *testing.B) {
 			b.ResetTimer()
-			for range b.N {
+			for b.Loop() {
 				regions.RandLeaderRegions(1, ranges)
 			}
 		})
@@ -776,8 +887,8 @@ func BenchmarkRandomSetRegion(b *testing.B) {
 		region := NewRegionInfo(&metapb.Region{
 			Id:       uint64(i + 1),
 			Peers:    []*metapb.Peer{peer},
-			StartKey: []byte(fmt.Sprintf("%20d", i)),
-			EndKey:   []byte(fmt.Sprintf("%20d", i+1)),
+			StartKey: fmt.Appendf(nil, "%20d", i),
+			EndKey:   fmt.Appendf(nil, "%20d", i+1),
 		}, peer)
 		origin, overlaps, rangeChanged := regions.SetRegion(region)
 		regions.UpdateSubTree(region, origin, overlaps, rangeChanged)
@@ -798,14 +909,14 @@ func TestGetRegionSizeByRange(t *testing.T) {
 	nums := 100001
 	for i := range nums {
 		peer := &metapb.Peer{StoreId: 1, Id: uint64(i + 1)}
-		endKey := []byte(fmt.Sprintf("%20d", i+1))
+		endKey := fmt.Appendf(nil, "%20d", i+1)
 		if i == nums-1 {
 			endKey = []byte("")
 		}
 		region := NewRegionInfo(&metapb.Region{
 			Id:       uint64(i + 1),
 			Peers:    []*metapb.Peer{peer},
-			StartKey: []byte(fmt.Sprintf("%20d", i)),
+			StartKey: fmt.Appendf(nil, "%20d", i),
 			EndKey:   endKey,
 		}, peer, SetApproximateSize(10))
 		origin, overlaps, rangeChanged := regions.SetRegion(region)
@@ -829,8 +940,8 @@ func BenchmarkRandomSetRegionWithGetRegionSizeByRange(b *testing.B) {
 		region := NewRegionInfo(&metapb.Region{
 			Id:       uint64(i + 1),
 			Peers:    []*metapb.Peer{peer},
-			StartKey: []byte(fmt.Sprintf("%20d", i)),
-			EndKey:   []byte(fmt.Sprintf("%20d", i+1)),
+			StartKey: fmt.Appendf(nil, "%20d", i),
+			EndKey:   fmt.Appendf(nil, "%20d", i+1),
 		}, peer, SetApproximateSize(10))
 		origin, overlaps, rangeChanged := regions.SetRegion(region)
 		regions.UpdateSubTree(region, origin, overlaps, rangeChanged)
@@ -859,8 +970,8 @@ func BenchmarkRandomSetRegionWithGetRegionSizeByRangeParallel(b *testing.B) {
 		region := NewRegionInfo(&metapb.Region{
 			Id:       uint64(i + 1),
 			Peers:    []*metapb.Peer{peer},
-			StartKey: []byte(fmt.Sprintf("%20d", i)),
-			EndKey:   []byte(fmt.Sprintf("%20d", i+1)),
+			StartKey: fmt.Appendf(nil, "%20d", i),
+			EndKey:   fmt.Appendf(nil, "%20d", i+1),
 		}, peer)
 		origin, overlaps, rangeChanged := regions.SetRegion(region)
 		regions.UpdateSubTree(region, origin, overlaps, rangeChanged)
@@ -950,7 +1061,7 @@ func BenchmarkUpdateSubTreeOrderInsensitive(b *testing.B) {
 		// Update the subtrees from an empty `*RegionsInfo`.
 		b.Run(fmt.Sprintf("from empty with size %d", size), func(b *testing.B) {
 			b.ResetTimer()
-			for range b.N {
+			for b.Loop() {
 				for idx := range items {
 					regions.UpdateSubTreeOrderInsensitive(items[idx])
 				}
@@ -961,7 +1072,7 @@ func BenchmarkUpdateSubTreeOrderInsensitive(b *testing.B) {
 		// which means the regions are completely non-overlapped.
 		b.Run(fmt.Sprintf("from non-overlapped regions with size %d", size), func(b *testing.B) {
 			b.ResetTimer()
-			for range b.N {
+			for b.Loop() {
 				for idx := range items {
 					regions.UpdateSubTreeOrderInsensitive(items[idx])
 				}
@@ -973,7 +1084,7 @@ func BenchmarkUpdateSubTreeOrderInsensitive(b *testing.B) {
 		b.Run(fmt.Sprintf("from overlapped regions with size %d", size), func(b *testing.B) {
 			items = generateRegionItems(size)
 			b.ResetTimer()
-			for range b.N {
+			for b.Loop() {
 				for idx := range items {
 					regions.UpdateSubTreeOrderInsensitive(items[idx])
 				}
@@ -1016,8 +1127,8 @@ func BenchmarkRegionFromHeartbeat(b *testing.B) {
 		DownPeers:       []*pdpb.PeerStats{{Peer: peers[2], DownSeconds: 100}},
 	}
 	flowRoundDivisor := uint64(3)
-	b.ResetTimer()
-	for range b.N {
+
+	for b.Loop() {
 		RegionFromHeartbeat(regionReq, flowRoundDivisor)
 	}
 }
@@ -1097,8 +1208,8 @@ func generateTestRegions(count int, storeNum int) []*RegionInfo {
 		region := NewRegionInfo(&metapb.Region{
 			Id:          uint64(i + 1),
 			Peers:       []*metapb.Peer{peer1, peer2, peer3},
-			StartKey:    []byte(fmt.Sprintf("%20d", i*10)),
-			EndKey:      []byte(fmt.Sprintf("%20d", (i+1)*10)),
+			StartKey:    fmt.Appendf(nil, "%20d", i*10),
+			EndKey:      fmt.Appendf(nil, "%20d", (i+1)*10),
 			RegionEpoch: &metapb.RegionEpoch{ConfVer: 100, Version: 100},
 		},
 			peer1,
@@ -1121,8 +1232,8 @@ func TestUpdateRegionEventualConsistency(t *testing.T) {
 	item := NewRegionInfo(&metapb.Region{
 		Id:          uint64(i + 1),
 		Peers:       []*metapb.Peer{peer1, peer2, peer3},
-		StartKey:    []byte(fmt.Sprintf("%20d", i*10)),
-		EndKey:      []byte(fmt.Sprintf("%20d", (i+1)*10)),
+		StartKey:    fmt.Appendf(nil, "%20d", i*10),
+		EndKey:      fmt.Appendf(nil, "%20d", (i+1)*10),
 		RegionEpoch: &metapb.RegionEpoch{ConfVer: 100, Version: 100},
 	},
 		peer1,
@@ -1195,6 +1306,37 @@ func TestCheckAndPutSubTree(t *testing.T) {
 	regions.CheckAndPutSubTree(region)
 	// should failed to put because the root tree is missing
 	re.Equal(0, regions.tree.length())
+}
+
+func TestRegionPreparationWithSharedRegionInfo(t *testing.T) {
+	re := require.New(t)
+	region := NewTestRegionInfo(1, 1, []byte("a"), []byte("b"))
+	left, right := NewRegionsInfo(), NewRegionsInfo()
+	left.PutRegion(region)
+	right.SetRegion(region)
+	re.True(left.IsRegionLeaderPrepared())
+	re.False(right.IsRegionLeaderPrepared())
+	right.CheckAndPutSubTree(region)
+	re.True(right.IsRegionLeaderPrepared())
+}
+
+func TestRegionPreparationWithPendingBatch(t *testing.T) {
+	re := require.New(t)
+	regions := NewRegionsInfo()
+	batch := make([]*RegionInfo, 1024)
+	for i := range batch {
+		peer := &metapb.Peer{Id: uint64(i + 1), StoreId: 1}
+		batch[i] = NewRegionInfo(&metapb.Region{
+			Id: uint64(i + 1), StartKey: fmt.Appendf(nil, "%04d", i),
+			EndKey: fmt.Appendf(nil, "%04d", i+1), Peers: []*metapb.Peer{peer},
+		}, peer, SetSource(Heartbeat))
+		regions.SetRegion(batch[i])
+	}
+	re.False(regions.IsRegionLeaderPrepared())
+	for i, region := range slices.Backward(batch) {
+		regions.CheckAndPutSubTree(region)
+		re.Equal(i == 0, regions.IsRegionLeaderPrepared())
+	}
 }
 
 func TestCntRefAfterResetRegionCache(t *testing.T) {
@@ -1512,6 +1654,123 @@ func TestResetRegionCache(t *testing.T) {
 	re.NotNil(regions.GetRegion(4))
 }
 
+func TestResetRegionCacheWithHeartbeat(t *testing.T) {
+	re := require.New(t)
+	regions := NewRegionsInfo()
+	region := NewTestRegionInfo(1, 1, []byte("a"), []byte("b"), SetSource(Heartbeat))
+	rootReset, resumeReset, resetDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(resumeReset) })
+	re.NoError(failpoint.EnableCall("github.com/tikv/pd/pkg/core/afterResetRegionRoot", func() {
+		close(rootReset)
+		<-resumeReset
+	}))
+	t.Cleanup(func() {
+		resume()
+		<-resetDone
+		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/core/afterResetRegionRoot"))
+	})
+	go func() {
+		regions.ResetRegionCache()
+		close(resetDone)
+	}()
+	<-rootReset
+
+	heartbeatDone := make(chan error, 1)
+	heartbeat := func() {
+		_, err := regions.CheckAndPutRootTree(ContextTODO(), region)
+		if err == nil {
+			regions.CheckAndPutSubTree(region)
+		}
+		heartbeatDone <- err
+	}
+	// If the root is writable between clears, finish the heartbeat before the
+	// subtree reset. Otherwise, let the heartbeat resume after the reset.
+	if regions.t.TryRLock() {
+		regions.t.RUnlock()
+		heartbeat()
+	} else {
+		go heartbeat()
+	}
+	resume()
+	<-resetDone
+	re.NoError(<-heartbeatDone)
+	re.Same(region, regions.GetRegion(1))
+	re.Equal(1, regions.GetStoreLeaderCount(1))
+	re.Equal(1, regions.GetStoreRegionCount(1))
+	re.Equal(int32(2), region.GetRef())
+	re.True(regions.IsRegionLeaderPrepared())
+}
+
+func TestResetRegionCacheWithPendingSubTree(t *testing.T) {
+	re := require.New(t)
+	regions := NewRegionsInfo()
+	region := NewTestRegionInfo(1, 1, []byte("a"), []byte("b"), SetSource(Heartbeat))
+	_, err := regions.CheckAndPutRootTree(ContextTODO(), region)
+	re.NoError(err)
+	regions.ResetRegionCache()
+	regions.CheckAndPutSubTree(region)
+	re.Zero(regions.GetTotalRegionCount())
+	re.Zero(regions.GetStoreRegionCount(1))
+
+	region = NewTestRegionInfo(1, 1, []byte("a"), []byte("b"), SetSource(Heartbeat))
+	_, err = regions.CheckAndPutRootTree(ContextTODO(), region)
+	re.NoError(err)
+	regions.CheckAndPutSubTree(region)
+	re.Equal(1, regions.GetStoreLeaderCount(1))
+	re.Equal(int32(2), region.GetRef())
+	re.True(regions.IsRegionLeaderPrepared())
+}
+
+func TestResetRegionCacheConcurrentAccess(t *testing.T) {
+	regions := NewRegionsInfo()
+	const count = 64
+	start := make(chan struct{})
+	errors := make(chan error, count)
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		<-start
+		for range count {
+			regions.ResetRegionCache()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := range count {
+			region := NewTestRegionInfo(uint64(i+1), 1, []byte{byte(i)}, []byte{byte(i + 1)}, SetSource(Heartbeat))
+			if _, err := regions.CheckAndPutRootTree(ContextTODO(), region); err != nil {
+				errors <- err
+				continue
+			}
+			regions.CheckAndPutSubTree(region)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for range count {
+			regions.IsRegionLeaderPrepared()
+			regions.GetStoreStats(1)
+		}
+	}()
+	close(start)
+	wg.Wait()
+	close(errors)
+	for err := range errors {
+		require.NoError(t, err)
+	}
+
+	regions.ResetRegionCache()
+	region := NewTestRegionInfo(1, 1, []byte("a"), []byte("b"), SetSource(Heartbeat))
+	_, err := regions.CheckAndPutRootTree(ContextTODO(), region)
+	require.NoError(t, err)
+	regions.CheckAndPutSubTree(region)
+	require.Equal(t, 1, regions.GetStoreLeaderCount(1))
+	require.True(t, regions.IsRegionLeaderPrepared())
+}
+
 func TestGetBucketMeta(t *testing.T) {
 	re := require.New(t)
 	region := NewTestRegionInfo(1, 1, []byte("a"), []byte("d"))
@@ -1556,8 +1815,8 @@ func BenchmarkQueryRegions(b *testing.B) {
 
 		for i := range regionSize {
 			peer := &metapb.Peer{StoreId: 1, Id: uint64(i + 1)}
-			startKey := []byte(fmt.Sprintf("%20d", i*10))
-			endKey := []byte(fmt.Sprintf("%20d", (i+1)*10))
+			startKey := fmt.Appendf(nil, "%20d", i*10)
+			endKey := fmt.Appendf(nil, "%20d", (i+1)*10)
 			region := NewRegionInfo(&metapb.Region{
 				Id:       uint64(i + 1),
 				Peers:    []*metapb.Peer{peer},
@@ -1588,21 +1847,21 @@ func BenchmarkQueryRegions(b *testing.B) {
 
 			b.Run(fmt.Sprintf("QueryByKeys_regions=%d_queries=%d", regionSize, querySize), func(b *testing.B) {
 				b.ResetTimer()
-				for range b.N {
+				for b.Loop() {
 					regions.QueryRegions(queryKeys, nil, nil, false)
 				}
 			})
 
 			b.Run(fmt.Sprintf("QueryByPrevKeys_regions=%d_queries=%d", regionSize, querySize), func(b *testing.B) {
 				b.ResetTimer()
-				for range b.N {
+				for b.Loop() {
 					regions.QueryRegions(nil, queryPrevKeys, nil, false)
 				}
 			})
 
 			b.Run(fmt.Sprintf("QueryByIDs_regions=%d_queries=%d", regionSize, querySize), func(b *testing.B) {
 				b.ResetTimer()
-				for range b.N {
+				for b.Loop() {
 					regions.QueryRegions(nil, nil, queryIDs, false)
 				}
 			})
@@ -1613,10 +1872,93 @@ func BenchmarkQueryRegions(b *testing.B) {
 				mixedPrevKeys := queryPrevKeys[:halfSize]
 				mixedIDs := queryIDs[:halfSize]
 				b.ResetTimer()
-				for range b.N {
+				for b.Loop() {
 					regions.QueryRegions(mixedKeys, mixedPrevKeys, mixedIDs, false)
 				}
 			})
 		}
+	}
+}
+
+func TestValidateBatchSplitRequest(t *testing.T) {
+	region := &metapb.Region{Id: 1, RegionEpoch: &metapb.RegionEpoch{ConfVer: 1}, Peers: []*metapb.Peer{{Id: 1, StoreId: 1}, {Id: 2, StoreId: 2}, {Id: 3, StoreId: 3}}}
+	require.NoError(t, ValidateBatchSplitRequest(MaxBatchSplitCount, region))
+	require.NoError(t, ValidateBatchSplitRequest(0, region))
+	for _, test := range []struct {
+		peers int
+		count uint32
+		valid bool
+	}{
+		{0, MaxBatchSplitCount, true},
+		{1, MaxBatchSplitCount, true},
+		{3, MaxBatchSplitCount, true},
+		{3, MaxBatchSplitCount + 1, false},
+		{5, 100000, true},
+		{5, MaxBatchSplitCount, false},
+		{9, 50000, true},
+		{9, 100000, false},
+		{100, 8000, true},
+		{32766, 0, true},
+		{32766, 25, true},
+		{32766, 26, false},
+	} {
+		t.Run(fmt.Sprintf("peers-%d-splits-%d", test.peers, test.count), func(t *testing.T) {
+			peers := make([]*metapb.Peer, test.peers)
+			ids := make([]uint64, test.peers)
+			for i := range peers {
+				peers[i] = &metapb.Peer{Id: uint64(i + 1)}
+				ids[i] = math.MaxUint64
+			}
+			request := &metapb.Region{Peers: peers}
+			err := ValidateBatchSplitRequest(test.count, request)
+			if !test.valid {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			split := &pdpb.SplitID{NewRegionId: math.MaxUint64, NewPeerIds: ids}
+			response := &pdpb.AskBatchSplitResponse{Header: &pdpb.ResponseHeader{ClusterId: math.MaxUint64}, Ids: make([]*pdpb.SplitID, test.count)}
+			for i := range response.Ids {
+				response.Ids[i] = split
+			}
+			require.LessOrEqual(t, response.Size(), MaxBatchSplitResponseSize)
+		})
+	}
+	// Exercise packed-peer and enclosing-message length prefix transitions as
+	// well as regions where the split count cap is stricter than the byte budget.
+	for _, peerCount := range []int{0, 1, 3, 5, 6, 7, 11, 12, 13, 1636, 1637, 1638, 1639, 32766} {
+		t.Run(fmt.Sprintf("wire-size-boundary-peers-%d", peerCount), func(t *testing.T) {
+			ids := make([]uint64, peerCount)
+			for i := range ids {
+				ids[i] = math.MaxUint64
+			}
+			region := &metapb.Region{Peers: make([]*metapb.Peer, peerCount)}
+			split := &pdpb.SplitID{NewRegionId: math.MaxUint64, NewPeerIds: ids}
+			response := &pdpb.AskBatchSplitResponse{Header: &pdpb.ResponseHeader{ClusterId: math.MaxUint64}}
+			headerSize := response.Size()
+			response.Ids = []*pdpb.SplitID{split}
+			splitSize := response.Size() - headerSize
+			limit := min(MaxBatchSplitCount, (MaxBatchSplitResponseSize-headerSize)/splitSize)
+			response.Ids = make([]*pdpb.SplitID, limit)
+			for i := range response.Ids {
+				response.Ids[i] = split
+			}
+			require.NoError(t, ValidateBatchSplitRequest(uint32(limit), region))
+			encoded, err := response.Marshal()
+			require.NoError(t, err)
+			require.LessOrEqual(t, len(encoded), MaxBatchSplitResponseSize)
+			schedulingResponse := &schedulingpb.AskBatchSplitResponse{
+				Header: &schedulingpb.ResponseHeader{ClusterId: math.MaxUint64},
+				Ids:    response.Ids,
+			}
+			encodedScheduling, err := schedulingResponse.Marshal()
+			require.NoError(t, err)
+			require.Len(t, encodedScheduling, len(encoded))
+			require.Error(t, ValidateBatchSplitRequest(uint32(limit+1), region))
+			if limit < MaxBatchSplitCount {
+				response.Ids = append(response.Ids, split)
+				require.Greater(t, response.Size(), MaxBatchSplitResponseSize)
+			}
+		})
 	}
 }

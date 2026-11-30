@@ -17,10 +17,10 @@ package checker
 import (
 	"bytes"
 	"fmt"
+	"slices"
 
 	"github.com/tikv/pd/pkg/codec"
 	"github.com/tikv/pd/pkg/core"
-	"github.com/tikv/pd/pkg/keyspace"
 )
 
 var (
@@ -59,7 +59,7 @@ func resolveSplitScatterRangeHintWithKeyspaceValidator(
 		return splitScatterRangeHint{}
 	}
 
-	tablePrefix := append([]byte(nil), codec.GenerateTableKey(tableID)...)
+	tablePrefix := slices.Clone(codec.GenerateTableKey(tableID))
 	tableGroup := makeSplitScatterTableGroup(tableID)
 	if decodedKey.hasKeyspace() {
 		tableGroup = makeSplitScatterKeyspaceTableGroup(decodedKey.keyspaceID, tableID)
@@ -104,8 +104,8 @@ func decodeSplitScatterRegionKey(
 		return splitScatterDecodedKey{}, err
 	}
 	decodedKey := splitScatterDecodedKey{rawKey: rawKey}
-	mode, keyspaceID, ok := keyspace.ParseKeyspacePrefix(rawKey)
-	if !ok || mode != keyspace.TxnKeyspaceModePrefix {
+	mode, keyspaceID, ok := codec.ParseKeyspacePrefix(rawKey)
+	if !ok || mode != codec.TxnKeyspaceModePrefix {
 		return decodedKey, nil
 	}
 
@@ -116,8 +116,8 @@ func decodeSplitScatterRegionKey(
 	if validateKeyspace == nil || !validateKeyspace(keyspaceID) {
 		return decodedKey, nil
 	}
-	decodedKey.rawKey = rawKey[keyspace.KeyspacePrefixLen:]
-	decodedKey.keyspacePrefix = keyspace.MakeKeyspacePrefix(mode, keyspaceID)
+	decodedKey.rawKey = rawKey[codec.KeyspacePrefixLen:]
+	decodedKey.keyspacePrefix = codec.MakeKeyspacePrefix(mode, keyspaceID)
 	decodedKey.keyspaceID = keyspaceID
 	return decodedKey, nil
 }
@@ -171,7 +171,7 @@ func makeSplitScatterKeyspaceIndexGroup(keyspaceID uint32, tableID, indexID int6
 }
 
 func splitScatterNextPrefix(key []byte) []byte {
-	next := append([]byte(nil), key...)
+	next := slices.Clone(key)
 	for i := len(next) - 1; i >= 0; i-- {
 		if next[i] == 0xFF {
 			continue

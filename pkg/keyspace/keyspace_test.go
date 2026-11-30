@@ -16,7 +16,9 @@ package keyspace
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"strconv"
 	"sync"
@@ -37,13 +39,14 @@ import (
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 )
 
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m, testutil.LeakOptions...)
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
 }
 
 const (
@@ -145,23 +148,23 @@ func (suite *keyspaceTestSuite) TestCreateKeyspace() {
 	for i, request := range requests {
 		created, err := manager.CreateKeyspace(request)
 		re.NoError(err)
-		re.Equal(uint32(i+1), created.Id)
+		re.Equal(uint32(i+1), created.GetId())
 		checkCreateRequest(re, request, created)
 
-		name, err := manager.GetKeyspaceNameByID(created.Id)
+		name, err := manager.GetKeyspaceNameByID(created.GetId())
 		re.NoError(err)
 		re.Equal(created.Name, name)
 
-		name, err = manager.GetEnabledKeyspaceNameByID(created.Id)
+		name, err = manager.GetEnabledKeyspaceNameByID(created.GetId())
 		re.NoError(err)
 		re.Equal(created.Name, name)
 
 		loaded, err := manager.LoadKeyspace(request.Name)
 		re.NoError(err)
-		re.Equal(uint32(i+1), loaded.Id)
+		re.Equal(uint32(i+1), loaded.GetId())
 		checkCreateRequest(re, request, loaded)
 
-		loaded, err = manager.LoadKeyspaceByID(created.Id)
+		loaded, err = manager.LoadKeyspaceByID(created.GetId())
 		re.NoError(err)
 		re.Equal(loaded.Name, request.Name)
 		checkCreateRequest(re, request, loaded)
@@ -245,50 +248,6 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceMetrics() {
 	}
 }
 
-func (suite *keyspaceTestSuite) TestGCManagementTypeDefaultValue() {
-	re := suite.Require()
-	manager := suite.manager
-
-	now := time.Now().Unix()
-	const classic = `return(false)`
-	const nextGen = `return(true)`
-
-	type testCase struct {
-		nextGenFlag      string
-		gcManagementType string
-		expect           string
-	}
-
-	cases := []testCase{
-		{classic, "", ""},
-		{classic, UnifiedGC, UnifiedGC},
-		{classic, KeyspaceLevelGC, KeyspaceLevelGC},
-		{nextGen, "", KeyspaceLevelGC},
-		{nextGen, UnifiedGC, UnifiedGC},
-		{classic, KeyspaceLevelGC, KeyspaceLevelGC},
-	}
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/versioninfo/kerneltype/mockNextGenBuildFlag"))
-	}()
-	for idx, tc := range cases {
-		re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/versioninfo/kerneltype/mockNextGenBuildFlag", tc.nextGenFlag))
-		cfg := make(map[string]string)
-		if tc.gcManagementType != "" {
-			cfg[GCManagementType] = tc.gcManagementType
-		}
-		req := &CreateKeyspaceRequest{
-			Name:       fmt.Sprintf("gc_mgmt_type_%d", idx),
-			CreateTime: now,
-			Config:     cfg,
-		}
-		created, err := manager.CreateKeyspace(req)
-		re.NoError(err)
-		loaded, err := manager.LoadKeyspaceByID(created.Id)
-		re.NoError(err)
-		re.Equal(tc.expect, loaded.Config[GCManagementType])
-	}
-}
-
 func makeCreateKeyspaceByIDRequests(count int) []*CreateKeyspaceByIDRequest {
 	now := time.Now().Unix()
 	requests := make([]*CreateKeyspaceByIDRequest, count)
@@ -316,7 +275,7 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceByID() {
 		created, err := manager.CreateKeyspaceByID(request)
 		re.NoError(err)
 		id := i + 1
-		re.Equal(uint32(id), created.Id)
+		re.Equal(uint32(id), created.GetId())
 		re.Equal(strconv.Itoa(id), created.Name)
 		checkCreateByIDRequest(re, request, created)
 
@@ -324,7 +283,7 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceByID() {
 		re.NoError(err)
 		checkCreateByIDRequest(re, request, loaded)
 
-		loaded, err = manager.LoadKeyspaceByID(created.Id)
+		loaded, err = manager.LoadKeyspaceByID(created.GetId())
 		re.NoError(err)
 		checkCreateByIDRequest(re, request, loaded)
 	}
@@ -363,12 +322,15 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceNoIDLeak() {
 	}
 	first, err := manager.CreateKeyspace(req)
 	re.NoError(err)
-	re.Equal(uint32(1), first.Id)
+	re.Equal(uint32(1), first.GetId())
 
 	// Attempt to create the same keyspace 5 times - should all fail without allocating IDs.
+	config := map[string]string{testConfig1: "100"}
+	duplicate := &CreateKeyspaceRequest{Name: req.Name, CreateTime: now, Config: maps.Clone(config)}
 	for range 5 {
-		_, err := manager.CreateKeyspace(req)
+		_, err := manager.CreateKeyspace(duplicate)
 		re.ErrorIs(err, errs.ErrKeyspaceExists)
+		re.Equal(config, duplicate.Config)
 	}
 
 	// Next successful creation should get ID 2, not 7 (proving no ID leak).
@@ -378,7 +340,7 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceNoIDLeak() {
 		Config:     map[string]string{testConfig1: "100"},
 	})
 	re.NoError(err)
-	re.Equal(uint32(2), second.Id)
+	re.Equal(uint32(2), second.GetId())
 
 	// Test CreateKeyspaceByID: should reject duplicate name or ID early.
 	id10 := uint32(10)
@@ -392,23 +354,19 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceNoIDLeak() {
 
 	// Duplicate name with different ID should fail.
 	id11 := uint32(11)
+	byName := &CreateKeyspaceByIDRequest{ID: &id11, Name: "test_by_id", CreateTime: now}
 	for range 3 {
-		_, err := manager.CreateKeyspaceByID(&CreateKeyspaceByIDRequest{
-			ID:         &id11,
-			Name:       "test_by_id", // Duplicate name
-			CreateTime: now,
-		})
+		_, err := manager.CreateKeyspaceByID(byName)
 		re.ErrorIs(err, errs.ErrKeyspaceExists)
+		re.Nil(byName.Config)
 	}
 
 	// Duplicate ID with different name should also fail.
+	byID := &CreateKeyspaceByIDRequest{ID: &id10, Name: "test_different", CreateTime: now, Config: maps.Clone(config)}
 	for range 3 {
-		_, err := manager.CreateKeyspaceByID(&CreateKeyspaceByIDRequest{
-			ID:         &id10, // Duplicate ID
-			Name:       "test_different",
-			CreateTime: now,
-		})
+		_, err := manager.CreateKeyspaceByID(byID)
 		re.ErrorIs(err, errs.ErrKeyspaceExists)
+		re.Equal(config, byID.Config)
 	}
 
 	// Next successful creation should get ID 3, not 14 (proving no ID leak).
@@ -418,7 +376,7 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceNoIDLeak() {
 		Config:     map[string]string{testConfig1: "100"},
 	})
 	re.NoError(err)
-	re.Equal(uint32(3), third.Id)
+	re.Equal(uint32(3), third.GetId())
 }
 
 func makeMutations() []*Mutation {
@@ -467,6 +425,7 @@ func (suite *keyspaceTestSuite) TestUpdateKeyspaceConfig() {
 	delete(updated.Config, TSOKeyspaceGroupIDKey)
 	delete(updated.Config, UserKindKey)
 	delete(updated.Config, GCManagementType)
+	delete(updated.Config, RegionBoundType)
 	checkMutations(re, nil, updated.Config, mutations)
 }
 
@@ -656,17 +615,17 @@ func (suite *keyspaceTestSuite) TestLoadRangeKeyspace() {
 		for i := range keyspaces {
 			if i < total {
 				// User-created keyspaces with IDs 1-100
-				re.Equal(uint32(i+1), keyspaces[i].Id)
+				re.Equal(uint32(i+1), keyspaces[i].GetId())
 				checkCreateRequest(re, requests[i], keyspaces[i])
 			} else {
 				// Bootstrap keyspace with SystemKeyspaceID
-				re.Equal(constant.SystemKeyspaceID, keyspaces[i].Id)
+				re.Equal(constant.SystemKeyspaceID, keyspaces[i].GetId())
 			}
 		}
 	} else {
 		// For classic: expect keyspaces [0, 1, 2, ..., 100]
 		for i := range keyspaces {
-			re.Equal(uint32(i), keyspaces[i].Id)
+			re.Equal(uint32(i), keyspaces[i].GetId())
 			if i != 0 {
 				checkCreateRequest(re, requests[i-1], keyspaces[i])
 			}
@@ -681,14 +640,14 @@ func (suite *keyspaceTestSuite) TestLoadRangeKeyspace() {
 		// In next-gen mode, result should be keyspaces with id 1 - 50.
 		re.Len(keyspaces, 50)
 		for i := range keyspaces {
-			re.Equal(uint32(i+1), keyspaces[i].Id)
+			re.Equal(uint32(i+1), keyspaces[i].GetId())
 			checkCreateRequest(re, requests[i], keyspaces[i])
 		}
 	} else {
 		// In legacy mode, result should be keyspaces with id 0 - 49.
 		re.Len(keyspaces, 50)
 		for i := range keyspaces {
-			re.Equal(uint32(i), keyspaces[i].Id)
+			re.Equal(uint32(i), keyspaces[i].GetId())
 			if i != 0 {
 				checkCreateRequest(re, requests[i-1], keyspaces[i])
 			}
@@ -702,7 +661,7 @@ func (suite *keyspaceTestSuite) TestLoadRangeKeyspace() {
 	re.NoError(err)
 	re.Len(keyspaces, 20)
 	for i := range keyspaces {
-		re.Equal(uint32(loadStart+i), keyspaces[i].Id)
+		re.Equal(uint32(loadStart+i), keyspaces[i].GetId())
 		checkCreateRequest(re, requests[i+loadStart-1], keyspaces[i])
 	}
 
@@ -717,18 +676,18 @@ func (suite *keyspaceTestSuite) TestLoadRangeKeyspace() {
 		for i := range keyspaces {
 			if i < 11 {
 				// User-created keyspaces with IDs 90-100
-				re.Equal(uint32(loadStart+i), keyspaces[i].Id)
+				re.Equal(uint32(loadStart+i), keyspaces[i].GetId())
 				checkCreateRequest(re, requests[i+loadStart-1], keyspaces[i])
 			} else {
 				// System keyspace with SystemKeyspaceID
-				re.Equal(constant.SystemKeyspaceID, keyspaces[i].Id)
+				re.Equal(constant.SystemKeyspaceID, keyspaces[i].GetId())
 			}
 		}
 	} else {
 		// In legacy mode, scan result should be keyspaces with id 90-100.
 		re.Len(keyspaces, 11)
 		for i := range keyspaces {
-			re.Equal(uint32(loadStart+i), keyspaces[i].Id)
+			re.Equal(uint32(loadStart+i), keyspaces[i].GetId())
 			checkCreateRequest(re, requests[i+loadStart-1], keyspaces[i])
 		}
 	}
@@ -740,7 +699,7 @@ func (suite *keyspaceTestSuite) TestLoadRangeKeyspace() {
 	if kerneltype.IsNextGen() {
 		// In next-gen mode, only SystemKeyspaceID is greater than 900.
 		re.Len(keyspaces, 1)
-		re.Equal(constant.SystemKeyspaceID, keyspaces[0].Id)
+		re.Equal(constant.SystemKeyspaceID, keyspaces[0].GetId())
 	} else {
 		re.Empty(keyspaces)
 	}
@@ -804,9 +763,7 @@ func checkCreateByIDRequest(re *require.Assertions, request *CreateKeyspaceByIDR
 func checkMutations(re *require.Assertions, oldConfig, newConfig map[string]string, mutations []*Mutation) {
 	// Copy oldConfig to expected to avoid modifying its content.
 	expected := map[string]string{}
-	for k, v := range oldConfig {
-		expected[k] = v
-	}
+	maps.Copy(expected, oldConfig)
 	for _, mutation := range mutations {
 		switch mutation.Op {
 		case OpPut:
@@ -842,7 +799,7 @@ func (suite *keyspaceTestSuite) TestPatrolKeyspaceAssignment() {
 	// Create a keyspace without any keyspace group.
 	now := time.Now().Unix()
 	err := suite.manager.saveNewKeyspace(&keyspacepb.KeyspaceMeta{
-		Id:             111,
+		Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: 111},
 		Name:           "111",
 		State:          keyspacepb.KeyspaceState_ENABLED,
 		CreatedAt:      now,
@@ -870,7 +827,7 @@ func (suite *keyspaceTestSuite) TestPatrolKeyspaceAssignmentInBatch() {
 	for i := 1; i < etcdutil.MaxEtcdTxnOps*2+1; i++ {
 		now := time.Now().Unix()
 		err := suite.manager.saveNewKeyspace(&keyspacepb.KeyspaceMeta{
-			Id:             uint32(i),
+			Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: uint32(i)},
 			Name:           strconv.Itoa(i),
 			State:          keyspacepb.KeyspaceState_ENABLED,
 			CreatedAt:      now,
@@ -903,7 +860,7 @@ func (suite *keyspaceTestSuite) TestPatrolKeyspaceAssignmentWithRange() {
 	for i := 1; i < etcdutil.MaxEtcdTxnOps*2+1; i++ {
 		now := time.Now().Unix()
 		err := suite.manager.saveNewKeyspace(&keyspacepb.KeyspaceMeta{
-			Id:             uint32(i),
+			Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: uint32(i)},
 			Name:           strconv.Itoa(i),
 			State:          keyspacepb.KeyspaceState_ENABLED,
 			CreatedAt:      now,
@@ -1001,10 +958,10 @@ func TestIterateKeyspaces(t *testing.T) {
 			if !ok {
 				break
 			}
-			re.Equal(keyspaceIDs[i], meta.Id)
+			re.Equal(keyspaceIDs[i], meta.GetId())
 			re.Equal(keyspaceNames[i], meta.Name)
-			if meta.Id != constant.DefaultKeyspaceID && meta.Id != constant.SystemKeyspaceID {
-				re.Equal(strconv.FormatUint(uint64(meta.Id), 10), meta.Config["test_cfg"])
+			if meta.GetId() != constant.DefaultKeyspaceID && meta.GetId() != constant.SystemKeyspaceID {
+				re.Equal(strconv.FormatUint(uint64(meta.GetId()), 10), meta.Config["test_cfg"])
 			}
 		}
 		re.Equal(len(keyspaceIDs), i)
@@ -1063,7 +1020,7 @@ func benchmarkPatrolKeyspaceAssignmentN(
 	for i := 1; i <= n; i++ {
 		now := time.Now().Unix()
 		err := suite.manager.saveNewKeyspace(&keyspacepb.KeyspaceMeta{
-			Id:             uint32(i),
+			Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: uint32(i)},
 			Name:           strconv.Itoa(i),
 			State:          keyspacepb.KeyspaceState_ENABLED,
 			CreatedAt:      now,
@@ -1072,12 +1029,699 @@ func benchmarkPatrolKeyspaceAssignmentN(
 		re.NoError(err)
 	}
 	// Benchmark the keyspace assignment patrol.
-	b.ResetTimer()
-	for range b.N {
+
+	for b.Loop() {
 		err := suite.manager.PatrolKeyspaceAssignment(0, 0)
 		re.NoError(err)
 	}
 	b.StopTimer()
 	suite.TearDownTest()
 	suite.TearDownSuite()
+}
+
+func (suite *keyspaceTestSuite) TestChecker() {
+	re := suite.Require()
+	meta := &keyspacepb.KeyspaceMeta{
+		Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: 10000},
+		Name:           "1",
+		State:          keyspacepb.KeyspaceState_ENABLED,
+		CreatedAt:      time.Now().Unix(),
+		StateChangedAt: time.Now().Unix(),
+	}
+	re.NoError(suite.manager.saveNewKeyspace(meta))
+
+	meta = &keyspacepb.KeyspaceMeta{
+		Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: 10001},
+		Name:           "2",
+		State:          keyspacepb.KeyspaceState_TOMBSTONE,
+		CreatedAt:      time.Now().Unix(),
+		StateChangedAt: time.Now().Unix(),
+	}
+	re.NoError(suite.manager.saveNewKeyspace(meta))
+
+	// keyspace exist check.
+	re.True(suite.manager.KeyspaceExist(10000))
+	re.False(suite.manager.KeyspaceExist(10001))
+	re.False(suite.manager.KeyspaceExist(10002))
+
+	// keyspace id in range check.
+	arr, exist := suite.manager.GetKeyspaceIDInRange(10000, 10010, 1)
+	re.True(exist)
+	re.Equal([]uint32{10000}, arr)
+	arr, exist = suite.manager.GetKeyspaceIDInRange(10005, 10010, 1)
+	re.False(exist)
+	re.Empty(arr)
+}
+
+func (suite *keyspaceTestSuite) TestGCBarrierRemovalInvalidationAfterCommit() {
+	re := suite.Require()
+	m := suite.manager
+	meta := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 20000}, Name: "barrier-remove", State: keyspacepb.KeyspaceState_TOMBSTONE}
+	re.NoError(m.saveNewKeyspace(meta))
+	re.NoError(m.kgm.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{{ID: 101, UserKind: endpoint.Standard.String(), Keyspaces: []uint32{20000}}}))
+	calls := 0
+	m.SetGCBarrierInvalidator(func(id uint32) {
+		calls++
+		m.metaLock.Lock(id)
+		defer m.metaLock.Unlock(id)
+		_, err := m.LoadKeyspaceByID(id)
+		re.Error(err)
+		// A group operation takes the group lock, detecting lock-order regression.
+		_, err = m.kgm.GetKeyspaceGroups(101, 1)
+		re.NoError(err)
+	})
+	base := m.kgm.store
+	m.kgm.store = &errorKeyspaceGroupStorage{StorageEndpoint: m.store.(*endpoint.StorageEndpoint), failOnSaveID: 101}
+	_, err := m.kgm.removeKeyspacesFromGroupWithConditions(suite.ctx, 101, m, []uint32{20000}, nil)
+	re.Error(err)
+	re.Zero(calls)
+	m.kgm.store = base
+	_, err = m.kgm.removeKeyspacesFromGroupWithConditions(suite.ctx, 101, m, []uint32{20000}, nil)
+	re.NoError(err)
+	re.Equal(1, calls)
+}
+
+// TestRemoveKeyspaceCleansCache verifies that RemoveKeyspace deletes the
+// keyspace's entry from the in-memory cache, not just from the legacy
+// keyspaceNameLookup/keyspaceStateLookup maps, so a fully removed keyspace
+// does not leak a stale cache entry forever.
+func (suite *keyspaceTestSuite) TestRemoveKeyspaceCleansCache() {
+	re := suite.Require()
+	meta := &keyspacepb.KeyspaceMeta{
+		Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: 20000},
+		Name:           "to-be-removed",
+		State:          keyspacepb.KeyspaceState_TOMBSTONE,
+		CreatedAt:      time.Now().Unix(),
+		StateChangedAt: time.Now().Unix(),
+	}
+	re.NoError(suite.manager.saveNewKeyspace(meta))
+	_, found := suite.manager.cache.getKeyspaceByID(meta.GetId())
+	re.True(found)
+
+	re.NoError(suite.manager.store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
+		return suite.manager.RemoveKeyspace(txn, meta.GetId())
+	}))
+	_, found = suite.manager.cache.getKeyspaceByID(meta.GetId())
+	re.False(found)
+}
+
+// TestAssignGroupAndSaveKeyspace verifies that keyspace creation tolerates a
+// stale pre-lock group check: if all meta-service groups are gone by the time
+// the lock is held, the keyspace is created without an assignment instead of
+// failing, while a present group is still assigned normally.
+func TestAssignGroupAndSaveKeyspace(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	store := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
+	kgm := NewKeyspaceGroupManager(ctx, store, nil)
+
+	// No groups available: assign=true (stale pre-check) must not fail creation.
+	emptyMgm := NewMetaServiceGroupManager(store, map[string]string{}, nil)
+	managerNoGroup := NewKeyspaceManager(ctx, store, nil, mockid.NewIDAllocator(), &mockConfig{}, kgm, emptyMgm)
+	ks := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 100}, Name: "ks-stale-precheck", Config: map[string]string{}}
+	re.NoError(managerNoGroup.assignGroupAndSaveKeyspace(true, ks))
+	re.NotContains(ks.GetConfig(), MetaServiceGroupIDKey)
+	loaded, err := managerNoGroup.LoadKeyspace("ks-stale-precheck")
+	re.NoError(err)
+	re.Empty(loaded.GetConfig()[MetaServiceGroupIDKey])
+
+	// A present, enabled group is still assigned. Groups are disabled by
+	// default, so it must be enabled before it is eligible for assignment.
+	mgm := NewMetaServiceGroupManager(store, map[string]string{"g1": "addr1"}, nil)
+	enabled := true
+	re.NoError(mgm.PatchStatus(ctx, "g1", &MetaServiceGroupStatusPatch{Enabled: &enabled}))
+	managerWithGroup := NewKeyspaceManager(ctx, store, nil, mockid.NewIDAllocator(), &mockConfig{}, kgm, mgm)
+	ks2 := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 101}, Name: "ks-with-group", Config: map[string]string{}}
+	re.NoError(managerWithGroup.assignGroupAndSaveKeyspace(true, ks2))
+	re.Equal("g1", ks2.GetConfig()[MetaServiceGroupIDKey])
+
+	// A group that exists but is disabled must not fail creation: the keyspace is
+	// created without a meta-service group assignment instead.
+	disabledMgm := NewMetaServiceGroupManager(store, map[string]string{"g2": "addr2"}, nil)
+	managerDisabled := NewKeyspaceManager(ctx, store, nil, mockid.NewIDAllocator(), &mockConfig{}, kgm, disabledMgm)
+	ks3 := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 102}, Name: "ks-disabled-group", Config: map[string]string{}}
+	re.NoError(managerDisabled.assignGroupAndSaveKeyspace(true, ks3))
+	re.NotContains(ks3.GetConfig(), MetaServiceGroupIDKey)
+}
+
+func (suite *keyspaceTestSuite) TestTombstoneKeyspaceUnassignsMetaServiceGroup() {
+	re := suite.Require()
+	manager := suite.manager
+	groupID := "etcd-group-0"
+	groupEndpoint := "etcd-group-0.tidb-serverless.cluster.svc.local"
+	metaServiceGroupStore, ok := manager.store.(endpoint.MetaServiceGroupStorage)
+	re.True(ok)
+	// Start without any group so creation never auto-assigns: meta-service groups
+	// are disabled by default, and this keeps the test independent of that.
+	manager.mgm = NewMetaServiceGroupManager(metaServiceGroupStore, map[string]string{}, nil)
+	manager.mgm.SetKeyspaceAssignmentCounter(manager.CountKeyspacesByMetaServiceGroup)
+
+	created, err := manager.CreateKeyspace(&CreateKeyspaceRequest{
+		Name:       "test_ks_msg",
+		Config:     map[string]string{},
+		CreateTime: time.Now().Unix(),
+	})
+	re.NoError(err)
+	re.NotContains(created.GetConfig(), MetaServiceGroupIDKey)
+
+	// Make the group available and assign the keyspace to it explicitly, mirroring
+	// what a meta-service-group-enabled cluster persists.
+	assignKeyspaceToGroup := func(id uint32) {
+		re.NoError(manager.store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
+			meta, err := manager.store.LoadKeyspaceMeta(txn, id)
+			if err != nil {
+				return err
+			}
+			if meta.Config == nil {
+				meta.Config = map[string]string{}
+			}
+			meta.Config[MetaServiceGroupIDKey] = groupID
+			if err := manager.store.SaveKeyspaceMeta(txn, meta); err != nil {
+				return err
+			}
+			return manager.mgm.updateAssignmentTxn(txn, "", groupID)
+		}))
+	}
+	manager.mgm.updateGroups(map[string]string{groupID: groupEndpoint})
+	assignKeyspaceToGroup(created.GetId())
+
+	counts, err := manager.mgm.GetAssignmentCounts(suite.ctx)
+	re.NoError(err)
+	re.Equal(1, counts[groupID])
+
+	_, err = manager.UpdateKeyspaceState(created.GetName(), keyspacepb.KeyspaceState_DISABLED, time.Now().Unix())
+	re.NoError(err)
+	_, err = manager.UpdateKeyspaceState(created.GetName(), keyspacepb.KeyspaceState_ARCHIVED, time.Now().Unix())
+	re.NoError(err)
+	updated, err := manager.UpdateKeyspaceState(created.GetName(), keyspacepb.KeyspaceState_TOMBSTONE, time.Now().Unix())
+	re.NoError(err)
+	re.NotContains(updated.GetConfig(), MetaServiceGroupIDKey)
+
+	loaded, err := manager.LoadKeyspace(created.GetName())
+	re.NoError(err)
+	re.NotContains(loaded.GetConfig(), MetaServiceGroupIDKey)
+	counts, err = manager.mgm.GetAssignmentCounts(suite.ctx)
+	re.NoError(err)
+	re.Equal(0, counts[groupID])
+
+	// A keyspace tombstoned before this cleanup existed still carries the group
+	// binding and an inflated counter. Re-applying the TOMBSTONE state (a
+	// same-state update) must repair it rather than being skipped.
+	assignKeyspaceToGroup(updated.GetId())
+	counts, err = manager.mgm.GetAssignmentCounts(suite.ctx)
+	re.NoError(err)
+	re.Equal(1, counts[groupID])
+	repaired, err := manager.UpdateKeyspaceState(created.GetName(), keyspacepb.KeyspaceState_TOMBSTONE, time.Now().Unix())
+	re.NoError(err)
+	re.NotContains(repaired.GetConfig(), MetaServiceGroupIDKey)
+	counts, err = manager.mgm.GetAssignmentCounts(suite.ctx)
+	re.NoError(err)
+	re.Equal(0, counts[groupID])
+
+	// Removing the already-tombstoned keyspace must not decrement the counter
+	// again: the group binding was cleared and persisted during the tombstone
+	// transition, so unassignment is a no-op and the count stays at zero.
+	re.NoError(manager.store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
+		return manager.RemoveKeyspace(txn, updated.GetId())
+	}))
+	counts, err = manager.mgm.GetAssignmentCounts(suite.ctx)
+	re.NoError(err)
+	re.Equal(0, counts[groupID])
+}
+
+func TestLoadKeyspaceByIDWithRevision(t *testing.T) {
+	re := require.New(t)
+	ctx := context.Background()
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	store := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
+	groups := NewMetaServiceGroupManager(store, map[string]string{"group1": "http://127.0.0.1:2379"}, nil)
+	defer func() { re.NoError(groups.Close()) }()
+	manager := &Manager{ctx: ctx, store: store, mgm: groups}
+	meta := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 1}, Name: "revision-keyspace", Config: map[string]string{MetaServiceGroupIDKey: "group1"}}
+	re.NoError(store.RunInTxn(ctx, func(txn kv.Txn) error { return store.SaveKeyspaceMeta(txn, meta) }))
+	stored, err := client.Get(ctx, keypath.KeyspaceMetaPath(1))
+	re.NoError(err)
+	loaded, revision, err := manager.LoadKeyspaceByIDWithRevision(ctx, 1)
+	re.NoError(err)
+	re.Equal(meta.GetId(), loaded.GetId())
+	re.Equal(meta.Name, loaded.Name)
+	re.Equal("group1", loaded.Config[MetaServiceGroupIDKey])
+	re.Equal("http://127.0.0.1:2379", loaded.Config[MetaServiceGroupAddressesKey])
+	re.Equal(stored.Kvs[0].ModRevision, revision)
+	loaded, _, err = manager.LoadKeyspaceByIDWithRevision(ctx, 2)
+	re.ErrorIs(err, errs.ErrKeyspaceNotFound)
+	re.Nil(loaded)
+}
+
+type revisionedKeyspaceStorage struct {
+	endpoint.KeyspaceStorage
+	load func(context.Context, uint32) (*keyspacepb.KeyspaceMeta, int64, error)
+}
+
+func (s *revisionedKeyspaceStorage) LoadKeyspaceMetaWithRevision(ctx context.Context, id uint32) (*keyspacepb.KeyspaceMeta, int64, error) {
+	return s.load(ctx, id)
+}
+
+func TestLoadKeyspaceByIDWithRevisionCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		cancelManager bool
+		cancelBefore  bool
+	}{
+		{name: "caller-before", cancelBefore: true},
+		{name: "manager-before", cancelManager: true, cancelBefore: true},
+		{name: "caller-in-flight"},
+		{name: "manager-in-flight", cancelManager: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			callerCtx, cancelCaller := context.WithCancel(context.Background())
+			managerCtx, cancelManager := context.WithCancel(context.Background())
+			cancel := cancelCaller
+			if tc.cancelManager {
+				cancel = cancelManager
+			}
+			if tc.cancelBefore {
+				cancel()
+			}
+			started := make(chan error, 1)
+			abort := make(chan struct{})
+			manager := &Manager{
+				ctx: managerCtx,
+				store: &revisionedKeyspaceStorage{load: func(ctx context.Context, _ uint32) (*keyspacepb.KeyspaceMeta, int64, error) {
+					started <- ctx.Err()
+					select {
+					case <-ctx.Done():
+						return nil, 0, ctx.Err()
+					case <-abort:
+						return nil, 0, context.DeadlineExceeded
+					}
+				}},
+			}
+			var (
+				loaded   *keyspacepb.KeyspaceMeta
+				revision int64
+				err      error
+			)
+			done := make(chan struct{})
+			go func() {
+				loaded, revision, err = manager.LoadKeyspaceByIDWithRevision(callerCtx, 1)
+				close(done)
+			}()
+			t.Cleanup(func() {
+				cancelCaller()
+				cancelManager()
+				close(abort)
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Error("metadata lookup did not stop during cleanup")
+				}
+			})
+			select {
+			case errAtEntry := <-started:
+				if tc.cancelBefore {
+					re.ErrorIs(errAtEntry, context.Canceled)
+				} else {
+					re.NoError(errAtEntry)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("metadata lookup did not reach storage")
+			}
+			cancel()
+			select {
+			case <-done:
+				re.ErrorIs(err, context.Canceled)
+				re.Nil(loaded)
+				re.Zero(revision)
+			case <-time.After(5 * time.Second):
+				t.Fatal("metadata lookup did not stop after cancellation")
+			}
+		})
+	}
+}
+
+func TestLoadKeyspaceByIDWithRevisionContextCleanup(t *testing.T) {
+	meta := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 1}, Name: "revision-keyspace"}
+	for _, tc := range []struct {
+		name       string
+		meta       *keyspacepb.KeyspaceMeta
+		storageErr error
+		wantErr    error
+	}{
+		{name: "success", meta: meta},
+		{name: "storage-error", storageErr: context.DeadlineExceeded, wantErr: context.DeadlineExceeded},
+		{name: "not-found", wantErr: errs.ErrKeyspaceNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			type valueKey struct{}
+			deadline := time.Now().Add(time.Minute)
+			callerCtx, cancelCaller := context.WithDeadline(context.WithValue(context.Background(), valueKey{}, "caller-value"), deadline)
+			defer cancelCaller()
+			managerCtx, cancelManager := context.WithCancel(context.Background())
+			defer cancelManager()
+			var loadCtx context.Context
+			manager := &Manager{
+				ctx: managerCtx,
+				store: &revisionedKeyspaceStorage{load: func(ctx context.Context, _ uint32) (*keyspacepb.KeyspaceMeta, int64, error) {
+					loadCtx = ctx
+					return tc.meta, 42, tc.storageErr
+				}},
+			}
+			loaded, revision, err := manager.LoadKeyspaceByIDWithRevision(callerCtx, 1)
+			if tc.wantErr != nil {
+				re.ErrorIs(err, tc.wantErr)
+				re.Nil(loaded)
+				re.Zero(revision)
+			} else {
+				re.NoError(err)
+				re.Equal(meta, loaded)
+				re.Equal(int64(42), revision)
+			}
+			re.NotNil(loadCtx)
+			re.Equal("caller-value", loadCtx.Value(valueKey{}))
+			loadDeadline, ok := loadCtx.Deadline()
+			re.True(ok)
+			re.Equal(deadline, loadDeadline)
+			re.ErrorIs(loadCtx.Err(), context.Canceled)
+			re.NoError(callerCtx.Err())
+			re.NoError(managerCtx.Err())
+		})
+	}
+}
+
+func TestEffectiveGCManagementType(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		config map[string]string
+		want   string
+	}{
+		{"nil", nil, UnifiedGC},
+		{"empty", map[string]string{}, UnifiedGC},
+		{"legacy-v1", map[string]string{"safe_point_version": "v1"}, UnifiedGC},
+		{"legacy-v2", map[string]string{"safe_point_version": "v2"}, KeyspaceLevelGC},
+		{"legacy-unknown", map[string]string{"safe_point_version": "unknown"}, UnifiedGC},
+		{"new-unified", map[string]string{GCManagementType: UnifiedGC}, UnifiedGC},
+		{"new-keyspace", map[string]string{GCManagementType: KeyspaceLevelGC}, KeyspaceLevelGC},
+		{"unified-overrides-legacy", map[string]string{GCManagementType: UnifiedGC, "safe_point_version": "v2"}, UnifiedGC},
+		{"keyspace-overrides-legacy", map[string]string{GCManagementType: KeyspaceLevelGC, "safe_point_version": "v1"}, KeyspaceLevelGC},
+		{"empty-suppresses-legacy", map[string]string{GCManagementType: "", "safe_point_version": "v2"}, UnifiedGC},
+		{"unknown-suppresses-legacy", map[string]string{GCManagementType: "unknown", "safe_point_version": "v2"}, UnifiedGC},
+		{"empty-new", map[string]string{GCManagementType: ""}, UnifiedGC},
+		{"unknown-new", map[string]string{GCManagementType: "unknown"}, UnifiedGC},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := maps.Clone(tc.config)
+			require.Equal(t, tc.want, EffectiveGCManagementType(tc.config))
+			require.Equal(t, original, tc.config)
+		})
+	}
+}
+
+// saveHistoricalGCConfig constructs persisted history without using a creation API.
+func (suite *keyspaceTestSuite) saveHistoricalGCConfig(id uint32, config map[string]string) *keyspacepb.KeyspaceMeta {
+	meta := &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id},
+		Name:     fmt.Sprintf("gc-history-%d", id),
+		State:    keyspacepb.KeyspaceState_ENABLED,
+		Config:   maps.Clone(config),
+	}
+	suite.Require().NoError(suite.manager.store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
+		if err := suite.manager.store.SaveKeyspaceID(txn, id, meta.Name); err != nil {
+			return err
+		}
+		return suite.manager.store.SaveKeyspaceMeta(txn, meta)
+	}))
+	return meta
+}
+
+func (suite *keyspaceTestSuite) TestGCConfigCreationPolicy() {
+	const kernelFlag = "github.com/tikv/pd/pkg/versioninfo/kerneltype/mockNextGenBuildFlag"
+	suite.T().Cleanup(func() { suite.Require().NoError(failpoint.Disable(kernelFlag)) })
+	allocated := uint32(0)
+	for _, nextGen := range []bool{false, true} {
+		suite.Require().NoError(failpoint.Enable(kernelFlag, fmt.Sprintf("return(%t)", nextGen)))
+		mode, incompatible := UnifiedGC, KeyspaceLevelGC
+		if nextGen {
+			mode, incompatible = KeyspaceLevelGC, UnifiedGC
+		}
+		for _, byID := range []bool{false, true} {
+			cases := []struct {
+				name    string
+				config  map[string]string
+				wantErr error
+			}{
+				{"mismatched", map[string]string{GCManagementType: incompatible}, errs.ErrKeyspaceGCModeMismatch},
+				{"empty", map[string]string{GCManagementType: ""}, errs.ErrKeyspaceGCConfigInvalid},
+				{"unknown", map[string]string{GCManagementType: "other"}, errs.ErrKeyspaceGCConfigInvalid},
+				{"legacy-v2", map[string]string{"safe_point_version": "v2", "unrelated": "retained"}, errs.ErrKeyspaceLegacyGCConfigUnsupported},
+				{"legacy-empty", map[string]string{"safe_point_version": ""}, errs.ErrKeyspaceLegacyGCConfigUnsupported},
+				{"legacy-v1", map[string]string{GCManagementType: mode, "safe_point_version": "v1"}, errs.ErrKeyspaceLegacyGCConfigUnsupported},
+				// Successful requests also check that preceding rejections did not allocate IDs.
+				{"nil", nil, nil},
+				{"absent", map[string]string{"unrelated": "retained"}, nil},
+				{"matching", map[string]string{GCManagementType: mode}, nil},
+			}
+			for i, tc := range cases {
+				suite.Run(fmt.Sprintf("nextgen=%t/by-id=%t/%s", nextGen, byID, tc.name), func() {
+					re := suite.Require()
+					name := fmt.Sprintf("gc_%t_%t_%d", nextGen, byID, i)
+					var meta *keyspacepb.KeyspaceMeta
+					var err error
+					if byID {
+						id := uint32(1000 + i)
+						if nextGen {
+							id += 100
+						}
+						req := &CreateKeyspaceByIDRequest{ID: &id, Name: name, Config: maps.Clone(tc.config)}
+						meta, err = suite.manager.CreateKeyspaceByID(req)
+						if tc.wantErr != nil {
+							re.ErrorIs(err, tc.wantErr)
+							re.Equal(tc.config, req.Config)
+							_, err = suite.manager.CreateKeyspaceByID(req)
+						}
+					} else {
+						req := &CreateKeyspaceRequest{Name: name, Config: maps.Clone(tc.config)}
+						meta, err = suite.manager.CreateKeyspace(req)
+						if tc.wantErr != nil {
+							re.ErrorIs(err, tc.wantErr)
+							re.Equal(tc.config, req.Config)
+							_, err = suite.manager.CreateKeyspace(req)
+						}
+					}
+					if tc.wantErr != nil {
+						re.ErrorIs(err, tc.wantErr)
+						_, err = suite.manager.LoadKeyspace(name)
+						re.ErrorIs(err, errs.ErrKeyspaceNotFound)
+						return
+					}
+					re.NoError(err)
+					re.Equal(mode, meta.Config[GCManagementType])
+					loaded, err := suite.manager.LoadKeyspaceByID(meta.GetId())
+					re.NoError(err)
+					re.Equal(meta.Config, loaded.Config)
+					if !byID {
+						allocated++
+						re.Equal(allocated, meta.GetId(), "rejected requests must not allocate IDs")
+					}
+				})
+			}
+		}
+	}
+}
+
+func (suite *keyspaceTestSuite) TestGCConfigUpdates() {
+	put := func(value string) []*Mutation { return []*Mutation{{Op: OpPut, Key: GCManagementType, Value: value}} }
+	del := []*Mutation{{Op: OpDel, Key: GCManagementType}}
+	cases := []struct {
+		name      string
+		stored    map[string]string
+		mutations []*Mutation
+		want      string
+		wantErr   error
+	}{
+		{"nil", nil, nil, UnifiedGC, nil},
+		{"missing", map[string]string{}, nil, UnifiedGC, nil},
+		{"legacy-v2", map[string]string{"safe_point_version": "v2"}, nil, KeyspaceLevelGC, nil},
+		{"legacy-v1", map[string]string{"safe_point_version": "v1"}, nil, UnifiedGC, nil},
+		{"legacy-explicit", map[string]string{"safe_point_version": "v2"}, put(KeyspaceLevelGC), KeyspaceLevelGC, nil},
+		{"legacy-conversion", map[string]string{"safe_point_version": "v2"}, put(UnifiedGC), "", errs.ErrKeyspaceGCModeImmutable},
+		{"repeat-keyspace", map[string]string{GCManagementType: KeyspaceLevelGC}, put(KeyspaceLevelGC), KeyspaceLevelGC, nil},
+		{"repeat-unified", map[string]string{GCManagementType: UnifiedGC}, put(UnifiedGC), UnifiedGC, nil},
+		{"unified-to-keyspace", map[string]string{GCManagementType: UnifiedGC}, put(KeyspaceLevelGC), "", errs.ErrKeyspaceGCModeImmutable},
+		{"keyspace-to-unified", map[string]string{GCManagementType: KeyspaceLevelGC}, put(UnifiedGC), "", errs.ErrKeyspaceGCModeImmutable},
+		{"delete-keyspace", map[string]string{GCManagementType: KeyspaceLevelGC}, del, "", errs.ErrKeyspaceGCModeImmutable},
+		{"delete-both-keyspace", map[string]string{GCManagementType: KeyspaceLevelGC, "safe_point_version": "v2"}, del, KeyspaceLevelGC, nil},
+		{"delete-activates-legacy", map[string]string{GCManagementType: UnifiedGC, "safe_point_version": "v2"}, del, "", errs.ErrKeyspaceGCModeImmutable},
+		{"delete-unified", map[string]string{GCManagementType: UnifiedGC}, del, UnifiedGC, nil},
+		{"delete-missing-legacy", map[string]string{"safe_point_version": "v2"}, del, KeyspaceLevelGC, nil},
+		{"empty-history", map[string]string{GCManagementType: "", "safe_point_version": "v2"}, nil, "", nil},
+		{"unknown-history", map[string]string{GCManagementType: "unknown", "safe_point_version": "v2"}, nil, "unknown", nil},
+		{"repair-empty", map[string]string{GCManagementType: "", "safe_point_version": "v2"}, put(UnifiedGC), UnifiedGC, nil},
+		{"repair-unknown", map[string]string{GCManagementType: "unknown"}, put(UnifiedGC), UnifiedGC, nil},
+		{"delete-empty-activates-legacy", map[string]string{GCManagementType: "", "safe_point_version": "v2"}, del, "", errs.ErrKeyspaceGCModeImmutable},
+		{"delete-unknown", map[string]string{GCManagementType: "unknown"}, del, UnifiedGC, nil},
+		{"put-empty", nil, put(""), "", errs.ErrKeyspaceGCConfigInvalid},
+		{"put-unknown", nil, put("unknown"), "", errs.ErrKeyspaceGCConfigInvalid},
+		{"put-invalid-then-valid", nil, append(put("unknown"), put(UnifiedGC)...), "", errs.ErrKeyspaceGCConfigInvalid},
+		{"put-legacy-same", map[string]string{"safe_point_version": "v2"}, []*Mutation{{Op: OpPut, Key: "safe_point_version", Value: "v2"}}, "", errs.ErrKeyspaceLegacyGCConfigUnsupported},
+		{"put-legacy-empty", nil, []*Mutation{{Op: OpPut, Key: "safe_point_version"}}, "", errs.ErrKeyspaceLegacyGCConfigUnsupported},
+		{"delete-legacy", map[string]string{"safe_point_version": "v2"}, []*Mutation{{Op: OpDel, Key: "safe_point_version"}}, "", errs.ErrKeyspaceLegacyGCConfigUnsupported},
+		{"delete-legacy-absent", nil, []*Mutation{{Op: OpDel, Key: "safe_point_version"}}, "", errs.ErrKeyspaceLegacyGCConfigUnsupported},
+	}
+	for i, tc := range cases {
+		suite.Run(tc.name, func() {
+			re := suite.Require()
+			original := suite.saveHistoricalGCConfig(uint32(2000+i), tc.stored)
+			mutations := append([]*Mutation{{Op: OpPut, Key: "unrelated", Value: "updated"}}, tc.mutations...)
+			updated, err := suite.manager.UpdateKeyspaceConfig(original.Name, mutations)
+			if tc.wantErr != nil {
+				re.ErrorIs(err, tc.wantErr)
+				stored, err := suite.manager.LoadKeyspace(original.Name)
+				re.NoError(err)
+				re.Equal(original.Config, stored.Config, "rejection must not persist any mutation or normalization")
+				return
+			}
+			re.NoError(err)
+			want := maps.Clone(tc.stored)
+			if want == nil {
+				want = map[string]string{}
+			}
+			want[GCManagementType] = tc.want
+			want["unrelated"] = "updated"
+			re.Equal(want, updated.Config)
+			stored, err := suite.manager.LoadKeyspace(original.Name)
+			re.NoError(err)
+			re.Equal(want, stored.Config)
+		})
+	}
+}
+
+func (suite *keyspaceTestSuite) TestGCConfigOriginalPreconditionsAndAtomicity() {
+	re := suite.Require()
+	meta := suite.saveHistoricalGCConfig(3000, map[string]string{"safe_point_version": "v2"})
+	unified := UnifiedGC
+	_, err := suite.manager.UpdateKeyspaceConfigWithPreconditions(meta.Name, nil, map[string]*string{GCManagementType: &unified})
+	re.ErrorIs(err, errs.ErrKeyspaceConfigPreconditionFailed)
+	stored, err := suite.manager.LoadKeyspace(meta.Name)
+	re.NoError(err)
+	re.Equal(meta.Config, stored.Config)
+	_, err = suite.manager.UpdateKeyspaceConfig(meta.Name, []*Mutation{{Op: OpPut, Key: "partial", Value: "no"}, {Op: OpType(99)}})
+	re.ErrorIs(err, errs.ErrIllegalOperation)
+	stored, err = suite.manager.LoadKeyspace(meta.Name)
+	re.NoError(err)
+	re.Equal(meta.Config, stored.Config)
+	updated, err := suite.manager.UpdateKeyspaceConfigWithPreconditions(meta.Name, nil, map[string]*string{GCManagementType: nil})
+	re.NoError(err)
+	re.Equal(KeyspaceLevelGC, updated.Config[GCManagementType])
+	_, err = suite.manager.UpdateKeyspaceConfigWithPreconditions(meta.Name, nil, map[string]*string{GCManagementType: nil})
+	re.ErrorIs(err, errs.ErrKeyspaceConfigPreconditionFailed)
+}
+
+func (suite *keyspaceTestSuite) TestGCConfigEmptyUpdateNormalizes() {
+	re := suite.Require()
+	meta := suite.saveHistoricalGCConfig(3001, nil)
+	updated, err := suite.manager.UpdateKeyspaceConfig(meta.Name, nil)
+	re.NoError(err)
+	re.Equal(map[string]string{GCManagementType: UnifiedGC}, updated.Config)
+}
+
+func (suite *keyspaceTestSuite) TestGCConfigReadsAndStateChangesPreserveHistory() {
+	re := suite.Require()
+	for i, config := range []map[string]string{nil, {"safe_point_version": "v2"}, {GCManagementType: "unknown", "safe_point_version": "v2"}} {
+		meta := suite.saveHistoricalGCConfig(uint32(3100+i), config)
+		byName, err := suite.manager.LoadKeyspace(meta.Name)
+		re.NoError(err)
+		re.Equal(meta.Config, byName.Config)
+		byID, err := suite.manager.LoadKeyspaceByID(meta.GetId())
+		re.NoError(err)
+		re.Equal(meta.Config, byID.Config)
+		_, err = suite.manager.UpdateKeyspaceState(meta.Name, keyspacepb.KeyspaceState_DISABLED, 1)
+		re.NoError(err)
+		updated, err := suite.manager.UpdateKeyspaceStateByID(meta.GetId(), keyspacepb.KeyspaceState_ARCHIVED, 2)
+		re.NoError(err)
+		re.Equal(meta.Config, updated.Config)
+	}
+}
+
+func (suite *keyspaceTestSuite) TestGCConfigReservedAndPreallocatedDefaults() {
+	re := suite.Require()
+	mode := UnifiedGC
+	if kerneltype.IsNextGen() {
+		mode = KeyspaceLevelGC
+	}
+	reserved, err := suite.manager.LoadKeyspaceByID(GetBootstrapKeyspaceID())
+	re.NoError(err)
+	re.Equal(mode, reserved.Config[GCManagementType])
+	delete(reserved.Config, GCManagementType)
+	reserved.Config["safe_point_version"] = "v2"
+	re.NoError(suite.manager.store.RunInTxn(suite.ctx, func(txn kv.Txn) error { return suite.manager.store.SaveKeyspaceMeta(txn, reserved) }))
+	suite.manager.config.(*mockConfig).PreAlloc = []string{"gc_preallocated"}
+	re.NoError(suite.manager.Bootstrap())
+	loaded, err := suite.manager.LoadKeyspaceByID(reserved.GetId())
+	re.NoError(err)
+	re.Equal(reserved.Config, loaded.Config, "restart must retain existing reserved metadata")
+	re.Eventually(func() bool {
+		meta, err := suite.manager.LoadKeyspace("gc_preallocated")
+		return err == nil && meta.Config[GCManagementType] == mode && meta.State == keyspacepb.KeyspaceState_ENABLED
+	}, time.Second, time.Millisecond)
+}
+
+func (suite *keyspaceTestSuite) TestGCConfigPolicyBeforeGroupChanges() {
+	re := suite.Require()
+	m := suite.manager
+	created, err := m.CreateKeyspace(&CreateKeyspaceRequest{Name: "gc_group_policy"})
+	re.NoError(err)
+	re.NoError(m.kgm.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{{ID: 123, UserKind: endpoint.Basic.String()}}))
+	oldGroups, err := m.kgm.GetKeyspaceGroups(0, 0)
+	re.NoError(err)
+	opposite := KeyspaceLevelGC
+	if kerneltype.IsNextGen() {
+		opposite = UnifiedGC
+	}
+	_, err = m.UpdateKeyspaceConfig(created.Name, []*Mutation{
+		{Op: OpPut, Key: TSOKeyspaceGroupIDKey, Value: "123"},
+		{Op: OpPut, Key: MetaServiceGroupIDKey, Value: "missing"},
+		{Op: OpPut, Key: GCManagementType, Value: opposite},
+	})
+	re.ErrorIs(err, errs.ErrKeyspaceGCModeImmutable)
+	groups, err := m.kgm.GetKeyspaceGroups(0, 0)
+	re.NoError(err)
+	re.Equal(oldGroups, groups)
+	loaded, err := m.LoadKeyspace(created.Name)
+	re.NoError(err)
+	re.Equal(created.Config, loaded.Config)
+	// A group validation failure must not persist successful normalization.
+	history := suite.saveHistoricalGCConfig(3300, map[string]string{TSOKeyspaceGroupIDKey: "0", UserKindKey: endpoint.Basic.String()})
+	_, err = m.UpdateKeyspaceConfig(history.Name, []*Mutation{{Op: OpPut, Key: TSOKeyspaceGroupIDKey, Value: "missing"}})
+	re.Error(err)
+	loaded, err = m.LoadKeyspace(history.Name)
+	re.NoError(err)
+	re.Equal(history.Config, loaded.Config)
+}
+
+type rejectedGCConfigTransaction struct{ endpoint.KeyspaceStorage }
+
+func (s *rejectedGCConfigTransaction) RunInTxn(ctx context.Context, f func(kv.Txn) error) error {
+	return s.KeyspaceStorage.RunInTxn(ctx, func(txn kv.Txn) error {
+		if err := f(txn); err != nil {
+			return err
+		}
+		return errors.New("injected transaction rejection")
+	})
+}
+
+func (suite *keyspaceTestSuite) TestGCConfigTransactionFailureDoesNotNormalize() {
+	re := suite.Require()
+	meta := suite.saveHistoricalGCConfig(3301, map[string]string{"safe_point_version": "v2"})
+	base := suite.manager.store
+	suite.manager.store = &rejectedGCConfigTransaction{base}
+	_, err := suite.manager.UpdateKeyspaceConfig(meta.Name, []*Mutation{{Op: OpPut, Key: "partial", Value: "no"}})
+	suite.manager.store = base
+	re.ErrorContains(err, "injected transaction rejection")
+	loaded, err := suite.manager.LoadKeyspace(meta.Name)
+	re.NoError(err)
+	re.Equal(meta.Config, loaded.Config)
 }

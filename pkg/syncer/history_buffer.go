@@ -68,10 +68,7 @@ func newHistoryBuffer(baseCapacity, maxCapacity int, kv kv.Base) *historyBuffer 
 
 func newHistoryBufferWithConfig(baseCapacity, maxCapacity, capacityUnit int, kv kv.Base) *historyBuffer {
 	baseCapacity = normalizeHistoryBufferCapacity(baseCapacity, capacityUnit)
-	maxCapacity = normalizeHistoryBufferCapacity(maxCapacity, capacityUnit)
-	if maxCapacity < baseCapacity {
-		maxCapacity = baseCapacity
-	}
+	maxCapacity = max(normalizeHistoryBufferCapacity(maxCapacity, capacityUnit), baseCapacity)
 	// use an empty space to simplify operation
 	size := baseCapacity + 1
 	records := make([]*core.RegionInfo, size)
@@ -122,12 +119,19 @@ func (h *historyBuffer) capacity() int {
 	return h.size - 1
 }
 
-func (h *historyBuffer) record(r *core.RegionInfo) {
+func (h *historyBuffer) record(records ...*core.RegionInfo) {
+	if len(records) == 0 {
+		return
+	}
 	h.Lock()
 	defer h.Unlock()
-	if retainIndex, ok := h.minRetainIndexLocked(); ok && retainIndex <= h.index {
-		h.growForWindowLocked(h.index - retainIndex + 1)
+	h.prepareRequiredWindowLocked(uint64(len(records)))
+	for _, r := range records {
+		h.recordLocked(r)
 	}
+}
+
+func (h *historyBuffer) recordLocked(r *core.RegionInfo) {
 	syncIndexGauge.Set(float64(h.index))
 	h.records[h.tail] = r
 	h.tail = (h.tail + 1) % h.size
@@ -139,6 +143,15 @@ func (h *historyBuffer) record(r *core.RegionInfo) {
 	if h.flushCount <= 0 {
 		h.persist()
 		h.flushCount = defaultFlushCount
+	}
+}
+
+func (h *historyBuffer) prepareRequiredWindowLocked(appendCount uint64) {
+	if retainIndex, ok := h.minRetainIndexLocked(); ok {
+		endIndex := h.index + appendCount
+		if retainIndex < endIndex {
+			h.growForWindowLocked(endIndex - retainIndex)
+		}
 	}
 }
 
@@ -231,6 +244,9 @@ func (h *historyBuffer) observeRequiredWindow(window uint64) {
 }
 
 func (h *historyBuffer) observeRequiredWindowLocked(window uint64) {
+	if window == 0 {
+		return
+	}
 	if window > h.observedRequiredWindow {
 		h.observedRequiredWindow = window
 	}
@@ -265,10 +281,7 @@ func (h *historyBuffer) maybeShrink() {
 		h.observedRequiredWindow = 0
 		return
 	}
-	target := h.capacity() / 2
-	if target < h.baseCapacity {
-		target = h.baseCapacity
-	}
+	target := max(h.capacity()/2, h.baseCapacity)
 	if target < h.capacity() {
 		h.resizeLocked(target)
 	}
@@ -283,6 +296,15 @@ func (h *historyBuffer) resetWithIndex(index uint64) {
 }
 
 func (h *historyBuffer) resetWithIndexLocked(index uint64) {
+	if h.capacity() <= h.baseCapacity {
+		end := len(h.records)
+		// A non-full ring starts at zero with only its prefix populated.
+		// Full rings can also retain a reference in the reserved slot.
+		if h.head == 0 && h.tail < h.capacity() {
+			end = h.tail
+		}
+		clear(h.records[:end])
+	}
 	h.index = index
 	h.head = 0
 	h.tail = 0
@@ -344,30 +366,18 @@ func (h *historyBuffer) persist() {
 }
 
 func (h *historyBuffer) growForWindowLocked(window uint64) {
-	target := normalizeHistoryBufferCapacity(int(window), h.capacityUnit)
-	if target > h.maxCapacity {
-		target = h.maxCapacity
-	}
+	target := min(normalizeHistoryBufferCapacity(int(window), h.capacityUnit), h.maxCapacity)
 	if target > h.capacity() {
 		h.resizeLocked(target)
 	}
 }
 
 func (h *historyBuffer) resizeLocked(newCapacity int) {
-	newCapacity = normalizeHistoryBufferCapacity(newCapacity, h.capacityUnit)
-	if newCapacity < h.baseCapacity {
-		newCapacity = h.baseCapacity
-	}
-	if newCapacity > h.maxCapacity {
-		newCapacity = h.maxCapacity
-	}
+	newCapacity = min(max(normalizeHistoryBufferCapacity(newCapacity, h.capacityUnit), h.baseCapacity), h.maxCapacity)
 	if newCapacity == h.capacity() {
 		return
 	}
-	keep := h.len()
-	if keep > newCapacity {
-		keep = newCapacity
-	}
+	keep := min(h.len(), newCapacity)
 	startIndex := h.index - uint64(keep)
 	records := make([]*core.RegionInfo, newCapacity+1)
 	for i := range keep {

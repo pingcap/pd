@@ -16,9 +16,11 @@ package id_test
 
 import (
 	"context"
+	"math"
 	"sync"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/goleak"
@@ -33,7 +35,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m, testutil.LeakOptions...)
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
 }
 
 type idAllocatorTestSuite struct {
@@ -63,6 +65,7 @@ func (s *idAllocatorTestSuite) TestID() {
 }
 
 func (s *idAllocatorTestSuite) checkID(cluster *tests.TestCluster) {
+	as := assert.New(s.T())
 	re := s.Require()
 	leaderServer := cluster.GetLeaderServer()
 	var last uint64
@@ -77,19 +80,22 @@ func (s *idAllocatorTestSuite) checkID(cluster *tests.TestCluster) {
 	var m syncutil.Mutex
 	ids := make(map[uint64]struct{})
 	for range 10 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 200 {
 				id, _, err := leaderServer.GetAllocator().Alloc(1)
-				re.NoError(err)
+				if err != nil {
+					s.T().Errorf("allocate ID: %v", err)
+					return
+				}
 				m.Lock()
 				_, ok := ids[id]
 				ids[id] = struct{}{}
 				m.Unlock()
-				re.False(ok)
+				if !as.False(ok) {
+					return
+				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }
@@ -147,7 +153,33 @@ func (s *idAllocatorTestSuite) TestBatchAllocID() {
 	s.env.RunTestInNonMicroserviceEnv(s.checkBatchAllocID)
 }
 
+func (s *idAllocatorTestSuite) TestBatchAllocIDRPC() {
+	s.env.RunTestInNonMicroserviceEnv(func(cluster *tests.TestCluster) {
+		re := s.Require()
+		leader := cluster.GetLeaderServer()
+		client, conn := testutil.MustNewGrpcClient(re, leader.GetAddr())
+		defer conn.Close()
+		var previous uint64
+		for _, count := range []uint32{0, 1, 10, 5000, math.MaxUint32, 1} {
+			resp, err := client.AllocID(s.T().Context(), &pdpb.AllocIDRequest{
+				Header: testutil.NewRequestHeader(leader.GetClusterID()), Count: count,
+			})
+			re.NoError(err)
+			re.Empty(resp.GetHeader().GetError())
+			actual := max(count, 1)
+			if actual == 1 {
+				re.Zero(resp.GetCount(), "single-ID responses must retain legacy encoding")
+			} else {
+				re.Equal(actual, resp.GetCount())
+			}
+			re.Greater(resp.GetId()-uint64(actual)+1, previous)
+			previous = resp.GetId()
+		}
+	})
+}
+
 func (s *idAllocatorTestSuite) checkBatchAllocID(cluster *tests.TestCluster) {
+	as := assert.New(s.T())
 	re := s.Require()
 
 	leaderServer := cluster.GetLeaderServer()
@@ -163,23 +195,27 @@ func (s *idAllocatorTestSuite) checkBatchAllocID(cluster *tests.TestCluster) {
 	var m syncutil.Mutex
 	ids := make(map[uint64]struct{})
 	for range 10 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 200 {
 				id, count, err := leaderServer.GetAllocator().Alloc(10)
 				curID := id - uint64(count)
-				re.NoError(err)
+				if err != nil {
+					s.T().Errorf("allocate ID batch: %v", err)
+					return
+				}
 				m.Lock()
 				for range count {
 					_, ok := ids[curID]
 					ids[curID] = struct{}{}
 					curID++
-					re.False(ok, curID)
+					if !as.False(ok, curID) {
+						m.Unlock()
+						return
+					}
 				}
 				m.Unlock()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }
@@ -192,8 +228,7 @@ func TestMonotonicID(t *testing.T) {
 	defer func() {
 		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/member/skipCampaignLeaderCheck"))
 	}()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	cluster, err := tests.NewTestCluster(ctx, 2)
 	re.NoError(err)
 	defer cluster.Destroy()

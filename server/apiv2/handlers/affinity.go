@@ -16,14 +16,20 @@ package handlers
 
 import (
 	"bytes"
+	"encoding/json"
+	"encoding/json/jsontext"
+	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/tikv/pd/pkg/audit"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/schedule/affinity"
 	"github.com/tikv/pd/pkg/utils/keyutil"
+	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 	"github.com/tikv/pd/server"
 	"github.com/tikv/pd/server/apiv2/middlewares"
 )
@@ -31,19 +37,31 @@ import (
 // RegisterAffinity registers affinity group related handlers to router paths.
 func RegisterAffinity(r *gin.RouterGroup) {
 	router := r.Group("affinity-groups")
-	router.Use(middlewares.BootstrapChecker())
-	router.POST("", PostAffinityGroups)
-	router.PATCH("", BatchModifyAffinityGroups)
-	router.PUT("/:group_id", UpdateAffinityGroupPeers)
-	router.DELETE("/:group_id", DeleteAffinityGroup)
-	router.GET("", GetAllAffinityGroups)
-	router.GET("/:group_id", GetAffinityGroup)
+	bootstrap := middlewares.BootstrapChecker()
+	createAudit := middlewares.Audit("CreateAffinityGroups", audit.LocalLogLabel, audit.PrometheusHistogram)
+	deleteAudit := middlewares.Audit("DeleteAffinityGroups", audit.LocalLogLabel, audit.PrometheusHistogram)
+	router.POST("", bootstrap, func(c *gin.Context) {
+		if _, hasDelete := c.GetQuery("delete"); hasDelete {
+			deleteAudit(c)
+		} else {
+			createAudit(c)
+		}
+	}, PostAffinityGroups)
+	router.POST("/targets", bootstrap, middlewares.Audit("UpdateAffinityGroupTargets", audit.LocalLogLabel, audit.PrometheusHistogram), UpdateAffinityGroupTargets)
+	router.PATCH("", bootstrap, middlewares.Audit("BatchModifyAffinityGroups", audit.LocalLogLabel, audit.PrometheusHistogram), BatchModifyAffinityGroups)
+	router.PUT("/:group_id", bootstrap, middlewares.Audit("UpdateAffinityGroupPeers", audit.LocalLogLabel, audit.PrometheusHistogram), UpdateAffinityGroupPeers)
+	router.DELETE("/:group_id", bootstrap, middlewares.Audit("DeleteAffinityGroup", audit.LocalLogLabel, audit.PrometheusHistogram), DeleteAffinityGroup)
+	// Count reads forwarded to scheduling as well as reads handled locally.
+	affinityRedirect := middlewares.AffinityMicroserviceRedirector()
+	router.GET("", middlewares.Audit("GetAllAffinityGroups", audit.PrometheusHistogram), affinityRedirect, bootstrap, GetAllAffinityGroups)
+	router.GET("/:group_id", middlewares.Audit("GetAffinityGroup", audit.PrometheusHistogram), affinityRedirect, bootstrap, GetAffinityGroup)
 }
 
 // --- API Structures ---
 
 // AffinityKeyRange represents a key range in affinity group API requests.
 // It uses underscore naming for JSON fields to maintain consistency with other API structures.
+// For Classic custom groups, an empty start or end key leaves that endpoint unbounded.
 type AffinityKeyRange struct {
 	StartKey []byte `json:"start_key"`
 	EndKey   []byte `json:"end_key"`
@@ -132,7 +150,16 @@ func createAffinityGroups(c *gin.Context) {
 		return
 	}
 	req := &CreateAffinityGroupsRequest{}
-	if err := c.BindJSON(req); err != nil {
+	// Reject duplicate names before Unmarshal can merge map entries or struct fields.
+	body, err := jsontext.NewDecoder(c.Request.Body).ReadValue()
+	if errors.Is(err, jsontext.ErrDuplicateName) {
+		handleAffinityError(c, errs.ErrAffinityGroupContent.FastGenByArgs(err.Error()))
+		return
+	}
+	if err == nil {
+		err = json.Unmarshal(body, req)
+	}
+	if err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrBindJSON.Wrap(err).GenWithStackByCause().Error())
 		return
 	}
@@ -173,7 +200,7 @@ func createAffinityGroups(c *gin.Context) {
 		var keyRanges []keyutil.KeyRange
 		for _, kr := range input.Ranges {
 			// Validate key range
-			if err := validateKeyRange(kr.StartKey, kr.EndKey); err != nil {
+			if err := validateKeyRange(groupID, kr.StartKey, kr.EndKey, false); err != nil {
 				c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
 				return
 			}
@@ -245,7 +272,7 @@ func deleteAffinityGroups(c *gin.Context) {
 
 	// Validate all group IDs
 	for _, id := range req.IDs {
-		if err := affinity.ValidateGroupID(id); err != nil {
+		if err := affinity.ValidateExistingGroupID(id); err != nil {
 			c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
 			return
 		}
@@ -267,7 +294,7 @@ func deleteAffinityGroups(c *gin.Context) {
 // BatchModifyAffinityGroups batch modifies key ranges for multiple affinity groups.
 //
 //	@Tags		affinity-groups
-//	@Summary	Batch modify key ranges for affinity groups. Remove operations are executed before add operations.
+//	@Summary	Batch modify key ranges for affinity groups. Add operations are persisted before remove operations; a partial failure keeps the committed prefix in this order.
 //	@Param		body	body	BatchModifyAffinityGroupsRequest	true	"Batch modify request with add and remove operations"
 //	@Produce	json
 //	@Success	200	{object}	AffinityGroupsResponse	"Updated affinity groups"
@@ -307,11 +334,11 @@ func BatchModifyAffinityGroups(c *gin.Context) {
 
 	// Validate and convert operations in one pass
 	affectedGroups := make(map[string]bool)
-	addOps, err := convertAndValidateRangeOps(req.Add, manager, affectedGroups)
+	addOps, err := convertAndValidateRangeOps(req.Add, manager, affectedGroups, false)
 	if handleAffinityError(c, err) {
 		return
 	}
-	removeOps, err := convertAndValidateRangeOps(req.Remove, manager, affectedGroups)
+	removeOps, err := convertAndValidateRangeOps(req.Remove, manager, affectedGroups, true)
 	if handleAffinityError(c, err) {
 		return
 	}
@@ -382,6 +409,41 @@ func UpdateAffinityGroupPeers(c *gin.Context) {
 	c.IndentedJSON(http.StatusOK, state)
 }
 
+// UpdateAffinityGroupTargets writes leader and voter targets for several affinity groups.
+// A target is written only if the stored group matches the expected contents and any supplied modification revision.
+// The scheduling service uses it to store the targets it decides.
+// Targets commit independently. Canceling the request stops further work and preserves commits already made.
+//
+//	@Tags			affinity-groups
+//	@Summary		Write leader and voter targets for affinity groups whose stored groups are unchanged.
+//	@Description	Each target commits independently, so an HTTP 500 on a later target leaves earlier commits in place.
+//	@Param			body	body	affinity.GroupTargetsRequest	true	"Targets with the groups they were decided from"
+//	@Produce		json
+//	@Success		200	{object}	affinity.GroupTargetsResponse	"IDs of groups whose targets were newly written or already stored with the requested peers"
+//	@Failure		400	{string}	string							"The input is invalid."
+//	@Failure		500	{string}	string							"PD server failed to proceed the request."
+//	@Router			/affinity-groups/targets [post]
+func UpdateAffinityGroupTargets(c *gin.Context) {
+	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
+	manager, err := svr.GetAffinityManager()
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	req := &affinity.GroupTargetsRequest{}
+	if err := c.BindJSON(req); err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrBindJSON.Wrap(err).GenWithStackByCause().Error())
+		return
+	}
+	written, err := manager.UpdateAffinityGroupTargets(c.Request.Context(), req.Targets)
+	if handleAffinityError(c, err) {
+		return
+	}
+
+	c.IndentedJSON(http.StatusOK, &affinity.GroupTargetsResponse{WrittenGroupIDs: written})
+}
+
 // DeleteAffinityGroup deletes a specific affinity group by group id.
 //
 //	@Tags			affinity-groups
@@ -394,7 +456,7 @@ func UpdateAffinityGroupPeers(c *gin.Context) {
 //	@Failure		404	{string}	string	"Affinity group not found."
 //	@Failure		500	{string}	string	"PD server failed to proceed the request."
 //	@Router			/affinity-groups/{group_id} [delete]
-//	@Description	force=false: missing group returns 404; force=true: missing group is ignored, existing group is deleted.
+//	@Description	force=false: missing group returns 404; force=true: the group and its label rule are deleted if they exist, so a label rule left without its group is deleted too.
 func DeleteAffinityGroup(c *gin.Context) {
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
 	manager, err := svr.GetAffinityManager()
@@ -404,7 +466,7 @@ func DeleteAffinityGroup(c *gin.Context) {
 	}
 
 	groupID := c.Param("group_id")
-	if err := affinity.ValidateGroupID(groupID); err != nil {
+	if err := affinity.ValidateExistingGroupID(groupID); err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
 		return
 	}
@@ -419,23 +481,18 @@ func DeleteAffinityGroup(c *gin.Context) {
 	}
 	force := queryParams.Force
 
-	if !manager.IsGroupExist(groupID) {
-		if !force {
-			c.AbortWithStatusJSON(http.StatusNotFound, errs.ErrAffinityGroupNotFound.GenWithStackByArgs(groupID).Error())
-			return
-		}
-		// If force is true and group does not exist, succeed silently
-		c.JSON(http.StatusOK, "Affinity group deleted successfully.")
+	if !force && !manager.IsGroupExist(groupID) {
+		c.AbortWithStatusJSON(http.StatusNotFound, errs.ErrAffinityGroupNotFound.GenWithStackByArgs(groupID).Error())
 		return
 	}
 
-	// Delete the affinity group from manager
+	// A forced delete also runs when the group does not exist, so that it
+	// removes a label rule left without its group, for example by a creation
+	// request that failed after some of its transactions committed.
 	err = manager.DeleteAffinityGroups([]string{groupID}, force)
 	if handleAffinityError(c, err) {
 		return
 	}
-
-	// Note: Label deletion is now handled inside the DeleteAffinityGroup method
 
 	c.JSON(http.StatusOK, "Affinity group deleted successfully.")
 }
@@ -444,7 +501,8 @@ func DeleteAffinityGroup(c *gin.Context) {
 //
 //	@Tags		affinity-groups
 //	@Summary	List all affinity groups.
-//	@Param		ids	query	[]string	false	"Optional affinity group IDs. Repeat as ids=a&ids=b."
+//	@Param		ids		query	[]string	false	"Optional affinity group IDs. Repeat as ids=a&ids=b."
+//	@Param		prefix	query	string		false	"Optional prefix that the IDs of the listed groups start with."
 //	@Produce	json
 //	@Success	200	{object}	AffinityGroupsResponse
 //	@Failure	400	{string}	string	"The input is invalid."
@@ -458,18 +516,10 @@ func GetAllAffinityGroups(c *gin.Context) {
 		return
 	}
 
-	rawIDs := c.QueryArray("ids")
-	var (
-		groupStates map[string]*affinity.GroupState
-	)
-	if len(rawIDs) == 0 {
-		groupStates = affinity.CollectAllGroupStates(manager)
-	} else {
-		groupStates, err = affinity.CollectGroupStates(manager, rawIDs)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
-			return
-		}
+	groupStates, err := affinity.CollectGroupStatesByQuery(manager, c.QueryArray("ids"), c.Query("prefix"))
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
+		return
 	}
 
 	response := AffinityGroupsResponse{
@@ -485,6 +535,7 @@ func GetAllAffinityGroups(c *gin.Context) {
 //	@Param		group_id	path	string	true	"The group id of the affinity group"
 //	@Produce	json
 //	@Success	200	{object}	*affinity.GroupState
+//	@Failure	400	{string}	string	"Invalid affinity group ID."
 //	@Failure	404	{string}	string	"Affinity group not found."
 //	@Failure	500	{string}	string	"PD server failed to proceed the request."
 //	@Router		/affinity-groups/{group_id} [get]
@@ -528,18 +579,19 @@ func handleAffinityError(c *gin.Context, err error) bool {
 	return true
 }
 
-// validateKeyRange checks if a key range is valid.
-// It ensures that StartKey < EndKey unless both are empty (representing the entire key space).
-func validateKeyRange(startKey, endKey []byte) error {
-	// Both empty means the entire key space, which is valid
+// validateKeyRange checks the endpoints of a range in a create, add, or remove request.
+func validateKeyRange(groupID string, startKey, endKey []byte, remove bool) error {
+	// Both empty represents the entire key space.
 	if len(startKey) == 0 && len(endKey) == 0 {
 		return nil
 	}
-	// If only one is empty, it's invalid
 	if len(startKey) == 0 || len(endKey) == 0 {
+		// Removal must match persisted ranges even if creation would reject them.
+		if remove || (!kerneltype.IsNextGen() && !strings.HasPrefix(groupID, "_tidb_")) {
+			return nil
+		}
 		return errs.ErrAffinityGroupContent.FastGenByArgs("key range must have both start_key and end_key, or both empty for entire key space")
 	}
-	// StartKey must be less than EndKey
 	if bytes.Compare(startKey, endKey) >= 0 {
 		return errs.ErrAffinityGroupContent.FastGenByArgs("start_key must be less than end_key")
 	}
@@ -549,11 +601,16 @@ func validateKeyRange(startKey, endKey []byte) error {
 // convertAndValidateRangeOps validates group operations and converts them to GroupKeyRanges format.
 // It updates affectedGroups with all groups encountered.
 // Multiple operations for the same group are automatically merged.
-func convertAndValidateRangeOps(ops []GroupRangesModification, manager *affinity.Manager, affectedGroups map[string]bool) ([]affinity.GroupKeyRanges, error) {
+func convertAndValidateRangeOps(ops []GroupRangesModification, manager *affinity.Manager, affectedGroups map[string]bool, remove bool) ([]affinity.GroupKeyRanges, error) {
 	grouped := make(map[string][]keyutil.KeyRange)
+	order := make([]string, 0, len(ops))
+	validateID := affinity.ValidateGroupID
+	if remove {
+		validateID = affinity.ValidateExistingGroupID
+	}
 
 	for _, op := range ops {
-		if err := affinity.ValidateGroupID(op.ID); err != nil {
+		if err := validateID(op.ID); err != nil {
 			return nil, err
 		}
 		if !manager.IsGroupExist(op.ID) {
@@ -564,10 +621,12 @@ func convertAndValidateRangeOps(ops []GroupRangesModification, manager *affinity
 			return nil, errs.ErrAffinityGroupContent.FastGenByArgs("no key ranges provided")
 		}
 
+		if _, ok := grouped[op.ID]; !ok {
+			order = append(order, op.ID)
+		}
 		// Validate and merge ranges for this group
 		for _, kr := range op.Ranges {
-			// Validate key range
-			if err := validateKeyRange(kr.StartKey, kr.EndKey); err != nil {
+			if err := validateKeyRange(op.ID, kr.StartKey, kr.EndKey, remove); err != nil {
 				return nil, err
 			}
 			grouped[op.ID] = append(grouped[op.ID], keyutil.KeyRange{
@@ -577,12 +636,12 @@ func convertAndValidateRangeOps(ops []GroupRangesModification, manager *affinity
 		}
 	}
 
-	// Convert to slice (order is not significant as it will be converted to map later)
+	// Preserve the first occurrence of each group in the request.
 	result := make([]affinity.GroupKeyRanges, 0, len(grouped))
-	for groupID, keyRanges := range grouped {
+	for _, groupID := range order {
 		result = append(result, affinity.GroupKeyRanges{
 			GroupID:   groupID,
-			KeyRanges: keyRanges,
+			KeyRanges: grouped[groupID],
 		})
 	}
 

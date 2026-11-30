@@ -15,10 +15,12 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
 
@@ -31,7 +33,11 @@ import (
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/core/storelimit"
+	"github.com/tikv/pd/pkg/mcs/discovery"
+	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/response"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 	"github.com/tikv/pd/pkg/versioninfo"
@@ -66,18 +72,16 @@ func (suite *storeTestSuite) TestStoresList() {
 func (suite *storeTestSuite) checkStoresList(cluster *tests.TestCluster) {
 	re := suite.Require()
 
-	stores := initStores()
-	for _, store := range stores {
-		tests.MustPutStore(re, cluster, store)
-	}
-
-	// Prevent store 6 (offline store) from being auto-tombstoned
-
-	// Enable failpoint to prevent auto-burying stores during the test
+	// Prevent the background checker from burying offline fixtures before assertions.
 	re.NoError(failpoint.Enable("github.com/tikv/pd/server/cluster/doNotBuryStore", "return(true)"))
 	defer func() {
 		re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/doNotBuryStore"))
 	}()
+
+	stores := initStores()
+	for _, store := range stores {
+		tests.MustPutStore(re, cluster, store)
+	}
 
 	leader := cluster.GetLeaderServer()
 	urlPrefix := leader.GetAddr() + "/pd/api/v1"
@@ -120,10 +124,12 @@ func (suite *storeTestSuite) checkStoresList(cluster *tests.TestCluster) {
 	checkStoresInfo(re, info.Stores, stores[2:])
 
 	// down store
+	// Use a serving store so background preparation cannot change the fixture.
 	store := &metapb.Store{
 		Id:            100,
 		Address:       "mock://tikv-100:100",
 		State:         metapb.StoreState_Up,
+		NodeState:     metapb.NodeState_Serving,
 		Version:       versioninfo.MinSupportedVersion(versioninfo.Version2_0).String(),
 		LastHeartbeat: time.Now().UnixNano() - int64(1*time.Hour),
 	}
@@ -151,8 +157,129 @@ func (suite *storeTestSuite) TestStores() {
 	suite.env.RunTestInNonMicroserviceEnv(suite.checkStoreLabel)
 }
 
+func (suite *storeTestSuite) TestStoreLimitLabels() {
+	suite.env.RunTest(suite.checkStoreLimitLabels)
+}
+
+func (suite *storeTestSuite) checkStoreLimitLabels(cluster *tests.TestCluster) {
+	re := suite.Require()
+	leader := cluster.GetLeaderServer()
+	url := leader.GetAddr() + "/pd/api/v1/stores/limit"
+	stores := initStores()[:2]
+	for i, store := range stores {
+		store.Labels = []*metapb.StoreLabel{{Key: "zone", Value: strconv.Itoa(i)}}
+		tests.MustPutStore(re, cluster, store)
+		for typ, rate := range map[storelimit.Type]float64{
+			storelimit.AddPeer: 31, storelimit.RemovePeer: 37, storelimit.TransferLeaderIn: 41,
+		} {
+			re.NoError(leader.GetRaftCluster().SetStoreLimit(store.Id, typ, rate))
+		}
+	}
+
+	for i, limitType := range []string{"add-peer", "remove-peer", "", "transfer-leader-in"} {
+		rate := float64(25 + i)
+		input := map[string]any{"rate": rate}
+		if limitType != "" {
+			input["type"] = limitType
+		}
+		before := leader.GetPersistOptions().GetScheduleConfig().Clone()
+		for _, labels := range []string{
+			`null`, `[]`, `"zone"`, `1`, `true`,
+			`{"zone":null}`, `{"zone":[]}`, `{"zone":1}`, `{"zone":true}`, `{"zone":{}}`,
+			`{"zone":"0","rack":1}`,
+		} {
+			suite.Run(fmt.Sprintf("%s/labels=%s", limitType, labels), func() {
+				re := suite.Require()
+				input["labels"] = json.RawMessage(labels)
+				body, err := json.Marshal(input)
+				re.NoError(err)
+				re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, body,
+					testutil.Status(re, http.StatusBadRequest), testutil.ExtractJSON(re, new(string))))
+				cfg := leader.GetPersistOptions().GetScheduleConfig()
+				re.Equal(before.StoreLimit, cfg.StoreLimit)
+				re.Equal(before.DefaultStoreLimit, cfg.DefaultStoreLimit)
+			})
+		}
+
+		// An empty selector and a nonmatching selector must remain successful no-ops.
+		for _, labels := range []string{`{}`, `{"zone":"missing"}`} {
+			input["labels"] = json.RawMessage(labels)
+			body, err := json.Marshal(input)
+			re.NoError(err)
+			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, body, testutil.StatusOK(re)))
+			cfg := leader.GetPersistOptions().GetScheduleConfig()
+			re.Equal(before.StoreLimit, cfg.StoreLimit)
+			re.Equal(before.DefaultStoreLimit, cfg.DefaultStoreLimit)
+		}
+
+		input["labels"] = map[string]string{"zone": "0"}
+		body, err := json.Marshal(input)
+		re.NoError(err)
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, body, testutil.StatusOK(re)))
+		expected := before.StoreLimit[stores[0].Id]
+		switch limitType {
+		case "add-peer":
+			expected.AddPeer = rate
+		case "remove-peer":
+			expected.RemovePeer = rate
+		case "transfer-leader-in":
+			expected.TransferLeaderIn = rate
+		default:
+			expected.AddPeer, expected.RemovePeer = rate, rate
+		}
+		before.StoreLimit[stores[0].Id] = expected
+		cfg := leader.GetPersistOptions().GetScheduleConfig()
+		re.Equal(before.StoreLimit, cfg.StoreLimit)
+		re.Equal(before.DefaultStoreLimit, cfg.DefaultStoreLimit)
+	}
+}
+
+func (suite *storeTestSuite) TestStoreLimitRemainsAvailableDuringRollingUpgrade() {
+	suite.env.RunTest(suite.checkStoreLimitRemainsAvailableDuringRollingUpgrade)
+}
+
+func (suite *storeTestSuite) checkStoreLimitRemainsAvailableDuringRollingUpgrade(cluster *tests.TestCluster) {
+	re := suite.Require()
+	leader := cluster.GetLeaderServer()
+	url := leader.GetAddr() + "/pd/api/v1/stores/limit"
+	currentDefault := leader.GetPersistOptions().GetScheduleConfig().DefaultStoreLimit.AddPeer
+	newDefault := currentDefault + 45
+	body := fmt.Appendf(nil, `{"rate":%v,"type":"add-peer"}`, newDefault)
+
+	if schedulingServer := cluster.GetSchedulingPrimaryServer(); schedulingServer != nil {
+		entry := &discovery.ServiceRegistryEntry{
+			Name:        "pre-feature-scheduling",
+			ServiceAddr: "http://127.0.0.1:1",
+			Version:     versioninfo.PDReleaseVersion,
+		}
+		serializedEntry, err := entry.Serialize()
+		re.NoError(err)
+		registryPath := keypath.RegistryPath(constant.SchedulingServiceName, entry.ServiceAddr)
+		_, err = cluster.GetEtcdClient().Put(context.Background(), registryPath, serializedEntry)
+		re.NoError(err)
+		// /stores/limit existed before default persistence. Keep it available
+		// during rolling upgrades without synchronously depending on every
+		// registered Scheduling Service member.
+		err = testutil.CheckPostJSON(tests.TestDialClient, url, body, testutil.StatusOK(re))
+		re.NoError(err)
+		re.Equal(newDefault, leader.GetPersistOptions().GetScheduleConfig().DefaultStoreLimit.AddPeer)
+		_, err = cluster.GetEtcdClient().Delete(context.Background(), registryPath)
+		re.NoError(err)
+		return
+	}
+	err := testutil.CheckPostJSON(tests.TestDialClient, url, body, testutil.StatusOK(re))
+	re.NoError(err)
+	re.Equal(newDefault, leader.GetPersistOptions().GetScheduleConfig().DefaultStoreLimit.AddPeer)
+}
+
 func (suite *storeTestSuite) checkGetAllLimit(cluster *tests.TestCluster) {
 	re := suite.Require()
+
+	// Keep the offline store and its limit until all filter assertions finish.
+	re.NoError(failpoint.Enable("github.com/tikv/pd/server/cluster/doNotBuryStore", "return(true)"))
+	defer func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/server/cluster/doNotBuryStore"))
+	}()
 
 	for _, store := range initStores() {
 		tests.MustPutStore(re, cluster, store)
@@ -205,6 +332,46 @@ func (suite *storeTestSuite) checkGetAllLimit(cluster *tests.TestCluster) {
 			re.True(ok)
 		}
 	}
+}
+
+func (suite *storeTestSuite) TestSetLabelStoresLimitSkipsRemovedStore() {
+	suite.env.RunTestInNonMicroserviceEnv(suite.checkSetLabelStoresLimitSkipsRemovedStore)
+}
+
+func (suite *storeTestSuite) checkSetLabelStoresLimitSkipsRemovedStore(cluster *tests.TestCluster) {
+	re := suite.Require()
+	for _, store := range initStores() {
+		tests.MustPutStore(re, cluster, store)
+	}
+
+	leader := cluster.GetLeaderServer()
+	rc := leader.GetRaftCluster()
+	re.NoError(rc.RemoveStoreLimit(7))
+
+	// Store 7 is tombstoned with no engine label, so IsTiKV() still
+	// classifies it as TiKV -- without skipping removed stores up front,
+	// SetStoreLimit's tombstone rejection for store 7 would abort this
+	// whole request before the live TiKV stores below it get processed.
+	body, err := json.Marshal(map[string]any{
+		"rate":   60,
+		"type":   "add-peer",
+		"labels": map[string]string{"engine": "tikv"},
+	})
+	re.NoError(err)
+	err = testutil.CheckPostJSON(
+		tests.TestDialClient,
+		leader.GetAddr()+"/pd/api/v1/stores/limit",
+		body,
+		testutil.StatusOK(re),
+	)
+	re.NoError(err)
+
+	limits := rc.GetAllStoresLimit()
+	liveLimit, ok := limits[1]
+	re.True(ok)
+	re.Equal(float64(60), liveLimit.AddPeer)
+	_, ok = limits[7]
+	re.False(ok)
 }
 
 func (suite *storeTestSuite) checkStoreLabel(cluster *tests.TestCluster) {

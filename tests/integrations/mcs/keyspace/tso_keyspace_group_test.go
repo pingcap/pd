@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -51,7 +52,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m, testutil.LeakOptions...)
+	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
 }
 
 const (
@@ -673,11 +674,7 @@ func (suite *keyspaceGroupTestSuite) setupTSONodesAndClient(re *require.Assertio
 func (suite *keyspaceGroupTestSuite) TestUpdateMemberWhenRecovery() {
 	re := suite.Require()
 
-	// Test configuration constants
-	const (
-		// Time to wait for GetTS to start
-		waitForGetTSStart = 3 * time.Second
-	)
+	const keyspaceGroupID = uint32(1)
 
 	// Enable mockLoadKeyspace failpoint to return hardcoded keyspace meta for testing
 	// This bypasses the gRPC LoadKeyspace call which may fail due to timing issues
@@ -689,7 +686,7 @@ func (suite *keyspaceGroupTestSuite) TestUpdateMemberWhenRecovery() {
 
 	// Step 1: Setup - Create 2 TSO nodes and client, get initial TSO
 	// use a longer timeout to avoid test flakiness
-	setup := suite.setupTSONodesAndClient(re, 2, 1, opt.WithCustomTimeoutOption(60*time.Second))
+	setup := suite.setupTSONodesAndClient(re, 2, keyspaceGroupID, opt.WithCustomTimeoutOption(60*time.Second))
 	defer func() {
 		for _, cleanup := range setup.cleanups {
 			cleanup()
@@ -724,18 +721,37 @@ func (suite *keyspaceGroupTestSuite) TestUpdateMemberWhenRecovery() {
 	}
 	resultCh := make(chan getTSResult, 1)
 
+	requestStarted := make(chan struct{})
+	notify := sync.OnceFunc(func() { close(requestStarted) })
+	const hook = "github.com/tikv/pd/client/afterDispatchTSORequest"
+	re.NoError(failpoint.EnableCall(hook, func(ctx context.Context) {
+		if ctx == getTSCtx {
+			notify()
+		}
+	}))
+	defer func() { re.NoError(failpoint.Disable(hook)) }()
 	go func() {
 		physicalTS, logicalTS, getErr := client.GetTS(getTSCtx)
 		resultCh <- getTSResult{physicalTS: physicalTS, logicalTS: logicalTS, err: getErr}
 	}()
 
-	time.Sleep(waitForGetTSStart) // Give it time to begin execution
+	select {
+	case <-requestStarted:
+	case <-time.After(10 * time.Second):
+		suite.T().Fatal("GetTS did not attempt to dispatch while the service was unavailable")
+	}
 
 	// Step 6: Restart one TSO node to recover the TSO service
 	newNode, cleanup := tests.StartSingleTSOTestServer(suite.ctx, re, suite.backendEndpoints, firstNodeAddr)
 	setup.cleanups = append(setup.cleanups, cleanup)
 	nodes[newNode.GetAddr()] = newNode
 	tests.WaitForPrimaryServing(re, map[string]bs.Server{newNode.GetAddr(): newNode})
+	testutil.Eventually(re, func() bool {
+		_, group, groupID, revision, err :=
+			newNode.GetKeyspaceGroupManager().FindGroupByKeyspaceID(setup.keyspaceID)
+		return err == nil && group != nil && groupID == keyspaceGroupID && revision > 0 &&
+			newNode.IsKeyspaceServingByGroup(setup.keyspaceID, keyspaceGroupID)
+	}, testutil.WithWaitFor(30*time.Second), testutil.WithTickInterval(100*time.Millisecond))
 
 	// Step 7: Verify eventual recovery after node restart.
 	// The in-flight GetTS may stay attached to stale discovery/metadata during
@@ -753,15 +769,15 @@ func (suite *keyspaceGroupTestSuite) TestUpdateMemberWhenRecovery() {
 		}
 
 		retryCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
 
 		physicalTS, logicalTS, err := client.GetTS(retryCtx)
+		cancel()
 		if err != nil {
 			return false
 		}
 		recoveredTS = tsoutil.ComposeTS(physicalTS, logicalTS)
 		return recoveredTS > setup.initialTS
-	}, testutil.WithWaitFor(60*time.Second), testutil.WithTickInterval(500*time.Millisecond))
+	}, testutil.WithWaitFor(90*time.Second), testutil.WithTickInterval(500*time.Millisecond))
 	getTSCancel()
 	re.Greater(recoveredTS, setup.initialTS)
 

@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -36,6 +37,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
@@ -44,6 +46,7 @@ import (
 	bs "github.com/tikv/pd/pkg/basicserver"
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/keyspace"
 	rm "github.com/tikv/pd/pkg/mcs/resourcemanager/server"
 	router "github.com/tikv/pd/pkg/mcs/router/server"
 	rc "github.com/tikv/pd/pkg/mcs/router/server/config"
@@ -55,6 +58,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/schedule/types"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/versioninfo"
@@ -414,6 +418,17 @@ func (s *SchedulingTestEnvironment) RunFunc(f func(*TestCluster)) {
 	}
 }
 
+// RunFuncInStartedEnvs runs a function against environments that have already
+// been started without lazily creating missing clusters.
+func (s *SchedulingTestEnvironment) RunFuncInStartedEnvs(f func(*TestCluster)) {
+	if cluster, ok := s.clusters[NonMicroserviceEnv]; ok {
+		f(cluster)
+	}
+	if cluster, ok := s.clusters[MicroserviceEnv]; ok {
+		f(cluster)
+	}
+}
+
 // RunTestInNonMicroserviceEnv is to run test in non-microservice environment.
 func (s *SchedulingTestEnvironment) RunTestInNonMicroserviceEnv(test func(*TestCluster)) {
 	s.t.Logf("start test %s in non-microservice environment", getTestName())
@@ -746,9 +761,7 @@ func MustAddScheduler(
 	request := map[string]any{
 		"name": schedulerName,
 	}
-	for arg, val := range args {
-		request[arg] = val
-	}
+	maps.Copy(request, args)
 	data, err := json.Marshal(request)
 	re.NoError(err)
 	httpReq, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s%s", serverAddr, schedulersPrefix), bytes.NewBuffer(data))
@@ -803,4 +816,30 @@ func NewResourceManagerTestServer(ctx context.Context, cfg *rm.Config) (*rm.Serv
 		s.Close()
 	}
 	return s, cleanup, nil
+}
+
+// CreateKeyspaceWithHistoricalGCMode creates a test fixture with a persisted GC
+// configuration that may predate the current write policy. Public creation still
+// validates the initial metadata; only test storage writes model historical modes.
+func CreateKeyspaceWithHistoricalGCMode(ctx context.Context, srv *server.Server, req *keyspace.CreateKeyspaceRequest) (*keyspacepb.KeyspaceMeta, error) {
+	requestCopy := *req
+	requestCopy.Config = maps.Clone(req.Config)
+	delete(requestCopy.Config, keyspace.GCManagementType)
+	delete(requestCopy.Config, "safe_point_version")
+	meta, err := srv.GetKeyspaceManager().CreateKeyspace(&requestCopy)
+	if err != nil {
+		return nil, err
+	}
+	if mode, ok := req.Config[keyspace.GCManagementType]; ok {
+		meta.Config[keyspace.GCManagementType] = mode
+	}
+	if legacy, ok := req.Config["safe_point_version"]; ok {
+		if _, present := req.Config[keyspace.GCManagementType]; !present {
+			delete(meta.Config, keyspace.GCManagementType)
+		}
+		meta.Config["safe_point_version"] = legacy
+	}
+	storage := srv.GetStorage()
+	err = storage.RunInTxn(ctx, func(txn kv.Txn) error { return storage.SaveKeyspaceMeta(txn, meta) })
+	return meta, err
 }

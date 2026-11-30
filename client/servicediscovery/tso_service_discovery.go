@@ -18,7 +18,9 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"math/rand/v2"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,9 +53,17 @@ const (
 	tsoSvcDiscoveryFormat = "/ms/%d/tso/%05d/primary"
 	// initRetryInterval is the rpc retry interval during the initialization phase.
 	initRetryInterval = time.Second
+	// checkMemberMaxRetryInterval and checkMemberMaxRetryTimes bound the retries of
+	// CheckMemberChanged, which callers use after a primary change is detected.
+	checkMemberMaxRetryInterval = 500 * time.Millisecond
+	checkMemberMaxRetryTimes    = 10
 )
 
 var _ ServiceDiscovery = (*tsoServiceDiscovery)(nil)
+
+// errNoPrimaryURL is returned when the queried TSO node knows the keyspace group meta
+// but does not serve its allocator, so no primary URL is available from that node.
+var errNoPrimaryURL = errors.New("no primary url found in the keyspace group")
 
 // keyspaceGroupSvcDiscovery is used for discovering the serving endpoints of the keyspace
 // group to which the keyspace belongs
@@ -78,25 +88,27 @@ func (k *keyspaceGroupSvcDiscovery) getModRevision() uint64 {
 	return k.modRevision.Load()
 }
 
+// metaChanged indicates whether the keyspace group meta has been updated,
+// it doesn't include the change of primary URLs.
 func (k *keyspaceGroupSvcDiscovery) update(
 	keyspaceGroup *tsopb.KeyspaceGroup,
 	newPrimaryURL string,
 	secondaryURLs, urls []string,
 	modRevision uint64,
-) (oldPrimaryURL string, primarySwitched, success bool) {
+) (oldPrimaryURL string, primarySwitched, metaChanged bool) {
 	k.Lock()
 	defer k.Unlock()
+	// the mod revision just ensures the member use is the latest one, and the primary can't be protected by the mod revision.
 	if k.getModRevision() > modRevision {
 		return "", false, false
 	}
-	success = true
 	// If the new primary URL is empty, we don't switch the primary URL.
 	oldPrimaryURL = k.primaryURL
 	if len(newPrimaryURL) > 0 {
 		primarySwitched = !strings.EqualFold(oldPrimaryURL, newPrimaryURL)
 		k.primaryURL = newPrimaryURL
 	}
-
+	metaChanged = true
 	if !reflect.DeepEqual(k.secondaryURLs, secondaryURLs) {
 		k.secondaryURLs = secondaryURLs
 	}
@@ -243,10 +255,10 @@ func (c *tsoServiceDiscovery) startCheckMemberLoop() {
 			log.Info("[tso] exit check member loop")
 			return
 		}
-		// Make sure queryRetryMaxTimes * queryRetryInterval is far less than memberUpdateInterval,
+		// Make sure MaxRetryTimes * initRetryInterval is far less than memberUpdateInterval,
 		// so that we can speed up the process of tso service discovery when failover happens on the
 		// tso service side and also ensures it won't call updateMember too frequently during normal time.
-		if err := retry.Retry(c.ctx, c.option.MaxRetryTimes, initRetryInterval, c.updateMember); err != nil {
+		if err := c.updateMemberWithBackoff(c.getPrimaryURL(), initRetryInterval, c.option.MaxRetryTimes); err != nil {
 			log.Error("[tso] failed to update member", errs.ZapError(err))
 		}
 	}
@@ -340,14 +352,51 @@ func (c *tsoServiceDiscovery) ScheduleCheckMemberChanged() {
 // CheckMemberChanged Immediately check if there is any membership change among the primary/secondaries in
 // a primary/secondary configured cluster.
 func (c *tsoServiceDiscovery) CheckMemberChanged() error {
+	// Read the primary before any query so that a switch made by others meanwhile is noticed.
+	oldPrimaryURL := c.getPrimaryURL()
 	if err := c.serviceDiscovery.CheckMemberChanged(); err != nil {
 		log.Warn("[tso] failed to check member changed", errs.ZapError(err))
 	}
-	if err := retry.WithConfig(c.ctx, c.updateMember); err != nil {
+	if err := c.updateMemberWithBackoff(oldPrimaryURL, checkMemberMaxRetryInterval, checkMemberMaxRetryTimes); err != nil {
 		log.Error("[tso] failed to update member", errs.ZapError(err))
 		return err
 	}
 	return nil
+}
+
+// updateMemberWithBackoff calls updateMember until it succeeds or the primary is no longer
+// oldPrimaryURL, at most maxRetryTimes times however long each call takes. The interval
+// starts from UpdateMemberBackOffBaseTime and doubles up to maxInterval: during a planned
+// primary transfer, the old primary rejects requests before the new primary is elected, so
+// the first query often misses the new primary, which becomes ready tens of milliseconds later.
+//
+// For example, with a maxInterval of 500ms, the waits between attempts are 20ms, 40ms,
+// 80ms, 160ms, 320ms and then 500ms each, so the retries start about 20ms, 60ms, 140ms,
+// 300ms and 620ms after the first attempt, plus the time each attempt takes.
+func (c *tsoServiceDiscovery) updateMemberWithBackoff(
+	oldPrimaryURL string, maxInterval time.Duration, maxRetryTimes int,
+) error {
+	return execWithBackoff(c.ctx, maxInterval, maxRetryTimes, func() error {
+		err := c.updateMember()
+		// Another caller, such as the background check loop, may find the new primary while
+		// the servers queried here still miss it, so stop once the primary has switched.
+		if err != nil && !strings.EqualFold(c.getPrimaryURL(), oldPrimaryURL) {
+			return nil
+		}
+		return err
+	})
+}
+
+// execWithBackoff calls fn until it succeeds, at most maxRetryTimes times. It bounds the
+// calls instead of the total backoff, which does not count the time each call takes.
+func execWithBackoff(ctx context.Context, maxInterval time.Duration, maxRetryTimes int, fn func() error) error {
+	bo := retry.InitialBackoffer(UpdateMemberBackOffBaseTime, maxInterval, 0)
+	attempts := 0
+	bo.SetRetryableChecker(func(error) bool { return attempts < maxRetryTimes }, true)
+	return bo.Exec(ctx, func() error {
+		attempts++
+		return fn()
+	})
 }
 
 // ExecAndAddLeaderSwitchedCallback executes the callback once and adds it to the callback list then.
@@ -493,9 +542,31 @@ func (c *tsoServiceDiscovery) updateMember() error {
 		return err
 	}
 
+	failpoint.Inject("tsoServerURLOverride", func(val failpoint.Value) {
+		if val, ok := val.(string); ok {
+			tsoServerURL = val
+		}
+	})
+
+	err = c.updateMemberInner(tsoServerURL)
+	// the url is not one of the group members, so it can't get the primary URL but can get the keyspace meta info.
+	// If met errNoPrimaryURL error, it should try to get primary url from the member url.
+	if errors.ErrorEqual(err, errNoPrimaryURL) {
+		urls := c.getSecondaryURLs()
+		if len(urls) == 0 {
+			return err
+		}
+		url := urls[rand.IntN(len(urls))]
+		err = c.updateMemberInner(url)
+	}
+	return err
+}
+
+func (c *tsoServiceDiscovery) updateMemberInner(tsoServerURL string) error {
 	keyspaceID := c.GetKeyspaceID()
 	var keyspaceGroup *tsopb.KeyspaceGroup
 	var modRevision uint64
+	var err error
 	curModRevision := c.keyspaceGroupSD.getModRevision()
 	if len(tsoServerURL) > 0 {
 		keyspaceGroup, modRevision, err = c.findGroupByKeyspaceID(keyspaceID, tsoServerURL, UpdateMemberTimeout, c.keyspaceGroupSD.getModRevision())
@@ -590,12 +661,9 @@ func (c *tsoServiceDiscovery) updateMember() error {
 		}
 	}
 
-	oldPrimary, primarySwitched, success :=
+	oldPrimary, primarySwitched, metaChanged :=
 		c.keyspaceGroupSD.update(keyspaceGroup, primaryURL, secondaryURLs, urls, modRevision)
-	if !success {
-		log.Warn("[tso] failed to update keyspace group, met stale keyspace group info", zap.Uint64("modRevision", modRevision))
-		return errors.Errorf("keyspace group modRevision is stale, current modRevision: %d, new modRevision: %d", c.keyspaceGroupSD.getModRevision(), modRevision)
-	}
+
 	if primarySwitched {
 		log.Info("[tso] updated keyspace group service discovery info",
 			zap.Uint32("keyspace-id-in-request", keyspaceID),
@@ -609,7 +677,11 @@ func (c *tsoServiceDiscovery) updateMember() error {
 	// Even if the primary URL is empty, we still updated other returned info above, including the
 	// keyspace group info and the secondary url.
 	if len(primaryURL) == 0 {
-		return errors.New("no primary URL found")
+		return errNoPrimaryURL
+	}
+	if !metaChanged {
+		log.Warn("[tso] failed to update keyspace group, met stale keyspace group info", zap.Uint64("modRevision", modRevision))
+		return errors.Errorf("keyspace group modRevision is stale, current modRevision: %d, new modRevision: %d", c.keyspaceGroupSD.getModRevision(), modRevision)
 	}
 	return nil
 }
@@ -636,12 +708,16 @@ func (c *tsoServiceDiscovery) findGroupByKeyspaceID(
 	resp, err := tsopb.NewTSOClient(cc).FindGroupByKeyspaceID(
 		ctx, &tsopb.FindGroupByKeyspaceIDRequest{
 			Header: &tsopb.RequestHeader{
-				ClusterId:       c.clusterID,
-				KeyspaceId:      keyspaceID,
+				ClusterId: c.clusterID,
+				Keyspace: &tsopb.RequestHeader_KeyspaceId{
+					KeyspaceId: keyspaceID,
+				},
 				KeyspaceGroupId: constants.DefaultKeyspaceGroupID,
 				CalleeId:        grpcutil.GetCalleeID(tsoSrvURL),
 			},
-			KeyspaceId:  keyspaceID,
+			Keyspace: &tsopb.FindGroupByKeyspaceIDRequest_KeyspaceId{
+				KeyspaceId: keyspaceID,
+			},
 			ModRevision: modRevision,
 		})
 	if err != nil {
@@ -754,7 +830,7 @@ func EqualWithoutOrder[T comparable](a, b []T) bool {
 		return false
 	}
 	for _, item := range a {
-		if !Contains(b, item) {
+		if !slices.Contains(b, item) {
 			return false
 		}
 	}
@@ -762,11 +838,8 @@ func EqualWithoutOrder[T comparable](a, b []T) bool {
 }
 
 // Contains returns true if the given slice contains the value.
+//
+// Deprecated: Use slices.Contains instead.
 func Contains[T comparable](slice []T, value T) bool {
-	for _, v := range slice {
-		if v == value {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(slice, value)
 }

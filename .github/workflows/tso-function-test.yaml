@@ -7,7 +7,7 @@ on:
       - release-6.*
       - release-7.*
       - release-8.*
-      - release-nextgen-20250815
+      - release-nextgen-*
   pull_request:
     branches:
       - master
@@ -15,7 +15,7 @@ on:
       - release-6.*
       - release-7.*
       - release-8.*
-      - release-nextgen-20250815
+      - release-nextgen-*
 concurrency:
   group: ${{ github.ref }}-${{ github.workflow }}
   cancel-in-progress: true
@@ -25,9 +25,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-      - uses: actions/setup-go@v6
+      - uses: ./.github/actions/setup-go
         with:
-          go-version: '1.25'
-          check-latest: true
+          cache-scope: tso-function
       - name: Make TSO Function Test
         run: make test-tso-function
