@@ -153,6 +153,7 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 		}
 	}
 	// Try each peer role in priority order.
+	const maxSampleBatchesPerRole = 2
 	regionSelectors := [...]func(uint64, []keyutil.KeyRange) []*core.RegionInfo{
 		cluster.RandPendingRegions,
 		cluster.RandFollowerRegions,
@@ -166,7 +167,9 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 			break
 		}
 		foundRegion := false
-		attempts := 0
+		// Only score rejections spend this budget. Region-specific failures
+		// remain bounded by the per-role sample limit.
+		scoreRejectedAttempts := 0
 		var balanceableDeltas map[int64]bool
 		var rejectedRegions []uint64
 		regionFilters := append(baseRegionFilters, filter.NewRegionWitnessFilter(solver.sourceStoreID()))
@@ -176,7 +179,7 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 			}
 			// Allow one resample without letting repeated rejected regions
 			// exhaust the source quota before trying the next role.
-			for range min(2, retryLimit) {
+			for range min(maxSampleBatchesPerRole, retryLimit) {
 				regions := selectRegions(solver.sourceStoreID(), rs)
 				if len(regions) == 0 {
 					break
@@ -185,7 +188,7 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 					if slices.Contains(rejectedRegions, region.GetID()) {
 						continue
 					}
-					if attempts >= retryLimit {
+					if scoreRejectedAttempts >= retryLimit {
 						if emptyFilter != nil && !emptyFilter.Select(region).IsOK() {
 							continue
 						}
@@ -196,7 +199,7 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 						delta := solver.getRegionScoreDelta()
 						balanceable, checked := balanceableDeltas[delta]
 						if !checked {
-							balanceable = s.hasBalanceTarget(solver, sourceStores[sourceIndex+1:], faultTargetIDs)
+							balanceable = s.hasScoreImprovingTarget(solver, sourceStores[sourceIndex+1:], faultTargetIDs)
 							balanceableDeltas[delta] = balanceable
 						}
 						if !balanceable {
@@ -245,8 +248,8 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 					solver.Step--
 					rejectedRegions = append(rejectedRegions, solver.Region.GetID())
 					if !retryRegion {
-						attempts++
-						if attempts == retryLimit {
+						scoreRejectedAttempts++
+						if scoreRejectedAttempts == retryLimit {
 							balanceableDeltas = map[int64]bool{solver.getRegionScoreDelta(): false}
 						}
 					}
@@ -329,11 +332,11 @@ func (s *balanceRegionScheduler) transferPeer(solver *solver, collector *plan.Co
 	}
 
 	balanceRegionNoReplacementCounter.Inc()
-	return nil, s.hasBalanceTarget(solver, dstStores, faultTargetIDs)
+	return nil, s.hasScoreImprovingTarget(solver, dstStores, faultTargetIDs)
 }
 
-// hasBalanceTarget checks the current candidate's scores without region-specific exclusions.
-func (s *balanceRegionScheduler) hasBalanceTarget(solver *solver, dstStores []*core.StoreInfo, faultTargetIDs map[uint64]struct{}) bool {
+// hasScoreImprovingTarget checks the current candidate's scores without region-specific exclusions.
+func (s *balanceRegionScheduler) hasScoreImprovingTarget(solver *solver, dstStores []*core.StoreInfo, faultTargetIDs map[uint64]struct{}) bool {
 	sourceScore := solver.sourceStoreScore(s.GetName())
 	for _, target := range dstStores {
 		if _, unavailable := faultTargetIDs[target.GetID()]; unavailable {
