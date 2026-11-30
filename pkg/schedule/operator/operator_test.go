@@ -442,6 +442,23 @@ func (suite *operatorTestSuite) TestCheckTimeout() {
 	}
 }
 
+func (suite *operatorTestSuite) TestLimitTimeout() {
+	re := suite.Require()
+	step := SplitRegion{StartKey: []byte("a"), EndKey: []byte("z")}
+	for _, size := range []int64{1, 1315} {
+		op := NewOperator("split", "split", 1, &metapb.RegionEpoch{}, OpSplit, size, step)
+		original := op.timeout
+		op.LimitTimeout(5 * time.Minute)
+		re.Equal(min(original, 5*time.Minute), op.timeout)
+		re.Equal(size, op.ApproximateSize)
+		re.True(op.Start())
+		op.SetStatusReachTime(STARTED, time.Now().Add(-6*time.Minute))
+		op.currentStep.Store(int32(op.Len()))
+		re.False(op.CheckTimeout())
+		re.Equal(SUCCESS, op.Status())
+	}
+}
+
 func (suite *operatorTestSuite) TestStart() {
 	re := suite.Require()
 	steps := []OpStep{
@@ -657,7 +674,6 @@ func (suite *operatorTestSuite) TestRecord() {
 	re := suite.Require()
 	operator := NewTestOperator(1, &metapb.RegionEpoch{}, OpLeader, AddLearner{ToStore: 1, PeerID: 1}, RemovePeer{FromStore: 1, PeerID: 1})
 	now := time.Now()
-	time.Sleep(time.Second)
 	ob := operator.Record(now)
 	re.Equal(now, ob.FinishTime)
 	re.Greater(ob.duration.Seconds(), time.Second.Seconds())
@@ -714,6 +730,64 @@ func TestOperatorCheckConcurrently(t *testing.T) {
 	for range 10 {
 		wg.Go(func() {
 			assert.Nil(t, op.Check(region))
+		})
+	}
+	wg.Wait()
+}
+
+// pausedAddPeer pauses IsFinish on the given region until resume is closed.
+type pausedAddPeer struct {
+	AddPeer
+	region  *core.RegionInfo
+	entered chan struct{}
+	resume  chan struct{}
+}
+
+func (s pausedAddPeer) IsFinish(region *core.RegionInfo) bool {
+	if region == s.region {
+		close(s.entered)
+		<-s.resume
+	}
+	return s.AddPeer.IsFinish(region)
+}
+
+// TestOperatorCheckDoesNotMoveBack checks that a Check with an older region does not move the
+// progress back after a Check with a newer region has finished the operator.
+func TestOperatorCheckDoesNotMoveBack(t *testing.T) {
+	re := require.New(t)
+	older := newTestRegion(1, 1, [2]uint64{1, 1}, [2]uint64{2, 2})
+	newer := older.Clone(core.WithLeader(older.GetStorePeer(2)))
+	entered, resume := make(chan struct{}), make(chan struct{})
+	addPeer := pausedAddPeer{ToStore: 2, PeerID: 2, region: older, entered: entered, resume: resume}
+	op := NewTestOperator(1, &metapb.RegionEpoch{}, OpRegion, addPeer, TransferLeader{FromStore: 1, ToStore: 2})
+	re.True(op.Start())
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// It finds the first step finished, then is paused before advancing the progress.
+		op.Check(older)
+	}()
+	<-entered
+	step := op.Check(newer)
+	close(resume)
+	<-done
+
+	re.Nil(step)
+	re.Equal(SUCCESS, op.Status())
+	re.Equal(int32(2), op.currentStep.Load())
+}
+
+func TestOperatorTotalInfluenceConcurrently(t *testing.T) {
+	region := newTestRegion(1, 1, [2]uint64{1, 1}, [2]uint64{2, 2})
+	op := NewTestOperator(1, &metapb.RegionEpoch{}, OpLeader, TransferLeader{FromStore: 1, ToStore: 2})
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			influence := NewOpInfluence()
+			op.TotalInfluence(influence, region)
+			assert.Equal(t, int64(-1), influence.GetStoreInfluence(1).LeaderCount)
+			assert.Equal(t, int64(1), influence.GetStoreInfluence(2).LeaderCount)
 		})
 	}
 	wg.Wait()

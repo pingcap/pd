@@ -17,8 +17,10 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -30,11 +32,14 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/kvproto/pkg/meta_storagepb"
 
 	bs "github.com/tikv/pd/pkg/basicserver"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 )
 
@@ -110,7 +115,7 @@ func TestWatchResumesAfterConnectionLoss(t *testing.T) {
 			var revisions []int64
 			write := func() {
 				value := strconv.Itoa(len(revisions))
-				response, err := client.Txn(ctx).Then(clientv3.OpPut("watch/reconnect/a", value), clientv3.OpPut("watch/reconnect/b", value)).Commit()
+				response, err := client.Txn(ctx).Then(clientv3.OpPut("/ms/watch/reconnect/a", value), clientv3.OpPut("/ms/watch/reconnect/b", value)).Commit()
 				re.NoError(err)
 				revisions = append(revisions, response.Header.Revision)
 			}
@@ -123,7 +128,7 @@ func TestWatchResumesAfterConnectionLoss(t *testing.T) {
 				startRevision = revisions[0]
 			}
 			if startRevision == 0 {
-				_, err := client.Put(ctx, "watch/reconnect/a", "existing")
+				_, err := client.Put(ctx, "/ms/watch/reconnect/a", "existing")
 				re.NoError(err)
 			}
 			resume := make(chan struct{})
@@ -167,7 +172,7 @@ func TestWatchResumesAfterConnectionLoss(t *testing.T) {
 			result := make(chan error, 1)
 			go func() {
 				result <- service.Watch(&meta_storagepb.WatchRequest{
-					Key: []byte("watch/reconnect/"), RangeEnd: []byte(clientv3.GetPrefixRangeEnd("watch/reconnect/")), StartRevision: startRevision, PrevKv: true,
+					Key: []byte("/ms/watch/reconnect/"), RangeEnd: []byte(clientv3.GetPrefixRangeEnd("/ms/watch/reconnect/")), StartRevision: startRevision, PrevKv: true,
 				}, &metaWatchStream{ctx: ctx, send: func(response *meta_storagepb.WatchResponse) error {
 					if response.Header.GetError() != nil {
 						compacted = response
@@ -207,7 +212,7 @@ func TestWatchResumesAfterConnectionLoss(t *testing.T) {
 			}
 			re.Len(events, len(revisions)*2)
 			for i, revision := range revisions {
-				for j, key := range []string{"watch/reconnect/a", "watch/reconnect/b"} {
+				for j, key := range []string{"/ms/watch/reconnect/a", "/ms/watch/reconnect/b"} {
 					event := events[i*2+j]
 					re.Equal(meta_storagepb.Event_PUT, event.Type)
 					re.Equal(key, string(event.Kv.Key))
@@ -226,12 +231,12 @@ func TestWatchPreservesRevisionAndPreviousValue(t *testing.T) {
 	re := require.New(t)
 	service, ctx := newWatchTestService(t, 10*time.Second)
 	client := service.manager.client
-	put, err := client.Put(ctx, "watch/key", "previous")
+	put, err := client.Put(ctx, "/ms/watch/key", "previous")
 	re.NoError(err)
-	deleted, err := client.Delete(ctx, "watch/key")
+	deleted, err := client.Delete(ctx, "/ms/watch/key")
 	re.NoError(err)
 	request := &meta_storagepb.WatchRequest{
-		Key: []byte("watch/"), RangeEnd: []byte(clientv3.GetPrefixRangeEnd("watch/")), StartRevision: put.Header.Revision, PrevKv: true,
+		Key: []byte("/ms/watch/"), RangeEnd: []byte(clientv3.GetPrefixRangeEnd("/ms/watch/")), StartRevision: put.Header.Revision, PrevKv: true,
 	}
 	completed := errors.New("received deletion")
 	var events []*meta_storagepb.Event
@@ -288,7 +293,7 @@ func TestWatchSlowConsumerPreservesEvents(t *testing.T) {
 			})
 			re.NoError(err)
 			defer watchClient.Close()
-			put, err := client.Put(ctx, "watch/slow", "0")
+			put, err := client.Put(ctx, "/ms/watch/slow", "0")
 			re.NoError(err)
 			service.manager.client = watchClient
 			const watchers, slowWatchers, updates = 32, 16, 256
@@ -302,7 +307,7 @@ func TestWatchSlowConsumerPreservesEvents(t *testing.T) {
 			results := make(chan error, watchers)
 			start := func(index int) {
 				go func() {
-					results <- service.Watch(&meta_storagepb.WatchRequest{Key: []byte("watch/slow"), StartRevision: put.Header.Revision, PrevKv: true}, &metaWatchStream{ctx: ctx, send: func(response *meta_storagepb.WatchResponse) error {
+					results <- service.Watch(&meta_storagepb.WatchRequest{Key: []byte("/ms/watch/slow"), StartRevision: put.Header.Revision, PrevKv: true}, &metaWatchStream{ctx: ctx, send: func(response *meta_storagepb.WatchResponse) error {
 						if index < slowWatchers && response.Header.GetError() != nil {
 							compactedResponses[index] = response
 						}
@@ -336,7 +341,7 @@ func TestWatchSlowConsumerPreservesEvents(t *testing.T) {
 			}
 			re.Equal(int64(1), streams.Load(), "concurrent watches must share their upstream RPC")
 			for i := 1; i < updates; i++ {
-				_, err := client.Put(ctx, "watch/slow", strconv.Itoa(i))
+				_, err := client.Put(ctx, "/ms/watch/slow", strconv.Itoa(i))
 				re.NoError(err)
 			}
 			receiveWatch(t, ctx, paused)
@@ -347,7 +352,7 @@ func TestWatchSlowConsumerPreservesEvents(t *testing.T) {
 			re.Equal(int64(1), streams.Load(), "pausing one watch must not close the shared RPC")
 			remaining := watchers
 			if compacted {
-				current, err := client.Get(ctx, "watch/slow")
+				current, err := client.Get(ctx, "/ms/watch/slow")
 				re.NoError(err)
 				_, err = client.Compact(ctx, current.Header.Revision)
 				re.NoError(err)
@@ -365,7 +370,7 @@ func TestWatchSlowConsumerPreservesEvents(t *testing.T) {
 					re.Less(index, slowWatchers)
 				}
 			}
-			_, err = client.Put(ctx, "watch/slow", strconv.Itoa(updates))
+			_, err = client.Put(ctx, "/ms/watch/slow", strconv.Itoa(updates))
 			re.NoError(err)
 			for range remaining {
 				err := receiveWatch(t, ctx, results)
@@ -405,11 +410,11 @@ func TestWatchPermissionFailureDoesNotInterruptOtherWatches(t *testing.T) {
 	re.NoError(err)
 	_, err = client.RoleAdd(ctx, "watch-reader")
 	re.NoError(err)
-	_, err = client.RoleGrantPermission(ctx, "watch-reader", "watch/allowed", "", clientv3.PermissionType(clientv3.PermRead))
+	_, err = client.RoleGrantPermission(ctx, "watch-reader", "/ms/watch/allowed", "", clientv3.PermissionType(clientv3.PermRead))
 	re.NoError(err)
 	_, err = client.UserGrantRole(ctx, "watcher", "watch-reader")
 	re.NoError(err)
-	put, err := client.Put(ctx, "watch/allowed", "before")
+	put, err := client.Put(ctx, "/ms/watch/allowed", "before")
 	re.NoError(err)
 	_, err = client.AuthEnable(ctx)
 	re.NoError(err)
@@ -425,7 +430,7 @@ func TestWatchPermissionFailureDoesNotInterruptOtherWatches(t *testing.T) {
 	completed := errors.New("received authorized update")
 	var events []*meta_storagepb.Event
 	go func() {
-		result <- service.Watch(&meta_storagepb.WatchRequest{Key: []byte("watch/allowed"), StartRevision: put.Header.Revision}, &metaWatchStream{ctx: ctx, send: func(response *meta_storagepb.WatchResponse) error {
+		result <- service.Watch(&meta_storagepb.WatchRequest{Key: []byte("/ms/watch/allowed"), StartRevision: put.Header.Revision}, &metaWatchStream{ctx: ctx, send: func(response *meta_storagepb.WatchResponse) error {
 			events = append(events, response.Events...)
 			if len(events) == 1 {
 				close(started)
@@ -438,14 +443,14 @@ func TestWatchPermissionFailureDoesNotInterruptOtherWatches(t *testing.T) {
 	}()
 	receiveWatch(t, ctx, started)
 	var denied *meta_storagepb.WatchResponse
-	err = service.Watch(&meta_storagepb.WatchRequest{Key: []byte("watch/denied")}, &metaWatchStream{ctx: ctx, send: func(response *meta_storagepb.WatchResponse) error {
+	err = service.Watch(&meta_storagepb.WatchRequest{Key: []byte("/ms/watch/denied")}, &metaWatchStream{ctx: ctx, send: func(response *meta_storagepb.WatchResponse) error {
 		denied = response
 		return nil
 	}})
 	re.ErrorContains(err, "permission denied")
 	re.NotNil(denied)
 	re.Equal(meta_storagepb.ErrorType_UNKNOWN, denied.Header.GetError().GetType())
-	_, err = root.Put(ctx, "watch/allowed", "after")
+	_, err = root.Put(ctx, "/ms/watch/allowed", "after")
 	re.NoError(err)
 	err = receiveWatch(t, ctx, result)
 	re.ErrorIs(err, completed)
@@ -462,7 +467,7 @@ func TestWatchLargeHistoricalResponse(t *testing.T) {
 	value := string(make([]byte, 1<<20))
 	var firstRevision int64
 	for i := range count {
-		put, err := client.Put(ctx, "watch/history/"+strconv.Itoa(i), value)
+		put, err := client.Put(ctx, "/ms/watch/history/"+strconv.Itoa(i), value)
 		re.NoError(err)
 		if i == 0 {
 			firstRevision = put.Header.Revision
@@ -471,7 +476,7 @@ func TestWatchLargeHistoricalResponse(t *testing.T) {
 	completed := errors.New("received historical batch")
 	var events []*meta_storagepb.Event
 	err := service.Watch(&meta_storagepb.WatchRequest{
-		Key: []byte("watch/history/"), RangeEnd: []byte(clientv3.GetPrefixRangeEnd("watch/history/")), StartRevision: firstRevision,
+		Key: []byte("/ms/watch/history/"), RangeEnd: []byte(clientv3.GetPrefixRangeEnd("/ms/watch/history/")), StartRevision: firstRevision,
 	}, &metaWatchStream{ctx: ctx, send: func(response *meta_storagepb.WatchResponse) error {
 		events = response.Events
 		return completed
@@ -479,8 +484,132 @@ func TestWatchLargeHistoricalResponse(t *testing.T) {
 	re.ErrorIs(err, completed)
 	re.Len(events, count)
 	for i, event := range events {
-		re.Equal("watch/history/"+strconv.Itoa(i), string(event.Kv.Key))
+		re.Equal("/ms/watch/history/"+strconv.Itoa(i), string(event.Kv.Key))
 		re.Equal(value, string(event.Kv.Value))
 		re.Equal(firstRevision+int64(i), event.Kv.ModRevision)
+	}
+}
+
+func TestValidateMetaStorageAccess(t *testing.T) {
+	labelPrefix := strings.TrimSuffix(keypath.RegionLabelPathPrefix(), "/")
+	for _, tc := range []struct {
+		name    string
+		key     string
+		end     string
+		allowed bool
+	}{
+		{name: "service discovery", key: "/ms/42/router/registry/address", allowed: true},
+		{name: "timestamp read", key: "/ms/42/tso/00001/gta/timestamp", allowed: true},
+		{name: "resource group", key: "resource_group/settings/default", allowed: true},
+		{name: "controller", key: "resource_group/controller", allowed: true},
+		{name: "keyspace resource group", key: "resource_group/keyspace/settings/1/default", allowed: true},
+		{name: "backup checkpoint", key: "/tidb/br-stream/storage-checkpoint/task/1", allowed: true},
+		{name: "region label", key: labelPrefix + "/rule", allowed: true},
+		{name: "region label prefix", key: labelPrefix, end: fmt.Sprintf("/pd/%d/region_labem", keypath.ClusterID()), allowed: true},
+		{name: "discovery prefix", key: "/ms/42/router/registry/", end: "/ms/42/router/registry0", allowed: true},
+		{name: "settings prefix", key: "resource_group/settings", end: "resource_group/settingt", allowed: true},
+		{name: "whole discovery namespace", key: "/ms/", end: "/ms0", allowed: true},
+		{name: "whole resource namespace", key: "resource_group/", end: "resource_group0", allowed: true},
+		{name: "backup snapshot prefix", key: "/tidb/br-stream", end: "/tidb/br-strean", allowed: true},
+		{name: "binary suffix", key: "/ms/\xff\xff", end: "/ms0", allowed: true},
+		{name: "literal dot segments", key: "/ms/../pd/42/leader", allowed: true},
+		{name: "empty key"},
+		{name: "whole keyspace", end: "\x00"},
+		{name: "root", key: "/"},
+		{name: "pd election", key: "/pd/42/leader"},
+		{name: "raft", key: "/raft/42/meta"},
+		{name: "encryption keys", key: "encryption_keys"},
+		{name: "unscoped key", key: "test"},
+		{name: "discovery lookalike", key: "/ms_evil/42"},
+		{name: "resource group lookalike", key: "resource_group_evil/settings"},
+		{name: "backup sibling", key: "/tidb/br-strean"},
+		{name: "other cluster labels", key: fmt.Sprintf("/pd/%d/region_label/rule", keypath.ClusterID()+1)},
+		{name: "region label sibling", key: fmt.Sprintf("/pd/%d/region_labem", keypath.ClusterID())},
+		{name: "cross namespace", key: "/ms/42/", end: "resource_group/settings"},
+		{name: "unbounded discovery", key: "/ms/42/", end: "\x00"},
+		{name: "unbounded resources", key: "resource_group/", end: "\x00"},
+		{name: "unbounded backup", key: "/tidb/br-stream", end: "\x00"},
+		{name: "unbounded region labels", key: labelPrefix, end: "\x00"},
+		{name: "past region label boundary", key: labelPrefix, end: fmt.Sprintf("/pd/%d/region_labem\x00", keypath.ClusterID())},
+		{name: "past exclusive boundary", key: "/ms/", end: "/ms0\x00"},
+		{name: "reversed range", key: "resource_group/z", end: "resource_group/a"},
+		{name: "empty range", key: "resource_group/a", end: "resource_group/a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateMetaStorageAccess([]byte(tc.key), []byte(tc.end))
+			if tc.allowed {
+				require.NoError(t, err)
+			} else {
+				require.Equal(t, codes.PermissionDenied, status.Code(err))
+			}
+		})
+	}
+}
+
+func TestValidateMetaStorageWriteAccess(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		key     string
+		allowed bool
+	}{
+		{name: "timestamp", key: keypath.TimestampPath(1)},
+		{name: "default tso primary", key: "/ms/42/tso/00000/primary"},
+		{name: "service registry", key: "/ms/42/router/registry/address"},
+		{name: "discovery root", key: "/ms/"},
+		{name: "binary discovery suffix", key: "/ms/\xff"},
+		{name: "controller", key: "resource_group/controller"},
+		{name: "resource group settings", key: "resource_group/settings/default"},
+		{name: "resource group state", key: "resource_group/states/default"},
+		{name: "keyspace resource group", key: "resource_group/keyspace/settings/42/default"},
+		{name: "backup checkpoint", key: "/tidb/br-stream/storage-checkpoint/task/1", allowed: true},
+		{name: "backup prefix", key: "/tidb/br-stream", allowed: true},
+		{name: "backup sibling", key: "/tidb/br-strean"},
+		{name: "region label", key: keypath.RegionLabelPathPrefix() + "rule"},
+		{name: "outside allowed namespaces", key: "/pd/42/leader"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateMetaStorageWriteAccess([]byte(tc.key))
+			if tc.allowed {
+				require.NoError(t, err)
+			} else {
+				require.Equal(t, codes.PermissionDenied, status.Code(err))
+			}
+		})
+	}
+}
+
+func TestValidateMetaStorageAccessClusterID(t *testing.T) {
+	previousID := keypath.ClusterID()
+	t.Cleanup(func() { keypath.SetClusterID(previousID) })
+	keypath.SetClusterID(42)
+	require.NoError(t, validateMetaStorageAccess([]byte("/pd/42/region_label/rule"), nil))
+
+	keypath.SetClusterID(43)
+	require.Equal(t, codes.PermissionDenied, status.Code(validateMetaStorageAccess([]byte("/pd/42/region_label/rule"), nil)))
+	require.NoError(t, validateMetaStorageAccess([]byte("/pd/43/region_label/rule"), nil))
+}
+
+func TestValidateMetaStorageAccessAllocations(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, end string
+		write          bool
+	}{
+		{name: "read key", key: "/ms/" + strings.Repeat("x", 4096)},
+		{name: "read range", key: "/ms/", end: "/ms/" + strings.Repeat("x", 4096)},
+		{name: "write key", key: "/tidb/br-stream/" + strings.Repeat("x", 4096), write: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, end := []byte(tc.key), []byte(tc.end)
+			var err error
+			allocations := testing.AllocsPerRun(100, func() {
+				if tc.write {
+					err = validateMetaStorageWriteAccess(key)
+				} else {
+					err = validateMetaStorageAccess(key, end)
+				}
+			})
+			require.NoError(t, err)
+			require.Zero(t, allocations)
+		})
 	}
 }

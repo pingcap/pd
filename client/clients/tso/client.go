@@ -145,6 +145,7 @@ func (c *Cli) GetRequestPool() *sync.Pool {
 // Setup initializes the TSO client.
 func (c *Cli) Setup() {
 	// Daemon goroutine to update the connectionCtxs periodically and handle the `connectionCtxs` update event.
+	c.wg.Add(1)
 	go c.connectionCtxsUpdater()
 	if err := c.svcDiscovery.CheckMemberChanged(); err != nil {
 		log.Warn("[tso] failed to check member changed", errs.ZapError(err))
@@ -278,6 +279,7 @@ func (c *Cli) backupClientConn() (*grpc.ClientConn, string) {
 
 // connectionCtxsUpdater updates the `connectionCtxs` regularly.
 func (c *Cli) connectionCtxsUpdater() {
+	defer c.wg.Done()
 	log.Info("[tso] start tso connection contexts updater")
 
 	var updateTicker = &time.Ticker{}
@@ -435,6 +437,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 					return nil
 				}
 				// the goroutine is used to check the network and change back to the original stream
+				c.wg.Add(1)
 				go c.checkLeader(ctx, cancel, forwardedHostTrim, addr, url)
 				metrics.RequestForwarded.WithLabelValues(forwardedHostTrim, addr).Set(1)
 				return nil
@@ -450,6 +453,7 @@ func (c *Cli) checkLeader(
 	forwardCancel context.CancelFunc,
 	forwardedHostTrim, addr, url string,
 ) {
+	defer c.wg.Done()
 	defer func() {
 		// cancel the forward stream
 		forwardCancel()
@@ -483,6 +487,8 @@ func (c *Cli) checkLeader(
 					log.Info("[tso] recover the original tso stream since the network has become normal", zap.String("url", url))
 					if !c.conCtxMgr.CleanAllAndStore(cctx, cancel, url, stream) {
 						cancel()
+					} else {
+						failpoint.InjectCall("afterTSOLeaderStreamRecovery")
 					}
 					return
 				}
@@ -597,6 +603,8 @@ func (c *Cli) tryCreateTSODispatcher() {
 }
 
 // DispatchRequest will send the TSO request to the corresponding TSO dispatcher.
+// A non-nil error means the caller must complete the request. A nil error means
+// push or the dispatcher owns completion, including cancellation and shutdown.
 func (c *Cli) DispatchRequest(request *Request) (bool, error) {
 	if c.getDispatcher() == nil {
 		err := errs.ErrClientGetTSO.FastGenByArgs("tso dispatcher is not ready")
@@ -623,17 +631,6 @@ func (c *Cli) DispatchRequest(request *Request) (bool, error) {
 			time.Sleep(time.Second)
 		})
 		c.getDispatcher().push(request)
-	}
-	// Check the contexts again to make sure the request is not been sent to a closed dispatcher.
-	// Never retry on these conditions to prevent unexpected data race.
-	select {
-	case <-request.requestCtx.Done():
-		return false, request.requestCtx.Err()
-	case <-request.clientCtx.Done():
-		return false, request.clientCtx.Err()
-	case <-c.ctx.Done():
-		return false, c.ctx.Err()
-	default:
 	}
 	return false, nil
 }

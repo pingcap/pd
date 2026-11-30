@@ -15,18 +15,26 @@
 package cluster_test
 
 import (
+	"context"
+	"math"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/suite"
+	"go.uber.org/zap/zapcore"
+	"google.golang.org/grpc"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
+	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/utils/grpcutil"
+	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/pkg/versioninfo"
 	"github.com/tikv/pd/tests"
 )
 
@@ -88,6 +96,79 @@ func (s *raftClusterTestSuite) TestAskSplit() {
 	s.env.RunTestInNonMicroserviceEnv(s.checkAskSplit)
 }
 
+func (s *raftClusterTestSuite) TestAskBatchSplitCountAdmission() {
+	env := tests.NewSchedulingTestEnvironment(s.T())
+	env.PDCount = 2
+	const responseLimit = 8 << 20
+	defer env.Cleanup()
+	env.RunTest(func(cluster *tests.TestCluster) {
+		re := s.Require()
+		// Cluster initialization may replace the global logger, so adjust its level
+		// after startup to avoid logging every ID in the boundary response.
+		oldLevel := log.GetLevel()
+		log.SetLevel(zapcore.ErrorLevel)
+		defer log.SetLevel(oldLevel)
+		leader := cluster.GetLeaderServer()
+		re.NoError(leader.GetServer().SetClusterVersion(versioninfo.MinSupportedVersion(versioninfo.BatchSplit).String()))
+		regions := leader.GetRegions()
+		re.NotEmpty(regions)
+		// Exercise ten-byte IDs and three peers, whose accepted boundary response
+		// exceeds the default gRPC receive limit when PD forwards to scheduling.
+		regions[0] = regions[0].Clone(core.SetPeers([]*metapb.Peer{{Id: 11, StoreId: 1}, {Id: 22, StoreId: 2}, {Id: 33, StoreId: 3}}))
+		leader.GetRaftCluster().PutRegion(regions[0])
+		re.NoError(leader.GetAllocator().SetBase(1 << 63))
+		region := regions[0].GetMeta()
+		if primary := cluster.GetSchedulingPrimaryServer(); primary != nil {
+			primary.GetCluster().PutRegion(regions[0])
+		}
+		for _, target := range cluster.GetServers() {
+			requestCtx := s.T().Context()
+			if target != leader {
+				re.Nil(target.GetRaftCluster())
+				requestCtx = grpcutil.BuildForwardContext(requestCtx, leader.GetAddr())
+			}
+			client, conn := testutil.MustNewGrpcClient(re, target.GetAddr())
+			defer conn.Close()
+			request := &pdpb.AskBatchSplitRequest{
+				Header: testutil.NewRequestHeader(leader.GetClusterID()),
+				Region: region,
+			}
+			for _, count := range []uint32{131073, math.MaxUint32} {
+				request.SplitCount = count
+				ctx, cancel := context.WithTimeout(requestCtx, 10*time.Second)
+				resp, err := client.AskBatchSplit(ctx, request, grpc.MaxCallRecvMsgSize(responseLimit))
+				cancel()
+				re.NoError(err)
+				re.Contains(resp.GetHeader().GetError().GetMessage(), "exceeds maximum")
+				re.Empty(resp.GetIds())
+			}
+			// The boundary batch performs per-ID allocation and etcd writes; its
+			// duration depends on CI load. Bound it by the test timeout instead.
+			for _, count := range []uint32{0, 131072, 1} {
+				request.SplitCount = count
+				resp, err := client.AskBatchSplit(requestCtx, request, grpc.MaxCallRecvMsgSize(responseLimit))
+				re.NoError(err)
+				re.Nil(resp.GetHeader().GetError())
+				re.Len(resp.GetIds(), int(count))
+				if count == core.MaxBatchSplitCount {
+					re.Greater(resp.Size(), 4<<20)
+					re.LessOrEqual(resp.Size(), responseLimit)
+				}
+				var previous uint64
+				for _, split := range resp.GetIds() {
+					re.Greater(split.GetNewRegionId(), previous)
+					previous = split.GetNewRegionId()
+					re.Len(split.GetNewPeerIds(), len(region.GetPeers()))
+					for _, peer := range split.GetNewPeerIds() {
+						re.Greater(peer, previous)
+						previous = peer
+					}
+				}
+			}
+		}
+	})
+}
+
 func (s *raftClusterTestSuite) checkAskSplit(cluster *tests.TestCluster) {
 	re := s.Require()
 	leaderServer := cluster.GetLeaderServer()
@@ -131,8 +212,7 @@ func (s *raftClusterTestSuite) checkAskSplit(cluster *tests.TestCluster) {
 	_, err = rc.HandleAskBatchSplit(req1)
 	re.ErrorIs(err, errs.ErrSchedulerTiKVSplitDisabled)
 	re.NoError(leaderServer.GetServer().SaveTTLConfig(map[string]any{"schedule.enable-tikv-split-region": 0}, 0))
-	// wait ttl config takes effect
-	time.Sleep(time.Second)
+	testutil.Eventually(re, leaderServer.GetPersistOptions().IsTikvRegionSplitEnabled)
 
 	_, err = rc.HandleAskSplit(req)
 	re.NoError(err)

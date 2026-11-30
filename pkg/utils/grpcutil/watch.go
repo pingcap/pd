@@ -18,6 +18,8 @@ import (
 	"context"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
+
+	"github.com/pingcap/errors"
 )
 
 // ForwardEtcdWatch forwards complete responses synchronously. A slow sender
@@ -45,6 +47,9 @@ func forwardEtcdWatchAttempt(ctx context.Context, client *clientv3.Client, key s
 	watch := client.Watch(watchCtx, key, watchOpts...)
 	created, ok := <-watch
 	if !ok {
+		if ctx.Err() == nil && client.Ctx().Err() == nil {
+			return false, errors.New("watch channel closed unexpectedly")
+		}
 		return false, nil
 	}
 	if watchErr := created.Err(); watchErr != nil {
@@ -106,6 +111,9 @@ func forwardEtcdWatchAttempt(ctx context.Context, client *clientv3.Client, key s
 		} else {
 			*revision = max(*revision, response.Header.Revision+1)
 		}
+	}
+	if !paused && ctx.Err() == nil && client.Ctx().Err() == nil {
+		return false, errors.New("watch channel closed unexpectedly")
 	}
 	return paused, nil
 }

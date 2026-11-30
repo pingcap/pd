@@ -35,6 +35,7 @@ const (
 	RawTxnCmpGreater
 	RawTxnCmpExists
 	RawTxnCmpNotExists
+	RawTxnCmpModRevisionEqual
 )
 
 // nolint:revive
@@ -49,8 +50,10 @@ const (
 type RawTxnCondition struct {
 	Key     string
 	CmpType RawTxnCmpType
-	// The value to compare with. It's not used when CmpType is RawTxnCmpExists or RawTxnCmpNotExists.
+	// The value to compare with for value comparisons.
 	Value string
+	// The key modification revision to compare with when CmpType is RawTxnCmpModRevisionEqual.
+	ModRevision int64
 }
 
 // RawTxnOp represents an operation in a RawTxn's `Then` or `Else` branch and will be executed according to
@@ -67,8 +70,9 @@ type RawTxnOp struct {
 
 // KeyValuePair represents a pair of key and value.
 type KeyValuePair struct {
-	Key   string
-	Value string
+	Key         string
+	Value       string
+	ModRevision int64
 }
 
 // RawTxnResponseItem represents a single result of a read operation in a RawTxn.
@@ -131,7 +135,18 @@ type Txn interface {
 // detects same-value rewrites as conflicts.
 type RevisionTxn interface {
 	Txn
-	LoadWithRevision(key string) (string, error)
+	// LoadWithRevision returns the value and its mod revision, or revision zero if absent.
+	LoadWithRevision(key string) (string, int64, error)
+}
+
+// LoadWithRevision loads a value and its modification revision when supported by txn.
+// Transactions without revision support return revision zero.
+func LoadWithRevision(txn Txn, key string) (string, int64, error) {
+	if revisionTxn, ok := txn.(RevisionTxn); ok {
+		return revisionTxn.LoadWithRevision(key)
+	}
+	value, err := txn.Load(key)
+	return value, 0, err
 }
 
 // ConditionalTxnRunner runs a transaction with additional etcd comparisons.

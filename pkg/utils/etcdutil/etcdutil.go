@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -146,6 +147,39 @@ func queryEtcdMembers(ctx context.Context, client *clientv3.Client, linearizable
 		return (*clientv3.MemberListResponse)(resp), errs.ErrEtcdMemberList.Wrap(err).GenWithStackByCause()
 	}
 	return (*clientv3.MemberListResponse)(resp), nil
+}
+
+// ScanEtcdLeader probes the members in order and calls found for each one that
+// reports itself as the etcd leader, until found returns true.
+//
+// Each Status request is bounded by timeout. The etcd client waits for a stopped
+// member to become ready, so without the bound the scan could never reach the
+// members after it.
+func ScanEtcdLeader(
+	ctx context.Context,
+	maintenance clientv3.Maintenance,
+	members []*etcdserverpb.Member,
+	timeout time.Duration,
+	found func(member *etcdserverpb.Member, status *clientv3.StatusResponse) bool,
+) {
+	for _, member := range members {
+		if len(member.GetClientURLs()) == 0 { // This member is not started yet.
+			log.Info("member is not started yet", zap.String("member-id", strconv.FormatUint(member.GetID(), 16)))
+			continue
+		}
+		endpoint := member.ClientURLs[0]
+		statusCtx, cancel := context.WithTimeout(ctx, timeout)
+		status, err := maintenance.Status(statusCtx, endpoint)
+		cancel()
+		if err != nil {
+			log.Info("failed to get status of member",
+				zap.String("member-id", strconv.FormatUint(member.GetID(), 16)), zap.String("endpoint", endpoint), errs.ZapError(err))
+			continue
+		}
+		if status.Leader == member.GetID() && found(member, status) {
+			return
+		}
+	}
 }
 
 // RemoveEtcdMember removes a member by the given id.
@@ -639,7 +673,13 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 					zap.Int64("revision", revision), zap.String("name", lw.name), zap.String("key", lw.key))
 				continue
 			}
-		case wresp := <-watchChan:
+		case wresp, ok := <-watchChan:
+			if !ok {
+				if ctx.Err() != nil {
+					return revision, nil
+				}
+				return revision, errs.ErrEtcdWatcherCancel.FastGen("watch channel closed")
+			}
 			failpoint.Inject("watchChanBlock", func() {
 				// watchChanBlock is used to simulate the case that the watchChan is blocked for a long time.
 				// So we discard these responses when the failpoint is injected.
@@ -667,10 +707,13 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 				log.Error("watcher is canceled in watch loop", errs.ZapError(errs.ErrEtcdWatcherCancel, err),
 					zap.Int64("revision", revision), zap.String("name", lw.name), zap.String("key", lw.key))
 				return revision, err
-			} else if wresp.IsProgressNotify() {
+			}
+			if len(wresp.Events) == 0 {
 				revision = max(revision, wresp.Header.Revision+1)
-				log.Debug("watcher receives progress notify in watch loop",
-					zap.Int64("revision", revision), zap.String("name", lw.name), zap.String("key", lw.key))
+				if wresp.IsProgressNotify() {
+					log.Debug("watcher receives progress notify in watch loop",
+						zap.Int64("revision", revision), zap.String("name", lw.name), zap.String("key", lw.key))
+				}
 				goto watchChanLoop
 			}
 			if err := lw.preEventsFn(wresp.Events); err != nil {
@@ -691,7 +734,7 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 						}
 						log.Debug("put successfully in watch loop", zap.String("name", lw.name),
 							zap.ByteString("key", event.Kv.Key),
-							zap.ByteString("value", event.Kv.Value))
+							logutil.ZapRedactByteString("value", event.Kv.Value))
 					}
 				case clientv3.EventTypeDelete:
 					if err := lw.deleteFn(event.Kv); err != nil {
@@ -743,7 +786,10 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 					}
 				}
 			}
-			revision = wresp.Header.Revision + 1
+			// For batched history, the header can be ahead of the last event.
+			// Resume after the last event so a new watch still sees later batches.
+			lastEvent := wresp.Events[len(wresp.Events)-1]
+			revision = max(revision, lastEvent.Kv.ModRevision+1)
 		}
 		goto watchChanLoop // Use goto to avoid creating a new watchChan
 	}
@@ -901,13 +947,13 @@ func (lw *LoopWatcher) load(ctx context.Context) (nextRevision int64, err error)
 						callbackErr = putErr
 					}
 					log.Warn("put failed in watch loop when loading consistent snapshot", zap.String("name", lw.name), zap.String("watch-key", lw.key),
-						zap.ByteString("key", item.Key), zap.ByteString("value", item.Value), zap.Error(putErr))
+						zap.ByteString("key", item.Key), logutil.ZapRedactByteString("value", item.Value), zap.Error(putErr))
 				} else {
 					if lw.reconcileDeletedKeys {
 						snapshotKeys[string(item.Key)] = struct{}{}
 					}
 					log.Debug("put successfully in watch loop when loading", zap.String("name", lw.name), zap.String("watch-key", lw.key),
-						zap.ByteString("key", item.Key), zap.ByteString("value", item.Value))
+						zap.ByteString("key", item.Key), logutil.ZapRedactByteString("value", item.Value))
 				}
 			}
 			// Note: if there are no keys in etcd, the resp.More is false. It also means the load is finished.
@@ -938,10 +984,10 @@ func (lw *LoopWatcher) load(ctx context.Context) (nextRevision int64, err error)
 			err = lw.putFn(item)
 			if err != nil {
 				log.Error("put failed in watch loop when loading", zap.String("name", lw.name), zap.String("watch-key", lw.key),
-					zap.ByteString("key", item.Key), zap.ByteString("value", item.Value), zap.Error(err))
+					zap.ByteString("key", item.Key), logutil.ZapRedactByteString("value", item.Value), zap.Error(err))
 			} else {
 				log.Debug("put successfully in watch loop when loading", zap.String("name", lw.name), zap.String("watch-key", lw.key),
-					zap.ByteString("key", item.Key), zap.ByteString("value", item.Value))
+					zap.ByteString("key", item.Key), logutil.ZapRedactByteString("value", item.Value))
 			}
 		}
 		// Note: if there are no keys in etcd, the resp.More is false. It also means the load is finished.

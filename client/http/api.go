@@ -91,8 +91,9 @@ const (
 	GetKeyspaceMetaByName = "/pd/api/v2/keyspaces/%s"
 	GetKeyspaceMetaByID   = "/pd/api/v2/keyspaces/id/%d"
 	// Affinity
-	AffinityGroups    = "/pd/api/v2/affinity-groups"
-	AffinityGroupByID = "/pd/api/v2/affinity-groups/%s"
+	AffinityGroups      = "/pd/api/v2/affinity-groups"
+	AffinityGroupByID   = "/pd/api/v2/affinity-groups/%s"
+	AffinityGroupPolicy = "/pd/api/v2/affinity-groups/%s/policy"
 )
 
 // RegionByID returns the path of PD HTTP API to get region by ID.
@@ -122,6 +123,16 @@ func RegionsReplicatedByKeyRange(keyRange *KeyRange) string {
 	startKeyStr, endKeyStr := keyRange.EscapeAsHexStr()
 	return fmt.Sprintf("%s?startKey=%s&endKey=%s",
 		regionsReplicated, startKeyStr, endKeyStr)
+}
+
+// AffinityGroupByIDPath returns the endpoint for one escaped group ID.
+func AffinityGroupByIDPath(groupID string) string {
+	return fmt.Sprintf(AffinityGroupByID, url.PathEscape(groupID))
+}
+
+// AffinityGroupPolicyByIDPath returns the policy endpoint for one escaped group ID.
+func AffinityGroupPolicyByIDPath(groupID string) string {
+	return fmt.Sprintf(AffinityGroupPolicy, url.PathEscape(groupID))
 }
 
 // RegionSiblingsByID returns the path of PD HTTP API to get sibling regions by ID.
