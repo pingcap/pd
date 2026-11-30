@@ -32,13 +32,11 @@ import (
 	"github.com/tikv/pd/pkg/utils/syncutil"
 )
 
-// RegionInfoProvider is an interface to provide the region information.
+// RegionInfoProvider provides region and store information for region statistics.
 type RegionInfoProvider interface {
 	// GetRegion returns the region information according to the given region ID.
 	GetRegion(regionID uint64) *core.RegionInfo
-}
-
-type storeInfoProvider interface {
+	// GetStore returns the store information according to the given store ID.
 	GetStore(storeID uint64) *core.StoreInfo
 }
 
@@ -100,7 +98,6 @@ type RegionInfoWithTS struct {
 type RegionStatistics struct {
 	syncutil.RWMutex
 	rip         RegionInfoProvider
-	stores      storeInfoProvider
 	conf        sc.CheckerConfigProvider
 	stats       map[RegionStatisticType]map[uint64]any
 	index       map[uint64]RegionStatisticType
@@ -120,8 +117,6 @@ func NewRegionStatistics(
 		stats:       make(map[RegionStatisticType]map[uint64]any),
 		index:       make(map[uint64]RegionStatisticType),
 	}
-	// Providers without store information retain the region-only checks.
-	r.stores, _ = rip.(storeInfoProvider)
 	for _, typ := range regionStatisticTypes {
 		r.stats[typ] = make(map[uint64]any)
 	}
@@ -176,17 +171,15 @@ func (r *RegionStatistics) RegionStatsNeedUpdate(region *core.RegionInfo) bool {
 		hasType(ExtraPeer) != (len(region.GetPeers()) > desiredReplicas) {
 		return true
 	}
-	if r.stores != nil {
-		offline := false
-		for _, peer := range region.GetPeers() {
-			if store := r.stores.GetStore(peer.GetStoreId()); store != nil && store.IsRemoving() {
-				offline = true
-				break
-			}
+	offline := false
+	for _, peer := range region.GetPeers() {
+		if store := r.rip.GetStore(peer.GetStoreId()); store != nil && store.IsRemoving() {
+			offline = true
+			break
 		}
-		if hasType(OfflinePeer) != offline {
-			return true
-		}
+	}
+	if hasType(OfflinePeer) != offline {
+		return true
 	}
 	if hasType(OversizedRegion) !=
 		region.IsOversized(int64(r.conf.GetRegionMaxSize()), int64(r.conf.GetRegionMaxKeys())) {
