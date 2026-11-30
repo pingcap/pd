@@ -1544,18 +1544,12 @@ func TestPolicyUpdateOnEmptyTargetPreservesAndRevalidatesLocalTarget(t *testing.
 		oldPolicy  BalancePolicy
 		newPolicy  BalancePolicy
 		watchFirst bool
-		noRevision bool
 		reject     bool
-		coalesce   bool
-		queued     bool
 	}{
 		{name: "unset to fixed, reply first", newPolicy: BalancePolicyFixed},
 		{name: "unset to fixed, watch first", newPolicy: BalancePolicyFixed, watchFirst: true},
-		{name: "auto to fixed without revision", oldPolicy: BalancePolicyAuto, newPolicy: BalancePolicyFixed, noRevision: true},
 		{name: "fixed to auto", oldPolicy: BalancePolicyFixed, newPolicy: BalancePolicyAuto},
 		{name: "rejected on revalidation", newPolicy: BalancePolicyFixed, reject: true},
-		{name: "coalesced policy updates", oldPolicy: BalancePolicyAuto, newPolicy: BalancePolicyFixed, coalesce: true},
-		{name: "drops queued candidate on policy mismatch", newPolicy: BalancePolicyFixed, queued: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1568,21 +1562,12 @@ func TestPolicyUpdateOnEmptyTargetPreservesAndRevalidatesLocalTarget(t *testing.
 				pd.storage = store
 				test := newTargetTestWithStorage(t, t.Context(), pd.store)
 				test.checkGroupsAvailability()
-				if tc.noRevision {
-					test.SyncGroupFromEtcd(pd.stored("g"))
-				} else {
-					test.SyncGroupFromEtcdWithRevision(pd.stored("g"), 1)
-				}
+				test.SyncGroupFromEtcdWithRevision(pd.stored("g"), 1)
 				var replies []GroupTargetsResponse
 				var stateAfterWatch *GroupState
-				var queued []observedTarget
 				test.useWriter(func(ctx context.Context, targets []GroupTarget) (GroupTargetsResponse, error) {
 					if len(test.calls) == 1 {
-						if !tc.queued {
-							return GroupTargetsResponse{}, ErrTargetWriterUnsupported
-						}
-						test.ObserveAvailableRegion(targetRegion(3, 4), test.GetAffinityGroupState("g"))
-						queued = test.pendingTargets["g"]
+						return GroupTargetsResponse{}, ErrTargetWriterUnsupported
 					}
 					if len(test.calls) == 3 {
 						stateAfterWatch = test.GetAffinityGroupState("g")
@@ -1595,39 +1580,9 @@ func TestPolicyUpdateOnEmptyTargetPreservesAndRevalidatesLocalTarget(t *testing.
 					return resp, err
 				})
 
-				if tc.queued {
-					_, err := pd.UpdateAffinityGroupPolicy("g", tc.newPolicy)
-					test.NoError(err)
-					store.revision++
-					test.observe("g", 1, 2)
-					test.Len(queued, 1)
-					test.Equal([]uint64{3, 4}, queued[0].target.VoterStoreIDs)
-					test.Equal([]string{"g"}, replies[0].PolicyMismatchGroupIDs)
-					test.Empty(test.pendingTargetIDs)
-					test.Empty(test.pendingTargets)
-					test.SyncGroupFromEtcdWithRevision(pd.stored("g"), 2)
-					test.observe("g", 2, 3)
-					test.Len(test.calls, 2)
-					test.Equal([]string{"g"}, replies[1].WrittenGroupIDs)
-					test.Equal([]uint64{2, 3}, pd.stored("g").VoterStoreIDs)
-					return
-				}
-
 				test.observe("g", 1, 2)
 				local := test.GetAffinityGroupState("g")
 				test.True(local.HasUnpersistedTarget())
-				if tc.noRevision {
-					stored := local.groupInfoPtr.storedGroup()
-					stored.BalancePolicy = tc.newPolicy
-					test.SyncGroupFromEtcd(&stored)
-					after := test.GetAffinityGroupState("g")
-					test.Equal(local.groupInfoPtr, after.groupInfoPtr)
-					test.Equal(local.affinityVer, after.affinityVer)
-					test.True(after.HasUnpersistedTarget())
-					test.Equal(tc.newPolicy, after.BalancePolicy)
-					test.Equal(tc.newPolicy, after.groupInfoPtr.storedGroup().BalancePolicy)
-					return
-				}
 
 				time.Sleep(time.Second)
 				_, err := pd.UpdateAffinityGroupPolicy("g", tc.newPolicy)
@@ -1645,20 +1600,6 @@ func TestPolicyUpdateOnEmptyTargetPreservesAndRevalidatesLocalTarget(t *testing.
 
 				if tc.reject {
 					pd.applyStoreConditions(map[uint64]storeCondition{1: storeBusy})
-				}
-				if tc.coalesce {
-					_, err = pd.UpdateAffinityGroupPolicy("g", tc.oldPolicy)
-					pd.NoError(err)
-					store.revision++
-					stored := pd.stored("g")
-					test.SyncGroupFromEtcdWithRevision(stored, store.revision)
-					synctest.Wait()
-					test.Len(test.calls, 2)
-					reconciled := test.GetAffinityGroupState("g")
-					test.False(reconciled.HasUnpersistedTarget())
-					test.Equal(*stored, reconciled.Group)
-					test.Greater(reconciled.affinityVer, local.affinityVer)
-					return
 				}
 				if !tc.watchFirst {
 					test.SyncGroupFromEtcdWithRevision(pd.stored("g"), 2)
@@ -1691,4 +1632,119 @@ func TestPolicyUpdateOnEmptyTargetPreservesAndRevalidatesLocalTarget(t *testing.
 			})
 		})
 	}
+}
+
+func TestPolicyMetadataSyncWithoutRevisionPreservesLocalTarget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pd := newTargetTest(t, "g")
+		_, err := pd.UpdateAffinityGroupPolicy("g", BalancePolicyAuto)
+		pd.NoError(err)
+		test := newTargetTestWithStorage(t, t.Context(), pd.store)
+		test.checkGroupsAvailability()
+		test.SyncGroupFromEtcd(pd.stored("g"))
+		test.useWriter(func(context.Context, []GroupTarget) (GroupTargetsResponse, error) {
+			return GroupTargetsResponse{}, ErrTargetWriterUnsupported
+		})
+
+		test.observe("g", 1, 2)
+		local := test.GetAffinityGroupState("g")
+		test.True(local.HasUnpersistedTarget())
+		stored := local.groupInfoPtr.storedGroup()
+		stored.BalancePolicy = BalancePolicyFixed
+		test.SyncGroupFromEtcd(&stored)
+
+		after := test.GetAffinityGroupState("g")
+		test.Equal(local.groupInfoPtr, after.groupInfoPtr)
+		test.Equal(local.affinityVer, after.affinityVer)
+		test.True(after.HasUnpersistedTarget())
+		test.Equal(BalancePolicyFixed, after.BalancePolicy)
+		test.Equal(BalancePolicyFixed, after.groupInfoPtr.storedGroup().BalancePolicy)
+	})
+}
+
+func TestCoalescedPolicyUpdatesRestoreStoredTarget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pd := newTargetTest(t, "g")
+		_, err := pd.UpdateAffinityGroupPolicy("g", BalancePolicyAuto)
+		pd.NoError(err)
+		store := &revisionedTargetStorage{AffinityStorage: pd.store, revision: 1}
+		pd.storage = store
+		test := newTargetTestWithStorage(t, t.Context(), pd.store)
+		test.checkGroupsAvailability()
+		test.SyncGroupFromEtcdWithRevision(pd.stored("g"), 1)
+		var reply GroupTargetsResponse
+		test.useWriter(func(ctx context.Context, targets []GroupTarget) (GroupTargetsResponse, error) {
+			if len(test.calls) == 1 {
+				return GroupTargetsResponse{}, ErrTargetWriterUnsupported
+			}
+			resp, err := pd.UpdateAffinityGroupTargets(ctx, targets)
+			reply = resp
+			return resp, err
+		})
+
+		test.observe("g", 1, 2)
+		local := test.GetAffinityGroupState("g")
+		test.True(local.HasUnpersistedTarget())
+		time.Sleep(time.Second)
+		_, err = pd.UpdateAffinityGroupPolicy("g", BalancePolicyFixed)
+		pd.NoError(err)
+		store.revision++
+		failures := testutil.ToFloat64(targetWriteFailureCounter)
+		test.observe("g", 1, 2)
+		test.Equal([]string{"g"}, reply.PolicyMismatchGroupIDs)
+		test.Equal(local, test.GetAffinityGroupState("g"))
+		test.observe("g", 2, 3)
+		test.Len(test.calls, 2)
+		test.Equal(failures, testutil.ToFloat64(targetWriteFailureCounter))
+
+		_, err = pd.UpdateAffinityGroupPolicy("g", BalancePolicyAuto)
+		pd.NoError(err)
+		store.revision++
+		stored := pd.stored("g")
+		test.SyncGroupFromEtcdWithRevision(stored, store.revision)
+		synctest.Wait()
+		test.Len(test.calls, 2)
+		reconciled := test.GetAffinityGroupState("g")
+		test.False(reconciled.HasUnpersistedTarget())
+		test.Equal(*stored, reconciled.Group)
+		test.Greater(reconciled.affinityVer, local.affinityVer)
+	})
+}
+
+func TestPolicyMismatchDropsQueuedTarget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pd := newTargetTest(t, "g")
+		store := &revisionedTargetStorage{AffinityStorage: pd.store, revision: 1}
+		pd.storage = store
+		test := newTargetTestWithStorage(t, t.Context(), pd.store)
+		test.checkGroupsAvailability()
+		test.SyncGroupFromEtcdWithRevision(pd.stored("g"), 1)
+		var replies []GroupTargetsResponse
+		var queued []observedTarget
+		test.useWriter(func(ctx context.Context, targets []GroupTarget) (GroupTargetsResponse, error) {
+			if len(test.calls) == 1 {
+				test.ObserveAvailableRegion(targetRegion(3, 4), test.GetAffinityGroupState("g"))
+				queued = test.pendingTargets["g"]
+			}
+			resp, err := pd.UpdateAffinityGroupTargets(ctx, targets)
+			replies = append(replies, resp)
+			return resp, err
+		})
+
+		_, err := pd.UpdateAffinityGroupPolicy("g", BalancePolicyFixed)
+		test.NoError(err)
+		store.revision++
+		test.observe("g", 1, 2)
+		test.Len(queued, 1)
+		test.Equal([]uint64{3, 4}, queued[0].target.VoterStoreIDs)
+		test.Equal([]string{"g"}, replies[0].PolicyMismatchGroupIDs)
+		test.Empty(test.pendingTargetIDs)
+		test.Empty(test.pendingTargets)
+
+		test.SyncGroupFromEtcdWithRevision(pd.stored("g"), 2)
+		test.observe("g", 2, 3)
+		test.Len(test.calls, 2)
+		test.Equal([]string{"g"}, replies[1].WrittenGroupIDs)
+		test.Equal([]uint64{2, 3}, pd.stored("g").VoterStoreIDs)
+	})
 }
