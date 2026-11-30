@@ -1102,10 +1102,13 @@ func (lw *LoopWatcher) SetAtomicLoadCallbacks() {
 	lw.atomicLoadCallbacks = true
 }
 
-// SetLoadCallbacks runs callbacks around each consistent full load. The after
-// callback receives whether the snapshot read and all item callbacks completed.
-// It must be called before StartWatchLoop.
-func (lw *LoopWatcher) SetLoadCallbacks(before func(), after func(complete bool)) {
+// SetSnapshotCallbacks enables revision-consistent full loads, atomic load
+// callbacks, and reloading after compaction. The before callback runs before
+// each load; after reports whether the snapshot read and all item callbacks
+// completed. It must be called before StartWatchLoop.
+func (lw *LoopWatcher) SetSnapshotCallbacks(before func(), after func(complete bool)) {
+	lw.SetReloadOnCompaction()
+	lw.SetAtomicLoadCallbacks()
 	lw.beforeLoadFn, lw.afterLoadFn = before, after
 }
 

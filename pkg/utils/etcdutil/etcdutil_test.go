@@ -1188,9 +1188,7 @@ func (suite *loopWatcherTestSuite) TestWatcherAtomicLoadCallbacksDiscardIncomple
 		},
 		true, /* withPrefix */
 	)
-	watcher.SetConsistentLoad()
-	watcher.SetAtomicLoadCallbacks()
-	watcher.SetLoadCallbacks(func() { started = true }, func(complete bool) { completed = complete })
+	watcher.SetSnapshotCallbacks(func() { started = true }, func(complete bool) { completed = complete })
 	watcher.SetLoadBatchSize(1)
 
 	_, err := watcher.load(ctx)

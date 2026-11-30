@@ -124,13 +124,12 @@ func (rw *Watcher) initializeKeyspaceMetaWatcher() error {
 		}
 		return nil
 	}
-	enqueueSuspectRanges := func() {
-		for _, meta := range staged {
+	enqueueSuspectRanges := func(metas []*keyspacepb.KeyspaceMeta) {
+		for _, meta := range metas {
 			bound := keyspace.MakeRegionBound(meta.GetId())
 			rw.checkerController.AddSuspectKeyRange(bound.RawLeftBound, bound.RawRightBound)
 			rw.checkerController.AddSuspectKeyRange(bound.TxnLeftBound, bound.TxnRightBound)
 		}
-		staged = nil
 	}
 	preEventsFn := func([]*clientv3.Event) error {
 		staged, batchErr = nil, nil
@@ -145,7 +144,8 @@ func (rw *Watcher) initializeKeyspaceMetaWatcher() error {
 		}
 		if len(staged) != 0 {
 			rw.keyspaceCache.Apply(staged)
-			enqueueSuspectRanges()
+			enqueueSuspectRanges(staged)
+			staged = nil
 		}
 		return nil
 	}
@@ -161,17 +161,14 @@ func (rw *Watcher) initializeKeyspaceMetaWatcher() error {
 		postEventsFn,
 		true, /* withPrefix */
 	)
-	rw.watcher.SetReloadOnCompaction()
-	rw.watcher.SetAtomicLoadCallbacks()
-	rw.watcher.SetLoadCallbacks(
+	rw.watcher.SetSnapshotCallbacks(
 		rw.keyspaceCache.Invalidate,
 		func(complete bool) {
 			if complete {
 				rw.keyspaceCache.Replace(staged)
-				enqueueSuspectRanges()
-			} else {
-				staged = nil
+				enqueueSuspectRanges(staged)
 			}
+			staged = nil
 		},
 	)
 	rw.watcher.StartWatchLoop()
