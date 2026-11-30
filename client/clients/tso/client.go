@@ -445,7 +445,6 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 		}
 		previousURL := url
 		url = recovery.url
-		cc = c.getTSOLeaderClientConn(cctx, url)
 		if url != previousURL {
 			attempts, networkErrNum = 0, 0
 		}
@@ -456,6 +455,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 			c.conCtxMgr.GC(func(curURL string) bool { return curURL != url })
 			return nil
 		}
+		cc = c.getTSOLeaderClientConn(cctx, url)
 		if cc != nil && cctx.Err() == nil {
 			stream, err = c.tsoStreamBuilderFactory.makeBuilder(cc).build(cctx, cancel, c.option.Timeout)
 		}

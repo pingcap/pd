@@ -475,7 +475,8 @@ func TestTSOReconnectSkipsRedundantDiscovery(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			svc := &countingServiceDiscovery{conn: new(grpc.ClientConn)}
-			var builds int
+			var builds, lookups int
+			svc.onGetConn = func(context.Context, string) { lookups++ }
 			builder := reconnectTestBuilder(func(ctx context.Context, _ context.CancelFunc, _ time.Duration) (*tsoStream, error) {
 				builds++
 				return newTSOStream(ctx, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated)), nil
@@ -492,11 +493,12 @@ func TestTSOReconnectSkipsRedundantDiscovery(t *testing.T) {
 			require.NoError(t, client.tryConnectToTSO(client.ctx))
 			require.Zero(t, svc.scheduleCount.Load(), "successful reconnect must not queue another membership RPC")
 			require.Equal(t, 1, client.conCtxMgr.Size())
+			expected := 1
 			if existing {
-				require.Zero(t, builds)
-			} else {
-				require.Equal(t, 1, builds)
+				expected = 0
 			}
+			require.Equal(t, expected, lookups, "an existing stream must not acquire another connection")
+			require.Equal(t, expected, builds)
 		})
 	}
 }
@@ -1332,34 +1334,49 @@ func (s *recoveryTestDiscovery) GetOrCreateGRPCConnWithContext(ctx context.Conte
 }
 
 func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
+	type changeKind int
+	const (
+		leaderChange changeKind = iota
+		proxyChange
+		membershipChange
+		leaderRoundTrip
+	)
+	type recoveryStage int
+	const (
+		retryStage recoveryStage = iota
+		buildStage
+		healthStage
+		dialStage
+		forwardStage
+		fallbackStage
+		newLeaderRetryStage
+	)
 	for _, tc := range []struct {
-		name          string
-		proxy         bool
-		changeMode    bool
-		blocked       string
-		wrapped       bool
-		switchBack    bool
-		changeMembers bool
-		published     bool
+		name      string
+		proxy     bool
+		change    changeKind
+		stage     recoveryStage
+		wrapped   bool
+		published bool
 	}{
-		{name: "enable-proxy-during-retry", changeMode: true, blocked: "retry"},
-		{name: "enable-proxy-during-build", changeMode: true, blocked: "build"},
-		{name: "disable-proxy-during-health", proxy: true, changeMode: true, blocked: "health"},
-		{name: "disable-proxy-during-build", proxy: true, changeMode: true, blocked: "build"},
-		{name: "new-leader-during-dial", blocked: "dial"},
-		{name: "wrapped-discovery-new-leader-during-dial", blocked: "dial", wrapped: true},
-		{name: "wrapped-discovery-leader-switch-away-and-back", blocked: "dial", wrapped: true, switchBack: true},
-		{name: "new-leader-during-proxy-build", proxy: true, blocked: "build"},
-		{name: "new-leader-during-forwarding-health", blocked: "health"},
-		{name: "new-leader-during-forwarding-build", blocked: "forward"},
-		{name: "new-leader-after-final-direct-attempt", blocked: "fallback"},
-		{name: "new-leader-has-independent-retry-budget", blocked: "mixed-budget"},
-		{name: "removed-follower-during-proxy-dial", proxy: true, blocked: "dial", changeMembers: true},
-		{name: "removed-follower-during-wrapped-proxy-dial", proxy: true, blocked: "dial", changeMembers: true, wrapped: true},
-		{name: "removed-follower-during-proxy-health", proxy: true, blocked: "health", changeMembers: true},
-		{name: "membership-change-preserves-published-stream", proxy: true, blocked: "health", changeMembers: true, published: true},
-		{name: "membership-change-during-proxy-build", proxy: true, blocked: "build", changeMembers: true},
-		{name: "removed-follower-during-forwarding-health", blocked: "health", changeMembers: true},
+		{name: "enable-proxy-during-retry", change: proxyChange, stage: retryStage},
+		{name: "enable-proxy-during-build", change: proxyChange, stage: buildStage},
+		{name: "disable-proxy-during-health", proxy: true, change: proxyChange, stage: healthStage},
+		{name: "disable-proxy-during-build", proxy: true, change: proxyChange, stage: buildStage},
+		{name: "new-leader-during-dial", stage: dialStage},
+		{name: "wrapped-discovery-new-leader-during-dial", stage: dialStage, wrapped: true},
+		{name: "wrapped-discovery-leader-switch-away-and-back", stage: dialStage, wrapped: true, change: leaderRoundTrip},
+		{name: "new-leader-during-proxy-build", proxy: true, stage: buildStage},
+		{name: "new-leader-during-forwarding-health", stage: healthStage},
+		{name: "new-leader-during-forwarding-build", stage: forwardStage},
+		{name: "new-leader-after-final-direct-attempt", stage: fallbackStage},
+		{name: "new-leader-has-independent-retry-budget", stage: newLeaderRetryStage},
+		{name: "removed-follower-during-proxy-dial", proxy: true, stage: dialStage, change: membershipChange},
+		{name: "removed-follower-during-wrapped-proxy-dial", proxy: true, stage: dialStage, change: membershipChange, wrapped: true},
+		{name: "removed-follower-during-proxy-health", proxy: true, stage: healthStage, change: membershipChange},
+		{name: "membership-change-preserves-published-stream", proxy: true, stage: healthStage, change: membershipChange, published: true},
+		{name: "membership-change-during-proxy-build", proxy: true, stage: buildStage, change: membershipChange},
+		{name: "removed-follower-during-forwarding-health", stage: healthStage, change: membershipChange},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const oldLeader, newLeader, follower = "old-leader", "new-leader", "follower"
@@ -1380,12 +1397,12 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 					grpc.WithUnaryInterceptor(func(ctx context.Context, _ string, _, reply any,
 						_ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption,
 					) error {
-						if url == follower && (tc.blocked == "fallback" || tc.blocked == "mixed-budget" || tc.blocked == "health" && !changed.Load()) {
+						if url == follower && (tc.stage == fallbackStage || tc.stage == newLeaderRetryStage || tc.stage == healthStage && !changed.Load()) {
 							return block(ctx)
 						}
 						resp := reply.(*healthpb.HealthCheckResponse)
 						resp.Status = healthpb.HealthCheckResponse_SERVING
-						if url == oldLeader && (changed.Load() && !tc.changeMode && !tc.changeMembers || tc.changeMode && !tc.proxy) {
+						if url == oldLeader && (changed.Load() && (tc.change == leaderChange || tc.change == leaderRoundTrip) || tc.change == proxyChange && !tc.proxy) {
 							resp.Status = healthpb.HealthCheckResponse_NOT_SERVING
 						}
 						return nil
@@ -1402,17 +1419,20 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 				},
 			}}
 			svc.serving.Store(oldLeader)
+			blockedURL := oldLeader
+			if tc.change == membershipChange {
+				blockedURL = follower
+			}
 			svc.getConn = func(ctx context.Context, url string) (*grpc.ClientConn, error) {
-				if (url == oldLeader && !tc.changeMembers || url == follower && tc.changeMembers) &&
-					tc.blocked == "dial" && !changed.Load() {
+				if url == blockedURL && tc.stage == dialStage && !changed.Load() {
 					return nil, block(ctx)
 				}
 				return svc.conns[url], nil
 			}
 			svc.onSchedule = func() {
-				if !changed.Load() && (tc.blocked == "retry" ||
-					tc.blocked == "fallback" && svc.scheduleCount.Load() == constants.MaxRetryTimes ||
-					tc.blocked == "mixed-budget" && svc.scheduleCount.Load() == constants.MaxRetryTimes-1) {
+				if !changed.Load() && (tc.stage == retryStage ||
+					tc.stage == fallbackStage && svc.scheduleCount.Load() == constants.MaxRetryTimes ||
+					tc.stage == newLeaderRetryStage && svc.scheduleCount.Load() == constants.MaxRetryTimes-1) {
 					startOnce.Do(func() { close(started) })
 					<-release
 				}
@@ -1429,18 +1449,23 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 			builder := reconnectTestBuilder(func(ctx context.Context, _ context.CancelFunc, _ time.Duration) (*tsoStream, error) {
 				forwarded := grpcutil.GetForwardedHost(ctx, metadata.FromOutgoingContext) != ""
 				if !changed.Load() {
-					if tc.blocked == "build" || tc.blocked == "forward" && forwarded {
+					if tc.stage == buildStage || tc.stage == forwardStage && forwarded {
 						return nil, block(ctx)
 					}
 					return nil, status.Error(codes.Unavailable, "old route unavailable")
 				}
-				if tc.blocked == "mixed-budget" && newAttempts.Add(1) == 1 {
+				if tc.stage == newLeaderRetryStage && newAttempts.Add(1) == 1 {
 					return nil, status.Error(codes.Unavailable, "transient new leader failure")
 				}
 				return newStream(ctx, client.getLeaderURL()), nil
 			})
 			option := opt.NewOption()
-			option.EnableForwarding = tc.blocked == "health" && !tc.proxy || tc.blocked == "forward" || tc.blocked == "fallback" || tc.blocked == "mixed-budget"
+			switch tc.stage {
+			case healthStage:
+				option.EnableForwarding = !tc.proxy
+			case forwardStage, fallbackStage, newLeaderRetryStage:
+				option.EnableForwarding = true
+			}
 			option.SetEnableTSOFollowerProxy(tc.proxy)
 			var discovery sd.ServiceDiscovery = svc
 			if tc.wrapped {
@@ -1459,16 +1484,17 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 			t.Cleanup(client.Close)
 			waitForRecovery(t, started, 5*time.Second, "recovery did not reach the blocked operation")
 			changed.Store(true)
-			if tc.changeMembers {
+			switch tc.change {
+			case membershipChange:
 				svc.members.Store([]string{oldLeader, newLeader})
 				svc.backups.Store([]string{newLeader})
 				svc.onMembers()
-			} else if tc.changeMode {
+			case proxyChange:
 				option.SetEnableTSOFollowerProxy(!tc.proxy)
-			} else {
+			case leaderChange, leaderRoundTrip:
 				svc.serving.Store(newLeader)
 				require.NoError(t, client.updateTSOLeaderURL(newLeader))
-				if tc.switchBack {
+				if tc.change == leaderRoundTrip {
 					svc.serving.Store(oldLeader)
 					require.NoError(t, client.updateTSOLeaderURL(oldLeader))
 				}
@@ -1478,13 +1504,13 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 			_, err := client.DispatchRequest(req)
 			require.NoError(t, err)
 			timeout := constants.RetryInterval / 2
-			if tc.blocked == "mixed-budget" {
+			if tc.stage == newLeaderRetryStage {
 				// Allow the configured retry interval after one real new-leader failure.
 				timeout = 2 * constants.RetryInterval
 			}
 			physical, _, err := req.waitTimeout(timeout)
 			require.NoError(t, err, "obsolete recovery must not delay a healthy route")
-			if tc.blocked == "mixed-budget" {
+			if tc.stage == newLeaderRetryStage {
 				require.Equal(t, int32(2), newAttempts.Load())
 			}
 			require.Positive(t, physical)
