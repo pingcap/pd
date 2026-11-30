@@ -61,15 +61,15 @@ func (checker *Checker) Check(c *core.BasicCluster) bool {
 	if err != nil {
 		return false
 	}
-	// Store preparation retains its 90% latch while scheduling waits for full collection.
+	// Store preparation retains its Preparing/Serving filter and 90% latch.
 	if !checker.storesPrepared && float64(totalRegionCount)*core.CollectFactor <= float64(notLoadedFromRegionsCnt) {
-		checker.storesPrepared = areStoreRegionsCollected(c, core.CollectFactor)
+		checker.storesPrepared = areStoreRegionsCollected(c, core.CollectFactor, false)
 	}
 	// Wait for all regions so incomplete leader counts do not trigger premature balancing.
 	if notLoadedFromRegionsCnt < totalRegionCount {
 		return false
 	}
-	if !areStoreRegionsCollected(c, 1) {
+	if !areStoreRegionsCollected(c, 1, true) {
 		return false
 	}
 	// Synced metadata can be complete while some leaders are still unknown.
@@ -92,9 +92,9 @@ func (checker *Checker) Check(c *core.BasicCluster) bool {
 	return true
 }
 
-func areStoreRegionsCollected(c *core.BasicCluster, factor float64) bool {
+func areStoreRegionsCollected(c *core.BasicCluster, factor float64, includeRemoving bool) bool {
 	for _, store := range c.GetStores() {
-		if store.IsRemoved() {
+		if store.IsRemoved() || (!includeRemoving && !store.IsUp()) {
 			continue
 		}
 		storeID := store.GetID()
