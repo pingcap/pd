@@ -178,6 +178,31 @@ func TestReplace(t *testing.T) {
 	}
 }
 
+func TestPreservesRuleFitsAfterLeaderTransfer(t *testing.T) {
+	re := require.New(t)
+	stores := makeStores().GetStores()
+	region, err := makeRegion("1111_leader,1211,2111")
+	re.NoError(err)
+	leaderRule, err := makeRule("1/leader//zone")
+	re.NoError(err)
+	voterRule, err := makeRule("2/voter//zone")
+	re.NoError(err)
+	rules := []*Rule{leaderRule, voterRule}
+	before := fitRegion(stores, region, rules, false)
+	re.True(before.IsSatisfied())
+
+	sameZone := region.Clone(core.WithLeader(region.GetStorePeer(1211)))
+	sameZoneFit := fitRegion(stores, sameZone, rules, false)
+	re.True(sameZoneFit.IsSatisfied())
+	re.True(sameZoneFit.PreservesRuleFits(before))
+
+	otherZone := region.Clone(core.WithLeader(region.GetStorePeer(2111)))
+	otherZoneFit := fitRegion(stores, otherZone, rules, false)
+	re.True(otherZoneFit.IsSatisfied())
+	re.Less(otherZoneFit.RuleFits[1].IsolationScore, before.RuleFits[1].IsolationScore)
+	re.False(otherZoneFit.PreservesRuleFits(before))
+}
+
 func TestFitRegion(t *testing.T) {
 	re := require.New(t)
 	stores := makeStores()

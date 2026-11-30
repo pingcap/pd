@@ -223,6 +223,90 @@ func TestRuleFitFilterWithPlacementRule(t *testing.T) {
 	re.Equal(plan.StatusText(plan.StatusStoreNotMatchRule), leaderFilter.Target(testCluster.GetSharedConfig(), testCluster.GetStore(6)).String())
 }
 
+func TestRuleLeaderFitFilterWithOrderedRules(t *testing.T) {
+	re := require.New(t)
+	conf := mockconfig.NewTestOptions()
+	cluster := mockcluster.NewCluster(t.Context(), conf)
+	cluster.SetEnablePlacementRules(true)
+	for i, name := range []string{"a", "b", "c", "d"} {
+		cluster.AddLabelsStore(uint64(i+1), 1, map[string]string{"store": name})
+	}
+	manager := cluster.GetRuleManager()
+	re.NoError(manager.SetGroupBundle(placement.GroupBundle{
+		ID: placement.DefaultGroupID,
+		Rules: []*placement.Rule{
+			{
+				ID: "first-voter", Role: placement.Voter, Count: 1,
+				LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"c"}}},
+			},
+			{ID: "leader", Index: 1, Role: placement.Leader, Count: 1},
+			{ID: "last-voter", Index: 2, Role: placement.Voter, Count: 1},
+		},
+	}))
+	peers := []*metapb.Peer{{Id: 1, StoreId: 1}, {Id: 2, StoreId: 2}, {Id: 3, StoreId: 3}}
+	region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[1])
+	fit := manager.FitRegion(cluster, region)
+	re.True(fit.IsSatisfied())
+	re.False(manager.FitRegionWithoutCache(cluster, region.Clone(core.WithLeader(peers[2]))).RuleFits[1].IsSatisfied())
+
+	for _, tc := range []struct {
+		name      string
+		target    uint64
+		allowMove bool
+		want      plan.StatusCode
+	}{
+		{name: "transfer preserves all rules", target: 1, want: plan.StatusOK},
+		{name: "earlier voter rule consumes target", target: 3, want: plan.StatusStoreNotMatchRule},
+		{name: "move enabled still checks transfers", target: 3, allowMove: true, want: plan.StatusStoreNotMatchRule},
+		{name: "move to external store disabled", target: 4, want: plan.StatusStoreNotMatchRule},
+		{name: "move to external store enabled", target: 4, allowMove: true, want: plan.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			safeguard := NewPlacementLeaderSafeguardWithFit("", conf, cluster.GetBasicCluster(), manager, region,
+				cluster.GetStore(2), fit, tc.allowMove)
+			require.Equal(t, tc.want, safeguard.Target(conf, cluster.GetStore(tc.target)).StatusCode)
+		})
+	}
+}
+
+func TestRuleLeaderFitFilterWithStaleCachedWitnessScore(t *testing.T) {
+	re := require.New(t)
+	conf := mockconfig.NewTestOptions()
+	cluster := mockcluster.NewCluster(t.Context(), conf)
+	cluster.SetEnablePlacementRules(true)
+	cluster.SetEnableWitness(true)
+	cluster.SetPlacementRulesCacheEnabled(true)
+	cluster.AddLeaderStore(1, 1)
+	cluster.AddLeaderStore(2, 1)
+	cluster.AddWitnessStore(3, 2)
+	manager := cluster.GetRuleManager()
+	re.NoError(manager.SetGroupBundle(placement.GroupBundle{
+		ID: placement.DefaultGroupID,
+		Rules: []*placement.Rule{
+			{ID: "leader", Role: placement.Leader, Count: 1},
+			{ID: "follower", Index: 1, Role: placement.Follower, Count: 1},
+			{ID: "witness", Index: 2, Role: placement.Follower, Count: 1, IsWitness: true},
+		},
+	}))
+	peers := []*metapb.Peer{{Id: 1, StoreId: 1}, {Id: 2, StoreId: 2}, {Id: 3, StoreId: 3, IsWitness: true}}
+	region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers, RegionEpoch: &metapb.RegionEpoch{}}, peers[0])
+	cluster.PutRegion(region)
+	fit := manager.FitRegion(cluster, region)
+	re.True(fit.IsSatisfied())
+	manager.SetRegionFitCache(cluster, region, fit)
+	for range 12 {
+		fit = manager.FitRegion(cluster, region)
+	}
+	re.Equal(2, fit.RuleFits[2].WitnessScore)
+
+	cluster.UpdateWitnessCount(3, 9)
+	re.Same(fit, manager.FitRegion(cluster, region))
+	re.Equal(9, manager.FitRegionWithoutCache(cluster, region).RuleFits[2].WitnessScore)
+	safeguard := NewPlacementLeaderSafeguardWithFit("", conf, cluster.GetBasicCluster(), manager, region,
+		cluster.GetStore(1), fit, false)
+	re.Equal(plan.StatusOK, safeguard.Target(conf, cluster.GetStore(2)).StatusCode)
+}
+
 func TestSendStateFilter(t *testing.T) {
 	re := require.New(t)
 	store := core.NewStoreInfoWithLabel(1, map[string]string{}).Clone(core.SetStoreLimit(storelimit.NewSlidingWindows()))

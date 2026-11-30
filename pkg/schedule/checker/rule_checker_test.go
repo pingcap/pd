@@ -721,6 +721,143 @@ func (suite *ruleCheckerTestSuite) TestFixLeaderRoleWithAlternativePeer() {
 	}
 }
 
+func (suite *ruleCheckerTestSuite) TestFixLeaderRuleFittedToLearner() {
+	suite.cluster.AddLabelsStore(1, 1, map[string]string{"store": "a"})
+	suite.cluster.AddLabelsStore(2, 1, map[string]string{"store": "b"})
+	suite.cluster.AddLabelsStore(3, 1, map[string]string{"store": "c"})
+	suite.cluster.AddLabelsStore(4, 1, map[string]string{"store": "d"})
+	peers := []*metapb.Peer{
+		{Id: 1, StoreId: 1, Role: metapb.PeerRole_Learner},
+		{Id: 2, StoreId: 2},
+		{Id: 3, StoreId: 3},
+		{Id: 4, StoreId: 4},
+	}
+	for _, tc := range []struct {
+		name    string
+		evict   bool
+		reject  bool
+		pending bool
+		promote bool
+	}{
+		{name: "pending learner on evicted store", evict: true, pending: true},
+		{name: "learner on reject-leader store", reject: true},
+		{name: "eligible learner with an alternative"},
+		{name: "eligible learner must be promoted", promote: true},
+	} {
+		suite.Run(tc.name, func() {
+			re := suite.Require()
+			if tc.evict {
+				suite.cluster.SetStoreEvictLeader(1, true)
+				defer suite.cluster.SetStoreEvictLeader(1, false)
+			}
+			if tc.reject {
+				suite.cluster.SetLabelProperty(config.RejectLeader, "store", "a")
+				defer suite.cluster.DeleteLabelProperty(config.RejectLeader, "store", "a")
+			}
+			rules := []*placement.Rule{
+				{
+					ID: "leader", Role: placement.Leader, Count: 1,
+					LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"a", "b"}}},
+				},
+				{
+					ID: "followers", Index: 1, Role: placement.Follower, Count: 2,
+					LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"b", "c", "d"}}},
+				},
+			}
+			if tc.promote {
+				rules[0].LabelConstraints[0].Values = []string{"a"}
+				rules[1].Count = 3
+			} else {
+				rules = append(rules, &placement.Rule{
+					ID: "learner", Index: 2, Role: placement.Learner, Count: 1,
+					LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"a"}}},
+				})
+			}
+			re.NoError(suite.ruleManager.SetGroupBundle(placement.GroupBundle{ID: placement.DefaultGroupID, Rules: rules}))
+			region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[2])
+			if tc.pending {
+				region = region.Clone(core.WithPendingPeers(peers[:1]))
+			}
+			fit := suite.ruleManager.FitRegion(suite.cluster, region)
+			re.Equal(peers[:1], fit.RuleFits[0].PeersWithDifferentRole)
+
+			op := suite.rc.Check(region)
+			if tc.promote {
+				re.NotNil(op)
+				re.Equal("fix-peer-role", op.Desc())
+				re.Equal(uint64(1), op.Step(0).(operator.PromoteLearner).ToStore)
+				region = operator.ApplyOperatorStep(region, op)
+				op = suite.rc.Check(region)
+				operatorutil.CheckTransferLeader(re, op, 0, 3, 1)
+			} else {
+				operatorutil.CheckTransferLeader(re, op, 0, 3, 2)
+			}
+			region = operator.ApplyOperatorStep(region, op)
+			re.Equal(!tc.promote, core.IsLearner(region.GetStorePeer(1)))
+			re.True(suite.ruleManager.FitRegion(suite.cluster, region).IsSatisfied())
+		})
+	}
+}
+
+func (suite *ruleCheckerTestSuite) TestFixLeaderRuleFittedToWitnessLearner() {
+	re := suite.Require()
+	suite.cluster.AddLabelsStore(1, 1, map[string]string{"store": "a"})
+	suite.cluster.AddLabelsStore(2, 1, map[string]string{"store": "b"})
+	suite.cluster.AddLabelsStore(3, 1, map[string]string{"store": "c"})
+	re.NoError(suite.ruleManager.SetGroupBundle(placement.GroupBundle{
+		ID: placement.DefaultGroupID,
+		Rules: []*placement.Rule{
+			{
+				ID: "leader", Role: placement.Leader, Count: 1,
+				LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"a"}}},
+			},
+			{ID: "followers", Index: 1, Role: placement.Follower, Count: 2},
+		},
+	}))
+	peers := []*metapb.Peer{
+		{Id: 101, StoreId: 1, Role: metapb.PeerRole_Learner, IsWitness: true},
+		{Id: 102, StoreId: 2},
+		{Id: 103, StoreId: 3},
+	}
+	region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[1])
+	fit := suite.ruleManager.FitRegion(suite.cluster, region)
+	re.Equal(peers[:1], fit.RuleFits[0].PeersWithDifferentRole)
+
+	op := suite.rc.Check(region)
+	re.NotNil(op)
+	re.Equal("fix-peer-role", op.Desc())
+	re.Equal(operator.PromoteLearner{ToStore: 1, PeerID: 101, IsWitness: true}, op.Step(0))
+	region = operator.ApplyOperatorStep(region, op).Clone(core.WithWitness(101))
+	re.True(core.IsVoter(region.GetStorePeer(1)))
+	re.True(core.IsWitness(region.GetStorePeer(1)))
+
+	op = suite.rc.Check(region)
+	re.NotNil(op)
+	re.Equal("fix-non-witness-peer", op.Desc())
+	re.Equal(4, op.Len())
+	re.Equal(uint64(1), op.Step(0).(operator.RemovePeer).FromStore)
+	region = operator.ApplyOperatorStep(region, op)
+	add := op.Step(1).(operator.AddLearner)
+	re.Equal(uint64(1), add.ToStore)
+	re.True(add.IsWitness)
+	region = operator.ApplyOperatorStep(region, op).Clone(core.WithWitness(add.PeerID))
+	re.Equal(operator.BecomeNonWitness{StoreID: 1, PeerID: add.PeerID, SendStore: 2}, op.Check(region))
+	region = region.Clone(core.WithRemoveStorePeer(1), core.WithAddPeer(&metapb.Peer{
+		Id: add.PeerID, StoreId: 1, Role: metapb.PeerRole_Learner,
+	}))
+	re.Equal(operator.PromoteLearner{ToStore: 1, PeerID: add.PeerID}, op.Step(3))
+	region = operator.ApplyOperatorStep(region, op)
+	re.True(core.IsVoter(region.GetStorePeer(1)))
+	re.False(core.IsWitness(region.GetStorePeer(1)))
+
+	op = suite.rc.Check(region)
+	operatorutil.CheckTransferLeader(re, op, 0, 2, 1)
+	region = operator.ApplyOperatorStep(region, op)
+	re.Equal(region.GetStorePeer(1), region.GetLeader())
+	re.False(core.IsWitness(region.GetLeader()))
+	re.True(suite.ruleManager.FitRegion(suite.cluster, region).IsSatisfied())
+}
+
 func (suite *ruleCheckerTestSuite) TestFixLeaderRoleWithUnhealthyRegion() {
 	re := suite.Require()
 	suite.cluster.AddLabelsStore(1, 1, map[string]string{"rule": "follower"})

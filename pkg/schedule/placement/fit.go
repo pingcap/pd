@@ -93,6 +93,26 @@ func (f *RegionFit) IsSatisfied() bool {
 	return len(f.OrphanPeers) == 0
 }
 
+// PreservesRuleFits reports whether every rule fit is at least as good as before.
+func (f *RegionFit) PreservesRuleFits(previous *RegionFit) bool {
+	if len(previous.RuleFits) != len(f.RuleFits) {
+		return false
+	}
+	// Fitting prioritizes earlier rules. Check every rule for regressions.
+	for i, before := range previous.RuleFits {
+		after := f.RuleFits[i]
+		beforeCount, afterCount := len(before.Peers), len(after.Peers)
+		beforeMatched := beforeCount - len(before.PeersWithDifferentRole)
+		afterMatched := afterCount - len(after.PeersWithDifferentRole)
+		if after.Rule != before.Rule || afterCount < beforeCount || afterMatched < beforeMatched ||
+			after.IsolationScore < before.IsolationScore ||
+			(afterCount == beforeCount && after.WitnessScore > before.WitnessScore) {
+			return false
+		}
+	}
+	return true
+}
+
 // ExtraCount return the extra count.
 func (f *RegionFit) ExtraCount() int {
 	desired := 0

@@ -721,13 +721,15 @@ func (f *ruleFitFilter) Target(_ config.SharedConfigProvider, store *core.StoreI
 }
 
 type ruleLeaderFitFilter struct {
-	scope            string
-	cluster          *core.BasicCluster
-	ruleManager      *placement.RuleManager
-	region           *core.RegionInfo
-	oldFit           *placement.RegionFit
-	srcLeaderStoreID uint64
-	allowMoveLeader  bool
+	scope                  string
+	cluster                *core.BasicCluster
+	ruleManager            *placement.RuleManager
+	region                 *core.RegionInfo
+	oldFit                 *placement.RegionFit
+	baselineFit            *placement.RegionFit
+	srcLeaderStoreID       uint64
+	allowMoveLeader        bool
+	hasLeaderSensitiveRule bool
 }
 
 // newRuleLeaderFitFilter creates a filter that ensures after transfer leader with new store,
@@ -737,14 +739,22 @@ func newRuleLeaderFitFilter(scope string, cluster *core.BasicCluster, ruleManage
 	if oldFit == nil {
 		oldFit = ruleManager.FitRegion(cluster, region)
 	}
+	hasLeaderSensitiveRule := false
+	for _, rule := range oldFit.GetRules() {
+		if rule.Role == placement.Leader || rule.Role == placement.Follower || rule.IsWitness {
+			hasLeaderSensitiveRule = true
+			break
+		}
+	}
 	return &ruleLeaderFitFilter{
-		scope:            scope,
-		cluster:          cluster,
-		ruleManager:      ruleManager,
-		region:           region,
-		oldFit:           oldFit,
-		srcLeaderStoreID: srcLeaderStoreID,
-		allowMoveLeader:  allowMoveLeader,
+		scope:                  scope,
+		cluster:                cluster,
+		ruleManager:            ruleManager,
+		region:                 region,
+		oldFit:                 oldFit,
+		srcLeaderStoreID:       srcLeaderStoreID,
+		allowMoveLeader:        allowMoveLeader,
+		hasLeaderSensitiveRule: hasLeaderSensitiveRule,
 	}
 }
 
@@ -771,8 +781,22 @@ func (f *ruleLeaderFitFilter) Target(_ config.SharedConfigProvider, store *core.
 		log.Warn("ruleLeaderFitFilter couldn't find peer on target Store", zap.Uint64("target-store", store.GetID()))
 		return statusStoreNotMatchRule
 	}
-	if targetPeer != nil && targetPeer.IsWitness {
-		return statusStoreNotMatchRule
+	if targetPeer != nil {
+		if !core.IsVoterOrIncomingVoter(targetPeer) || targetPeer.IsWitness {
+			return statusStoreNotMatchRule
+		}
+		if f.hasLeaderSensitiveRule {
+			if f.baselineFit == nil {
+				f.baselineFit = f.ruleManager.FitRegionWithoutCache(f.cluster, f.region)
+			}
+			// A change of leader can reassign peers across ordered rules.
+			transferred := f.region.Clone(core.WithLeader(targetPeer))
+			newFit := f.ruleManager.FitRegionWithoutCache(f.cluster, transferred)
+			if newFit.PreservesRuleFits(f.baselineFit) {
+				return statusOK
+			}
+			return statusStoreNotMatchRule
+		}
 	}
 	if f.oldFit.Replace(f.srcLeaderStoreID, store) {
 		return statusOK

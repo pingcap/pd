@@ -350,21 +350,25 @@ func (c *RuleChecker) replaceUnexpectedRulePeer(region *core.RegionInfo, rf *pla
 }
 
 func (c *RuleChecker) fixLooseMatchPeer(region *core.RegionInfo, fit *placement.RegionFit, rf *placement.RuleFit, peer *metapb.Peer) (*operator.Operator, error) {
-	if core.IsLearner(peer) && rf.Rule.Role != placement.Learner {
-		ruleCheckerFixPeerRoleCounter.Inc()
-		return operator.CreatePromoteLearnerOperator("fix-peer-role", c.cluster, region, peer)
-	}
 	if region.GetLeader().GetId() != peer.GetId() && rf.Rule.Role == placement.Leader {
 		ruleCheckerFixLeaderRoleCounter.Inc()
 		leader := peer
 		if !c.allowLeader(fit, peer) {
-			leader = c.findAlternativeLeader(region, fit, rf, peer)
+			leader = c.findAlternativeLeader(region, rf, peer)
 		}
 		if leader != nil {
 			return operator.CreateTransferLeaderOperator("fix-leader-role", c.cluster, region, leader.GetStoreId(), []uint64{}, 0)
 		}
-		ruleCheckerNotAllowLeaderCounter.Inc()
-		return nil, errs.ErrPeerCannotBeLeader
+		canPrepareLeader := (!rf.Rule.IsWitness || !isWitnessEnabled(c.cluster)) &&
+			(core.IsLearner(peer) || core.IsWitness(peer)) && c.allowLeaderStore(c.cluster.GetStore(peer.GetStoreId()))
+		if !canPrepareLeader {
+			ruleCheckerNotAllowLeaderCounter.Inc()
+			return nil, errs.ErrPeerCannotBeLeader
+		}
+	}
+	if core.IsLearner(peer) && rf.Rule.Role != placement.Learner {
+		ruleCheckerFixPeerRoleCounter.Inc()
+		return operator.CreatePromoteLearnerOperator("fix-peer-role", c.cluster, region, peer)
 	}
 	if region.GetLeader().GetId() == peer.GetId() && rf.Rule.Role == placement.Follower {
 		ruleCheckerFixFollowerRoleCounter.Inc()
@@ -410,65 +414,52 @@ func (c *RuleChecker) fixLooseMatchPeer(region *core.RegionInfo, fit *placement.
 	return nil, nil
 }
 
-func (c *RuleChecker) findAlternativeLeader(region *core.RegionInfo, fit *placement.RegionFit, rf *placement.RuleFit, peer *metapb.Peer) *metapb.Peer {
+func (c *RuleChecker) findAlternativeLeader(region *core.RegionInfo, rf *placement.RuleFit, peer *metapb.Peer) *metapb.Peer {
+	var baselineFit *placement.RegionFit
 	for _, candidate := range region.GetVoters() {
 		id := candidate.GetId()
 		if id == peer.GetId() || id == region.GetLeader().GetId() || !core.IsVoterOrIncomingVoter(candidate) ||
-			region.GetDownPeer(id) != nil || region.GetPendingPeer(id) != nil || !c.allowLeader(fit, candidate) {
+			region.GetDownPeer(id) != nil || region.GetPendingPeer(id) != nil || core.IsWitness(candidate) {
 			continue
 		}
-		if !placement.MatchLabelConstraints(c.cluster.GetStore(candidate.GetStoreId()), rf.Rule.LabelConstraints) {
+		store := c.cluster.GetStore(candidate.GetStoreId())
+		if !c.allowLeaderStore(store) || !placement.MatchLabelConstraints(store, rf.Rule.LabelConstraints) {
 			continue
+		}
+		if baselineFit == nil {
+			baselineFit = c.ruleManager.FitRegionWithoutCache(c.cluster, region)
 		}
 		// Changing the leader can reassign peers across several rules.
 		transferred := region.Clone(core.WithLeader(candidate))
 		newFit := c.ruleManager.FitRegionWithoutCache(c.cluster, transferred)
 		leaderFit := newFit.GetRuleFit(id)
-		if leaderFit != nil && leaderFit.Rule == rf.Rule && leaderFit.IsSatisfied() && preservesRuleFits(fit, newFit) {
+		if leaderFit != nil && leaderFit.Rule == rf.Rule && leaderFit.IsSatisfied() && newFit.PreservesRuleFits(baselineFit) {
 			return candidate
 		}
 	}
 	return nil
 }
 
-func preservesRuleFits(fit, newFit *placement.RegionFit) bool {
-	if len(fit.RuleFits) != len(newFit.RuleFits) {
-		return false
-	}
-	// Fitting prioritizes earlier rules. Check every rule for regressions.
-	for i, before := range fit.RuleFits {
-		after := newFit.RuleFits[i]
-		beforeCount, afterCount := len(before.Peers), len(after.Peers)
-		beforeMatched := beforeCount - len(before.PeersWithDifferentRole)
-		afterMatched := afterCount - len(after.PeersWithDifferentRole)
-		if after.Rule != before.Rule || afterCount < beforeCount || afterMatched < beforeMatched ||
-			after.IsolationScore < before.IsolationScore ||
-			(afterCount == beforeCount && after.WitnessScore > before.WitnessScore) {
-			return false
-		}
-	}
-	return true
-}
-
 func (c *RuleChecker) allowLeader(fit *placement.RegionFit, peer *metapb.Peer) bool {
-	if core.IsLearner(peer) || core.IsWitness(peer) {
-		return false
-	}
-	s := c.cluster.GetStore(peer.GetStoreId())
-	if s == nil {
-		return false
-	}
-	stateFilter := &filter.StoreStateFilter{ActionScope: "rule-checker", TransferLeader: true}
-	if !stateFilter.Target(c.cluster.GetCheckerConfig(), s).IsOK() {
+	store := c.cluster.GetStore(peer.GetStoreId())
+	if core.IsLearner(peer) || core.IsWitness(peer) || !c.allowLeaderStore(store) {
 		return false
 	}
 	for _, rf := range fit.RuleFits {
 		if (rf.Rule.Role == placement.Leader || rf.Rule.Role == placement.Voter) &&
-			placement.MatchLabelConstraints(s, rf.Rule.LabelConstraints) {
+			placement.MatchLabelConstraints(store, rf.Rule.LabelConstraints) {
 			return true
 		}
 	}
 	return false
+}
+
+func (c *RuleChecker) allowLeaderStore(store *core.StoreInfo) bool {
+	if store == nil {
+		return false
+	}
+	stateFilter := &filter.StoreStateFilter{ActionScope: "rule-checker", TransferLeader: true}
+	return stateFilter.Target(c.cluster.GetCheckerConfig(), store).IsOK()
 }
 
 func (c *RuleChecker) fixBetterLocation(region *core.RegionInfo, fit *placement.RegionFit, rf *placement.RuleFit) (*operator.Operator, error) {

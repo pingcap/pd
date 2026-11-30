@@ -34,12 +34,15 @@ import (
 
 	"github.com/pingcap/kvproto/pkg/metapb"
 
+	"github.com/tikv/pd/pkg/cache"
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
+	"github.com/tikv/pd/pkg/schedule/checker"
 	"github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/operator"
+	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/schedule/plan"
 	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/storage"
@@ -179,6 +182,43 @@ func (suite *balanceLeaderSchedulerTestSuite) TestBalanceLimit() {
 	ops := suite.schedule()
 	re.Len(ops, 1)
 	operatorutil.CheckTransferLeader(re, ops[0], operator.OpLeader, 4, 2)
+}
+
+func (suite *balanceLeaderSchedulerTestSuite) TestDoesNotUndoRuleCheckerLeaderTransfer() {
+	re := suite.Require()
+	suite.tc.SetEnablePlacementRules(true)
+	suite.tc.AddLeaderStore(1, 0)
+	suite.tc.AddLeaderStore(2, 16)
+	suite.tc.AddLeaderStore(3, 0)
+	suite.tc.SetStoreEvictLeader(1, true)
+	suite.tc.SetStoreLabel(3, map[string]string{"store": "c"})
+	manager := suite.tc.GetRuleManager()
+	re.NoError(manager.SetGroupBundle(placement.GroupBundle{
+		ID: placement.DefaultGroupID,
+		Rules: []*placement.Rule{
+			{
+				ID: "first-voter", Role: placement.Voter, Count: 1,
+				LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"c"}}},
+			},
+			{ID: "leader", Index: 1, Role: placement.Leader, Count: 1},
+			{ID: "last-voter", Index: 2, Role: placement.Voter, Count: 1},
+		},
+	}))
+	peers := []*metapb.Peer{{Id: 1, StoreId: 1}, {Id: 2, StoreId: 2}, {Id: 3, StoreId: 3}}
+	region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[2])
+	suite.tc.PutRegion(region)
+	ctx := suite.T().Context()
+	ruleChecker := checker.NewRuleChecker(ctx, suite.tc, manager, cache.NewIDTTL(ctx, time.Minute, 3*time.Minute))
+	fit := manager.FitRegion(suite.tc, region)
+	re.Equal(peers[:1], fit.RuleFits[1].PeersWithDifferentRole)
+	op := ruleChecker.Check(region)
+	operatorutil.CheckTransferLeader(re, op, 0, 3, 2)
+	region = operator.ApplyOperatorStep(region, op)
+	suite.tc.PutRegion(region)
+
+	re.True(manager.FitRegion(suite.tc, region).IsSatisfied())
+	re.Empty(suite.schedule())
+	re.Nil(ruleChecker.Check(region))
 }
 
 func (suite *balanceLeaderSchedulerTestSuite) TestBalanceLeaderSchedulePolicy() {
