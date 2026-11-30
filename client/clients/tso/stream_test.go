@@ -50,6 +50,57 @@ func (s *buildingTestStream) RecvMsg(any) error {
 }
 
 func TestTSOStreamBuild(t *testing.T) {
+	const timeout = time.Second
+	waitForContext := func(ctx context.Context, _ context.CancelFunc) error {
+		<-ctx.Done()
+		return status.FromContextError(ctx.Err()).Err()
+	}
+	cases := []struct {
+		name          string
+		build         func(context.Context, context.CancelFunc) error
+		parentTimeout time.Duration
+		wantCode      codes.Code
+	}{
+		{
+			name:     "success",
+			build:    func(context.Context, context.CancelFunc) error { return nil },
+			wantCode: codes.OK,
+		},
+		{
+			name: "rpc-error",
+			build: func(context.Context, context.CancelFunc) error {
+				return status.Error(codes.Unavailable, "connection unavailable")
+			},
+			wantCode: codes.Unavailable,
+		},
+		{
+			name:     "timeout",
+			build:    waitForContext,
+			wantCode: codes.DeadlineExceeded,
+		},
+		{
+			name: "success-at-timeout",
+			build: func(ctx context.Context, _ context.CancelFunc) error {
+				<-ctx.Done()
+				return nil
+			},
+			wantCode: codes.DeadlineExceeded,
+		},
+		{
+			name: "cancel",
+			build: func(ctx context.Context, cancel context.CancelFunc) error {
+				cancel()
+				return status.FromContextError(ctx.Err()).Err()
+			},
+			wantCode: codes.Canceled,
+		},
+		{
+			name:          "parent-deadline",
+			build:         waitForContext,
+			parentTimeout: timeout / 2,
+			wantCode:      codes.DeadlineExceeded,
+		},
+	}
 	for _, factory := range []struct {
 		name string
 		tsoStreamBuilderFactory
@@ -57,41 +108,31 @@ func TestTSOStreamBuild(t *testing.T) {
 		{"pd", &PDStreamBuilderFactory{}},
 		{"mcs", &MSStreamBuilderFactory{}},
 	} {
-		for _, mode := range []string{"success", "rpc-error", "timeout", "success-at-timeout", "cancel", "parent-deadline"} {
-			t.Run(factory.name+"/"+mode, func(t *testing.T) {
+		for _, tc := range cases {
+			t.Run(factory.name+"/"+tc.name, func(t *testing.T) {
 				var cancel context.CancelFunc
 				conn, err := grpc.NewClient(mockStreamURL, grpc.WithTransportCredentials(insecure.NewCredentials()),
 					grpc.WithStreamInterceptor(func(ctx context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn,
 						_ string, _ grpc.Streamer, _ ...grpc.CallOption,
 					) (grpc.ClientStream, error) {
-						switch mode {
-						case "rpc-error":
-							return nil, status.Error(codes.Unavailable, "connection unavailable")
-						case "cancel":
-							cancel()
-							return nil, status.FromContextError(ctx.Err()).Err()
-						case "timeout", "parent-deadline", "success-at-timeout":
-							<-ctx.Done()
-							if mode != "success-at-timeout" {
-								return nil, status.FromContextError(ctx.Err()).Err()
-							}
+						if err := tc.build(ctx, cancel); err != nil {
+							return nil, err
 						}
 						return &buildingTestStream{ctx: ctx}, nil
 					}))
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, conn.Close()) })
 				synctest.Test(t, func(t *testing.T) {
-					const timeout = time.Second
 					ctx := t.Context()
-					if mode == "parent-deadline" {
+					if tc.parentTimeout > 0 {
 						var cancelParent context.CancelFunc
-						ctx, cancelParent = context.WithTimeout(ctx, timeout/2)
+						ctx, cancelParent = context.WithTimeout(ctx, tc.parentTimeout)
 						defer cancelParent()
 					}
 					ctx, cancel = context.WithCancel(ctx)
 					defer cancel()
 					stream, err := factory.makeBuilder(conn).build(ctx, cancel, timeout)
-					if mode == "success" {
+					if tc.wantCode == codes.OK {
 						require.NoError(t, err)
 						require.NotNil(t, stream)
 						time.Sleep(2 * timeout)
@@ -100,14 +141,7 @@ func TestTSOStreamBuild(t *testing.T) {
 						stream.WaitForClosed()
 						return
 					}
-					code := codes.DeadlineExceeded
-					switch mode {
-					case "cancel":
-						code = codes.Canceled
-					case "rpc-error":
-						code = codes.Unavailable
-					}
-					require.Equal(t, code, status.Code(err))
+					require.Equal(t, tc.wantCode, status.Code(err))
 					require.Nil(t, stream, "failed or expired builds must not publish a stream")
 				})
 			})
