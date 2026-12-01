@@ -604,25 +604,7 @@ func (oc *Controller) addOperatorInner(op *Operator) bool {
 		zap.String("additional-info", op.LogAdditionalInfo()))
 	operatorCounter.WithLabelValues(op.Desc(), "start").Inc()
 	operatorSizeHist.WithLabelValues(op.Desc()).Observe(float64(op.ApproximateSize))
-	opInfluence := NewTotalOpInfluence([]*Operator{op}, oc.cluster)
-	for storeID := range opInfluence.StoresInfluence {
-		store := oc.cluster.GetStore(storeID)
-		if store == nil {
-			log.Info("missing store", zap.Uint64("store-id", storeID))
-			continue
-		}
-		limit := store.GetStoreLimit()
-		for _, v := range storelimit.TypeNameValue {
-			stepCost := opInfluence.GetStoreInfluence(storeID).GetStepCost(v)
-			if stepCost == 0 {
-				continue
-			}
-			op.takeStoreLimit(limit, storeID, stepCost, v, func() bool {
-				current, ok := oc.operators.Load(op.RegionID())
-				return ok && current == op
-			})
-		}
-	}
+	oc.takeStoreLimit(op)
 
 	var step OpStep
 	if region := oc.cluster.GetRegion(op.RegionID()); region != nil {
@@ -639,21 +621,45 @@ func (oc *Controller) addOperatorInner(op *Operator) bool {
 	return true
 }
 
-func (oc *Controller) ack(op *Operator) {
+func (oc *Controller) takeStoreLimit(op *Operator) {
+	if op.isLimitAcked() {
+		return
+	}
 	opInfluence := NewTotalOpInfluence([]*Operator{op}, oc.cluster)
 	for storeID := range opInfluence.StoresInfluence {
+		if op.isLimitAcked() {
+			return
+		}
+		store := oc.cluster.GetStore(storeID)
+		if store == nil {
+			log.Info("missing store", zap.Uint64("store-id", storeID))
+			continue
+		}
+		limit := store.GetStoreLimit()
 		for _, v := range storelimit.TypeNameValue {
-			if !op.consumeStoreLimitCharge(storeID, v) {
+			stepCost := opInfluence.GetStoreInfluence(storeID).GetStepCost(v)
+			if stepCost == 0 {
 				continue
 			}
-			limiter := oc.getOrCreateStoreLimit(storeID, v)
-			if limiter == nil {
-				op.restoreStoreLimitCharge(storeID, v)
+			if op.isLimitAcked() {
 				return
 			}
-			cost := opInfluence.GetStoreInfluence(storeID).GetStepCost(v)
-			limiter.Ack(cost, v)
+			if !limit.Take(stepCost, v, op.GetPriorityLevel()) {
+				continue
+			}
+			if !op.recordTakenLimit(limit, v, stepCost) {
+				// The operator was canceled or replaced while Take was in flight;
+				// return the reservation immediately to the same limiter.
+				limit.Ack(stepCost, v)
+				return
+			}
 		}
+	}
+}
+
+func (*Controller) ack(op *Operator) {
+	for _, taken := range op.releaseTakenLimits() {
+		taken.limiter.Ack(taken.cost, taken.typ)
 	}
 }
 
