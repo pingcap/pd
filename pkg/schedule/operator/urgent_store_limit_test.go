@@ -15,7 +15,7 @@
 package operator
 
 import (
-	"context"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -35,8 +35,7 @@ import (
 
 func TestUrgentOvercommitReleasesAnotherOperatorBudget(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	cluster := core.NewBasicCluster()
 	for _, id := range []uint64{1, 2} {
@@ -87,8 +86,8 @@ func TestUrgentOvercommitReleasesAnotherOperatorBudget(t *testing.T) {
 	re.Equal([]int64{100, 100, 100, 100}, limiter.GetUsed())
 	re.True(controller.ExceedStoreLimit(newOp(6, constant.High)))
 
-	for i := len(urgent) - 1; i >= 0; i-- {
-		re.True(controller.RemoveOperator(urgent[i]))
+	for _, op := range slices.Backward(urgent) {
+		re.True(controller.RemoveOperator(op))
 	}
 	// The urgent operator whose Take failed must not refund another window.
 	// The urgent operator whose Take succeeded refunds the highest window only.
@@ -116,8 +115,7 @@ func (g *gateLimit) Take(count int64, typ storelimit.Type, level constant.Priori
 
 func TestRemovalDuringTakeRefundsOnce(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	gate := &gateLimit{
 		SlidingWindows: storelimit.NewSlidingWindows(),
