@@ -634,6 +634,7 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 	interval := &pdpb.TimeInterval{StartTimestamp: 0, EndTimestamp: 10}
 	downPeers := []*pdpb.PeerStats{{Peer: peers[2], DownSeconds: 100}}
 	pendingPeers := []*metapb.Peer{peers[2]}
+	bucketMeta := &metapb.BucketMeta{Version: 1, Keys: [][]byte{[]byte("a"), []byte("aa"), []byte("b")}}
 	regionReq := &pdpb.RegionHeartbeatRequest{
 		Header:          testutil.NewRequestHeader(suite.pdLeader.GetClusterID()),
 		Region:          &metapb.Region{Id: 10, Peers: peers, StartKey: []byte("a"), EndKey: []byte("b")},
@@ -650,17 +651,20 @@ func (suite *serverTestSuite) TestForwardRegionHeartbeat() {
 		QueryStats:      queryStats,
 		Term:            1,
 		CpuUsage:        100,
+		BucketMeta:      bucketMeta,
 	}
 	err = stream.Send(regionReq)
 	re.NoError(err)
 	testutil.Eventually(re, func() bool {
 		region := tc.GetPrimaryServer().GetCluster().GetRegion(10)
+		buckets := region.GetBuckets()
 		return region != nil && region.GetBytesRead() == 20 && region.GetBytesWritten() == 10 &&
 			region.GetKeysRead() == 200 && region.GetKeysWritten() == 100 && region.GetTerm() == 1 &&
 			region.GetApproximateKeys() == 300 && region.GetApproximateSize() == 30 &&
 			reflect.DeepEqual(region.GetLeader(), leaderPeer) &&
 			reflect.DeepEqual(region.GetInterval(), interval) && region.GetReadQueryNum() == 18 && region.GetWriteQueryNum() == 77 &&
-			reflect.DeepEqual(region.GetDownPeers(), downPeers) && reflect.DeepEqual(region.GetPendingPeers(), pendingPeers)
+			reflect.DeepEqual(region.GetDownPeers(), downPeers) && reflect.DeepEqual(region.GetPendingPeers(), pendingPeers) &&
+			buckets.GetVersion() == bucketMeta.GetVersion() && reflect.DeepEqual(buckets.GetKeys(), bucketMeta.GetKeys())
 	})
 }
 

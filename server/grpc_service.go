@@ -1486,6 +1486,7 @@ func (s *GrpcServer) RegionHeartbeat(stream pdpb.PD_RegionHeartbeatServer) error
 				Interval:        request.GetInterval(),
 				Term:            request.GetTerm(),
 				QueryStats:      request.GetQueryStats(),
+				BucketMeta:      request.GetBucketMeta(),
 			}
 			if err := forwardSchedulingStream.Send(schedulingpbReq); err != nil {
 				forwardSchedulingStream = nil
