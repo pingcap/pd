@@ -577,38 +577,43 @@ func (rw *Watcher) initializeRegionLabelWatcher() error {
 		affinityRuleIDs = affinityRuleIDs[:0]
 		return nil
 	}
-	putFn := func(kv *mvccpb.KeyValue) error {
-		log.Debug("update region label rule", zap.String("key", string(kv.Key)), logutil.ZapRedactByteString("value", kv.Value))
-		rule, err := labeler.NewLabelRuleFromJSON(kv.Value)
-		if err != nil {
-			return err
+	recordChange := func(id string, previous, current *labeler.LabelRule) {
+		if previous == nil && current == nil {
+			return
 		}
-		err = rw.regionLabeler.SetLabelRuleLocked(rule)
-		if err == nil {
-			krs := rule.GetKeyRanges()
-			if krs != nil {
-				suspectKeyRanges = append(suspectKeyRanges, krs...)
-			}
-			if strings.HasPrefix(rule.ID, affinity.LabelRuleIDPrefix) {
-				affinityRuleIDs = append(affinityRuleIDs, rule.ID)
-			}
+		if previous != nil {
+			suspectKeyRanges = append(suspectKeyRanges, previous.GetKeyRanges()...)
 		}
-		return err
+		if current != nil {
+			suspectKeyRanges = append(suspectKeyRanges, current.GetKeyRanges()...)
+		}
+		if strings.HasPrefix(id, affinity.LabelRuleIDPrefix) {
+			affinityRuleIDs = append(affinityRuleIDs, id)
+		}
 	}
 	deleteFn := func(kv *mvccpb.KeyValue) error {
 		key := string(kv.Key)
 		log.Debug("delete region label rule", zap.String("key", key))
 		id := strings.TrimPrefix(key, rw.regionLabelPathPrefix)
-		rule := rw.regionLabeler.GetLabelRuleLocked(id)
-		err := rw.regionLabeler.DeleteLabelRuleLocked(id)
-		if err == nil && rule != nil {
-			krs := rule.GetKeyRanges()
-			if krs != nil {
-				suspectKeyRanges = append(suspectKeyRanges, krs...)
-			}
-			if strings.HasPrefix(id, affinity.LabelRuleIDPrefix) {
-				affinityRuleIDs = append(affinityRuleIDs, id)
-			}
+		previous, err := rw.regionLabeler.DeleteLabelRuleLocked(id)
+		if err == nil {
+			recordChange(id, previous, nil)
+		}
+		return err
+	}
+	putFn := func(kv *mvccpb.KeyValue) error {
+		log.Debug("update region label rule", zap.String("key", string(kv.Key)), logutil.ZapRedactByteString("value", kv.Value))
+		rule, err := labeler.LoadLabelRuleFromJSON(kv.Value)
+		if err != nil {
+			return err
+		}
+		if rule == nil {
+			// Etcd can retain expired rules until PD's label GC runs.
+			return deleteFn(kv)
+		}
+		previous, err := rw.regionLabeler.SetLabelRuleLocked(rule)
+		if err == nil {
+			recordChange(rule.ID, previous, rule)
 		}
 		return err
 	}
