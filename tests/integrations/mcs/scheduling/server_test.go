@@ -969,6 +969,13 @@ func (suite *serverTestSuite) TestStoreLimit() {
 	})
 }
 
+func (suite *serverTestSuite) setStoreLimitVersion(version string) {
+	re := suite.Require()
+	url := fmt.Sprintf("%s/pd/api/v1/config", suite.pdLeader.GetAddr())
+	body := fmt.Sprintf(`{"schedule.store-limit-version":%q}`, version)
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, []byte(body), testutil.StatusOK(re)))
+}
+
 func (suite *serverTestSuite) TestStoreLimitInitialLoad() {
 	re := suite.Require()
 	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetAddr())
@@ -996,25 +1003,43 @@ func (suite *serverTestSuite) TestStoreLimitInitialLoad() {
 		re.NoError(suite.pdLeader.GetRaftCluster().SetStoreLimit(2, limit.typ, limit.rate))
 	}
 
-	tc, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
-	re.NoError(err)
-	defer tc.Destroy()
-	// WaitForPrimaryServing sends Region heartbeats that can trigger admission
-	// and lazily refresh limiters, masking a missing initial watcher refresh.
-	testutil.Eventually(re, func() bool { return tc.GetPrimaryServer() != nil }, testutil.WithWaitFor(10*time.Second))
-	store := tc.GetPrimaryServer().GetCluster().GetStore(2)
-	re.NotNil(store)
-	limiter, ok := store.GetStoreLimit().(*storelimit.StoreRateLimit)
-	re.True(ok)
-	for _, limit := range limits {
-		re.Equal(limit.rate/60, limiter.Rate(limit.typ), limit.typ.String())
-	}
+	func() {
+		tc, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
+		re.NoError(err)
+		defer tc.Destroy()
+		// WaitForPrimaryServing sends Region heartbeats that can trigger admission
+		// and lazily refresh limiters, masking a missing initial watcher refresh.
+		testutil.Eventually(re, func() bool { return tc.GetPrimaryServer() != nil }, testutil.WithWaitFor(10*time.Second))
+		store := tc.GetPrimaryServer().GetCluster().GetStore(2)
+		re.NotNil(store)
+		limiter, ok := store.GetStoreLimit().(*storelimit.StoreRateLimit)
+		re.True(ok)
+		for _, limit := range limits {
+			re.Equal(limit.rate/60, limiter.Rate(limit.typ), limit.typ.String())
+		}
 
-	for _, limit := range limits {
-		rate := limit.rate + 180
-		re.NoError(suite.pdLeader.GetRaftCluster().SetStoreLimit(2, limit.typ, rate))
-		testutil.Eventually(re, func() bool { return limiter.Rate(limit.typ) == rate/60 })
-	}
+		for _, limit := range limits {
+			rate := limit.rate + 180
+			re.NoError(suite.pdLeader.GetRaftCluster().SetStoreLimit(2, limit.typ, rate))
+			testutil.Eventually(re, func() bool { return limiter.Rate(limit.typ) == rate/60 })
+		}
+	}()
+
+	// Persist v2 before starting a fresh scheduling cluster and assert the
+	// initial SlidingWindows limiter before WaitForPrimaryServing sends any
+	// heartbeats that could lazily repair it.
+	suite.setStoreLimitVersion(storelimit.VersionV2)
+	defer suite.setStoreLimitVersion(storelimit.VersionV1)
+
+	tcV2, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
+	re.NoError(err)
+	defer tcV2.Destroy()
+	testutil.Eventually(re, func() bool { return tcV2.GetPrimaryServer() != nil }, testutil.WithWaitFor(10*time.Second))
+	store := tcV2.GetPrimaryServer().GetCluster().GetStore(2)
+	re.NotNil(store)
+	sw, ok := store.GetStoreLimit().(*storelimit.SlidingWindows)
+	re.True(ok)
+	re.Equal(int64(100), sw.GetCap())
 }
 
 func (suite *serverTestSuite) TestStoreLimitV2() {
@@ -1042,12 +1067,7 @@ func (suite *serverTestSuite) TestStoreLimitV2() {
 	defer tc.Destroy()
 	tc.WaitForPrimaryServing(re)
 
-	setStoreLimitVersion := func(version string) {
-		url := fmt.Sprintf("%s/pd/api/v1/config", suite.pdLeader.GetAddr())
-		body := fmt.Sprintf(`{"schedule.store-limit-version":%q}`, version)
-		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, []byte(body), testutil.StatusOK(re)))
-	}
-	defer setStoreLimitVersion(storelimit.VersionV1)
+	defer suite.setStoreLimitVersion(storelimit.VersionV1)
 
 	cluster := tc.GetPrimaryServer().GetCluster()
 	oc := cluster.GetCoordinator().GetOperatorController()
@@ -1067,7 +1087,7 @@ func (suite *serverTestSuite) TestStoreLimitV2() {
 	}
 
 	// Switch to v2 via PD config API and verify existing stores adopt SlidingWindows.
-	setStoreLimitVersion(storelimit.VersionV2)
+	suite.setStoreLimitVersion(storelimit.VersionV2)
 	var sw *storelimit.SlidingWindows
 	testutil.Eventually(re, func() bool {
 		store := cluster.GetStore(1)
@@ -1159,7 +1179,7 @@ func (suite *serverTestSuite) TestStoreLimitV2() {
 	})
 
 	// Switching back to v1 restores StoreRateLimit with configured rates.
-	setStoreLimitVersion(storelimit.VersionV1)
+	suite.setStoreLimitVersion(storelimit.VersionV1)
 	testutil.Eventually(re, func() bool {
 		store := cluster.GetStore(1)
 		if store == nil {
