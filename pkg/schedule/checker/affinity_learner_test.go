@@ -61,11 +61,11 @@ func newLearnerRule(stores ...string) *placement.Rule {
 	return rule
 }
 
-func putLearners(tc *mockcluster.Cluster, storeIDs ...uint64) *core.RegionInfo {
-	region := tc.GetRegion(1).Clone(core.SetApproximateSize(1))
+func putLearners(tc *mockcluster.Cluster, regionID uint64, storeIDs ...uint64) *core.RegionInfo {
+	region := tc.GetRegion(regionID).Clone(core.SetApproximateSize(1))
 	for _, storeID := range storeIDs {
 		region = region.Clone(core.WithAddPeer(&metapb.Peer{
-			Id: 100*uint64(len(region.GetLearners())+1) + region.GetID(), StoreId: storeID, Role: metapb.PeerRole_Learner,
+			Id: 100*uint64(len(region.GetLearners())+1) + regionID, StoreId: storeID, Role: metapb.PeerRole_Learner,
 		}))
 	}
 	tc.PutRegion(region)
@@ -146,7 +146,7 @@ func TestAffinityCheckerLearnerSwap(t *testing.T) {
 			re := require.New(t)
 			c, tc, _ := newLearnerConflictController(t)
 			re.NoError(tc.GetRuleManager().SetRule(newLearnerRule()))
-			region := putLearners(tc, 4)
+			region := putLearners(tc, 1, 4)
 			manager := tc.GetAffinityManager()
 			const id = "learner-swap"
 			re.NoError(createAffinityGroupForTest(manager, &affinity.Group{
@@ -188,7 +188,7 @@ func TestAffinityCheckerLearnerSwapIsolation(t *testing.T) {
 			rule := newLearnerRule()
 			rule.Count, rule.LocationLabels, rule.IsolationLevel = 2, []string{"zone"}, test.isolation
 			re.NoError(tc.GetRuleManager().SetRule(rule))
-			region := putLearners(tc, 4, 5)
+			region := putLearners(tc, 1, 4, 5)
 			manager := tc.GetAffinityManager()
 			const id = "learner-swap-isolation"
 			re.NoError(createAffinityGroupForTest(manager, &affinity.Group{
@@ -207,6 +207,53 @@ func TestAffinityCheckerLearnerSwapIsolation(t *testing.T) {
 			re.True(c.affinityChecker.isRegionPlacementRuleSatisfiedWithBestLocation(moved, false))
 		})
 	}
+}
+
+func TestAffinityCheckerLearnerSwapReassignsRules(t *testing.T) {
+	re := require.New(t)
+	c, tc, _ := newLearnerConflictController(t)
+	tc.AddRegionStore(6, 10)
+	for id, zone := range map[uint64]string{3: "z1", 4: "z2", 5: "z1", 6: "z2"} {
+		tc.SetStoreLabel(id, map[string]string{"ID": strconv.FormatUint(id, 10), "zone": zone})
+	}
+	ruleA := newLearnerRule("3", "4", "5", "6")
+	ruleA.ID = "learner-a"
+	ruleA.Count, ruleA.LocationLabels, ruleA.IsolationLevel = 2, []string{"zone"}, "zone"
+	ruleB := newLearnerRule("3", "6")
+	ruleB.ID = "learner-b"
+	rules := tc.GetRuleManager()
+	re.NoError(rules.SetRule(ruleA))
+	re.NoError(rules.SetRule(ruleB))
+	region := putLearners(tc, 1, 4, 5, 6)
+	fit := rules.FitRegionWithoutCache(tc, region)
+	re.True(fit.IsSatisfied())
+	re.Equal(ruleA.ID, fit.GetRuleFit(region.GetStoreLearner(4).GetId()).Rule.ID)
+	re.Equal(ruleA.ID, fit.GetRuleFit(region.GetStoreLearner(5).GetId()).Rule.ID)
+	re.Equal(ruleB.ID, fit.GetRuleFit(region.GetStoreLearner(6).GetId()).Rule.ID)
+
+	manager := tc.GetAffinityManager()
+	const id = "learner-swap-reassigns-rules"
+	target := []uint64{1, 2, 4}
+	re.NoError(createAffinityGroupForTest(manager, &affinity.Group{
+		ID: id, LeaderStoreID: 1, VoterStoreIDs: target,
+	}, affinityTestRange("a", "b")))
+
+	// Store 3 shares a zone with store 5, but the final fit moves store 3 to rule B.
+	ops := c.CheckRegion(region)
+	re.Len(ops, 1)
+	re.Zero(ops[0].Kind()&operator.OpRegion, "a swap adds or removes no peer")
+	swapped := applyLearnerOperator(t, tc, ops[0])
+	re.Equal(region.GetStoreVoter(3).GetId(), swapped.GetStoreLearner(3).GetId())
+	re.Equal(region.GetStoreLearner(4).GetId(), swapped.GetStoreVoter(4).GetId())
+	fit = rules.FitRegionWithoutCache(tc, swapped)
+	re.True(fit.IsSatisfied())
+	re.Equal(ruleB.ID, fit.GetRuleFit(swapped.GetStoreLearner(3).GetId()).Rule.ID)
+	re.Equal(ruleA.ID, fit.GetRuleFit(swapped.GetStoreLearner(5).GetId()).Rule.ID)
+	re.Equal(ruleA.ID, fit.GetRuleFit(swapped.GetStoreLearner(6).GetId()).Rule.ID)
+	re.Empty(c.CheckRegion(swapped))
+	state := manager.GetAffinityGroupState(id)
+	re.Equal(target, state.VoterStoreIDs)
+	re.Equal(affinity.PhaseStable, state.Phase)
 }
 
 func TestAffinityCheckerLearnerOverlappingConstraints(t *testing.T) {
@@ -284,7 +331,7 @@ func TestAffinityCheckerLearnerSwapAndAdd(t *testing.T) {
 	rule := newLearnerRule("2", "4", "5", "6", "7", "8")
 	rule.Count, rule.LocationLabels, rule.IsolationLevel = 3, []string{"zone"}, "zone"
 	re.NoError(tc.GetRuleManager().SetRule(rule))
-	region := putLearners(tc, 4, 5, 8)
+	region := putLearners(tc, 1, 4, 5, 8)
 	manager := tc.GetAffinityManager()
 	const id = "learner-swap-and-add"
 	re.NoError(createAffinityGroupForTest(manager, &affinity.Group{
@@ -316,7 +363,7 @@ func TestAffinityCheckerLearnerBlockedOrRejected(t *testing.T) {
 			}
 			rule.ID = "learner-second"
 			re.NoError(tc.GetRuleManager().SetRule(rule))
-			region := putLearners(tc, 4, 5)
+			region := putLearners(tc, 1, 4, 5)
 			re.Equal(uint64(4), region.GetLearners()[0].GetStoreId())
 			manager := tc.GetAffinityManager()
 			const id = "learner-blocked"
@@ -366,7 +413,7 @@ func TestAffinityCheckerLearnerSwapKeepsTiFlash(t *testing.T) {
 	for _, rule := range []*placement.Rule{voter, rowLearner, tiflash} {
 		re.NoError(tc.GetRuleManager().SetRule(rule))
 	}
-	region := putLearners(tc, 4, 5)
+	region := putLearners(tc, 1, 4, 5)
 	re.NoError(createAffinityGroupForTest(tc.GetAffinityManager(), &affinity.Group{
 		ID: "keep-tiflash", LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 4},
 	}, affinityTestRange("a", "b")))

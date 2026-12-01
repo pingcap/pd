@@ -135,9 +135,6 @@ func (c *AffinityChecker) placeLearners(region *core.RegionInfo, fit *placement.
 		if *remaining == 0 {
 			return nil, temporary
 		}
-		if isolation != nil && !isolation.Target(c.cluster.GetCheckerConfig(), store).IsOK() {
-			continue
-		}
 		if target := tryStore(store); target != nil {
 			return target, temporary
 		}

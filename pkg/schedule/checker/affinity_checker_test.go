@@ -2437,7 +2437,7 @@ func TestAffinityCheckerPlacementTemporaryIsolation(t *testing.T) {
 	rule := newLearnerRule("4", "5", "6")
 	rule.Count, rule.LocationLabels, rule.IsolationLevel = 2, []string{"zone"}, "zone"
 	re.NoError(tc.GetRuleManager().SetRule(rule))
-	region := putLearners(tc, 4, 5)
+	region := putLearners(tc, 1, 4, 5)
 	tc.SetStoreBusy(6, true)
 	fit := tc.GetRuleManager().FitRegionWithoutCache(tc, region)
 	re.True(fit.IsSatisfied())
@@ -2505,7 +2505,7 @@ func TestAffinityCheckerStaleExpireRace(t *testing.T) {
 			region := tc.GetRegion(1)
 			if tt.pinnedStore != 0 {
 				re.NoError(tc.GetRuleManager().SetRule(newLearnerRule(strconv.FormatUint(tt.pinnedStore, 10))))
-				region = putLearners(tc, tt.pinnedStore)
+				region = putLearners(tc, 1, tt.pinnedStore)
 			}
 			manager := tc.GetAffinityManager()
 			const id = "stale-expire-race"
