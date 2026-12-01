@@ -167,6 +167,71 @@ func TestResetRegionCacheResetsPrepared(t *testing.T) {
 	})
 }
 
+func TestResetPreparedWaitsForAllRegionRanges(t *testing.T) {
+	for _, reported := range []uint32{0, 1, 3} {
+		for _, missing := range []int{0, 1, 2} {
+			t.Run(fmt.Sprintf("reported_%d_missing_%d", reported, missing), func(t *testing.T) {
+				re := require.New(t)
+				cluster, _ := newSplitScatterTestCluster(t)
+				cluster.RemoveRegion(cluster.GetRegion(100))
+				regions := []*core.RegionInfo{
+					newSplitScatterRegion(100, nil, []byte("g"), 0),
+					newSplitScatterRegion(101, []byte("g"), []byte("n"), 0),
+					newSplitScatterRegion(102, []byte("n"), nil, 0),
+				}
+				for _, region := range regions {
+					re.NoError(cluster.HandleRegionHeartbeat(region))
+				}
+				for _, storeID := range []uint64{1, 2, 3} {
+					re.NoError(cluster.setStore(cluster.GetStore(storeID).Clone(
+						core.SetStoreStats(&pdpb.StoreStats{RegionCount: reported}),
+					)))
+				}
+				checker := cluster.GetCoordinator().GetPrepareChecker()
+				checker.ResetPrepared()
+				cluster.UpdateAllStoreStatus()
+				re.Equal(len(regions), cluster.GetTotalRegionCount())
+				re.True(cluster.GetCoordinator().ShouldRun())
+
+				for range 2 {
+					cluster.ResetRegionCache()
+					cluster.UpdateAllStoreStatus()
+					re.False(cluster.GetCoordinator().ShouldRun(), "an empty cache must remain unprepared")
+					for i, region := range regions {
+						if i != missing {
+							re.NoError(cluster.HandleRegionHeartbeat(region))
+						}
+					}
+					cluster.UpdateAllStoreStatus()
+					re.False(cluster.GetCoordinator().ShouldRun(), "a missing key range must keep scheduling paused")
+					re.False(checker.RunIfPrepared(func() { t.Error("scheduling ran with a range hole") }))
+				}
+				re.NoError(cluster.HandleRegionHeartbeat(regions[missing]))
+				cluster.UpdateAllStoreStatus()
+				re.True(cluster.GetCoordinator().ShouldRun())
+			})
+		}
+	}
+}
+
+func TestResetPreparedAllowsMergedRegionRanges(t *testing.T) {
+	re := require.New(t)
+	cluster, _ := newSplitScatterTestCluster(t)
+	re.NoError(cluster.HandleRegionHeartbeat(newSplitScatterRegion(101, []byte("m"), nil, 0)))
+	for _, storeID := range []uint64{1, 2, 3} {
+		re.NoError(cluster.setStore(cluster.GetStore(storeID).Clone(core.SetStoreStats(&pdpb.StoreStats{RegionCount: 1}))))
+	}
+	checker := cluster.GetCoordinator().GetPrepareChecker()
+	checker.ResetPrepared()
+	cluster.UpdateAllStoreStatus()
+	re.True(cluster.GetCoordinator().ShouldRun())
+	re.Equal(2, cluster.GetTotalRegionCount())
+	cluster.ResetRegionCache()
+	re.NoError(cluster.HandleRegionHeartbeat(newSplitScatterRegion(102, nil, nil, 0)))
+	cluster.UpdateAllStoreStatus()
+	re.True(cluster.GetCoordinator().ShouldRun(), "a complete merged range must not wait for the old Region count")
+}
+
 func TestResetPreparedWaitsForRemovingStoreRegions(t *testing.T) {
 	re := require.New(t)
 	cluster, _ := newSplitScatterTestCluster(t)

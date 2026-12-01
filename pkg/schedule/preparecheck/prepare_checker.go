@@ -35,6 +35,7 @@ type Checker struct {
 	totalRegionCountFn func() (int, error)
 	prepared           bool
 	storesPrepared     bool
+	requireFullRange   bool
 }
 
 // NewChecker creates a new Checker.
@@ -86,6 +87,10 @@ func (checker *Checker) Check(c *core.BasicCluster) bool {
 		if store.GetLeaderCount() != leaders || store.GetRegionCount() != regions {
 			return false
 		}
+	}
+	// Cache-derived counts can match before all key ranges have reported.
+	if checker.requireFullRange && (notLoadedFromRegionsCnt == 0 || len(c.GetRangeHoles()) > 0) {
+		return false
 	}
 	log.Info("not loaded from storage region number is satisfied, finish prepare checker", zap.Int("not-from-storage-region", notLoadedFromRegionsCnt), zap.Int("total-region", totalRegionCount))
 	checker.prepared = true
@@ -163,6 +168,7 @@ func (checker *Checker) ResetPreparedAndRun(fn func()) {
 	defer checker.Unlock()
 	checker.prepared = false
 	checker.storesPrepared = false
+	checker.requireFullRange = true
 	checker.start = time.Now()
 	if fn != nil {
 		fn()

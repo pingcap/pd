@@ -290,6 +290,13 @@ func TestPrepareCheckerCollectionTimeout(t *testing.T) {
 		re.True(checker.Check(cluster))
 		re.True(checker.IsPrepared())
 		re.True(checker.AreStoresPrepared())
+
+		checker.ResetPrepared()
+		re.False(checker.Check(cluster))
+		time.Sleep(CollectTimeout)
+		re.False(checker.Check(cluster))
+		time.Sleep(time.Nanosecond)
+		re.True(checker.Check(cluster))
 	})
 }
 

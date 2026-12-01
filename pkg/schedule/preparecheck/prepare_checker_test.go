@@ -89,7 +89,9 @@ func TestResetPreparedAndRunFencesPrepareCheck(t *testing.T) {
 	checkDone := make(chan bool, 1)
 	go func() {
 		close(checkStarted)
-		checkDone <- checker.Check(core.NewBasicCluster())
+		cluster := core.NewBasicCluster()
+		cluster.PutRegion(core.NewTestRegionInfo(1, 1, nil, nil, core.SetSource(core.Heartbeat)))
+		checkDone <- checker.Check(cluster)
 	}()
 	<-checkStarted
 	time.Sleep(50 * time.Millisecond)
@@ -121,7 +123,14 @@ func TestResetPreparedClearsStorePreparation(t *testing.T) {
 			))
 			regions := make([]*core.RegionInfo, 0, 10)
 			for i := range 10 {
-				region := core.NewTestRegionInfo(uint64(i+1), 1, []byte{byte(i)}, []byte{byte(i + 1)}, core.SetSource(core.Heartbeat))
+				start, end := []byte{byte(i)}, []byte{byte(i + 1)}
+				if i == 0 {
+					start = nil
+				}
+				if i == 9 {
+					end = nil
+				}
+				region := core.NewTestRegionInfo(uint64(i+1), 1, start, end, core.SetSource(core.Heartbeat))
 				regions = append(regions, region)
 				if i < collected {
 					cluster.PutRegion(region)

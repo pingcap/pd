@@ -1817,30 +1817,42 @@ func TestDeleteAllRegionCacheScheduling(t *testing.T) {
 		return count > 0
 	})
 
-	// Call the delete API and verify
-	addr := leaderServer.GetAddr() + "/pd/api/v1/admin/cache/regions"
-	output := sendRequest(re, addr, http.MethodDelete, http.StatusOK)
-	re.Contains(string(output), "All regions are removed from server cache")
-	re.False(rc.GetCoordinator().GetPrepareChecker().IsPrepared())
-	rc.GetOperatorController().RemoveOperators()
-	re.Empty(rc.GetOperatorController().GetOperators())
-	re.False(rc.GetCoordinator().ShouldRun(), "an empty cache must not satisfy the store-reported Region counts")
+	for _, reported := range []uint32{0, 1, 2} {
+		t.Run(fmt.Sprintf("reported_%d", reported), func(t *testing.T) {
+			re := require.New(t)
+			for storeID := uint64(1); storeID <= 2; storeID++ {
+				stats := rc.GetStore(storeID).CloneStoreStats()
+				stats.StoreId = storeID
+				stats.RegionCount = reported
+				tests.MustHandleStoreHeartbeat(re, cluster, &pdpb.StoreHeartbeatRequest{Stats: stats})
+			}
 
-	// One of two Regions is below the prepare threshold on both stores.
-	re.NoError(rc.HandleRegionHeartbeat(regions[0]))
-	re.False(rc.GetCoordinator().ShouldRun())
-	// Keep the partial cache through the three-second periodic prepare check.
-	re.Never(func() bool {
-		return rc.GetCoordinator().GetPrepareChecker().IsPrepared() ||
-			len(rc.GetOperatorController().GetOperators()) > 0 ||
-			len(rc.GetOperatorController().GetWaitingOperators()) > 0
-	}, 4*time.Second, 10*time.Millisecond)
+			// Call the delete API and verify
+			addr := leaderServer.GetAddr() + "/pd/api/v1/admin/cache/regions"
+			output := sendRequest(re, addr, http.MethodDelete, http.StatusOK)
+			re.Contains(string(output), "All regions are removed from server cache")
+			re.False(rc.GetCoordinator().GetPrepareChecker().IsPrepared())
+			rc.GetOperatorController().RemoveOperators()
+			re.Empty(rc.GetOperatorController().GetOperators())
+			re.False(rc.GetCoordinator().ShouldRun(), "an empty cache must remain unprepared")
 
-	// Scheduling resumes only after the remaining Region reports its heartbeat.
-	re.NoError(rc.HandleRegionHeartbeat(regions[1]))
+			// One Region leaves part of the key range uncollected.
+			re.NoError(rc.HandleRegionHeartbeat(regions[0]))
+			re.False(rc.GetCoordinator().ShouldRun())
+			// Keep the partial cache through the three-second periodic prepare check.
+			re.Never(func() bool {
+				return rc.GetCoordinator().GetPrepareChecker().IsPrepared() ||
+					len(rc.GetOperatorController().GetOperators()) > 0 ||
+					len(rc.GetOperatorController().GetWaitingOperators()) > 0
+			}, 4*time.Second, 10*time.Millisecond)
 
-	testutil.Eventually(re, func() bool {
-		count := rc.GetOperatorController().OperatorCount(operator.OpSplit)
-		return count > 0
-	})
+			// Scheduling resumes only after the remaining Region reports its heartbeat.
+			re.NoError(rc.HandleRegionHeartbeat(regions[1]))
+
+			testutil.Eventually(re, func() bool {
+				count := rc.GetOperatorController().OperatorCount(operator.OpSplit)
+				return count > 0
+			})
+		})
+	}
 }
