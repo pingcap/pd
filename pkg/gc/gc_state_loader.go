@@ -307,18 +307,18 @@ func (m *GCStateManager) loadGCState(ctx context.Context, generation *gcStateGen
 			return GCState{}, ctx.Err()
 		case result = <-ready:
 		}
-		if err := result.failed[id]; err != nil {
-			return GCState{}, err
-		}
+		loadErr := result.failed[id]
 		if flight := result.joined[id]; flight != nil {
-			if err := flight.wait(ctx); err != nil {
-				return GCState{}, err
-			}
+			loadErr = flight.wait(ctx)
 			failpoint.InjectCall("afterGCStateLoadJoinedWait")
 		}
 		failpoint.InjectCall("afterGCStateLoadCompleted")
+		// A shared result can become ready at the same time as cancellation.
 		if err := ctx.Err(); err != nil {
 			return GCState{}, err
+		}
+		if loadErr != nil {
+			return GCState{}, loadErr
 		}
 		// Foreground waiters never return a flight's old payload. Recheck generation
 		// around the cache read, and retry if an intervening writer invalidated it.

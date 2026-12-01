@@ -367,7 +367,7 @@ func TestGCStateLoadJoinedWaiterRetriesAfterInvalidation(t *testing.T) {
 	require.Equal(t, int32(2), reads.Load(), "the joined reader must reload invalidated values from storage")
 }
 
-func gcStateLoadInvalidationGate(t *testing.T, ctx context.Context) (<-chan struct{}, chan<- struct{}) {
+func gcStateLoadCompletionGate(t *testing.T, ctx context.Context) (<-chan struct{}, chan<- struct{}) {
 	t.Helper()
 	loaded := make(chan struct{}, 1)
 	resume := make(chan struct{})
@@ -444,7 +444,7 @@ func TestGCStateLoadDirectFallback(t *testing.T) {
 				ctx, cancelRequest = context.WithTimeout(ctx, 10*time.Second)
 			}
 			defer cancelRequest()
-			shared, resume := gcStateLoadInvalidationGate(t, ctx)
+			shared, resume := gcStateLoadCompletionGate(t, ctx)
 			type foregroundResult struct {
 				state GCState
 				err   error
@@ -583,7 +583,7 @@ func TestGCStateLoadDirectFallbackCancellationBeforeManagerLock(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	shared, resume := gcStateLoadInvalidationGate(t, ctx)
+	shared, resume := gcStateLoadCompletionGate(t, ctx)
 	var lockAttempts atomic.Int32
 	waiting := make(chan struct{})
 	const hook = "github.com/tikv/pd/pkg/gc/beforeGCStateLoadManagerLock"
@@ -831,25 +831,40 @@ func TestGCStateLoadFailureWakesJoinedReaders(t *testing.T) {
 		}
 		return invoker(ctx, method, req, reply, cc, opts...)
 	})
-	var releaseOnce sync.Once
-	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
-	generation := m.activeGeneration.Load()
-	result := make(chan gcStateLoadResult, 1)
-	go func() {
-		r, err := m.loadGCStateBatch(context.Background(), generation, gcStateLoadCandidates(2))
-		if err != nil {
-			r.failed = map[uint32]error{2: err}
-		}
-		result <- r
-	}()
-	<-entered
-	joined, err := m.loadGCStateBatch(context.Background(), generation, gcStateLoadCandidates(2))
-	require.NoError(t, err)
-	require.NotNil(t, joined.joined[2])
+	joined := make(chan struct{}, 2)
+	const hook = "github.com/tikv/pd/pkg/gc/onGCStateLoadJoined"
+	require.NoError(t, failpoint.EnableCall(hook, func(uint32) { joined <- struct{}{} }))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
+	completed, resume := gcStateLoadCompletionGate(t, t.Context())
+	read := func(ctx context.Context) <-chan error {
+		result := make(chan error, 1)
+		go func() {
+			_, err := m.GetGCState(ctx, 2, true)
+			result <- err
+		}()
+		return result
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	owner := read(ctx)
+	gcWarmupWait(t, entered)
+	waiter := read(ctx)
+	liveWaiter := read(t.Context())
+	gcWarmupWait(t, joined)
+	gcWarmupWait(t, joined)
 	unblock()
-	require.ErrorIs(t, joined.joined[2].wait(context.Background()), loadErr)
-	require.ErrorIs(t, (<-result).failed[2], loadErr)
+	// All callers have received the same storage failure. Cancel the owner
+	// and one joined waiter just before they decide which error to return.
+	for range 3 {
+		gcWarmupWait(t, completed)
+	}
+	cancel()
+	close(resume)
+	require.ErrorIs(t, <-owner, context.Canceled)
+	require.ErrorIs(t, <-waiter, context.Canceled)
+	require.ErrorIs(t, <-liveWaiter, loadErr)
 	_, ok := m.gcStateCache.load(2)
 	require.False(t, ok)
 	fail.Store(false)
