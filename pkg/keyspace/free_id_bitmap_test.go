@@ -532,7 +532,7 @@ func TestFreeIDBitmap(t *testing.T) {
 	t.Run("corrupt bucket leaves entire page unavailable", func(t *testing.T) {
 		b, _ := newBitmap(t)
 		require.NoError(t, backend.Save(b.bucketKey(1), "bad"))
-		require.ErrorContains(t, b.loadNextPage(ctx, 64), "invalid free ID bitmap")
+		require.EqualError(t, b.loadNextPage(ctx, 64), fmt.Sprintf("invalid free ID bitmap encoding or revision at %q", b.bucketKey(1)))
 		require.Empty(t, b.buckets)
 		require.Zero(t, b.nextLoad)
 	})
@@ -606,7 +606,7 @@ func TestFreeIDBitmap(t *testing.T) {
 			bits[size-1] = 0x80
 			require.NoError(t, backend.Save(b.bucketKey(1), string(bits)))
 			loaded := b.nextLoad
-			require.ErrorContains(t, b.loadNextPage(ctx, 2), "reserved bucket-end")
+			require.EqualError(t, b.loadNextPage(ctx, 2), fmt.Sprintf("free ID bitmap at %q contains a reserved bucket-end ID", b.bucketKey(1)))
 			require.Equal(t, loaded, b.nextLoad)
 		})
 	}

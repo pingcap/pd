@@ -229,10 +229,10 @@ func (b *freeIDBitmap) loadRangeLocked(ctx context.Context, start, end uint32) e
 		n, err := strconv.ParseUint(strings.TrimPrefix(value.Key, b.prefix+"buckets/"), 10, 32)
 		bucket := uint32(n)
 		if err != nil || bucket < start || bucket >= end || value.Key != b.bucketKey(bucket) || len(value.Value) != b.bucketBytes || value.ModRevision <= 0 {
-			return errors.New("invalid free ID bitmap encoding or revision")
+			return errors.Errorf("invalid free ID bitmap encoding or revision at %q", value.Key)
 		}
 		if value.Value[b.bucketBytes-1]&0x80 != 0 {
-			return errors.New("free ID bitmap contains a reserved bucket-end ID")
+			return errors.Errorf("free ID bitmap at %q contains a reserved bucket-end ID", value.Key)
 		}
 		loaded[bucket] = value
 	}
