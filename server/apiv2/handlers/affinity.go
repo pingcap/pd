@@ -444,12 +444,13 @@ func UpdateAffinityGroupPolicies(c *gin.Context) {
 //
 //	@Tags			affinity-groups
 //	@Summary		Write leader and voter targets for affinity groups whose stored groups are unchanged.
-//	@Description	Each target commits independently, so an HTTP 500 on a later target leaves earlier commits in place.
+//	@Description	Each target commits independently. If target processing fails, the response includes the error and any write confirmations or policy mismatches collected before the failure.
+//	@Description	Before target processing, request body binding failures return a JSON string with HTTP 400. An unbootstrapped cluster or failure to obtain the affinity manager returns a JSON string with HTTP 500.
 //	@Param			body	body	affinity.GroupTargetsRequest	true	"Targets with the groups they were decided from"
 //	@Produce		json
 //	@Success		200	{object}	affinity.GroupTargetsResponse	"written_group_ids and written_revisions confirm stored targets; policy_mismatch_group_ids identifies groups requiring policy revalidation"
-//	@Failure		400	{string}	string							"The input is invalid."
-//	@Failure		500	{string}	string							"PD server failed to proceed the request."
+//	@Failure		400	{object}	affinity.GroupTargetsResponse	"Target validation error. A request body binding failure returns a JSON string."
+//	@Failure		500	{object}	affinity.GroupTargetsResponse	"Target processing error with any partial results. Bootstrap and affinity manager lookup failures return a JSON string."
 //	@Router			/affinity-groups/targets [post]
 func UpdateAffinityGroupTargets(c *gin.Context) {
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
