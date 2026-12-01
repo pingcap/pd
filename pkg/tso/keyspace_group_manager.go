@@ -33,6 +33,8 @@ import (
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	perrors "github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -317,8 +319,8 @@ func (kgm *KeyspaceGroupManager) getKeyspaceGroupMetaWithCheck(
 		// assignment. Leave the state unlocked for the etcd read.
 		s.RUnlock()
 		meta, _, readErr := kgm.storage.LoadKeyspaceMetaWithRevision(ctx, keyspaceID)
-		if readErr != nil && ctx.Err() != nil {
-			return nil, nil, keyspaceGroupID, revision, readErr
+		if err := ctx.Err(); readErr != nil && err != nil {
+			return nil, nil, keyspaceGroupID, revision, err
 		}
 		s.RLock()
 		allocator, kg, groupID, revision, err := s.lookupKeyspaceGroupLocked(keyspaceID, keyspaceGroupID)
@@ -1186,7 +1188,7 @@ func (kgm *KeyspaceGroupManager) HandleTSORequest(
 	}
 	allocator, _, curKeyspaceGroupID, _, err := kgm.getKeyspaceGroupMetaWithCheck(ctx, keyspaceID, keyspaceGroupID)
 	if err != nil {
-		if errors.Is(err, rpctypes.ErrLeaderChanged) {
+		if ctx.Err() == nil && isTransientRoutingLookupError(err) {
 			// GetTS retries the existing "is not served" error.
 			err = fmt.Errorf("keyspace %d %s while checking its TSO group assignment: %w",
 				keyspaceID, errs.NotServedErr, err)
@@ -1213,6 +1215,19 @@ func (kgm *KeyspaceGroupManager) HandleTSORequest(
 	}
 	ts, err = allocator.GenerateTSO(ctx, count)
 	return ts, curKeyspaceGroupID, err
+}
+
+func isTransientRoutingLookupError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, rpctypes.ErrNotLeader) ||
+		errors.Is(err, rpctypes.ErrTooManyRequests) {
+		return true
+	}
+	code := status.Code(err)
+	if etcdErr, ok := errors.AsType[rpctypes.EtcdError](err); ok {
+		code = etcdErr.Code()
+	}
+	return code == codes.Unavailable || code == codes.DeadlineExceeded
 }
 
 func checkKeySpaceGroupID(id uint32) error {

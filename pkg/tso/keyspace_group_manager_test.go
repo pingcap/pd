@@ -848,7 +848,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestDefaultGroupFallbackChecksKeyspa
 	group.UserKind = endpoint.Standard.String()
 
 	var reads atomic.Int64
-	var etcdLeaderChanging atomic.Bool
+	var lookupFailure func(context.Context) error
 	client, err := clientv3.New(clientv3.Config{
 		Endpoints: suite.etcdClient.Endpoints(),
 		DialOptions: []grpc.DialOption{grpc.WithChainUnaryInterceptor(
@@ -860,8 +860,8 @@ func (suite *keyspaceGroupManagerTestSuite) TestDefaultGroupFallbackChecksKeyspa
 						continue
 					}
 					reads.Add(1)
-					if key == keypath.KeyspaceMetaPath(keyspaceID) && etcdLeaderChanging.Load() {
-						return rpctypes.ErrGRPCLeaderChanged
+					if key == keypath.KeyspaceMetaPath(keyspaceID) && lookupFailure != nil {
+						return lookupFailure(ctx)
 					}
 					if key == keypath.KeyspaceMetaPath(readErrorID) {
 						// Let the watcher learn the assignment before the metadata read fails.
@@ -922,12 +922,45 @@ func (suite *keyspaceGroupManagerTestSuite) TestDefaultGroupFallbackChecksKeyspa
 	_, _, err = mgr.HandleTSORequest(canceled, keyspaceID, defaultID, 1)
 	re.ErrorIs(err, context.Canceled)
 
-	etcdLeaderChanging.Store(true)
-	ts, _, err := mgr.HandleTSORequest(suite.ctx, keyspaceID, defaultID, 1)
-	re.ErrorIs(err, rpctypes.ErrLeaderChanged)
-	re.ErrorContains(err, errs.NotServedErr)
+	for _, tc := range []struct {
+		name string
+		rpc  error
+		want error
+	}{
+		{name: "leader changed", rpc: rpctypes.ErrGRPCLeaderChanged, want: rpctypes.ErrLeaderChanged},
+		{name: "leader unavailable", rpc: rpctypes.ErrGRPCNoLeader, want: rpctypes.ErrNoLeader},
+		{name: "etcd timeout", rpc: rpctypes.ErrGRPCTimeout, want: rpctypes.ErrTimeout},
+		{name: "storage deadline", rpc: context.DeadlineExceeded, want: context.DeadlineExceeded},
+	} {
+		suite.Run(tc.name, func() {
+			lookupFailure = func(context.Context) error { return tc.rpc }
+			ts, _, err := mgr.HandleTSORequest(suite.ctx, keyspaceID, defaultID, 1)
+			re.NoError(suite.ctx.Err())
+			re.ErrorIs(err, tc.want)
+			re.ErrorContains(err, errs.NotServedErr)
+			re.Zero(ts)
+		})
+	}
+
+	lookupFailure = func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	requestCtx, cancelRequest := context.WithTimeout(suite.ctx, 100*time.Millisecond)
+	defer cancelRequest()
+	ts, _, err := mgr.HandleTSORequest(requestCtx, keyspaceID, defaultID, 1)
+	re.ErrorIs(requestCtx.Err(), context.DeadlineExceeded)
+	re.ErrorIs(err, context.DeadlineExceeded)
+	re.NotContains(err.Error(), errs.NotServedErr)
 	re.Zero(ts)
-	etcdLeaderChanging.Store(false)
+
+	permissionDenied := status.Error(codes.PermissionDenied, "keyspace metadata read denied")
+	lookupFailure = func(context.Context) error { return permissionDenied }
+	ts, _, err = mgr.HandleTSORequest(suite.ctx, keyspaceID, defaultID, 1)
+	re.ErrorIs(err, permissionDenied)
+	re.NotContains(err.Error(), errs.NotServedErr)
+	re.Zero(ts)
+	lookupFailure = nil
 
 	const invalidID uint32 = 102
 	saveMeta(invalidID, map[string]string{constant.TSOKeyspaceGroupIDKey: "invalid"})
