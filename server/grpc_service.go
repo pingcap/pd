@@ -963,6 +963,13 @@ func (s *GrpcServer) StoreHeartbeat(ctx context.Context, request *pdpb.StoreHear
 		}, nil
 	}
 
+	// After the tombstone and unknown-store rejects, before stats handling.
+	// StoreReport skips HandleStoreHeartbeat below, but a snapshot on that
+	// heartbeat is still recorded. Success of this RPC does not mean the
+	// bytes were written: an invalid snapshot or a missing collector is ignored
+	// and the response stays successful.
+	cluster.HandleColumnarSyncReport(s.GetMeteringWriter(), storeID, request.GetColumnarSync())
+
 	resp := &pdpb.StoreHeartbeatResponse{Header: grpcutil.WrapHeader()}
 	// Bypass stats handling if the store report for unsafe recover is not empty.
 	if request.GetStoreReport() == nil {
@@ -984,6 +991,7 @@ func (s *GrpcServer) StoreHeartbeat(ctx context.Context, request *pdpb.StoreHear
 			forwardCli, _ := s.updateSchedulingClient(ctx)
 			cli := forwardCli.getClient()
 			if cli != nil {
+				// Forward only StoreStats. columnar_sync is not part of scheduling.
 				req := &schedulingpb.StoreHeartbeatRequest{
 					Header: &schedulingpb.RequestHeader{
 						ClusterId: request.GetHeader().GetClusterId(),

@@ -80,6 +80,27 @@ var (
 			Help:      "Bucketed histogram of processing time (s) of raft cluster start.",
 			Buckets:   prometheus.ExponentialBuckets(0.001, 2, 13), // 1ms ~ 4s
 		}, []string{"type"})
+
+	// columnarSyncRejectedTotal counts snapshots or keyspaces that were not
+	// added to the current minute. reason is invalid, keyspace_not_found,
+	// keyspace_disabled, or keyspace_inactive.
+	columnarSyncRejectedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "pd",
+			Subsystem: "cluster",
+			Name:      "columnar_sync_rejected_total",
+			Help:      "Columnar sync snapshots or keyspaces dropped before metering.",
+		}, []string{"reason"})
+
+	// columnarSyncDuplicateKeyspaceTotal counts extra copies of one keyspace
+	// inside a single snapshot. Those bytes are summed and the heartbeat still succeeds.
+	columnarSyncDuplicateKeyspaceTotal = prometheus.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "pd",
+			Subsystem: "cluster",
+			Name:      "columnar_sync_duplicate_keyspace_total",
+			Help:      "Extra occurrences of the same keyspace in one columnar sync snapshot.",
+		})
 )
 
 func init() {
@@ -91,4 +112,6 @@ func init() {
 	prometheus.MustRegister(updateStoreStatsGauge)
 	prometheus.MustRegister(storeTriggerNetworkSlowEvict)
 	prometheus.MustRegister(raftClusterStartDuration)
+	prometheus.MustRegister(columnarSyncRejectedTotal)
+	prometheus.MustRegister(columnarSyncDuplicateKeyspaceTotal)
 }
