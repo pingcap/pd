@@ -17,6 +17,7 @@ package gc
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -250,8 +251,13 @@ func gcStateLoadTestTxn(req any) bool {
 	if !ok || len(txn.Compare) != 0 || len(txn.Success) != 2 {
 		return false
 	}
-	first := txn.Success[0].GetRequestRange()
-	return first != nil && string(first.Key) == keypath.TxnSafePointPath(2)
+	return txnReadsKey(txn, keypath.TxnSafePointPath(2))
+}
+
+func txnReadsKey(txn *etcdserverpb.TxnRequest, key string) bool {
+	return slices.ContainsFunc(txn.Success, func(op *etcdserverpb.RequestOp) bool {
+		return string(op.GetRequestRange().GetKey()) == key
+	})
 }
 
 func TestGCStateLoadJoinedWaiterRetriesAfterInvalidation(t *testing.T) {
@@ -625,6 +631,25 @@ func TestGCStateLoadDirectFallbackCancellationBeforeManagerLock(t *testing.T) {
 	require.Equal(t, int32(2), reads.Load(), "direct I/O must not start while a writer holds the manager lock")
 }
 
+func startGCStateRead(ctx context.Context, m *GCStateManager, id uint32) <-chan error {
+	result := make(chan error, 1)
+	go func() {
+		_, err := m.GetGCState(ctx, id, true)
+		result <- err
+	}()
+	return result
+}
+
+func requireGCStateReadResult(t *testing.T, reader string, result <-chan error, want error) {
+	t.Helper()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, want, "%s", reader)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s did not return", reader)
+	}
+}
+
 func TestGCStateLoadWaiterCancellationAndOverlap(t *testing.T) {
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
@@ -641,33 +666,33 @@ func TestGCStateLoadWaiterCancellationAndOverlap(t *testing.T) {
 		}
 		return invoker(ctx, method, req, reply, cc, opts...)
 	})
-	var releaseOnce sync.Once
-	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
-	joined := make(chan uint32, 1)
-	require.NoError(t, failpoint.EnableCall("github.com/tikv/pd/pkg/gc/onGCStateLoadJoined", func(id uint32) { joined <- id }))
-	defer func() { require.NoError(t, failpoint.Disable("github.com/tikv/pd/pkg/gc/onGCStateLoadJoined")) }()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	owner := make(chan error, 1)
-	go func() { _, err := m.GetGCState(ctx, 2, true); owner <- err }()
-	<-entered
-	waiter := make(chan error, 1)
-	go func() { _, err := m.GetGCState(t.Context(), 2, true); waiter <- err }()
-	require.Equal(t, uint32(2), <-joined)
-	cancel()
-	require.ErrorIs(t, <-owner, context.Canceled)
-	// Different scopes can complete while the first scope remains in storage I/O.
-	other := make(chan error, 1)
-	go func() { _, err := m.getGCStateImpl(context.Background(), 3, true); other <- err }()
-	select {
-	case err := <-other:
-		require.NoError(t, err)
-	case <-time.After(3 * time.Second):
-		t.Fatal("unrelated scope blocked behind another flight")
-	}
+	waiting := make(chan struct{}, 2)
+	const hook = "github.com/tikv/pd/pkg/gc/beforeGCStateLoadJoinedWait"
+	require.NoError(t, failpoint.EnableCall(hook, func() { waiting <- struct{}{} }))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
+	ownerCtx, cancelOwner := context.WithCancel(t.Context())
+	defer cancelOwner()
+	waiterCtx, cancelWaiter := context.WithCancel(t.Context())
+	defer cancelWaiter()
+	owner := startGCStateRead(ownerCtx, m, 2)
+	gcWarmupWait(t, entered)
+	waiter := startGCStateRead(waiterCtx, m, 2)
+	liveWaiter := startGCStateRead(t.Context(), m, 2)
+	// Both readers have joined the owner's flight before either caller cancels.
+	gcWarmupWait(t, waiting)
+	gcWarmupWait(t, waiting)
+	cancelWaiter()
+	requireGCStateReadResult(t, "canceled joined reader", waiter, context.Canceled)
+	cancelOwner()
+	requireGCStateReadResult(t, "canceled owner", owner, context.Canceled)
+	// A cache miss for another scope can complete while the first read is still in storage.
+	m.gcStateCache.remove(constant.NullKeyspaceID)
+	other := startGCStateRead(t.Context(), m, constant.NullKeyspaceID)
+	requireGCStateReadResult(t, "reader for unrelated scope", other, nil)
 	unblock()
-	require.NoError(t, <-waiter)
+	requireGCStateReadResult(t, "live joined reader", liveWaiter, nil)
 	require.Equal(t, int32(1), reads.Load())
 }
 
@@ -756,7 +781,7 @@ func TestGetGCStateCancelsDedicatedSnapshotAndReleasesReadLock(t *testing.T) {
 	defer close(release)
 	m := newGCStateLoaderManager(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		txn, ok := req.(*etcdserverpb.TxnRequest)
-		if ok && len(txn.Compare) == 0 && len(txn.Success) == 4 && string(txn.Success[0].GetRequestRange().GetKey()) == keypath.TxnSafePointPath(id) {
+		if ok && len(txn.Compare) == 0 && txnReadsKey(txn, keypath.GCBarrierPrefix(id)) && txnReadsKey(txn, keypath.GlobalGCBarrierPrefix()) {
 			close(entered)
 			select {
 			case <-ctx.Done():
@@ -782,14 +807,15 @@ func TestGetGCStateCancelsDedicatedSnapshotAndReleasesReadLock(t *testing.T) {
 	}()
 	gcWarmupWait(t, entered)
 
-	writerStarted := make(chan struct{})
+	if m.mu.TryLock() {
+		m.mu.Unlock()
+		t.Fatal("snapshot read released the manager lock before storage returned")
+	}
 	write := make(chan error, 1)
 	go func() {
-		close(writerStarted)
 		_, err := m.SetGCBarrier(id, "after-cancel", gcTestTS(100), time.Hour, time.Now())
 		write <- err
 	}()
-	gcWarmupWait(t, writerStarted)
 	cancel()
 	select {
 	case err := <-storageErr:
@@ -838,20 +864,12 @@ func TestGCStateLoadFailureWakesJoinedReaders(t *testing.T) {
 	require.NoError(t, failpoint.EnableCall(hook, func(uint32) { joined <- struct{}{} }))
 	t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
 	completed, resume := gcStateLoadCompletionGate(t, t.Context())
-	read := func(ctx context.Context) <-chan error {
-		result := make(chan error, 1)
-		go func() {
-			_, err := m.GetGCState(ctx, 2, true)
-			result <- err
-		}()
-		return result
-	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	owner := read(ctx)
+	owner := startGCStateRead(ctx, m, 2)
 	gcWarmupWait(t, entered)
-	waiter := read(ctx)
-	liveWaiter := read(t.Context())
+	waiter := startGCStateRead(ctx, m, 2)
+	liveWaiter := startGCStateRead(t.Context(), m, 2)
 	gcWarmupWait(t, joined)
 	gcWarmupWait(t, joined)
 	unblock()
@@ -862,9 +880,9 @@ func TestGCStateLoadFailureWakesJoinedReaders(t *testing.T) {
 	}
 	cancel()
 	close(resume)
-	require.ErrorIs(t, <-owner, context.Canceled)
-	require.ErrorIs(t, <-waiter, context.Canceled)
-	require.ErrorIs(t, <-liveWaiter, loadErr)
+	requireGCStateReadResult(t, "canceled owner", owner, context.Canceled)
+	requireGCStateReadResult(t, "canceled joined reader", waiter, context.Canceled)
+	requireGCStateReadResult(t, "live joined reader", liveWaiter, loadErr)
 	_, ok := m.gcStateCache.load(2)
 	require.False(t, ok)
 	fail.Store(false)

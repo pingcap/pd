@@ -1161,6 +1161,86 @@ func TestGetGCStateRejectsOldLeaderAfterTransfer(t *testing.T) {
 	re.ErrorContains(err, "not leader")
 }
 
+func TestGetGCStateCacheAfterLeaderTransfer(t *testing.T) {
+	re := require.New(t)
+	cluster := newWatchGCStatesCluster(t, 2, true)
+	oldLeader := cluster.GetLeaderServer()
+	oldClient := newWatchGCStatesClient(t, oldLeader.GetAddr())
+	header := testutil.NewRequestHeader(oldLeader.GetClusterID())
+	scope := makeKeyspaceScope(constant.NullKeyspaceID)
+	advanceWatchGCStatesTxnSafePoint(t, oldClient, header, constant.NullKeyspaceID, 100)
+
+	// A fresh cluster has no migration cutoff, so a write admitted by the old
+	// leader can commit after leadership transfers.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	write := enableBlockingFailpoint(re, "github.com/tikv/pd/pkg/gc/txnSafePointKeyspaceLoaded")
+	defer write.releaseAndDisable(re)
+	var advanced *pdpb.AdvanceTxnSafePointResponse
+	written := make(chan error, 1)
+	go func() {
+		var err error
+		advanced, err = oldClient.AdvanceTxnSafePoint(ctx, &pdpb.AdvanceTxnSafePointRequest{
+			Header: header, KeyspaceScope: scope, Target: 200,
+		})
+		written <- err
+	}()
+	write.wait(re, "in-flight advancement on old leader")
+	re.NoError(oldLeader.ResignLeaderWithRetry())
+	newLeader := cluster.WaitLeaderChange(oldLeader.GetConfig().Name)
+	re.NotEmpty(newLeader)
+	newClient := newWatchGCStatesClient(t, cluster.GetServer(newLeader).GetAddr())
+
+	type result struct {
+		resp *pdpb.GetGCStateResponse
+		err  error
+	}
+	read := func(includeGlobal bool) result {
+		resp, err := newClient.GetGCState(ctx, &pdpb.GetGCStateRequest{
+			Header: header, KeyspaceScope: scope, ExcludeGcBarriers: true, IncludeGlobalGcBarriers: includeGlobal,
+		})
+		return result{resp: resp, err: err}
+	}
+	check := func(want uint64, got result) {
+		t.Helper()
+		re.NoError(got.err)
+		re.Nil(got.resp.GetHeader().GetError())
+		re.Equal(want, got.resp.GetGcState().GetTxnSafePoint())
+	}
+	check(100, read(false)) // Warm the new leader's cache.
+
+	// Hold just the first combined read between taking its snapshot and publishing it.
+	const hook = "github.com/tikv/pd/pkg/gc/getGCStateWithGlobalGCBarriersAfterRead"
+	var first atomic.Bool
+	snapshotRead, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	re.NoError(failpoint.EnableCall(hook, func() {
+		if first.CompareAndSwap(false, true) {
+			close(snapshotRead)
+			<-release
+		}
+	}))
+	defer func() { re.NoError(failpoint.Disable(hook)) }()
+	defer unblock()
+	delayed := make(chan result, 1)
+	go func() { delayed <- read(true) }()
+	select {
+	case <-snapshotRead:
+	case <-time.After(5 * time.Second):
+		t.Fatal("combined read did not reach cache publication")
+	}
+
+	write.releaseAndDisable(re)
+	re.NoError(<-written)
+	re.Nil(advanced.GetHeader().GetError())
+	re.Equal(uint64(200), advanced.GetNewTxnSafePoint())
+	check(200, read(true))
+	check(200, read(false)) // The fresh snapshot must refresh the warm cache.
+	unblock()
+	check(100, <-delayed)
+	check(200, read(false)) // Publishing the older snapshot must preserve the newer entry.
+}
+
 func TestGetGCStateReturnsCachedStateIfLeaderLostBeforeReply(t *testing.T) {
 	re := require.New(t)
 	cluster, req, cleanup := newGCStateLeaderTransitionCluster(t)
@@ -1391,7 +1471,9 @@ func TestGetGCStateGRPCCancelsInFlightSnapshot(t *testing.T) {
 		cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 			txn, ok := req.(*etcdserverpb.TxnRequest)
 			onTxn, tagged := ctx.Value(onSnapshotTxnKey{}).(func(context.Context))
-			if ok && tagged && len(txn.Success) > 0 && string(txn.Success[0].GetRequestRange().GetKey()) == keypath.TxnSafePointPath(constant.NullKeyspaceID) {
+			if ok && tagged && slices.ContainsFunc(txn.Success, func(op *etcdserverpb.RequestOp) bool {
+				return string(op.GetRequestRange().GetKey()) == keypath.TxnSafePointPath(constant.NullKeyspaceID)
+			}) {
 				onTxn(ctx)
 			}
 			return invoke(ctx, method, req, reply, cc, opts...)

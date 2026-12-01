@@ -309,6 +309,7 @@ func (m *GCStateManager) loadGCState(ctx context.Context, generation *gcStateGen
 		}
 		loadErr := result.failed[id]
 		if flight := result.joined[id]; flight != nil {
+			failpoint.InjectCall("beforeGCStateLoadJoinedWait")
 			loadErr = flight.wait(ctx)
 			failpoint.InjectCall("afterGCStateLoadJoinedWait")
 		}
