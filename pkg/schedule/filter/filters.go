@@ -792,7 +792,7 @@ func (f *ruleLeaderFitFilter) Target(_ config.SharedConfigProvider, store *core.
 			// A change of leader can reassign peers across ordered rules.
 			transferred := f.region.Clone(core.WithLeader(targetPeer))
 			newFit := f.ruleManager.FitRegionWithoutCache(f.cluster, transferred)
-			if newFit.PreservesRuleFits(f.baselineFit) {
+			if newFit.PreservesRuleFits(f.baselineFit, f.region) {
 				return statusOK
 			}
 			return statusStoreNotMatchRule

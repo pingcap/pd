@@ -433,7 +433,7 @@ func (c *RuleChecker) findAlternativeLeader(region *core.RegionInfo, rf *placeme
 		transferred := region.Clone(core.WithLeader(candidate))
 		newFit := c.ruleManager.FitRegionWithoutCache(c.cluster, transferred)
 		leaderFit := newFit.GetRuleFit(id)
-		if leaderFit != nil && leaderFit.Rule == rf.Rule && leaderFit.IsSatisfied() && newFit.PreservesRuleFits(baselineFit) {
+		if leaderFit != nil && leaderFit.Rule == rf.Rule && leaderFit.IsSatisfied() && newFit.PreservesRuleFits(baselineFit, region) {
 			return candidate
 		}
 	}

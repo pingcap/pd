@@ -93,8 +93,9 @@ func (f *RegionFit) IsSatisfied() bool {
 	return len(f.OrphanPeers) == 0
 }
 
-// PreservesRuleFits reports whether every rule fit is at least as good as before.
-func (f *RegionFit) PreservesRuleFits(previous *RegionFit) bool {
+// PreservesRuleFits reports whether every rule fit is at least as good as before
+// a leader transfer, including the number of healthy peers matched to each rule.
+func (f *RegionFit) PreservesRuleFits(previous *RegionFit, region *core.RegionInfo) bool {
 	if len(previous.RuleFits) != len(f.RuleFits) {
 		return false
 	}
@@ -106,7 +107,8 @@ func (f *RegionFit) PreservesRuleFits(previous *RegionFit) bool {
 		afterMatched := afterCount - len(after.PeersWithDifferentRole)
 		if after.Rule != before.Rule || afterCount < beforeCount || afterMatched < beforeMatched ||
 			after.IsolationScore < before.IsolationScore ||
-			(afterCount == beforeCount && after.WitnessScore > before.WitnessScore) {
+			(afterCount == beforeCount && after.WitnessScore > before.WitnessScore) ||
+			after.healthyPeerCount(region) < before.healthyPeerCount(region) {
 			return false
 		}
 	}
@@ -164,6 +166,19 @@ type RuleFit struct {
 // IsSatisfied returns if the rule is properly satisfied.
 func (f *RuleFit) IsSatisfied() bool {
 	return len(f.Peers) == f.Rule.Count && len(f.PeersWithDifferentRole) == 0
+}
+
+func (f *RuleFit) healthyPeerCount(region *core.RegionInfo) int {
+	count := 0
+	for i, peer := range f.Peers {
+		store := f.Stores[i]
+		id := peer.GetId()
+		if store.IsUp() && !store.IsDisconnected() &&
+			region.GetDownPeer(id) == nil && region.GetPendingPeer(id) == nil {
+			count++
+		}
+	}
+	return count
 }
 
 func (f *RuleFit) contain(storeID uint64) bool {

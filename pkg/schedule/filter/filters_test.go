@@ -269,6 +269,68 @@ func TestRuleLeaderFitFilterWithOrderedRules(t *testing.T) {
 	}
 }
 
+func TestRuleLeaderFitFilterPreservesHealthyPeers(t *testing.T) {
+	re := require.New(t)
+	conf := mockconfig.NewTestOptions()
+	cluster := mockcluster.NewCluster(t.Context(), conf)
+	cluster.SetEnablePlacementRules(true)
+	cluster.AddLabelsStore(1, 1, map[string]string{"store": "original"})
+	cluster.AddLabelsStore(2, 1, map[string]string{"store": "target"})
+	cluster.AddLabelsStore(3, 1, map[string]string{"store": "other"})
+	manager := cluster.GetRuleManager()
+	re.NoError(manager.SetGroupBundle(placement.GroupBundle{
+		ID: placement.DefaultGroupID,
+		Rules: []*placement.Rule{
+			{
+				ID: "leader", Role: placement.Leader, Count: 1,
+				LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"original", "target"}}},
+			},
+			{
+				ID: "first-follower", Index: 1, Role: placement.Follower, Count: 1,
+				LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"target", "other"}}},
+			},
+			{ID: "second-follower", Index: 2, Role: placement.Follower, Count: 1},
+		},
+	}))
+	peers := []*metapb.Peer{{Id: 1, StoreId: 1}, {Id: 2, StoreId: 2}, {Id: 3, StoreId: 3}}
+	baseRegion := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[0])
+	otherStore := cluster.GetStore(3)
+	for _, tc := range []struct {
+		name         string
+		storeOption  core.StoreCreateOption
+		regionOption core.RegionCreateOption
+		want         plan.StatusCode
+	}{
+		{name: "healthy", want: plan.StatusOK},
+		{name: "removing", storeOption: core.SetStoreState(metapb.StoreState_Offline, false), want: plan.StatusStoreNotMatchRule},
+		{name: "disconnected", storeOption: core.SetLastHeartbeatTS(time.Now().Add(-time.Minute)), want: plan.StatusStoreNotMatchRule},
+		{name: "down", regionOption: core.WithDownPeers([]*pdpb.PeerStats{{Peer: peers[2]}}), want: plan.StatusStoreNotMatchRule},
+		{name: "pending", regionOption: core.WithPendingPeers(peers[2:]), want: plan.StatusStoreNotMatchRule},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			if tc.storeOption != nil {
+				cluster.PutStore(otherStore.Clone(tc.storeOption))
+				defer cluster.PutStore(otherStore)
+			}
+			region := baseRegion
+			if tc.regionOption != nil {
+				region = region.Clone(tc.regionOption)
+			}
+			fit := manager.FitRegionWithoutCache(cluster, region)
+			re.True(fit.IsSatisfied())
+			re.Equal(peers[1:2], fit.RuleFits[1].Peers)
+			newFit := manager.FitRegionWithoutCache(cluster, region.Clone(core.WithLeader(peers[1])))
+			re.True(newFit.IsSatisfied())
+			re.Equal(peers[2:], newFit.RuleFits[1].Peers)
+
+			safeguard := NewPlacementLeaderSafeguardWithFit("", conf, cluster.GetBasicCluster(), manager, region,
+				cluster.GetStore(1), fit, false)
+			re.Equal(tc.want, safeguard.Target(conf, cluster.GetStore(2)).StatusCode)
+		})
+	}
+}
+
 func TestRuleLeaderFitFilterWithStaleCachedWitnessScore(t *testing.T) {
 	re := require.New(t)
 	conf := mockconfig.NewTestOptions()
