@@ -833,6 +833,12 @@ func TestRangeConflictOperationsConcurrentWithLookups(t *testing.T) {
 	unrelatedRegion := generateRegionForTest(1, []uint64{1}, ranges[0])
 	conflictRegion := generateRegionForTest(2, []uint64{1}, testKeyRanges("b", "c")[0])
 
+	// Populate the unrelated cache entry before concurrent label updates begin.
+	unrelatedGroup, isAffinity := manager.GetAndCacheRegionAffinityGroupState(unrelatedRegion)
+	re.True(isAffinity)
+	re.NotNil(unrelatedGroup)
+	re.Equal("unrelated", unrelatedGroup.ID)
+
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	for _, lookup := range []func(*core.RegionInfo) (*GroupState, bool){
@@ -942,7 +948,7 @@ func TestDeleteGroupClearsCache(t *testing.T) {
 }
 
 // TestLookupRacingWithLabelRuleChange verifies that a lookup which reads the region labeler
-// before a label rule change does not cache its outdated result.
+// before a label rule change discards its outdated result.
 func TestLookupRacingWithLabelRuleChange(t *testing.T) {
 	const lookupHook = "github.com/tikv/pd/pkg/schedule/affinity/afterRegionLabelLookup"
 	const groupID = "g"
@@ -1009,8 +1015,10 @@ func TestLookupRacingWithLabelRuleChange(t *testing.T) {
 				}
 			}))
 			defer func() { re.NoError(failpoint.Disable(lookupHook)) }()
-			manager.GetAndCacheRegionAffinityGroupState(region)
+			state, isAffinity := manager.GetAndCacheRegionAffinityGroupState(region)
 			re.True(changed)
+			re.Nil(state)
+			re.False(isAffinity)
 
 			manager.RLock()
 			_, cached := manager.regions[region.GetID()]
@@ -1019,7 +1027,7 @@ func TestLookupRacingWithLabelRuleChange(t *testing.T) {
 			group := manager.GetAffinityGroupState(groupID)
 			re.Zero(group.RegionCount)
 			re.Zero(group.AffinityRegionCount)
-			state, _ := manager.GetAndCacheRegionAffinityGroupState(region)
+			state, _ = manager.GetAndCacheRegionAffinityGroupState(region)
 			re.Nil(state, "the region is no longer covered by the group")
 		})
 	}
@@ -1537,14 +1545,14 @@ func TestExpireAffinityGroupIf(t *testing.T) {
 	re.NoError(err)
 	re.True(snapshot.AffinitySchedulingAllowed)
 
-	expired, ok := manager.ExpireAffinityGroupIf(nil)
+	expired, ok := manager.ExpireAffinityGroupIf(nil, false)
 	re.False(ok)
 	re.Nil(expired)
 
 	// A concurrent peer update invalidates the stale snapshot.
 	_, err = manager.UpdateAffinityGroupPeers(groupID, 1, []uint64{1, 2, 4})
 	re.NoError(err)
-	expired, ok = manager.ExpireAffinityGroupIf(snapshot)
+	expired, ok = manager.ExpireAffinityGroupIf(snapshot, false)
 	re.False(ok)
 	re.Nil(expired)
 	current := manager.GetAffinityGroupState(groupID)
@@ -1555,13 +1563,13 @@ func TestExpireAffinityGroupIf(t *testing.T) {
 	manager.SyncGroupFromEtcdWithRevision(&current.Group, 1)
 	watched := manager.GetAffinityGroupState(groupID)
 	re.Equal(current.affinityVer, watched.affinityVer)
-	expired, ok = manager.ExpireAffinityGroupIf(current)
+	expired, ok = manager.ExpireAffinityGroupIf(current, false)
 	re.False(ok)
 	re.Nil(expired)
 	re.Equal(watched, manager.GetAffinityGroupState(groupID))
 
 	// Matching snapshot expires atomically and yields the new version for relearning.
-	expired, ok = manager.ExpireAffinityGroupIf(watched)
+	expired, ok = manager.ExpireAffinityGroupIf(watched, false)
 	re.True(ok)
 	re.NotNil(expired)
 	re.False(expired.AffinitySchedulingAllowed)
@@ -1583,7 +1591,7 @@ func TestExpireAffinityGroupIf(t *testing.T) {
 	createGroupForTest(re, manager, groupID, 1)
 	_, err = manager.UpdateAffinityGroupPeers(groupID, 1, []uint64{1, 2, 3})
 	re.NoError(err)
-	expired, ok = manager.ExpireAffinityGroupIf(relearned)
+	expired, ok = manager.ExpireAffinityGroupIf(relearned, false)
 	re.False(ok)
 	re.Nil(expired)
 	re.True(manager.GetAffinityGroupState(groupID).AffinitySchedulingAllowed)

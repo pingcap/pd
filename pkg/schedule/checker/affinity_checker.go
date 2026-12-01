@@ -202,10 +202,10 @@ func (c *AffinityChecker) Check(region *core.RegionInfo) []*operator.Operator {
 				if targetRegion != nil && hasWitness && c.witnessTargetMayBeValid(region, group, fit, targetRegion.Clone()) {
 					return nil
 				}
-				if c.cluster.GetRegion(regionID) == nil {
+				if !c.isCurrentAffinityRegion(region) {
 					return nil
 				}
-				expired, ok := c.affinityManager.ExpireAffinityGroupIf(group)
+				expired, ok := c.affinityManager.ExpireAffinityGroupIf(group, false)
 				if !ok {
 					return nil
 				}
@@ -220,10 +220,7 @@ func (c *AffinityChecker) Check(region *core.RegionInfo) []*operator.Operator {
 
 	// Recheck after refetching.
 	if needRefetch {
-		if !c.canLearnAffinityTarget(region) {
-			return nil
-		}
-		if c.cluster.GetRegion(regionID) == nil {
+		if !c.canLearnAffinityTarget(region) || !c.isCurrentAffinityRegion(region) {
 			return nil
 		}
 		c.affinityManager.ObserveAvailableRegion(region, group)
@@ -261,14 +258,14 @@ func (c *AffinityChecker) Check(region *core.RegionInfo) []*operator.Operator {
 				return nil
 			}
 		}
-		if c.cluster.GetRegion(regionID) == nil {
+		if !c.isCurrentAffinityRegion(region) {
 			return nil
 		}
-		if fresh, ok := c.affinityManager.ExpireAffinityGroupIf(group); ok {
+		if fresh, ok := c.affinityManager.ExpireAffinityGroupIf(group, relearn == affinityRelearnSpecialUse); ok {
 			if relearn == affinityRelearnLearnerConflict {
 				affinityCheckerLearnerPeerConflictCounter.Inc()
 			}
-			if c.canLearnAffinityTarget(region) && c.cluster.GetRegion(regionID) != nil {
+			if c.canLearnAffinityTarget(region) && c.isCurrentAffinityRegion(region) {
 				c.affinityManager.ObserveAvailableRegion(region, fresh)
 			}
 			log.Debug("expire unachievable affinity target",
@@ -282,6 +279,16 @@ func (c *AffinityChecker) Check(region *core.RegionInfo) []*operator.Operator {
 	}
 
 	return nil
+}
+
+func (c *AffinityChecker) isCurrentAffinityRegion(region *core.RegionInfo) bool {
+	current := c.cluster.GetRegion(region.GetID())
+	if current == nil || current.GetLeader() == nil {
+		return false
+	}
+	epoch, currentEpoch := region.GetRegionEpoch(), current.GetRegionEpoch()
+	return epoch.GetVersion() == currentEpoch.GetVersion() && epoch.GetConfVer() == currentEpoch.GetConfVer() &&
+		region.GetLeader().GetStoreId() == current.GetLeader().GetStoreId()
 }
 
 func (c *AffinityChecker) canLearnAffinityTarget(region *core.RegionInfo) bool {
@@ -374,7 +381,7 @@ func (c *AffinityChecker) createAffinityOperator(region *core.RegionInfo, group 
 }
 
 // affinityTargetStoreStatus checks the stores that moving region to the target
-// of group touches: both sides of a leader transfer and each new voter store.
+// of group touches: both sides of a leader transfer and each store becoming a voter.
 // Peer rate limits are enforced at admission so rejected moves can be retried.
 func (c *AffinityChecker) affinityTargetStoreStatus(region *core.RegionInfo, group *affinity.GroupState) (balanceStatus, bool) {
 	status := balanceAllowed
@@ -394,8 +401,14 @@ func (c *AffinityChecker) affinityTargetStoreStatus(region *core.RegionInfo, gro
 		}
 	}
 	for _, id := range group.VoterStoreIDs {
-		if region.GetStorePeer(id) == nil {
+		if peer := region.GetStorePeer(id); peer == nil {
 			check(id, false, false)
+		} else if core.IsLearner(peer) {
+			store := c.cluster.GetStore(id)
+			if store == nil {
+				return balanceRejected, false
+			}
+			rejectedSpecialUse = rejectedSpecialUse || !filter.NewSpecialUseFilter(c.Name()).Target(c.conf, store).IsOK()
 		}
 	}
 	if rejectedSpecialUse {

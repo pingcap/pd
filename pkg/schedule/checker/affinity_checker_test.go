@@ -104,7 +104,10 @@ func withAffinityTestRange(start, end string) core.RegionCreateOption {
 }
 
 func TestAffinityCheckerInvalidCache(t *testing.T) {
-	for _, name := range []string{"valid", "abnormal-replica", "temporary", "specialUse", "rejected-target", "first-win"} {
+	for _, name := range []string{
+		"valid", "abnormal-replica", "temporary", "specialUse", "rejected-target", "first-win",
+		"stale-leader", "stale-version", "stale-confver", "stale-rejected-target",
+	} {
 		t.Run(name, func(t *testing.T) {
 			re := require.New(t)
 			f := newAffinityBalanceTest(t, 4)
@@ -113,6 +116,7 @@ func TestAffinityCheckerInvalidCache(t *testing.T) {
 			f.group(id, 1, 1, []uint64{1, 2, 3}, "a", "b", "c")
 			f.AddLeaderRegionWithRange(2, balanceTestKey("b"), balanceTestKey("c"), 4, 1, 3)
 			stale := f.GetRegion(2)
+			var advance core.RegionCreateOption
 			switch name {
 			case "abnormal-replica":
 				stale = stale.Clone(core.WithRemoveStorePeer(3))
@@ -128,27 +132,50 @@ func TestAffinityCheckerInvalidCache(t *testing.T) {
 			case "specialUse":
 				f.SetStoreLabel(4, map[string]string{filter.SpecialUseKey: filter.SpecialUseHotRegion})
 				manager.ExpireAffinityGroup(id)
-			case "rejected-target":
+			case "rejected-target", "stale-rejected-target":
 				f.SetStoreLabel(2, map[string]string{"zone": "excluded"})
 				rule := f.ruleManager.GetRule(placement.DefaultGroupID, placement.DefaultRuleID)
 				rule.LabelConstraints = []placement.LabelConstraint{{Key: "zone", Op: placement.NotIn, Values: []string{"excluded"}}}
 				f.setRules(rule)
+				if name == "stale-rejected-target" {
+					advance = core.WithIncConfVer()
+				}
 			case "first-win":
+				manager.ExpireAffinityGroup(id)
+			case "stale-leader":
+				advance = core.WithLeader(stale.GetStoreVoter(1))
+				manager.ExpireAffinityGroup(id)
+			case "stale-version":
+				advance = core.WithIncVersion()
+				manager.ExpireAffinityGroup(id)
+			case "stale-confver":
+				advance = core.WithIncConfVer()
 				manager.ExpireAffinityGroup(id)
 			}
 
-			survivor := f.GetRegion(1)
-			f.PutRegion(survivor.Clone(core.WithEndKey(stale.GetEndKey()), core.WithIncVersion()))
-			manager.InvalidCache(stale.GetID()) // The overlap handler has already run.
-			re.Nil(f.GetRegion(stale.GetID()))
+			wantRegionCount := 1
+			if advance == nil {
+				survivor := f.GetRegion(1)
+				f.PutRegion(survivor.Clone(core.WithEndKey(stale.GetEndKey()), core.WithIncVersion()))
+				manager.InvalidCache(stale.GetID()) // The overlap handler has already run.
+				re.Nil(f.GetRegion(stale.GetID()))
+			} else {
+				f.PutRegion(stale.Clone(advance))
+				manager.GetAndCacheRegionAffinityGroupState(f.GetRegion(stale.GetID()))
+				wantRegionCount = 2
+			}
 
 			before := manager.GetAffinityGroupState(id)
-			re.Equal(1, before.RegionCount)
+			re.Equal(wantRegionCount, before.RegionCount)
 			if name == "valid" {
 				re.Equal(1, before.AffinityRegionCount)
 			}
 			if before.AffinitySchedulingAllowed {
-				re.Equal(affinity.PhaseStable, before.Phase)
+				wantPhase := affinity.PhaseStable
+				if name == "stale-rejected-target" {
+					wantPhase = affinity.PhasePreparing
+				}
+				re.Equal(wantPhase, before.Phase)
 			}
 			saved, err := f.GetStorage().LoadAffinityGroup(id)
 			re.NoError(err)

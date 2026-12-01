@@ -194,7 +194,7 @@ func (s *ReplicaStrategy) getBetterLocation(cluster sche.SharedCluster, region *
 	var coLocationStores []*core.StoreInfo
 	regionStores := cluster.GetRegionStores(region)
 	for _, store := range regionStores {
-		if store.GetLabelValue(core.EngineKey) != oldStore.GetLabelValue(core.EngineKey) {
+		if !sameStoreEngine(store, oldStore) {
 			continue
 		}
 		for _, r := range fit.GetRules() {

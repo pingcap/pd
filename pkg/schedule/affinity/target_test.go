@@ -566,7 +566,7 @@ func TestUpdateAffinityGroupTargetsReplayPreservesConcurrentExpiration(t *testin
 	test.interceptTxns(func(ctx context.Context, apply func(kv.Txn) error) error {
 		err := test.store.RunInTxn(ctx, apply)
 		var ok bool
-		expired, ok = test.ExpireAffinityGroupIf(before)
+		expired, ok = test.ExpireAffinityGroupIf(before, false)
 		test.True(ok)
 		return err
 	})
