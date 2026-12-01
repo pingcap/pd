@@ -643,12 +643,12 @@ func (oc *Controller) ack(op *Operator) {
 	opInfluence := NewTotalOpInfluence([]*Operator{op}, oc.cluster)
 	for storeID := range opInfluence.StoresInfluence {
 		for _, v := range storelimit.TypeNameValue {
+			if !op.storeLimitCharged(storeID, v) {
+				continue
+			}
 			limiter := oc.getOrCreateStoreLimit(storeID, v)
 			if limiter == nil {
 				return
-			}
-			if !op.storeLimitCharged(storeID, v) {
-				continue
 			}
 			cost := opInfluence.GetStoreInfluence(storeID).GetStepCost(v)
 			limiter.Ack(cost, v)
