@@ -16,7 +16,7 @@ package operator
 
 import (
 	"context"
-	"fmt"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -52,8 +52,8 @@ func TestUrgentOvercommitReleasesAnotherOperatorBudget(t *testing.T) {
 			Id:          id,
 			RegionEpoch: &metapb.RegionEpoch{},
 			Peers:       []*metapb.Peer{peer},
-			StartKey:    []byte(fmt.Sprintf("%d", id)),
-			EndKey:      []byte(fmt.Sprintf("%d-end", id)),
+			StartKey:    []byte(strconv.FormatUint(id, 10)),
+			EndKey:      []byte(strconv.FormatUint(id, 10) + "-end"),
 		}, peer, core.SetApproximateSize(100)))
 	}
 
