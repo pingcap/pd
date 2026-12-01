@@ -542,11 +542,13 @@ func (c *Controller) runScheduler(s *ScheduleController) {
 			if s.Ctx().Err() != nil {
 				return
 			}
+			// Recovery clears the cache while holding its lock. Check the halt
+			// before taking the readiness lock to preserve that lock order.
+			diagnosable := s.IsDiagnosticAllowed()
+			if !s.AllowSchedule(diagnosable) {
+				continue
+			}
 			c.prepareChecker.RunIfPrepared(func() {
-				diagnosable := s.IsDiagnosticAllowed()
-				if !s.AllowSchedule(diagnosable) {
-					return
-				}
 				if op := s.Schedule(diagnosable); len(op) > 0 {
 					added := c.opController.AddWaitingOperator(op...)
 					log.Debug("add operator", zap.Int("added", added), zap.Int("total", len(op)), zap.String("scheduler", s.GetName()))

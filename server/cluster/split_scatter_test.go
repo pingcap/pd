@@ -144,6 +144,27 @@ func TestResetRegionCacheResetsPrepared(t *testing.T) {
 		require.False(t, checker.IsPrepared())
 		require.Zero(t, cluster.GetTotalRegionCount())
 	})
+	t.Run("while lifecycle lock is held", func(t *testing.T) {
+		cluster, _ := newSplitScatterTestCluster(t)
+		checker := cluster.GetCoordinator().GetPrepareChecker()
+		resetDone := make(chan struct{})
+		t.Cleanup(func() { <-resetDone })
+		// Shutdown holds mu while waiting for scheduling loops to exit.
+		// Recovery cache cleanup must finish without waiting for that lock.
+		cluster.mu.Lock()
+		defer cluster.mu.Unlock()
+		go func() {
+			cluster.ResetRegionCache()
+			close(resetDone)
+		}()
+		select {
+		case <-resetDone:
+			require.False(t, checker.IsPrepared())
+			require.Zero(t, cluster.GetTotalRegionCount())
+		case <-time.After(5 * time.Second):
+			t.Fatal("cache reset blocked on the scheduling lifecycle lock")
+		}
+	})
 }
 
 func TestResetPreparedWaitsForRemovingStoreRegions(t *testing.T) {

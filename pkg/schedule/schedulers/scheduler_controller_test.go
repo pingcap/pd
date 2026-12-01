@@ -42,6 +42,75 @@ func (s *shutdownTestScheduler) CleanConfig(sche.SchedulerCluster) {
 	s.clean()
 }
 
+type haltCheckCluster struct {
+	sche.SchedulerCluster
+	checkHalt func() bool
+}
+
+func (c *haltCheckCluster) IsSchedulingHalted() bool {
+	return c.checkHalt()
+}
+
+func TestSchedulerHaltCheckDoesNotBlockPreparationReset(t *testing.T) {
+	re := require.New(t)
+	clean, _, tc, oc := prepareSchedulersTest()
+	t.Cleanup(clean)
+	tc.AddLeaderRegion(1, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	store := storage.NewStorageWithMemoryBackend()
+	haltEntered, resumeHalt := make(chan struct{}), make(chan struct{})
+	releaseHalt := sync.OnceFunc(func() { close(resumeHalt) })
+	blockHalt := sync.OnceFunc(func() {
+		close(haltEntered)
+		<-resumeHalt
+	})
+	cluster := &haltCheckCluster{
+		SchedulerCluster: tc,
+		checkHalt: func() bool {
+			blockHalt()
+			return false
+		},
+	}
+	c := NewController(ctx, cluster, store, oc)
+	resetDone := make(chan struct{})
+	resetStarted := false
+	t.Cleanup(func() {
+		cancel()
+		releaseHalt()
+		c.Wait()
+		if resetStarted {
+			<-resetDone
+		}
+	})
+	scheduler, err := CreateScheduler(types.ShuffleLeaderScheduler, oc, store,
+		ConfigSliceDecoder(types.ShuffleLeaderScheduler, []string{"", ""}))
+	re.NoError(err)
+	re.NoError(c.AddScheduler(&shutdownTestScheduler{
+		Scheduler: scheduler,
+		allow:     func() bool { return true },
+		clean:     func() {},
+	}))
+	select {
+	case <-haltEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduler did not reach the halt check")
+	}
+
+	// Model recovery holding its lock until cache invalidation completes.
+	resetStarted = true
+	go func() {
+		c.prepareChecker.ResetPreparedAndRun(tc.ResetRegionCache)
+		close(resetDone)
+	}()
+	select {
+	case <-resetDone:
+		re.False(c.prepareChecker.IsPrepared())
+		re.Zero(tc.GetTotalRegionCount())
+	case <-time.After(5 * time.Second):
+		t.Fatal("cache reset blocked on the scheduler's halt check")
+	}
+}
+
 func TestRemoveSchedulerWaitsForLoopAndCleanup(t *testing.T) {
 	re := require.New(t)
 	clean, _, tc, oc := prepareSchedulersTest()

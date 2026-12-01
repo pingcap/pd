@@ -389,15 +389,7 @@ func (u *Controller) handleErr(err error) bool {
 // send detailed report back.
 func (u *Controller) HandleStoreHeartbeat(heartbeat *pdpb.StoreHeartbeatRequest, resp *pdpb.StoreHeartbeatResponse) {
 	u.Lock()
-	resetRegionCache := false
-	defer func() {
-		u.Unlock()
-		// Cache invalidation takes the prepare lock; scheduling queries IsRunning
-		// while holding that lock, so release the recovery lock first.
-		if resetRegionCache {
-			u.cluster.ResetRegionCache()
-		}
-	}()
+	defer u.Unlock()
 
 	if !isRunning(u.stage) {
 		// no recovery in progress, do nothing
@@ -420,11 +412,7 @@ func (u *Controller) HandleStoreHeartbeat(heartbeat *pdpb.StoreHeartbeatRequest,
 				return false, err
 			}
 
-			step := u.step
-			done, err := u.generatePlan(newestRegionTree, peersMap)
-			// CollectReport alone does not change Regions or require cache invalidation.
-			resetRegionCache = done && u.stage == Finished && step > u.recoveryStartStep+1
-			return done, err
+			return u.generatePlan(newestRegionTree, peersMap)
 		}
 		return false, nil
 	}()
@@ -626,6 +614,11 @@ func (u *Controller) changeStage(stage stage) {
 			output.Details = append(output.Details, fmt.Sprintf("triggered by error: %v", u.err.Error()))
 		}
 	case Finished:
+		if u.step > u.recoveryStartStep+1 {
+			// Only CollectReport has finished when step == recoveryStartStep+1,
+			// which means no operation has done and no cache invalidation is needed.
+			u.cluster.ResetRegionCache()
+		}
 		output.Info = "Unsafe recovery Finished"
 		output.Details = u.getAffectedTableDigest()
 		u.storePlanExpires = make(map[uint64]time.Time)

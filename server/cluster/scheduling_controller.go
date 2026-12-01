@@ -49,7 +49,10 @@ type schedulingController struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	mu        syncutil.RWMutex
-	wg        sync.WaitGroup
+	// cacheMu serializes coordinator replacement and cache reset. Unlike mu,
+	// it is never held while waiting for scheduling goroutines to stop.
+	cacheMu syncutil.Mutex
+	wg      sync.WaitGroup
 	*core.BasicCluster
 	opt         sc.ConfProvider
 	coordinator *schedule.Coordinator
@@ -113,6 +116,8 @@ func (sc *schedulingController) initCoordinator(ctx context.Context, cluster sch
 }
 
 func (sc *schedulingController) initCoordinatorLocked(ctx context.Context, cluster sche.ClusterInformer, hbstreams *hbstream.HeartbeatStreams) {
+	sc.cacheMu.Lock()
+	defer sc.cacheMu.Unlock()
 	sc.ctx, sc.cancel = context.WithCancel(ctx)
 	sc.coordinator = schedule.NewCoordinator(sc.ctx, cluster, hbstreams)
 }
@@ -541,8 +546,8 @@ func (sc *schedulingController) SetPrepared() {
 
 // ResetRegionCache clears the local Region cache and resets scheduling readiness.
 func (sc *schedulingController) ResetRegionCache() {
-	sc.mu.RLock()
-	defer sc.mu.RUnlock()
+	sc.cacheMu.Lock()
+	defer sc.cacheMu.Unlock()
 	if sc.coordinator == nil {
 		// The cache can be rebuilt before the coordinator is initialized.
 		sc.BasicCluster.ResetRegionCache()
