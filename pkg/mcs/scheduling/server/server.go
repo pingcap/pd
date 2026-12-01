@@ -591,7 +591,7 @@ func (s *Server) startCluster(ctx context.Context) error {
 		return err
 	}
 	keyspaceWatcher, err = keyspace_meta.NewWatcher(ctx, s.GetClient(),
-		cluster.GetCoordinator().GetCheckerController(), cluster.GetKeyspaceCache())
+		cluster.GetCoordinator().GetCheckerController(), cluster.GetKeyspaceBoundaryCache())
 	if err != nil {
 		return err
 	}

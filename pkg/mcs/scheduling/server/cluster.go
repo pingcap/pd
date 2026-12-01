@@ -250,8 +250,8 @@ func (c *Cluster) GetAffinityManager() *affinity.Manager {
 	return c.affinityManager
 }
 
-// GetKeyspaceCache returns the keyspace cache.
-func (c *Cluster) GetKeyspaceCache() *keyspace.BoundaryCache {
+// GetKeyspaceBoundaryCache returns the keyspace boundary cache.
+func (c *Cluster) GetKeyspaceBoundaryCache() *keyspace.BoundaryCache {
 	return &c.keyspaceCache
 }
 
