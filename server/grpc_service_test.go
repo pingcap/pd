@@ -34,6 +34,10 @@ import (
 
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/member"
+	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/tso"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server/config"
 )
@@ -47,6 +51,48 @@ func TestValidatePDForwardedHostWithoutLeader(t *testing.T) {
 	err := grpcServer.validatePDForwardedHost("http://127.0.0.1:2379")
 	require.ErrorIs(t, err, errs.ErrNotLeader)
 	require.Equal(t, codes.Unavailable, status.Code(err))
+}
+
+func TestGetMinTSClassicAllocatorError(t *testing.T) {
+	ctx := t.Context()
+	etcds, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	t.Cleanup(clean)
+
+	previousClusterID := keypath.ClusterID()
+	t.Cleanup(func() { keypath.SetClusterID(previousClusterID) })
+	const clusterID = 12345
+	keypath.SetClusterID(clusterID)
+
+	etcd := etcds[0]
+	etcdConfig := etcd.Config()
+	pdMember := member.NewMember(etcd, client, uint64(etcd.Server.ID()))
+	pdMember.InitMemberInfo(etcdConfig.AdvertiseClientUrls[0].String(), etcdConfig.AdvertisePeerUrls[0].String(), etcdConfig.Name)
+	require.NoError(t, pdMember.Campaign(ctx, 60))
+	t.Cleanup(pdMember.Resign)
+	pdMember.PromoteSelf()
+
+	// PD is serving, but the embedded TSO member has no serving term.
+	tsoMember := &embeddedTSOMember{Member: pdMember}
+	allocator := tso.NewAllocator(ctx, 0, tsoMember, storage.NewStorageWithEtcdBackend(client), &tso.TestServiceConfig{
+		TSOUpdatePhysicalInterval: time.Second,
+	})
+	t.Cleanup(allocator.Close)
+	grpcServer := &GrpcServer{Server: &Server{
+		member:                          pdMember,
+		tsoMember:                       tsoMember,
+		tsoAllocator:                    allocator,
+		serviceMiddlewarePersistOptions: config.NewServiceMiddlewarePersistOptions(&config.ServiceMiddlewareConfig{}),
+	}}
+	grpcServer.isRunning.Store(1)
+
+	response, err := grpcServer.GetMinTS(ctx, &pdpb.GetMinTSRequest{
+		Header: &pdpb.RequestHeader{ClusterId: clusterID},
+	})
+	require.NoError(t, err)
+	headerErr := response.GetHeader().GetError()
+	require.NotNil(t, headerErr)
+	require.Equal(t, pdpb.ErrorType_UNKNOWN, headerErr.GetType())
+	require.Contains(t, headerErr.GetMessage(), "generate timestamp failed, requested pd "+errs.NotLeaderErr+" of cluster")
 }
 
 func TestIsSamePDClientURL(t *testing.T) {
