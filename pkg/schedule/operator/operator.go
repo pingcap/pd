@@ -28,6 +28,8 @@ import (
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
+	"github.com/tikv/pd/pkg/core/storelimit"
+	"github.com/tikv/pd/pkg/utils/syncutil"
 )
 
 const (
@@ -95,6 +97,16 @@ type Operator struct {
 	// not set at creation time; callers opt in after the operator is built
 	// (see SetStoreHealthCheck), similar to additionalInfos.
 	needStoreHealthCheck atomic.Bool
+	// limitCharged records store-limit tokens this operator actually took.
+	// Removal refunds only those tokens. An urgent operator can run after Take
+	// returns false; acknowledging that miss refunds another operator's window.
+	limitChargeMu syncutil.Mutex
+	limitCharged  map[storeLimitCharge]struct{}
+}
+
+type storeLimitCharge struct {
+	storeID uint64
+	typ     storelimit.Type
 }
 
 // SetStoreHealthCheck marks whether the operator's in-progress steps should
@@ -442,6 +454,22 @@ func (o *Operator) ConfVerChanged(region *core.RegionInfo) (total uint64) {
 // SetPriorityLevel sets the priority level for operator.
 func (o *Operator) SetPriorityLevel(level constant.PriorityLevel) {
 	o.level = level
+}
+
+func (o *Operator) recordStoreLimitCharge(storeID uint64, typ storelimit.Type) {
+	o.limitChargeMu.Lock()
+	defer o.limitChargeMu.Unlock()
+	if o.limitCharged == nil {
+		o.limitCharged = make(map[storeLimitCharge]struct{})
+	}
+	o.limitCharged[storeLimitCharge{storeID: storeID, typ: typ}] = struct{}{}
+}
+
+func (o *Operator) storeLimitCharged(storeID uint64, typ storelimit.Type) bool {
+	o.limitChargeMu.Lock()
+	defer o.limitChargeMu.Unlock()
+	_, ok := o.limitCharged[storeLimitCharge{storeID: storeID, typ: typ}]
+	return ok
 }
 
 // GetPriorityLevel gets the priority level.

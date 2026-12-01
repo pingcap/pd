@@ -617,7 +617,9 @@ func (oc *Controller) addOperatorInner(op *Operator) bool {
 			if stepCost == 0 {
 				continue
 			}
-			limit.Take(stepCost, v, op.GetPriorityLevel())
+			if limit.Take(stepCost, v, op.GetPriorityLevel()) {
+				op.recordStoreLimitCharge(storeID, v)
+			}
 		}
 	}
 
@@ -643,6 +645,9 @@ func (oc *Controller) ack(op *Operator) {
 			limiter := oc.getOrCreateStoreLimit(storeID, v)
 			if limiter == nil {
 				return
+			}
+			if !op.storeLimitCharged(storeID, v) {
+				continue
 			}
 			cost := opInfluence.GetStoreInfluence(storeID).GetStepCost(v)
 			limiter.Ack(cost, v)
