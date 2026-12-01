@@ -194,13 +194,13 @@ func TestPreservesRuleFitsAfterLeaderTransfer(t *testing.T) {
 	sameZone := region.Clone(core.WithLeader(region.GetStorePeer(1211)))
 	sameZoneFit := fitRegion(stores, sameZone, rules, false)
 	re.True(sameZoneFit.IsSatisfied())
-	re.True(sameZoneFit.PreservesRuleFits(before, region))
+	re.True(sameZoneFit.PreservesRuleFits(before, region, sameZone.GetLeader()))
 
 	otherZone := region.Clone(core.WithLeader(region.GetStorePeer(2111)))
 	otherZoneFit := fitRegion(stores, otherZone, rules, false)
 	re.True(otherZoneFit.IsSatisfied())
 	re.Less(otherZoneFit.RuleFits[1].IsolationScore, before.RuleFits[1].IsolationScore)
-	re.False(otherZoneFit.PreservesRuleFits(before, region))
+	re.False(otherZoneFit.PreservesRuleFits(before, region, otherZone.GetLeader()))
 }
 
 func TestFitRegion(t *testing.T) {

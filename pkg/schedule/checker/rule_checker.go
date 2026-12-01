@@ -352,8 +352,15 @@ func (c *RuleChecker) replaceUnexpectedRulePeer(region *core.RegionInfo, rf *pla
 func (c *RuleChecker) fixLooseMatchPeer(region *core.RegionInfo, fit *placement.RegionFit, rf *placement.RuleFit, peer *metapb.Peer) (*operator.Operator, error) {
 	if region.GetLeader().GetId() != peer.GetId() && rf.Rule.Role == placement.Leader {
 		ruleCheckerFixLeaderRoleCounter.Inc()
-		leader := peer
-		if !c.allowLeader(fit, peer) {
+		var leader *metapb.Peer
+		if c.allowLeader(fit, peer) {
+			transferred := region.Clone(core.WithLeader(peer))
+			newFit := c.ruleManager.FitRegionWithoutCache(c.cluster, transferred)
+			if newFit.KeepsHealthyPeersMatched(fit, region, peer) {
+				leader = peer
+			}
+		}
+		if leader == nil {
 			leader = c.findAlternativeLeader(region, rf, peer)
 		}
 		if leader != nil {
@@ -433,7 +440,7 @@ func (c *RuleChecker) findAlternativeLeader(region *core.RegionInfo, rf *placeme
 		transferred := region.Clone(core.WithLeader(candidate))
 		newFit := c.ruleManager.FitRegionWithoutCache(c.cluster, transferred)
 		leaderFit := newFit.GetRuleFit(id)
-		if leaderFit != nil && leaderFit.Rule == rf.Rule && leaderFit.IsSatisfied() && newFit.PreservesRuleFits(baselineFit, region) {
+		if leaderFit != nil && leaderFit.Rule == rf.Rule && leaderFit.IsSatisfied() && newFit.PreservesRuleFits(baselineFit, region, candidate) {
 			return candidate
 		}
 	}

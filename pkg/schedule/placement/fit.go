@@ -16,6 +16,7 @@ package placement
 
 import (
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
@@ -93,10 +94,34 @@ func (f *RegionFit) IsSatisfied() bool {
 	return len(f.OrphanPeers) == 0
 }
 
-// PreservesRuleFits reports whether every rule fit is at least as good as before
-// a leader transfer, including the number of healthy peers matched to each rule.
-func (f *RegionFit) PreservesRuleFits(previous *RegionFit, region *core.RegionInfo) bool {
-	if len(previous.RuleFits) != len(f.RuleFits) {
+// KeepsHealthyPeersMatched checks whether transferring leadership to target
+// would orphan any healthy, strictly matched peer outside a swap for a Leader rule.
+func (f *RegionFit) KeepsHealthyPeersMatched(previous *RegionFit, region *core.RegionInfo, target *metapb.Peer) bool {
+	for _, peer := range f.OrphanPeers {
+		before := previous.GetRuleFit(peer.GetId())
+		if before == nil || slices.ContainsFunc(before.PeersWithDifferentRole, func(p *metapb.Peer) bool {
+			return p.GetId() == peer.GetId()
+		}) {
+			continue
+		}
+		// An orphan can take over the same Leader rule as the outgoing leader.
+		if before.Rule.Role == Leader && peer.GetId() == region.GetLeader().GetId() && previous.GetRuleFit(target.GetId()) == nil {
+			if after := f.GetRuleFit(target.GetId()); after != nil && after.Rule == before.Rule && after.IsSatisfied() {
+				continue
+			}
+		}
+		store := getStoreByID(before.Stores, peer.GetStoreId())
+		if store.IsUp() && isPeerAvailable(region, peer, store) {
+			return false
+		}
+	}
+	return true
+}
+
+// PreservesRuleFits reports whether transferring leadership to target preserves
+// the fit of each rule and keeps healthy peers matched.
+func (f *RegionFit) PreservesRuleFits(previous *RegionFit, region *core.RegionInfo, target *metapb.Peer) bool {
+	if len(previous.RuleFits) != len(f.RuleFits) || !f.KeepsHealthyPeersMatched(previous, region, target) {
 		return false
 	}
 	// Fitting prioritizes earlier rules. Check every rule for regressions.
@@ -107,8 +132,11 @@ func (f *RegionFit) PreservesRuleFits(previous *RegionFit, region *core.RegionIn
 		afterMatched := afterCount - len(after.PeersWithDifferentRole)
 		if after.Rule != before.Rule || afterCount < beforeCount || afterMatched < beforeMatched ||
 			after.IsolationScore < before.IsolationScore ||
-			(afterCount == beforeCount && after.WitnessScore > before.WitnessScore) ||
-			after.healthyPeerCount(region) < before.healthyPeerCount(region) {
+			(afterCount == beforeCount && after.WitnessScore > before.WitnessScore) {
+			return false
+		}
+		healthyLoss := before.healthyPeerCount(region) - after.healthyPeerCount(region)
+		if healthyLoss > 1 || (healthyLoss == 1 && !after.swapsInRemovingLeader(before, region, target)) {
 			return false
 		}
 	}
@@ -172,13 +200,27 @@ func (f *RuleFit) healthyPeerCount(region *core.RegionInfo) int {
 	count := 0
 	for i, peer := range f.Peers {
 		store := f.Stores[i]
-		id := peer.GetId()
-		if store.IsUp() && !store.IsDisconnected() &&
-			region.GetDownPeer(id) == nil && region.GetPendingPeer(id) == nil {
+		if store.IsUp() && isPeerAvailable(region, peer, store) {
 			count++
 		}
 	}
 	return count
+}
+
+// A connected Removing leader can take the rule slot vacated by the new leader.
+func (f *RuleFit) swapsInRemovingLeader(before *RuleFit, region *core.RegionInfo, target *metapb.Peer) bool {
+	source := region.GetLeader()
+	sourceStore := getStoreByID(f.Stores, source.GetStoreId())
+	if sourceStore == nil || !sourceStore.IsRemoving() || !isPeerAvailable(region, source, sourceStore) || before.contain(source.GetStoreId()) {
+		return false
+	}
+	targetStore := getStoreByID(before.Stores, target.GetStoreId())
+	return targetStore != nil && targetStore.IsUp() && isPeerAvailable(region, target, targetStore) && !f.contain(target.GetStoreId())
+}
+
+func isPeerAvailable(region *core.RegionInfo, peer *metapb.Peer, store *core.StoreInfo) bool {
+	id := peer.GetId()
+	return !store.IsDisconnected() && region.GetDownPeer(id) == nil && region.GetPendingPeer(id) == nil
 }
 
 func (f *RuleFit) contain(storeID uint64) bool {
