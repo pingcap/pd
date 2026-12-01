@@ -2003,6 +2003,43 @@ func TestRegionStatisticsExternalChanges(t *testing.T) {
 				re.NoError(cluster.UpStore(2))
 				assertStats(t, false, false, false)
 			})
+			if placementRules {
+				t.Run("rule-boundary", func(t *testing.T) {
+					re := require.New(t)
+					rule := cluster.ruleManager.GetRule(placement.DefaultGroupID, placement.DefaultRuleID)
+					rule.ID = "left"
+					rule.Index++
+					rule.Override = true
+					rule.EndKeyHex = "6d" // "m"
+					re.NoError(cluster.ruleManager.SetRule(rule))
+					t.Cleanup(func() { re.NoError(cluster.ruleManager.DeleteRule(placement.DefaultGroupID, "left")) })
+					re.Empty(cluster.ruleManager.GetRulesForApplyRegion(region))
+					assertStats(t, false, false, false)
+					re.NoError(cluster.RemoveStore(1, false))
+					assertStats(t, false, false, true)
+					re.NoError(cluster.UpStore(1))
+					assertStats(t, false, false, false)
+				})
+			}
+			if placementRules {
+				t.Run("rule-update", func(t *testing.T) {
+					re := require.New(t)
+					var workers sync.WaitGroup
+					cluster.ruleManager.Lock()
+					t.Cleanup(func() {
+						cluster.ruleManager.Unlock()
+						workers.Wait()
+					})
+					done := make(chan error, 1)
+					workers.Go(func() { done <- cluster.processRegionHeartbeat(core.ContextTODO(), region.Clone()) })
+					select {
+					case err := <-done:
+						re.NoError(err)
+					case <-time.After(5 * time.Second):
+						t.Fatal("unchanged heartbeat waited for the rule update lock")
+					}
+				})
+			}
 			t.Run("queued-store-state", func(t *testing.T) {
 				re := require.New(t)
 				limiter := ratelimit.NewConcurrencyLimiter(1)

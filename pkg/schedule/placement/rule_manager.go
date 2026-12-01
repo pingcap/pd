@@ -62,6 +62,9 @@ type RuleManager struct {
 	initialized bool
 	ruleConfig  *ruleConfig
 	ruleList    ruleList
+	// Publish counts only after initialization or a successful rule commit so
+	// heartbeat statistics never wait for rule persistence.
+	ruleListSnapshot atomic.Pointer[ruleList]
 	// storeLoadRestrictions caches ruleConfig.mayRestrictStoreLoad as bits for
 	// the hot scheduler's lock-free fast path.
 	storeLoadRestrictions atomic.Uint32
@@ -96,10 +99,12 @@ func (m *RuleManager) Initialize(maxReplica int, locationLabels []string, isolat
 	// If RuleManager is initialized in microservice,
 	// it will load from etcd watcher and do not modify rule directly.
 	if skipLoadRules {
-		m.ruleList = ruleList{
+		ruleList := ruleList{
 			rangeList: rangelist.List{},
 		}
+		m.ruleList = ruleList
 		m.initialized = true
+		m.ruleListSnapshot.Store(&ruleList)
 		return nil
 	}
 
@@ -167,6 +172,7 @@ func (m *RuleManager) Initialize(maxReplica int, locationLabels []string, isolat
 	}
 	m.ruleList = ruleList
 	m.initialized = true
+	m.ruleListSnapshot.Store(&ruleList)
 	return nil
 }
 
@@ -537,6 +543,22 @@ func (m *RuleManager) GetRulesForApplyRegion(region *core.RegionInfo) []*Rule {
 	return m.ruleList.getRulesForApplyRange(region.GetStartKey(), region.GetEndKey())
 }
 
+// GetRegionReplicaCounts returns the committed replica and voter requirements
+// without waiting for rule updates. The result is unavailable before initialization
+// or when the region spans a rule boundary and must split before rules can apply.
+func (m *RuleManager) GetRegionReplicaCounts(region *core.RegionInfo) (replicas, voters int, available bool) {
+	snapshot := m.ruleListSnapshot.Load()
+	if snapshot == nil {
+		return 0, 0, false
+	}
+	i, data := snapshot.rangeList.GetData(region.GetStartKey(), region.GetEndKey())
+	if i < 0 || len(data) == 0 {
+		return 0, 0, false
+	}
+	counts := &snapshot.ranges[i]
+	return counts.replicaCount, counts.voterCount, true
+}
+
 // GetRulesForApplyRange returns the rules list that should be applied to a range.
 func (m *RuleManager) GetRulesForApplyRange(start, end []byte) []*Rule {
 	m.RLock()
@@ -645,6 +667,9 @@ func (m *RuleManager) TryCommitPatchLocked(patch *RuleConfigPatch) error {
 	patch.commit()
 	m.updateStoreLoadRestrictions()
 	m.ruleList = ruleList
+	if m.initialized {
+		m.ruleListSnapshot.Store(&ruleList)
+	}
 	return nil
 }
 
@@ -965,9 +990,7 @@ func (m *RuleManager) DeleteGroupBundle(id string, regex bool) error {
 
 // IsInitialized returns whether the rule manager is initialized.
 func (m *RuleManager) IsInitialized() bool {
-	m.RLock()
-	defer m.RUnlock()
-	return m.initialized
+	return m.ruleListSnapshot.Load() != nil
 }
 
 // checkRule check the rule whether will have RuleFit after FitRegion

@@ -171,9 +171,9 @@ func (r *RegionStatistics) RegionStatsNeedUpdate(region *core.RegionInfo) bool {
 		return true
 	}
 	hasType := func(typ RegionStatisticType) bool { return recordedTypes&typ != 0 }
-	desiredReplicas, _, initialized := r.getDesiredReplicas(region)
-	if !initialized || hasType(MissPeer) != (len(region.GetPeers()) < desiredReplicas) ||
-		hasType(ExtraPeer) != (len(region.GetPeers()) > desiredReplicas) {
+	desiredReplicas, _, replicasKnown := r.getDesiredReplicas(region)
+	if hasType(MissPeer) != (replicasKnown && len(region.GetPeers()) < desiredReplicas) ||
+		hasType(ExtraPeer) != (replicasKnown && len(region.GetPeers()) > desiredReplicas) {
 		return true
 	}
 	offline := false
@@ -209,36 +209,23 @@ func (r *RegionStatistics) RegionStatsNeedUpdate(region *core.RegionInfo) bool {
 		region.NeedMerge(int64(r.conf.GetMaxMergeRegionSize()), int64(r.conf.GetMaxMergeRegionKeys()))
 }
 
-func (r *RegionStatistics) getDesiredReplicas(region *core.RegionInfo) (desiredReplicas, desiredVoters int, initialized bool) {
-	desiredReplicas = r.conf.GetMaxReplicas()
-	desiredVoters = desiredReplicas
-	// Check if the region meets count requirements of its rules.
+func (r *RegionStatistics) getDesiredReplicas(region *core.RegionInfo) (desiredReplicas, desiredVoters int, available bool) {
 	if r.conf.IsPlacementRulesEnabled() {
-		if !r.ruleManager.IsInitialized() {
-			return 0, 0, false
-		}
-		desiredReplicas = 0
-		desiredVoters = 0
-		rules := r.ruleManager.GetRulesForApplyRegion(region)
-		for _, rule := range rules {
-			desiredReplicas += rule.Count
-			if rule.Role != placement.Learner {
-				desiredVoters += rule.Count
-			}
-		}
+		return r.ruleManager.GetRegionReplicaCounts(region)
 	}
-	return desiredReplicas, desiredVoters, true
+	desiredReplicas = r.conf.GetMaxReplicas()
+	return desiredReplicas, desiredReplicas, true
 }
 
 // Observe records the current regions' status.
 func (r *RegionStatistics) Observe(region *core.RegionInfo, stores []*core.StoreInfo) {
 	r.Lock()
 	defer r.Unlock()
-	desiredReplicas, desiredVoters, initialized := r.getDesiredReplicas(region)
-	if !initialized {
+	if r.conf.IsPlacementRulesEnabled() && !r.ruleManager.IsInitialized() {
 		log.Warn("ruleManager haven't been initialized")
 		return
 	}
+	desiredReplicas, desiredVoters, replicasKnown := r.getDesiredReplicas(region)
 	var peerTypeIndex RegionStatisticType
 
 	peers := region.GetPeers()
@@ -257,10 +244,10 @@ func (r *RegionStatistics) Observe(region *core.RegionInfo, stores []*core.Store
 	// Otherwise, the state may be out-of-date for a long time, which needs another way to apply the change ASAP.
 	// For example, see `RegionStatsNeedUpdate` above to know how `OversizedRegion` and `UndersizedRegion` are updated.
 	var conditions RegionStatisticType
-	if len(peers) < desiredReplicas {
+	if replicasKnown && len(peers) < desiredReplicas {
 		conditions |= MissPeer
 	}
-	if len(peers) > desiredReplicas {
+	if replicasKnown && len(peers) > desiredReplicas {
 		conditions |= ExtraPeer
 	}
 	if len(downPeers) > 0 {
