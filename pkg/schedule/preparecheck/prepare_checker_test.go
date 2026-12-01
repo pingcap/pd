@@ -233,3 +233,52 @@ func TestStorePreparationPreservesStoreStates(t *testing.T) {
 		})
 	}
 }
+
+func TestResetPreparedWithStaleRemovingStoreReport(t *testing.T) {
+	for _, state := range []metapb.NodeState{
+		metapb.NodeState_Preparing,
+		metapb.NodeState_Serving,
+		metapb.NodeState_Removing,
+	} {
+		for _, disconnected := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s_disconnected_%t", state, disconnected), func(t *testing.T) {
+				re := require.New(t)
+				cluster := core.NewBasicCluster()
+				for i, reported := range []uint32{2, 2, 2, 1} {
+					cluster.PutStore(core.NewStoreInfo(
+						&metapb.Store{Id: uint64(i + 1), NodeState: metapb.NodeState_Serving},
+						core.SetStoreStats(&pdpb.StoreStats{RegionCount: reported}),
+						core.SetLastHeartbeatTS(time.Now()),
+					))
+				}
+				store := cluster.GetStore(2).Clone(core.SetNodeState(state))
+				if disconnected {
+					store = store.Clone(core.SetLastHeartbeatTS(time.Now().Add(-time.Hour)))
+				}
+				cluster.PutStore(store)
+				checker := NewChecker(func() (int, error) { return cluster.GetTotalRegionCount(), nil })
+				checker.SetPrepared()
+				checker.ResetPreparedAndRun(cluster.ResetRegionCache)
+
+				leader := &metapb.Peer{Id: 11, StoreId: 1}
+				cluster.PutRegion(core.NewRegionInfo(&metapb.Region{
+					Id: 1, EndKey: []byte("m"),
+					Peers: []*metapb.Peer{leader, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}},
+				}, leader, core.SetSource(core.Heartbeat)))
+				cluster.UpdateAllStoreStatus()
+				re.False(checker.Check(cluster), "a missing range must keep scheduling paused")
+
+				leader = &metapb.Peer{Id: 21, StoreId: 1}
+				cluster.PutRegion(core.NewRegionInfo(&metapb.Region{
+					Id: 2, StartKey: []byte("m"),
+					Peers: []*metapb.Peer{leader, {Id: 23, StoreId: 3}, {Id: 24, StoreId: 4}},
+				}, leader, core.SetSource(core.Heartbeat)))
+				cluster.UpdateAllStoreStatus()
+				re.Empty(cluster.GetRangeHoles())
+				re.Equal(1, cluster.GetStoreRegionCount(2))
+				re.Equal(uint32(2), cluster.GetStore(2).GetStoreStats().GetRegionCount())
+				re.Equal(state == metapb.NodeState_Removing, checker.Check(cluster))
+			})
+		}
+	}
+}

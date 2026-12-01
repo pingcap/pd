@@ -1093,6 +1093,7 @@ func (suite *operatorControllerTestSuite) TestDispatchUnfinishedStep() {
 
 		re.False(steps[0].IsFinish(region2))
 		controller.Dispatch(region2, DispatchFromHeartBeat, nil)
+		controller.Dispatch(region2, DispatchFromNotifierQueue, nil)
 
 		// In this case, the conf version has been changed, but the
 		// peer added is in pending state, the operator should not be
@@ -1112,8 +1113,9 @@ func (suite *operatorControllerTestSuite) TestDispatchUnfinishedStep() {
 		)
 		re.True(steps[0].IsFinish(region3))
 		controller.Dispatch(region3, DispatchFromHeartBeat, nil)
+		controller.Dispatch(region3, DispatchFromNotifierQueue, nil)
 		re.Equal(uint64(1), op.ConfVerChanged(region3))
-		re.Equal(2, stream.MsgLength())
+		re.Equal(3, stream.MsgLength())
 
 		region4 := region3.Clone(
 			core.WithRole(3, metapb.PeerRole_Voter),
@@ -1121,8 +1123,9 @@ func (suite *operatorControllerTestSuite) TestDispatchUnfinishedStep() {
 		)
 		re.True(steps[1].IsFinish(region4))
 		controller.Dispatch(region4, DispatchFromHeartBeat, nil)
+		controller.Dispatch(region4, DispatchFromNotifierQueue, nil)
 		re.Equal(uint64(2), op.ConfVerChanged(region4))
-		re.Equal(3, stream.MsgLength())
+		re.Equal(5, stream.MsgLength())
 
 		// Transfer leader
 		region5 := region4.Clone(
@@ -1131,7 +1134,7 @@ func (suite *operatorControllerTestSuite) TestDispatchUnfinishedStep() {
 		re.True(steps[2].IsFinish(region5))
 		controller.Dispatch(region5, DispatchFromHeartBeat, nil)
 		re.Equal(uint64(2), op.ConfVerChanged(region5))
-		re.Equal(4, stream.MsgLength())
+		re.Equal(6, stream.MsgLength())
 
 		// Remove peer
 		region6 := region5.Clone(
@@ -1143,9 +1146,9 @@ func (suite *operatorControllerTestSuite) TestDispatchUnfinishedStep() {
 		re.Equal(uint64(3), op.ConfVerChanged(region6))
 
 		// The Operator has finished, so no message should be sent
-		re.Equal(4, stream.MsgLength())
+		re.Equal(6, stream.MsgLength())
 		re.Nil(controller.GetOperator(1))
-		e := stream.Drain(4)
+		e := stream.Drain(6)
 		re.NoError(e)
 	}
 }

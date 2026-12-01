@@ -104,7 +104,10 @@ func areStoreRegionsCollected(c *core.BasicCluster, factor float64, includeRemov
 		}
 		storeID := store.GetID()
 		collected := c.GetNotFromStorageRegionsCntByStore(storeID)
-		if float64(collected) < float64(store.GetStoreStats().GetRegionCount())*factor || float64(collected) < float64(c.GetStoreRegionCount(storeID))*factor {
+		// Removing stores can stop reporting while their peers are removed.
+		// Check their current membership rather than an obsolete reported count.
+		if float64(collected) < float64(c.GetStoreRegionCount(storeID))*factor ||
+			(!store.IsRemoving() && float64(collected) < float64(store.GetStoreStats().GetRegionCount())*factor) {
 			return false
 		}
 	}

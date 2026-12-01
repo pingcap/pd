@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -276,6 +277,53 @@ func TestResetPreparedPausesExistingOperatorHeartbeatDispatch(t *testing.T) {
 	cluster.SetPrepared()
 	re.NoError(cluster.HandleRegionHeartbeat(region))
 	re.NotNil(streams.PopMsg())
+}
+
+func TestResetPreparedRevalidatesRetainedOperators(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("metadata_changed_%t", changed), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				re := require.New(t)
+				cluster, _ := newSplitScatterTestCluster(t)
+				region := newSplitScatterRegion(100, nil, nil, 0)
+				re.NoError(cluster.HandleRegionHeartbeat(region))
+				coordinator := cluster.GetCoordinator()
+				streams := coordinator.GetHeartbeatStreams()
+				op := operator.NewTestOperator(region.GetID(), region.GetRegionEpoch(), operator.OpReplica,
+					operator.RemovePeer{FromStore: 2, PeerID: region.GetStorePeer(2).GetId()})
+				re.True(cluster.GetOperatorController().AddOperator(op))
+				re.NotNil(streams.PopMsg())
+
+				cluster.ResetRegionCache()
+				synctest.Sleep(6 * time.Second)
+				coordinator.PushOperators()
+				re.Same(op, cluster.GetOperatorController().GetOperator(region.GetID()))
+				re.Nil(streams.PopMsg())
+
+				if changed {
+					region = region.Clone(core.WithIncConfVer(),
+						core.WithRole(region.GetStorePeer(3).GetId(), metapb.PeerRole_Learner),
+						core.SetSource(core.Heartbeat))
+				}
+				re.NoError(cluster.HandleRegionHeartbeat(region))
+				re.Nil(streams.PopMsg())
+				cluster.UpdateAllStoreStatus()
+				re.True(coordinator.ShouldRun())
+				coordinator.PushOperators()
+				if changed {
+					re.Nil(streams.PopMsg(), "an unrelated confver change must cancel the retained command")
+					re.Nil(cluster.GetOperatorController().GetOperator(region.GetID()))
+					re.Equal(operator.CANCELED, op.Status())
+					return
+				}
+				message, ok := streams.PopMsg().(*pdpb.RegionHeartbeatResponse)
+				re.True(ok)
+				re.NotNil(message.GetChangePeer())
+				re.Equal(region.GetStorePeer(2), message.GetChangePeer().GetPeer())
+				re.Same(op, cluster.GetOperatorController().GetOperator(region.GetID()))
+			})
+		})
+	}
 }
 
 func TestHandleAskBatchSplitSchedulesSplitScatterInPatrol(t *testing.T) {
