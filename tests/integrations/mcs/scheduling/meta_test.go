@@ -224,12 +224,14 @@ func (suite *metaTestSuite) TestMetadataBoundaryScheduling() {
 	cluster.GetBasicCluster().PutStore(core.NewStoreInfo(&metapb.Store{Id: 1, NodeState: metapb.NodeState_Serving}, core.SetLastHeartbeatTS(time.Now())))
 	cluster.GetBasicCluster().PutRegion(left)
 	cluster.GetBasicCluster().PutRegion(right)
-	random, err := schedulers.CreateScheduler(types.RandomMergeScheduler, cluster.GetCoordinator().GetOperatorController(), storage.NewStorageWithMemoryBackend(), schedulers.ConfigSliceDecoder(types.RandomMergeScheduler, []string{"", ""}))
+	opController := cluster.GetCoordinator().GetOperatorController()
+	random, err := schedulers.CreateScheduler(types.RandomMergeScheduler, opController, storage.NewStorageWithMemoryBackend(), schedulers.ConfigSliceDecoder(types.RandomMergeScheduler, []string{"", ""}))
 	re.NoError(err)
+	randomController := schedulers.NewScheduleController(suite.ctx, cluster, opController, random)
+	defer randomController.Stop()
 	checkMerges := func(want int) {
 		re.Len(controller.GetMergeChecker().Check(left), want)
-		ops, _ := random.Schedule(cluster, false)
-		re.Len(ops, want)
+		re.Len(randomController.Schedule(false), want)
 	}
 	checkMerges(0)
 	inside := codec.EncodeBytes(append(codec.MakeKeyspacePrefix(codec.RawKeyspaceModePrefix, legacyID), 'a'))
