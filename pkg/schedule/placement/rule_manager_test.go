@@ -644,6 +644,36 @@ func TestCacheManager(t *testing.T) {
 	re.False(manager.IsRegionFitCached(stores, region))
 }
 
+func TestRegionFitCacheMissAfterRuleGroupReorder(t *testing.T) {
+	re := require.New(t)
+	_, manager := newTestManager(t, false)
+	manager.conf.SetPlacementRulesCacheEnabled(true)
+	re.NoError(manager.SetRule(&Rule{GroupID: "extra", ID: "voter", Role: Voter, Count: 1}))
+	re.NoError(manager.SetRuleGroup(&RuleGroup{ID: "extra", Index: 1}))
+
+	stores := core.NewStoresInfo()
+	for _, store := range mockStores(4) {
+		stores.PutStore(store)
+	}
+	region := mockRegion(4, 0)
+	fit := manager.FitRegion(stores, region)
+	re.True(fit.IsSatisfied())
+	re.Equal(DefaultGroupID, fit.RuleFits[0].Rule.GroupID)
+	re.Equal("extra", fit.RuleFits[1].Rule.GroupID)
+	manager.SetRegionFitCache(stores, region, fit)
+	for range minHitCountToCacheHit {
+		fit = manager.FitRegion(stores, region)
+	}
+	re.Same(fit, manager.FitRegion(stores, region))
+
+	re.NoError(manager.SetRuleGroup(&RuleGroup{ID: "extra", Index: -1}))
+	re.False(manager.IsRegionFitCached(stores, region))
+	fit = manager.FitRegion(stores, region)
+	re.True(fit.IsSatisfied())
+	re.Equal("extra", fit.RuleFits[0].Rule.GroupID)
+	re.Equal(DefaultGroupID, fit.RuleFits[1].Rule.GroupID)
+}
+
 func dhex(hk string) []byte {
 	k, err := hex.DecodeString(hk)
 	if err != nil {

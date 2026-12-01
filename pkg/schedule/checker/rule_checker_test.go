@@ -151,6 +151,37 @@ func (suite *ruleCheckerTestSuite) TestAddRulePeerWithIsolationLevelCaseInsensit
 	re.Equal(uint64(4), op.Step(0).(operator.AddLearner).ToStore)
 }
 
+func (suite *ruleCheckerTestSuite) TestAddFirstRulePeerWithIsolationLevel() {
+	re := suite.Require()
+	for storeID := uint64(1); storeID <= 3; storeID++ {
+		suite.cluster.AddLabelsStore(storeID, 1, map[string]string{"zone": "z1"})
+	}
+	suite.cluster.AddLabelsStore(4, 1, map[string]string{"zone": "z2"})
+	suite.cluster.AddLeaderRegionWithRange(1, "", "", 1, 2, 3)
+
+	re.NoError(suite.ruleManager.SetRule(&placement.Rule{
+		GroupID:          placement.DefaultGroupID,
+		ID:               "learner",
+		Index:            1,
+		Role:             placement.Learner,
+		Count:            1,
+		LabelConstraints: []placement.LabelConstraint{{Key: "zone", Op: placement.In, Values: []string{"z2"}}},
+		LocationLabels:   []string{"zone"},
+		IsolationLevel:   "zone",
+	}))
+	region := suite.cluster.GetRegion(1)
+	fit := suite.ruleManager.FitRegion(suite.cluster, region)
+	re.Len(fit.RuleFits, 2)
+	re.True(fit.RuleFits[0].IsSatisfied())
+	re.Empty(fit.RuleFits[1].Peers)
+
+	op := suite.rc.Check(region)
+	re.NotNil(op)
+	re.Equal("add-rule-peer", op.Desc())
+	re.Equal(1, op.Len())
+	re.Equal(uint64(4), op.Step(0).(operator.AddLearner).ToStore)
+}
+
 func TestReplaceDownPeerWithIsolationLevel(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		suite := new(ruleCheckerTestSuite)

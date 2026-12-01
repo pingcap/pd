@@ -207,11 +207,12 @@ func rulesEqual(ruleCaches []ruleCache, rules []*Rule) bool {
 	if len(ruleCaches) != len(rules) {
 		return false
 	}
-	return slice.AllOf(ruleCaches, func(i int) bool {
-		return slice.AnyOf(rules, func(j int) bool {
-			return ruleCaches[i].ruleEqual(rules[j])
-		})
-	})
+	for i := range ruleCaches {
+		if !ruleCaches[i].ruleEqual(rules[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func storesEqual(a []*storeCache, b []*core.StoreInfo) bool {
