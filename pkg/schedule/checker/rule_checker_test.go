@@ -789,6 +789,81 @@ func (suite *ruleCheckerTestSuite) TestFixLeaderRoleKeepsHealthyPeerOverRemoving
 	suite.Equal(uint64(3), remove.Step(0).(operator.RemovePeer).FromStore)
 }
 
+func (suite *ruleCheckerTestSuite) TestFixUniqueLeaderRoleAfterRemovingOrphan() {
+	re := suite.Require()
+	for _, storeID := range []uint64{1, 2, 3, 4} {
+		suite.cluster.AddLabelsStore(storeID, 1, map[string]string{"store": strconv.FormatUint(storeID, 10)})
+	}
+	suite.cluster.SetStoreOffline(4)
+	re.True(suite.cluster.GetStore(4).IsRemoving())
+	re.False(suite.cluster.GetStore(4).IsDisconnected())
+	re.NoError(suite.ruleManager.SetGroupBundle(placement.GroupBundle{
+		ID: placement.DefaultGroupID,
+		Rules: []*placement.Rule{
+			{
+				ID: "leader", Role: placement.Leader, Count: 1,
+				LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"1"}}},
+			},
+			{
+				ID: "follower", Index: 1, Role: placement.Follower, Count: 1,
+				LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"2", "3"}}},
+			},
+			{
+				ID: "voter", Index: 2, Role: placement.Voter, Count: 1,
+				LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"2", "4"}}},
+			},
+		},
+	}))
+
+	peers := []*metapb.Peer{
+		{Id: 1, StoreId: 1},
+		{Id: 2, StoreId: 2},
+		{Id: 3, StoreId: 3},
+		{Id: 4, StoreId: 4},
+	}
+	region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[1])
+	suite.cluster.PutRegion(region)
+	fit := suite.ruleManager.FitRegionWithoutCache(suite.cluster, region)
+	re.Equal(peers[:1], fit.RuleFits[0].PeersWithDifferentRole)
+	re.Equal(peers[3:], fit.OrphanPeers)
+	transferred := region.Clone(core.WithLeader(peers[0]))
+	fit = suite.ruleManager.FitRegionWithoutCache(suite.cluster, transferred)
+	re.Equal(peers[2:3], fit.OrphanPeers)
+
+	suite.Run("serving orphan", func() {
+		suite.cluster.SetStoreUp(4)
+		defer suite.cluster.SetStoreOffline(4)
+		suite.Require().Nil(suite.rc.Check(region))
+	})
+	suite.Run("remaining voters cannot form old quorum", func() {
+		suite.cluster.SetStoreDisconnect(2)
+		defer suite.cluster.SetStoreUp(2)
+		suite.Require().Nil(suite.rc.Check(region))
+	})
+	suite.Run("pending leader target", func() {
+		pending := region.Clone(core.WithPendingPeers(peers[:1]))
+		suite.Require().Nil(suite.rc.Check(pending))
+	})
+
+	op := suite.rc.Check(region)
+	operatorutil.CheckRemovePeer(re, op, 4)
+	re.Equal(1, op.Len())
+	re.Equal("remove-orphan-peer", op.Desc())
+	operator.ApplyOperator(suite.cluster, op)
+	region = suite.cluster.GetRegion(1)
+	re.Equal(peers[:3], region.GetVoters())
+	re.Equal(peers[1], region.GetLeader())
+
+	op = suite.rc.Check(region)
+	operatorutil.CheckTransferLeader(re, op, 0, 2, 1)
+	re.Equal("fix-leader-role", op.Desc())
+	operator.ApplyOperator(suite.cluster, op)
+	region = suite.cluster.GetRegion(1)
+	re.Equal(peers[:3], region.GetVoters())
+	re.True(suite.ruleManager.FitRegionWithoutCache(suite.cluster, region).IsSatisfied())
+	re.Nil(suite.rc.Check(region))
+}
+
 func (suite *ruleCheckerTestSuite) TestFindAlternativeLeader() {
 	for _, storeID := range []uint64{1, 2, 3, 4} {
 		suite.cluster.AddLabelsStore(storeID, 1, map[string]string{"store": strconv.FormatUint(storeID, 10)})

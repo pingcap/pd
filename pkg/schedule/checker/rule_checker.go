@@ -353,7 +353,8 @@ func (c *RuleChecker) fixLooseMatchPeer(region *core.RegionInfo, fit *placement.
 	if region.GetLeader().GetId() != peer.GetId() && rf.Rule.Role == placement.Leader {
 		ruleCheckerFixLeaderRoleCounter.Inc()
 		var leader *metapb.Peer
-		if c.allowLeader(fit, peer) {
+		canTransferToPeer := c.allowLeader(fit, peer)
+		if canTransferToPeer {
 			transferred := region.Clone(core.WithLeader(peer))
 			newFit := c.ruleManager.FitRegionWithoutCache(c.cluster, transferred)
 			if newFit.KeepsHealthyPeersMatched(fit, region, peer) {
@@ -365,6 +366,16 @@ func (c *RuleChecker) fixLooseMatchPeer(region *core.RegionInfo, fit *placement.
 		}
 		if leader != nil {
 			return operator.CreateTransferLeaderOperator("fix-leader-role", c.cluster, region, leader.GetStoreId(), []uint64{}, 0)
+		}
+		if canTransferToPeer && len(fit.OrphanPeers) == 1 {
+			orphan := fit.OrphanPeers[0]
+			if c.canRemoveOrphanBeforeLeaderTransfer(region, fit, orphan, peer) {
+				ruleCheckerRemoveOrphanPeerCounter.Inc()
+				return operator.NewBuilder("remove-orphan-peer", c.cluster, region).
+					RemovePeer(orphan.GetStoreId()).
+					SetLeader(region.GetLeader().GetStoreId()).
+					Build(0)
+			}
 		}
 		canPrepareLeader := (!rf.Rule.IsWitness || !isWitnessEnabled(c.cluster)) &&
 			(core.IsLearner(peer) || core.IsWitness(peer)) && c.allowLeaderStore(c.cluster.GetStore(peer.GetStoreId()))
@@ -419,6 +430,37 @@ func (c *RuleChecker) fixLooseMatchPeer(region *core.RegionInfo, fit *placement.
 		return operator.CreateNonWitnessPeerOperator("fix-non-witness-peer", c.cluster, region, peer)
 	}
 	return nil, nil
+}
+
+func (c *RuleChecker) canRemoveOrphanBeforeLeaderTransfer(region *core.RegionInfo, fit *placement.RegionFit, orphan, target *metapb.Peer) bool {
+	store := c.cluster.GetStore(orphan.GetStoreId())
+	if store == nil || !store.IsRemoving() || orphan.GetId() == region.GetLeader().GetId() ||
+		core.IsInJointState(region.GetPeers()...) ||
+		region.GetDownPeer(target.GetId()) != nil || region.GetPendingPeer(target.GetId()) != nil {
+		return false
+	}
+
+	// The surviving voters must be able to commit the removal with the old quorum.
+	voters := region.GetVoters()
+	available := 0
+	for _, voter := range voters {
+		id := voter.GetId()
+		if id == orphan.GetId() || region.GetDownPeer(id) != nil || region.GetPendingPeer(id) != nil {
+			continue
+		}
+		store := c.cluster.GetStore(voter.GetStoreId())
+		if store != nil && !store.IsRemoved() && !store.IsPhysicallyDestroyed() && !store.IsDisconnected() {
+			available++
+		}
+	}
+	if available <= len(voters)/2 {
+		return false
+	}
+
+	// Removing the orphan first can prevent it from displacing a matched peer after the transfer.
+	transferred := region.Clone(core.WithRemoveStorePeer(orphan.GetStoreId()), core.WithLeader(target))
+	newFit := c.ruleManager.FitRegionWithoutCache(c.cluster, transferred)
+	return newFit.IsSatisfied() && newFit.PreservesRuleFits(fit, region, target)
 }
 
 func (c *RuleChecker) findAlternativeLeader(region *core.RegionInfo, rf *placement.RuleFit, peer *metapb.Peer) *metapb.Peer {
