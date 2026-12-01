@@ -741,6 +741,29 @@ func (suite *ruleCheckerTestSuite) TestFixLeaderRoleWithAlternativePeer() {
 	}
 }
 
+func (suite *ruleCheckerTestSuite) TestFixLeaderRoleWithStaleFit() {
+	suite.addRuleStores(1, 2, 3, 4)
+	suite.setOrderedRules("1/leader/store=1/", "1/voter/store=2/", "1/voter/store=3+4/store")
+	witnessRule := suite.ruleManager.GetRule(placement.DefaultGroupID, "2")
+	witnessRule.IsWitness = true
+	re := suite.Require()
+	re.NoError(suite.ruleManager.SetRule(witnessRule))
+	region := suite.cluster.AddLeaderRegion(1, 2, 1, 3, 4)
+	region = region.Clone(core.WithWitnesses([]*metapb.Peer{region.GetStorePeer(3), region.GetStorePeer(4)}))
+	suite.cluster.UpdateWitnessCount(3, 1)
+	suite.cluster.UpdateWitnessCount(4, 2)
+	fit := suite.ruleManager.FitRegion(suite.cluster, region)
+	suite.checkFitPeers(region, fit.OrphanPeers, 4)
+
+	// Store 4 now wins the witness fit both before and after transferring leadership.
+	suite.cluster.UpdateWitnessCount(3, 3)
+	suite.checkFitPeers(region, suite.fit(region).OrphanPeers, 3)
+	proposed := region.Clone(core.WithLeader(region.GetStorePeer(1)))
+	suite.checkFitPeers(region, suite.fit(proposed).OrphanPeers, 3)
+	op := suite.rc.CheckWithFit(region, fit)
+	operatorutil.CheckTransferLeader(re, op, 0, 2, 1)
+}
+
 func (suite *ruleCheckerTestSuite) TestFixLeaderRoleWithEarlierRules() {
 	for _, scenario := range []struct {
 		name, voter, leader   string

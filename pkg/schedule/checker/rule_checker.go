@@ -362,7 +362,7 @@ func (c *RuleChecker) fixLooseMatchPeer(region *core.RegionInfo, fit *placement.
 			if candidate != peer {
 				return fixesLeader && newFit.PreservesRuleFits(getBaselineFit(), region, candidate)
 			}
-			if !newFit.KeepsHealthyPeersMatched(fit, region, peer) {
+			if !newFit.KeepsHealthyPeersMatched(getBaselineFit(), region, peer) {
 				return false
 			}
 			if fixesLeader && leaderFit.IsIsolationSatisfied() && newFit.PreservesIsolation(getBaselineFit()) {
