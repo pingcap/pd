@@ -218,6 +218,22 @@ func (manager *Manager) initReserveKeyspace(id uint32, name string) error {
 	if _, err := manager.splitKeyspaceRegion(id, false, boundType); err != nil {
 		return err
 	}
+	defaultGroupID := strconv.FormatUint(uint64(constant.DefaultKeyspaceGroupID), 10)
+	config := map[string]string{
+		RegionBoundType:  boundType.String(),
+		GCManagementType: defaultGCManagementType(),
+	}
+	if manager.kgm != nil {
+		group, err := manager.kgm.GetKeyspaceGroupByID(constant.DefaultKeyspaceGroupID)
+		if err != nil {
+			return err
+		}
+		if group == nil || endpoint.StringUserKind(group.UserKind) != endpoint.Basic {
+			return errs.ErrKeyspaceGroupNotExists.FastGenByArgs(constant.DefaultKeyspaceGroupID)
+		}
+		config[UserKindKey] = endpoint.Basic.String()
+		config[TSOKeyspaceGroupIDKey] = defaultGroupID
+	}
 	now := time.Now().Unix()
 	meta := &keyspacepb.KeyspaceMeta{
 		Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: id},
@@ -225,23 +241,15 @@ func (manager *Manager) initReserveKeyspace(id uint32, name string) error {
 		State:          keyspacepb.KeyspaceState_ENABLED,
 		CreatedAt:      now,
 		StateChangedAt: now,
+		Config:         config,
 	}
 
-	config, err := manager.kgm.GetKeyspaceConfigByKind(endpoint.Basic)
-	if err != nil {
-		return err
-	}
-
-	config[RegionBoundType] = boundType.String()
-	config[GCManagementType] = defaultGCManagementType()
-	meta.Config = config
-	err = manager.saveNewKeyspace(meta)
 	// It's possible that default/system keyspace already exists in the storage (e.g. PD restart/recover),
 	// so we ignore the keyspaceExists error.
-	if err != nil && err != errs.ErrKeyspaceExists {
+	if err := manager.saveNewKeyspace(meta); err != nil && err != errs.ErrKeyspaceExists {
 		return err
 	}
-	return manager.kgm.UpdateKeyspaceForGroup(endpoint.Basic, config[TSOKeyspaceGroupIDKey], meta.GetId())
+	return manager.kgm.UpdateKeyspaceForGroup(endpoint.Basic, defaultGroupID, id)
 }
 
 // UpdateConfig update keyspace manager's config.

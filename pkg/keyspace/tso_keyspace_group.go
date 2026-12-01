@@ -1447,7 +1447,7 @@ func (m *GroupManager) UpdateKeyspaceForGroup(userKind endpoint.UserKind, groupI
 	if m == nil {
 		return nil
 	}
-	id, err := strconv.ParseUint(groupID, 10, 64)
+	id, err := strconv.ParseUint(groupID, 10, 32)
 	if err != nil {
 		return err
 	}
@@ -1474,12 +1474,21 @@ func (m *GroupManager) injectExternalAllocNode() {
 }
 
 func (m *GroupManager) updateKeyspaceForGroupTxn(txn kv.Txn, userKind endpoint.UserKind, groupID, keyspaceID uint32) (*endpoint.KeyspaceGroup, error) {
+	isBootstrap := isProtectedKeyspaceID(keyspaceID)
+	if isBootstrap && groupID != constant.DefaultKeyspaceGroupID {
+		return nil, newModifyProtectedKeyspaceError()
+	}
 	kg, err := m.store.LoadKeyspaceGroup(txn, groupID)
 	if err != nil {
 		return nil, err
 	}
 	if kg == nil || endpoint.StringUserKind(kg.UserKind) != userKind {
 		return nil, errs.ErrKeyspaceGroupNotExists.FastGenByArgs(groupID)
+	}
+	hasKeyspace := slices.Contains(kg.Keyspaces, keyspaceID)
+	// Bootstrap can retry during a split or merge if its membership is already persisted.
+	if isBootstrap && hasKeyspace {
+		return kg, nil
 	}
 	if kg.IsSplitting() {
 		return nil, errs.ErrKeyspaceGroupInSplit.FastGenByArgs(groupID)
@@ -1488,7 +1497,7 @@ func (m *GroupManager) updateKeyspaceForGroupTxn(txn kv.Txn, userKind endpoint.U
 		return nil, errs.ErrKeyspaceGroupInMerging.FastGenByArgs(groupID)
 	}
 
-	if slices.Contains(kg.Keyspaces, keyspaceID) {
+	if hasKeyspace {
 		return kg, nil
 	}
 	kg.Keyspaces = append(kg.Keyspaces, keyspaceID)

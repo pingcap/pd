@@ -128,6 +128,63 @@ func (suite *keyspaceTestSuite) TearDownSuite() {
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/keyspace/skipSplitRegion"))
 }
 
+func TestBootstrapKeyspaceStaysInDefaultGroup(t *testing.T) {
+	re := require.New(t)
+	const skipSplitRegion = "github.com/tikv/pd/pkg/keyspace/skipSplitRegion"
+	re.NoError(failpoint.Enable(skipSplitRegion, "return(true)"))
+	t.Cleanup(func() {
+		re.NoError(failpoint.Disable(skipSplitRegion))
+	})
+
+	bootstrapID := GetBootstrapKeyspaceID()
+	const emptyGroupID = uint32(1)
+	for _, stage := range []string{"initial bootstrap", "restart"} {
+		t.Run(stage, func(t *testing.T) {
+			re := require.New(t)
+			ctx := t.Context()
+			store := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
+			allocator := mockid.NewIDAllocator()
+			kgm := NewKeyspaceGroupManager(ctx, store, nil)
+			re.NoError(kgm.Bootstrap(ctx))
+			if stage == "restart" {
+				manager := NewKeyspaceManager(ctx, store, nil, allocator, &mockConfig{}, kgm, nil)
+				re.NoError(manager.Bootstrap())
+			}
+			re.NoError(kgm.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{
+				{ID: emptyGroupID, UserKind: endpoint.Basic.String()},
+			}))
+
+			kgm = NewKeyspaceGroupManager(ctx, store, nil)
+			re.NoError(kgm.Bootstrap(ctx))
+			manager := NewKeyspaceManager(ctx, store, nil, allocator, &mockConfig{}, kgm, nil)
+			re.NoError(manager.Bootstrap())
+
+			re.ErrorIs(kgm.UpdateKeyspaceForGroup(endpoint.Basic, strconv.FormatUint(uint64(emptyGroupID), 10), bootstrapID), newModifyProtectedKeyspaceError())
+			emptyGroup, err := kgm.GetKeyspaceGroupByID(emptyGroupID)
+			re.NoError(err)
+			re.Empty(emptyGroup.Keyspaces)
+			defaultGroup, err := kgm.GetKeyspaceGroupByID(constant.DefaultKeyspaceGroupID)
+			re.NoError(err)
+			re.Equal([]uint32{bootstrapID}, defaultGroup.Keyspaces)
+			meta, err := manager.LoadKeyspaceByID(bootstrapID)
+			re.NoError(err)
+			re.Equal(strconv.FormatUint(uint64(constant.DefaultKeyspaceGroupID), 10), meta.Config[TSOKeyspaceGroupIDKey])
+			re.Equal(endpoint.Basic.String(), meta.Config[UserKindKey])
+		})
+	}
+}
+
+func (suite *keyspaceTestSuite) TestBootstrapDuringDefaultGroupMerge() {
+	re := suite.Require()
+	kgm := suite.manager.kgm
+	const sourceGroupID = uint32(1)
+	re.NoError(kgm.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{
+		{ID: sourceGroupID, UserKind: endpoint.Basic.String()},
+	}))
+	re.NoError(kgm.MergeKeyspaceGroups(constant.DefaultKeyspaceGroupID, []uint32{sourceGroupID}))
+	re.NoError(suite.manager.Bootstrap())
+}
+
 func makeCreateKeyspaceRequests(count int) []*CreateKeyspaceRequest {
 	now := time.Now().Unix()
 	requests := make([]*CreateKeyspaceRequest, count)
