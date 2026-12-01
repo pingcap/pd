@@ -161,37 +161,52 @@ func (c *BoundaryCache) Replace(metas []*keyspacepb.KeyspaceMeta) {
 	c.index, c.ready = index, true
 }
 
-// Apply updates the index atomically for one batch of watch events. A delete is
-// represented by a tombstone, and events for the same ID are applied in order.
-func (c *BoundaryCache) Apply(metas []*keyspacepb.KeyspaceMeta) {
+// Apply updates the index atomically for one batch of watch events and returns
+// the IDs of events that changed a boundary. Deletes are represented by
+// tombstones, and events for the same ID are applied in order.
+func (c *BoundaryCache) Apply(metas []*keyspacepb.KeyspaceMeta) []uint32 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.ready {
-		for _, meta := range metas {
-			c.index.apply(meta)
+	if !c.ready {
+		return nil
+	}
+	var changed []uint32
+	for _, meta := range metas {
+		if c.index.apply(meta) {
+			changed = append(changed, meta.GetId())
 		}
 	}
+	return changed
 }
 
-func (index *boundaryIndex) apply(meta *keyspacepb.KeyspaceMeta) {
+func (index *boundaryIndex) apply(meta *keyspacepb.KeyspaceMeta) bool {
 	id := meta.GetId()
-	if prev, ok := index.byID[id]; ok {
+	prev, exists := index.byID[id]
+	if meta.GetState() == keyspacepb.KeyspaceState_TOMBSTONE {
+		if !exists {
+			return false
+		}
 		index.modes[prev].Delete(id)
 		delete(index.byID, id)
-	}
-	if meta.GetState() == keyspacepb.KeyspaceState_TOMBSTONE {
-		return
+		return true
 	}
 	mode := legacyRegionBound
 	if value, ok := meta.GetConfig()[RegionBoundType]; ok {
 		// Preserve the historical interpretation of explicit values.
 		mode = keyTypeStringToRegionBoundType(value)
 	}
+	if exists {
+		if prev == mode {
+			return false
+		}
+		index.modes[prev].Delete(id)
+	}
 	if index.modes[mode] == nil {
 		index.modes[mode] = btree.NewOrderedG[uint32](2)
 	}
 	index.modes[mode].ReplaceOrInsert(id)
 	index.byID[id] = mode
+	return true
 }
 
 // Lookup returns the requested mode-specific IDs from the same snapshot.

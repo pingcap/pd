@@ -103,12 +103,12 @@ func (rw *Watcher) initializeKeyspaceMetaWatcher() error {
 		if err != nil {
 			return nil, err
 		}
-		keyspaceRef := meta.GetKeyspace()
-		_, hasID := keyspaceRef.(*keyspacepb.KeyspaceMeta_Id)
-		// Before the oneof migration, proto3 omitted the zero ID from DEFAULT.
-		legacyDefault := keyspaceRef == nil && keyspaceID == constant.DefaultKeyspaceID &&
-			meta.GetName() == constant.DefaultKeyspaceName
-		if (!hasID && !legacyDefault) || meta.GetId() != keyspaceID {
+		// Before the oneof migration, proto3 omitted a zero ID, including
+		// for ordinary keyspaces in NextGen.
+		if meta.GetKeyspace() == nil && keyspaceID == 0 && meta.GetName() != "" {
+			meta.Keyspace = &keyspacepb.KeyspaceMeta_Id{Id: keyspaceID}
+		}
+		if _, hasID := meta.GetKeyspace().(*keyspacepb.KeyspaceMeta_Id); !hasID || meta.GetId() != keyspaceID {
 			return nil, fmt.Errorf("keyspace ID in meta does not match path: meta ID %d, path ID %d", meta.GetId(), keyspaceID)
 		}
 		return meta, nil
@@ -124,12 +124,10 @@ func (rw *Watcher) initializeKeyspaceMetaWatcher() error {
 		}
 		return nil
 	}
-	enqueueSuspectRanges := func(metas []*keyspacepb.KeyspaceMeta) {
-		for _, meta := range metas {
-			bound := keyspace.MakeRegionBound(meta.GetId())
-			rw.checkerController.AddSuspectKeyRange(bound.RawLeftBound, bound.RawRightBound)
-			rw.checkerController.AddSuspectKeyRange(bound.TxnLeftBound, bound.TxnRightBound)
-		}
+	enqueueSuspectRanges := func(id uint32) {
+		bound := keyspace.MakeRegionBound(id)
+		rw.checkerController.AddSuspectKeyRange(bound.RawLeftBound, bound.RawRightBound)
+		rw.checkerController.AddSuspectKeyRange(bound.TxnLeftBound, bound.TxnRightBound)
 	}
 	preEventsFn := func([]*clientv3.Event) error {
 		staged, batchErr = nil, nil
@@ -143,8 +141,9 @@ func (rw *Watcher) initializeKeyspaceMetaWatcher() error {
 			return batchErr
 		}
 		if len(staged) != 0 {
-			rw.keyspaceCache.Apply(staged)
-			enqueueSuspectRanges(staged)
+			for _, id := range rw.keyspaceCache.Apply(staged) {
+				enqueueSuspectRanges(id)
+			}
 			staged = nil
 		}
 		return nil
@@ -166,7 +165,9 @@ func (rw *Watcher) initializeKeyspaceMetaWatcher() error {
 		func(complete bool) {
 			if complete {
 				rw.keyspaceCache.Replace(staged)
-				enqueueSuspectRanges(staged)
+				for _, meta := range staged {
+					enqueueSuspectRanges(meta.GetId())
+				}
 			}
 			staged = nil
 		},

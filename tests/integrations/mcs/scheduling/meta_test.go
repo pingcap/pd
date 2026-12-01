@@ -43,6 +43,7 @@ import (
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 	"github.com/tikv/pd/server/cluster"
 	"github.com/tikv/pd/tests"
 )
@@ -172,12 +173,15 @@ func (suite *metaTestSuite) TestMetadataBoundaryScheduling() {
 	}
 	rawMeta := meta(rawID, map[string]string{keyspace.RegionBoundType: "raw"})
 	txnMeta := meta(txnID, map[string]string{keyspace.RegionBoundType: "txn"})
-	// Older Classic PD encoded DEFAULT without a keyspace ID field (proto3 zero).
-	legacyDefault := &keyspacepb.KeyspaceMeta{Name: keyspaceconstant.DefaultKeyspaceName}
+	// Older PD omitted the zero ID for Classic DEFAULT and NextGen tenants.
+	legacyZero := &keyspacepb.KeyspaceMeta{Name: keyspaceconstant.DefaultKeyspaceName}
+	if kerneltype.IsNextGen() {
+		legacyZero.Name = "metadata-zero"
+	}
 	// Out-of-range IDs must be ignored even when their metadata cannot be decoded.
 	outOfRange := keypath.KeyspaceMetaPath(keyspaceconstant.MaxValidKeyspaceID + 1)
 	re.NoError(store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
-		for _, m := range []*keyspacepb.KeyspaceMeta{legacyDefault, rawMeta, txnMeta, meta(legacyID, nil)} {
+		for _, m := range []*keyspacepb.KeyspaceMeta{legacyZero, rawMeta, txnMeta, meta(legacyID, nil)} {
 			if err := store.SaveKeyspaceMeta(txn, m); err != nil {
 				return err
 			}
@@ -189,10 +193,9 @@ func (suite *metaTestSuite) TestMetadataBoundaryScheduling() {
 	defer tc.Destroy()
 	cluster := tc.WaitForPrimaryServing(re).GetCluster()
 	controller := cluster.GetCoordinator().GetCheckerController()
-	defaultID := &keyspace.IDRange{Start: keyspaceconstant.DefaultKeyspaceID, End: keyspaceconstant.DefaultKeyspaceID}
-	rawDefaults, _, ready := cluster.GetKeyspaceBoundaryIDs(defaultID, nil, 1)
+	rawZero, _, ready := cluster.GetKeyspaceBoundaryIDs(&keyspace.IDRange{}, nil, 1)
 	re.True(ready)
-	re.Equal([]uint32{keyspaceconstant.DefaultKeyspaceID}, rawDefaults)
+	re.Equal([]uint32{0}, rawZero)
 	ids := &keyspace.IDRange{Start: rawID, End: legacyID}
 	checkModes := func(raw, txn []uint32) {
 		testutil.Eventually(re, func() bool {
@@ -243,18 +246,42 @@ func (suite *metaTestSuite) TestMetadataBoundaryScheduling() {
 	table := func(id int64) []byte { return codec.EncodeBytes(codec.GenerateTableKey(id)) }
 	re.False(checker.AllowMerge(cluster, region(3, table(1), table(2)), region(4, table(2), table(3))))
 
+	controller.ClearSuspectKeyRanges()
 	rawMeta.Config[keyspace.RegionBoundType] = "txn"
+	txnMeta.Config["owner"] = "team-b"
+	added := meta(rawID-1, map[string]string{keyspace.RegionBoundType: "raw"})
 	re.NoError(store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
 		if err := txn.Save(outOfRange, "\xfe"); err != nil {
 			return err
 		}
-		return store.SaveKeyspaceMeta(txn, rawMeta)
+		for _, m := range []*keyspacepb.KeyspaceMeta{txnMeta, rawMeta, added} {
+			if err := store.SaveKeyspaceMeta(txn, m); err != nil {
+				return err
+			}
+		}
+		return nil
 	}))
 	checkModes(nil, []uint32{legacyID, txnID, rawID})
+	// The new keyspace is the last event in the batch. Once its range is
+	// queued, any ranges from the owner-only update would already be queued.
+	addedBound := keyspace.MakeRegionBound(added.GetId())
+	var suspectStarts [][]byte
+	testutil.Eventually(re, func() bool {
+		for kr, ok := controller.PopOneSuspectKeyRange(); ok; kr, ok = controller.PopOneSuspectKeyRange() {
+			suspectStarts = append(suspectStarts, kr[0])
+		}
+		return slices.ContainsFunc(suspectStarts, func(start []byte) bool {
+			return bytes.Equal(start, addedBound.RawLeftBound)
+		})
+	})
+	changedBound, unchangedBound := keyspace.MakeRegionBound(rawID), keyspace.MakeRegionBound(txnID)
+	re.Contains(suspectStarts, changedBound.TxnLeftBound)
+	re.NotContains(suspectStarts, unchangedBound.RawLeftBound)
+	re.NotContains(suspectStarts, unchangedBound.TxnLeftBound)
 
 	txnMeta.State = keyspacepb.KeyspaceState_TOMBSTONE
 	re.NoError(store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
-		for _, path := range []string{keypath.KeyspaceMetaPath(rawID), outOfRange} {
+		for _, path := range []string{keypath.KeyspaceMetaPath(rawID), keypath.KeyspaceMetaPath(added.GetId()), outOfRange} {
 			if err := txn.Remove(path); err != nil {
 				return err
 			}
