@@ -17,7 +17,10 @@ package operator
 import (
 	"context"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -92,4 +95,101 @@ func TestUrgentOvercommitReleasesAnotherOperatorBudget(t *testing.T) {
 	re.Equal([]int64{100, 100, 100, 0}, limiter.GetUsed())
 	re.True(controller.ExceedStoreLimit(newOp(6, constant.High)))
 	re.False(controller.AddOperator(newOp(6, constant.High)))
+}
+
+// gateLimit blocks one Take so a test can remove the operator while admission
+// is inside that Take.
+type gateLimit struct {
+	*storelimit.SlidingWindows
+	block   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *gateLimit) Take(count int64, typ storelimit.Type, level constant.PriorityLevel) bool {
+	if g.block.CompareAndSwap(true, false) {
+		close(g.entered)
+		<-g.release
+	}
+	return g.SlidingWindows.Take(count, typ, level)
+}
+
+func TestRemovalDuringTakeRefundsOnce(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	gate := &gateLimit{
+		SlidingWindows: storelimit.NewSlidingWindows(),
+		entered:        make(chan struct{}),
+		release:        make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(gate.release) }) }
+	defer release()
+
+	cluster := core.NewBasicCluster()
+	cluster.PutStore(core.NewStoreInfo(
+		&metapb.Store{Id: 1},
+		core.SetStoreLimit(gate),
+	))
+	cluster.PutStore(core.NewStoreInfo(
+		&metapb.Store{Id: 2},
+		core.SetStoreLimit(storelimit.NewSlidingWindows()),
+	))
+	streams := hbstream.NewTestHeartbeatStreams(ctx, cluster, false)
+	defer streams.Close()
+	controller := NewController(ctx, cluster, mockconfig.NewTestOptions(), streams)
+
+	putRegion := func(id uint64) {
+		peer := &metapb.Peer{Id: id, StoreId: 1}
+		cluster.PutRegion(core.NewRegionInfo(&metapb.Region{
+			Id:          id,
+			RegionEpoch: &metapb.RegionEpoch{},
+			Peers:       []*metapb.Peer{peer},
+			StartKey:    []byte(strconv.FormatUint(id, 10)),
+			EndKey:      []byte(strconv.FormatUint(id, 10) + "-end"),
+		}, peer, core.SetApproximateSize(100)))
+	}
+	putRegion(1)
+	putRegion(2)
+
+	newOp := func(id uint64, level constant.PriorityLevel) *Operator {
+		kind := OpReplica
+		if level == constant.Urgent {
+			kind = OpAdmin
+		}
+		op := NewTestOperator(id, &metapb.RegionEpoch{}, kind,
+			AddLearner{ToStore: 2, PeerID: id + 10, SendStore: 1})
+		op.SetPriorityLevel(level)
+		return op
+	}
+
+	holder := newOp(1, constant.Low)
+	re.True(controller.AddOperator(holder))
+	re.Equal([]int64{100, 0, 0, 0}, gate.GetUsed())
+
+	racer := newOp(2, constant.Urgent)
+	gate.block.Store(true)
+	added := make(chan bool, 1)
+	go func() { added <- controller.AddOperator(racer) }()
+	select {
+	case <-gate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("store-limit Take did not start")
+	}
+
+	removed := make(chan bool, 1)
+	go func() { removed <- controller.RemoveOperator(racer) }()
+	re.Eventually(func() bool {
+		return controller.GetOperator(racer.RegionID()) == nil
+	}, 2*time.Second, 10*time.Millisecond)
+	release()
+
+	re.True(<-added)
+	re.True(<-removed)
+	// One refund restores the window the racer took. A missed refund leaves
+	// 100 in the next window. A second refund also clears the holder.
+	re.Equal([]int64{100, 0, 0, 0}, gate.GetUsed())
+	re.Equal(holder, controller.GetOperator(holder.RegionID()))
 }

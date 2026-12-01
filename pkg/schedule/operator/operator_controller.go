@@ -617,9 +617,10 @@ func (oc *Controller) addOperatorInner(op *Operator) bool {
 			if stepCost == 0 {
 				continue
 			}
-			if limit.Take(stepCost, v, op.GetPriorityLevel()) {
-				op.recordStoreLimitCharge(storeID, v)
-			}
+			op.takeStoreLimit(limit, storeID, stepCost, v, func() bool {
+				current, ok := oc.operators.Load(op.RegionID())
+				return ok && current == op
+			})
 		}
 	}
 
