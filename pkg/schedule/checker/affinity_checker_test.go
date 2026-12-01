@@ -842,9 +842,11 @@ func TestAffinityMergeRespectsKeyspaceMetadata(t *testing.T) {
 	source := region(1, left.TxnLeftBound, left.TxnRightBound)
 	region(2, right.TxnLeftBound, right.TxnRightBound)
 
-	// Restore a legacy group spanning both keyspaces as the affinity watch would.
+	// Persist a legacy group spanning both keyspaces before replaying its watch events.
 	manager, regionLabeler := cluster.GetAffinityManager(), cluster.GetRegionLabeler()
 	group := &affinity.Group{ID: "legacy-group", LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}}
+	store := cluster.GetStorage()
+	re.NoError(store.SaveAffinityGroup(store, group.ID, group))
 	rule := affinity.MakeLabelRule(affinity.GroupKeyRanges{
 		GroupID:   group.ID,
 		KeyRanges: []keyutil.KeyRange{{StartKey: left.TxnLeftBound, EndKey: right.TxnRightBound}},
