@@ -189,8 +189,7 @@ func (s *storeStatistics) observe(store *core.StoreInfo) {
 	} else {
 		storeStatusGauge.DeleteLabelValues(storeAddress, id, "windows_size")
 		for i := range constant.PriorityLevelLen {
-			priority := constant.PriorityLevel(i).String()
-			storeStatusGauge.DeleteLabelValues(storeAddress, id, "windows_used_level_"+priority)
+			storeStatusGauge.DeleteLabelValues(storeAddress, id, "windows_used_level_"+i.String())
 		}
 	}
 

@@ -248,7 +248,7 @@ func TestObserveClearsStaleV2WindowMetrics(t *testing.T) {
 	v2Metrics := make([]string, 0, 1+constant.PriorityLevelLen)
 	v2Metrics = append(v2Metrics, "windows_size")
 	for i := range constant.PriorityLevelLen {
-		v2Metrics = append(v2Metrics, "windows_used_level_"+constant.PriorityLevel(i).String())
+		v2Metrics = append(v2Metrics, "windows_used_level_"+i.String())
 	}
 
 	stats := NewStoreStatisticsMap(mockconfig.NewTestOptions())
