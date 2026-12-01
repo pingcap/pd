@@ -16,11 +16,13 @@ package etcdutil
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 func TestHealthCheckerInspectorWaitsForSyncerOnClose(t *testing.T) {
@@ -50,6 +52,104 @@ func TestHealthCheckerInspectorWaitsForSyncerOnClose(t *testing.T) {
 			t.Fatal("health checker inspector did not exit after the syncer")
 		}
 	})
+}
+
+type healthyKV struct {
+	clientv3.KV
+	onGet func()
+}
+
+func (kv healthyKV) Get(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+	if kv.onGet != nil {
+		kv.onGet()
+	}
+	return &clientv3.GetResponse{}, nil
+}
+
+func TestHealthCheckerPatrolConcurrentAdditions(t *testing.T) {
+	newEps := make([]string, 16)
+	for i := range newEps {
+		newEps[i] = fmt.Sprintf("added-%d", i)
+	}
+	for _, test := range []struct {
+		name      string
+		initialEP string
+	}{
+		{name: "empty"},
+		{name: "existing", initialEP: "existing"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				checker := &healthChecker{
+					source: "test-health-patrol",
+					client: clientv3.NewCtxClient(t.Context()),
+				}
+				storeHealthyClient := func(ep string, kv healthyKV) {
+					client := clientv3.NewCtxClient(t.Context())
+					client.KV = kv
+					checker.storeClient(ep, client, time.Now())
+				}
+				storeNewClients := func() {
+					for _, ep := range newEps {
+						storeHealthyClient(ep, healthyKV{})
+					}
+				}
+				allEps := newEps
+				if test.initialEP == "" {
+					_, pickedEps, _ := checker.patrol(t.Context())
+					require.Empty(t, pickedEps)
+
+					start := make(chan struct{})
+					clientsAdded := make(chan struct{})
+					go func() {
+						<-start
+						storeNewClients()
+						close(clientsAdded)
+					}()
+					close(start)
+					for range newEps {
+						checker.patrol(t.Context())
+					}
+					<-clientsAdded
+					_, pickedEps, _ = checker.patrol(t.Context())
+					require.ElementsMatch(t, newEps, pickedEps)
+				} else {
+					probeRunning := make(chan struct{})
+					clientsAdded := make(chan struct{})
+					storeHealthyClient(test.initialEP, healthyKV{onGet: func() {
+						close(probeRunning)
+						<-clientsAdded
+					}})
+					var pickedEps []string
+					done := make(chan struct{})
+					go func() {
+						_, pickedEps, _ = checker.patrol(t.Context())
+						close(done)
+					}()
+					select {
+					case <-probeRunning:
+					case <-done:
+						t.Fatal("patrol completed before probing the existing endpoint")
+					}
+					storeNewClients()
+					close(clientsAdded)
+					synctest.Wait()
+					select {
+					case <-done:
+					default:
+						t.Fatal("patrol did not finish after adding endpoints")
+					}
+					require.Equal(t, []string{test.initialEP}, pickedEps)
+					allEps = append(allEps, test.initialEP)
+				}
+
+				checker.close()
+				for _, ep := range allEps {
+					require.ErrorIs(t, checker.loadClient(ep).Ctx().Err(), context.Canceled)
+				}
+			})
+		})
+	}
 }
 
 type testCase struct {

@@ -180,19 +180,28 @@ type healthProbe struct {
 
 // See https://github.com/etcd-io/etcd/blob/85b640cee793e25f3837c47200089d14a8392dc7/etcdctl/ctlv3/command/ep_command.go#L105-L145
 func (checker *healthChecker) patrol(ctx context.Context) (lastEps, pickedEps []string, changed bool) {
-	var (
-		count   = checker.clientCount()
-		probeCh = make(chan healthProbe, count)
-		wg      sync.WaitGroup
-	)
+	type entry struct {
+		ep         string
+		healthyCli *healthyClient
+	}
+	var entries []entry
 	checker.healthyClients.Range(func(key, value any) bool {
+		entries = append(entries, entry{ep: key.(string), healthyCli: value.(*healthyClient)})
+		return true
+	})
+
+	// We wait for every probe before draining the channel, so size it from the
+	// same snapshot used to launch probes.
+	probeCh := make(chan healthProbe, len(entries))
+	var wg sync.WaitGroup
+	for _, entry := range entries {
 		wg.Add(1)
-		go func(key, value any) {
+		go func() {
 			defer wg.Done()
 			defer logutil.LogPanic()
 			var (
-				ep          = key.(string)
-				healthyCli  = value.(*healthyClient)
+				ep          = entry.ep
+				healthyCli  = entry.healthyCli
 				client      = healthyCli.Client
 				healthState = healthyCli.healthState
 				latency     = healthyCli.latency
@@ -215,9 +224,8 @@ func (checker *healthChecker) patrol(ctx context.Context) (lastEps, pickedEps []
 			checker.storeClient(ep, client, start)
 			// Send the healthy probe result to the channel.
 			probeCh <- healthProbe{ep, took}
-		}(key, value)
-		return true
-	})
+		}()
+	}
 	wg.Wait()
 	close(probeCh)
 	lastEps = checker.client.Endpoints()
@@ -406,15 +414,6 @@ func (checker *healthChecker) update() {
 		}
 		return true
 	})
-}
-
-func (checker *healthChecker) clientCount() int {
-	count := 0
-	checker.healthyClients.Range(func(_, _ any) bool {
-		count++
-		return true
-	})
-	return count
 }
 
 func (checker *healthChecker) loadClient(ep string) *healthyClient {
