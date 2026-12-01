@@ -96,6 +96,52 @@ func TestUrgentOvercommitReleasesAnotherOperatorBudget(t *testing.T) {
 	re.False(controller.AddOperator(newOp(6, constant.High)))
 }
 
+func TestAckRefundsAChargeOnce(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	cluster := core.NewBasicCluster()
+	for _, id := range []uint64{1, 2} {
+		cluster.PutStore(core.NewStoreInfo(
+			&metapb.Store{Id: id},
+			core.SetStoreLimit(storelimit.NewSlidingWindows()),
+		))
+	}
+	streams := hbstream.NewTestHeartbeatStreams(ctx, cluster, false)
+	defer streams.Close()
+	controller := NewController(ctx, cluster, mockconfig.NewTestOptions(), streams)
+
+	putRegion := func(id uint64) {
+		peer := &metapb.Peer{Id: id, StoreId: 1}
+		cluster.PutRegion(core.NewRegionInfo(&metapb.Region{
+			Id:          id,
+			RegionEpoch: &metapb.RegionEpoch{},
+			Peers:       []*metapb.Peer{peer},
+			StartKey:    []byte(strconv.FormatUint(id, 10)),
+			EndKey:      []byte(strconv.FormatUint(id, 10) + "-end"),
+		}, peer, core.SetApproximateSize(100)))
+	}
+	newOp := func(id uint64, level constant.PriorityLevel) *Operator {
+		op := NewTestOperator(id, &metapb.RegionEpoch{}, OpReplica,
+			AddLearner{ToStore: 2, PeerID: id + 10, SendStore: 1})
+		op.SetPriorityLevel(level)
+		return op
+	}
+	putRegion(1)
+	putRegion(2)
+	holder := newOp(1, constant.Low)
+	subject := newOp(2, constant.Medium)
+	re.True(controller.AddOperator(holder))
+	re.True(controller.AddOperator(subject))
+
+	limiter := cluster.GetStore(1).GetStoreLimit().(*storelimit.SlidingWindows)
+	re.Equal([]int64{100, 100, 0, 0}, limiter.GetUsed())
+	controller.ack(subject)
+	controller.ack(subject)
+	// The second refund must leave the other operator's window in place.
+	re.Equal([]int64{100, 0, 0, 0}, limiter.GetUsed())
+}
+
 // gateLimit blocks one Take so a test can remove the operator while admission
 // is inside that Take.
 type gateLimit struct {

@@ -98,9 +98,10 @@ type Operator struct {
 	// (see SetStoreHealthCheck), similar to additionalInfos.
 	needStoreHealthCheck atomic.Bool
 	// limitCharged records store-limit tokens this operator actually took.
-	// Removal refunds only those tokens. limitChargeMu is held across Take and
-	// the record, so removal cannot ack a token that was taken but not yet
-	// recorded. An urgent operator can still run after Take returns false.
+	// A refund deletes the record under limitChargeMu, so each token is
+	// acknowledged once. The same lock covers Take and the record, so removal
+	// cannot ack a token that was taken but not yet recorded. An urgent
+	// operator can still run after Take returns false.
 	limitChargeMu syncutil.Mutex
 	limitCharged  map[storeLimitCharge]struct{}
 }
@@ -478,11 +479,25 @@ func (o *Operator) takeStoreLimit(limit storelimit.StoreLimit, storeID uint64, c
 	o.limitCharged[storeLimitCharge{storeID: storeID, typ: typ}] = struct{}{}
 }
 
-func (o *Operator) storeLimitCharged(storeID uint64, typ storelimit.Type) bool {
+// consumeStoreLimitCharge takes ownership of one recorded refund.
+func (o *Operator) consumeStoreLimitCharge(storeID uint64, typ storelimit.Type) bool {
 	o.limitChargeMu.Lock()
 	defer o.limitChargeMu.Unlock()
-	_, ok := o.limitCharged[storeLimitCharge{storeID: storeID, typ: typ}]
-	return ok
+	key := storeLimitCharge{storeID: storeID, typ: typ}
+	if _, ok := o.limitCharged[key]; !ok {
+		return false
+	}
+	delete(o.limitCharged, key)
+	return true
+}
+
+func (o *Operator) restoreStoreLimitCharge(storeID uint64, typ storelimit.Type) {
+	o.limitChargeMu.Lock()
+	defer o.limitChargeMu.Unlock()
+	if o.limitCharged == nil {
+		o.limitCharged = make(map[storeLimitCharge]struct{})
+	}
+	o.limitCharged[storeLimitCharge{storeID: storeID, typ: typ}] = struct{}{}
 }
 
 // GetPriorityLevel gets the priority level.
