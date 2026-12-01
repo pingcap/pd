@@ -186,6 +186,12 @@ func (s *storeStatistics) observe(store *core.StoreInfo) {
 			priority := constant.PriorityLevel(i).String()
 			storeStatusGauge.WithLabelValues(storeAddress, id, "windows_used_level_"+priority).Set(float64(use))
 		}
+	} else {
+		storeStatusGauge.DeleteLabelValues(storeAddress, id, "windows_size")
+		for i := range constant.PriorityLevelLen {
+			priority := constant.PriorityLevel(i).String()
+			storeStatusGauge.DeleteLabelValues(storeAddress, id, "windows_used_level_"+priority)
+		}
 	}
 
 	// TODO: pre-allocate gauge metrics
