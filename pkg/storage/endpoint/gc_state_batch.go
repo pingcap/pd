@@ -33,10 +33,12 @@ const MaxGCSafePointBatchSize = etcdutil.MaxEtcdTxnOps / 2
 // GCSafePointReadResult contains one scope's safe points. The safe points are valid
 // only when Err is nil.
 type GCSafePointReadResult struct {
-	KeyspaceID   uint32
-	TxnSafePoint uint64
-	GCSafePoint  uint64
-	Err          error
+	KeyspaceID           uint32
+	TxnSafePoint         uint64
+	GCSafePoint          uint64
+	TxnSafePointRevision int64 // zero when the key is absent
+	TxnSafePointEmpty    bool  // present with an empty value
+	Err                  error
 }
 
 // LoadGCSafePointPairs reads both safe points for each scope in one atomic read
@@ -75,17 +77,13 @@ func (p GCStateProvider) LoadGCSafePointPairs(ctx context.Context, keyspaceIDs [
 	if !response.Succeeded || len(response.Responses) != len(ops) {
 		return nil, errors.New("invalid GC safe point batch response")
 	}
-	// Validate every point read before returning any scope's decoded values.
-	values := make([]string, len(ops))
-	for i, item := range response.Responses {
-		values[i], err = gcSafePointReadValue(ops[i].Key, item)
+	results := make([]GCSafePointReadResult, len(keyspaceIDs))
+	for i, id := range keyspaceIDs {
+		start := i * 2
+		results[i], err = decodeGCSafePointPair(id, ops[start:start+2], response.Responses[start:start+2])
 		if err != nil {
 			return nil, err
 		}
-	}
-	results := make([]GCSafePointReadResult, len(keyspaceIDs))
-	for i, id := range keyspaceIDs {
-		results[i] = decodeGCSafePointPair(id, values[2*i], values[2*i+1])
 	}
 	return results, nil
 }
@@ -97,28 +95,36 @@ func gcSafePointReadOps(keyspaceID uint32) [2]kv.RawTxnOp {
 	}
 }
 
-func gcSafePointReadValue(key string, item kv.RawTxnResponseItem) (string, error) {
-	if len(item.KeyValuePairs) == 0 {
-		return "", nil
+// Malformed point-read responses fail the transaction. Malformed stored values
+// are reported on the individual scope so a batch can return its other results.
+func decodeGCSafePointPair(keyspaceID uint32, ops []kv.RawTxnOp, responses []kv.RawTxnResponseItem) (GCSafePointReadResult, error) {
+	var values [2]kv.KeyValuePair
+	for i := range values {
+		item := responses[i].KeyValuePairs
+		if len(item) == 0 {
+			continue
+		}
+		if len(item) != 1 || item[0].Key != ops[i].Key || item[0].ModRevision <= 0 {
+			return GCSafePointReadResult{}, errors.Errorf("invalid GC safe point read response for key %q", ops[i].Key)
+		}
+		values[i] = item[0]
 	}
-	if len(item.KeyValuePairs) != 1 || item.KeyValuePairs[0].Key != key {
-		return "", errors.Errorf("invalid GC safe point read response for key %q", key)
+	txn := values[0]
+	result := GCSafePointReadResult{
+		KeyspaceID:           keyspaceID,
+		TxnSafePointRevision: txn.ModRevision,
+		TxnSafePointEmpty:    txn.Key != "" && txn.Value == "",
 	}
-	return item.KeyValuePairs[0].Value, nil
-}
-
-func decodeGCSafePointPair(keyspaceID uint32, txnValue, gcValue string) GCSafePointReadResult {
-	result := GCSafePointReadResult{KeyspaceID: keyspaceID}
-	result.TxnSafePoint, result.Err = decodeTxnSafePoint(txnValue)
+	result.TxnSafePoint, result.Err = decodeTxnSafePoint(txn.Value)
 	if result.Err != nil {
-		return result
+		return result, nil
 	}
 	if keyspaceID == constant.NullKeyspaceID {
-		result.GCSafePoint, result.Err = decodeUnifiedGCSafePoint(gcValue)
+		result.GCSafePoint, result.Err = decodeUnifiedGCSafePoint(values[1].Value)
 	} else {
-		result.GCSafePoint, result.Err = decodeKeyspaceGCSafePoint(gcValue)
+		result.GCSafePoint, result.Err = decodeKeyspaceGCSafePoint(values[1].Value)
 	}
-	return result
+	return result, nil
 }
 
 // GCStateSnapshot contains the persisted safe points and requested barriers from one etcd snapshot.
@@ -158,15 +164,10 @@ func (p GCStateProvider) LoadGCStateSnapshot(ctx context.Context, keyspaceID uin
 	if !response.Succeeded || len(response.Responses) != len(ops) {
 		return GCStateSnapshot{}, errs.ErrEtcdTxnResponse.GenWithStackByArgs("invalid GC state snapshot response")
 	}
-	txnValue, err := gcSafePointReadValue(ops[0].Key, response.Responses[0])
+	safePoints, err := decodeGCSafePointPair(keyspaceID, pair[:], response.Responses[:2])
 	if err != nil {
 		return GCStateSnapshot{}, err
 	}
-	gcValue, err := gcSafePointReadValue(ops[1].Key, response.Responses[1])
-	if err != nil {
-		return GCStateSnapshot{}, err
-	}
-	safePoints := decodeGCSafePointPair(keyspaceID, txnValue, gcValue)
 	if safePoints.Err != nil {
 		return GCStateSnapshot{}, safePoints.Err
 	}

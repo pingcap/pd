@@ -15,7 +15,9 @@
 package handlers
 
 import (
-	"bytes"
+	"encoding/json"
+	"encoding/json/jsontext"
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -42,8 +44,11 @@ func RegisterAffinity(r *gin.RouterGroup) {
 			createAudit(c)
 		}
 	}, PostAffinityGroups)
+	router.POST("/targets", bootstrap, middlewares.Audit("UpdateAffinityGroupTargets", audit.LocalLogLabel, audit.PrometheusHistogram), UpdateAffinityGroupTargets)
+	router.PATCH("/policies", bootstrap, middlewares.Audit("UpdateAffinityGroupPolicies", audit.LocalLogLabel, audit.PrometheusHistogram), UpdateAffinityGroupPolicies)
 	router.PATCH("", bootstrap, middlewares.Audit("BatchModifyAffinityGroups", audit.LocalLogLabel, audit.PrometheusHistogram), BatchModifyAffinityGroups)
 	router.PUT("/:group_id", bootstrap, middlewares.Audit("UpdateAffinityGroupPeers", audit.LocalLogLabel, audit.PrometheusHistogram), UpdateAffinityGroupPeers)
+	router.PATCH("/:group_id/policy", bootstrap, middlewares.Audit("UpdateAffinityGroupPolicy", audit.LocalLogLabel, audit.PrometheusHistogram), UpdateAffinityGroupPolicy)
 	router.DELETE("/:group_id", bootstrap, middlewares.Audit("DeleteAffinityGroup", audit.LocalLogLabel, audit.PrometheusHistogram), DeleteAffinityGroup)
 	// Count reads forwarded to scheduling as well as reads handled locally.
 	affinityRedirect := middlewares.AffinityMicroserviceRedirector()
@@ -55,6 +60,7 @@ func RegisterAffinity(r *gin.RouterGroup) {
 
 // AffinityKeyRange represents a key range in affinity group API requests.
 // It uses underscore naming for JSON fields to maintain consistency with other API structures.
+// For Classic custom groups, an empty start or end key leaves that endpoint unbounded.
 type AffinityKeyRange struct {
 	StartKey []byte `json:"start_key"`
 	EndKey   []byte `json:"end_key"`
@@ -71,6 +77,10 @@ func (r AffinityKeyRange) toKeyutilKeyRange() keyutil.KeyRange {
 // CreateAffinityGroupInput defines the input for a single group in the creation request.
 type CreateAffinityGroupInput struct {
 	Ranges []AffinityKeyRange `json:"ranges"`
+	// InheritPolicyFrom names a group whose balance policy the new group takes,
+	// such as the group that a TRUNCATE replaces. It is ignored if that group
+	// does not exist, or if the new group already exists.
+	InheritPolicyFrom string `json:"inherit_policy_from,omitempty"`
 }
 
 // CreateAffinityGroupsRequest defines the body for the POST request.
@@ -107,6 +117,17 @@ type UpdateAffinityGroupPeersRequest struct {
 	VoterStoreIDs []uint64 `json:"voter_store_ids"`
 }
 
+// UpdateAffinityGroupPolicyRequest defines the body for updating an affinity group's balance policy.
+type UpdateAffinityGroupPolicyRequest struct {
+	BalancePolicy affinity.BalancePolicy `json:"balance_policy"`
+}
+
+// UpdateAffinityGroupPoliciesRequest defines the body for updating the balance policy of several affinity groups.
+type UpdateAffinityGroupPoliciesRequest struct {
+	IDs           []string               `json:"ids"`
+	BalancePolicy affinity.BalancePolicy `json:"balance_policy"`
+}
+
 // --- Handlers ---
 
 // PostAffinityGroups handles POST requests for affinity groups.
@@ -114,13 +135,19 @@ type UpdateAffinityGroupPeersRequest struct {
 //	@Tags			affinity-groups
 //	@Summary		Create or delete affinity groups.
 //	@Description	Create affinity groups (default), or delete multiple groups if ?delete query parameter is present. When delete parameter is absent, expects CreateAffinityGroupsRequest in body. When delete parameter is present, expects BatchDeleteAffinityGroupsRequest in body.
+//	@Description	For batch deletion, send a nonempty ids array, for example {"ids":["group-a"],"force":true}. With force omitted or false, a group with key ranges causes HTTP 400.
+//	@Description	Creation returns an affinity_groups map. Batch deletion returns an object such as {"deleted":["group-a"]}, listing the requested IDs.
+//	@Description	If a later transaction fails during creation or batch deletion, earlier committed changes remain in place.
 //	@Param			delete				query	string	false	"If present, triggers batch deletion instead of creation"
 //	@Param			skip_exist_check	query	bool	false	"If true, skip existing groups and create the rest"
 //	@Param			body				body	object	true	"Request body (type depends on delete parameter)"
-//	@Produce		json
-//	@Success		200	{object}	AffinityGroupsResponse	"Response for create or delete operation"
+//	@Produce		json,plain
+//	@Success		200	{object}	AffinityGroupsResponse	"Created or existing groups for creation. Batch deletion returns an object with a deleted array of requested IDs."
 //	@Failure		400	{string}	string					"The input is invalid."
-//	@Failure		500	{string}	string					"PD server failed to proceed the request."
+//	@Failure		404	{string}	string					"A group requested for deletion does not exist and force is false."
+//	@Failure		409	{string}	string					"A group already exists and skip_exist_check is false."
+//	@Failure		500	{string}	string					"PD failed to process the request. Forwarding failures can return plain text."
+//	@Failure		503	{string}	string					"No PD leader is available."
 //	@Router			/affinity-groups [post]
 func PostAffinityGroups(c *gin.Context) {
 	// Check if this is a delete operation via ?delete query parameter
@@ -143,7 +170,16 @@ func createAffinityGroups(c *gin.Context) {
 		return
 	}
 	req := &CreateAffinityGroupsRequest{}
-	if err := c.BindJSON(req); err != nil {
+	// Reject duplicate names before Unmarshal can merge map entries or struct fields.
+	body, err := jsontext.NewDecoder(c.Request.Body).ReadValue()
+	if errors.Is(err, jsontext.ErrDuplicateName) {
+		handleAffinityError(c, errs.ErrAffinityGroupContent.FastGenByArgs(err.Error()))
+		return
+	}
+	if err == nil {
+		err = json.Unmarshal(body, req)
+	}
+	if err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrBindJSON.Wrap(err).GenWithStackByCause().Error())
 		return
 	}
@@ -164,74 +200,21 @@ func createAffinityGroups(c *gin.Context) {
 
 	groups := make([]affinity.GroupKeyRanges, 0, len(req.AffinityGroups))
 	for groupID, input := range req.AffinityGroups {
-		if err := affinity.ValidateGroupID(groupID); err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
-			return
-		}
-		if manager.IsGroupExist(groupID) {
-			if skipExistCheck {
-				continue
-			}
-			c.AbortWithStatusJSON(http.StatusConflict, errs.ErrAffinityGroupExist.GenWithStackByArgs(groupID).Error())
-			return
-		}
-		if len(input.Ranges) == 0 {
-			c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrAffinityGroupContent.GenWithStackByArgs("no key ranges provided for group "+groupID).Error())
-			return
-		}
-
-		// Convert AffinityKeyRange to keyutil.KeyRange
-		var keyRanges []keyutil.KeyRange
+		keyRanges := make([]keyutil.KeyRange, 0, len(input.Ranges))
 		for _, kr := range input.Ranges {
-			// Validate key range
-			if err := validateKeyRange(kr.StartKey, kr.EndKey); err != nil {
-				c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
-				return
-			}
 			keyRanges = append(keyRanges, kr.toKeyutilKeyRange())
 		}
-
 		groups = append(groups, affinity.GroupKeyRanges{
-			GroupID:   groupID,
-			KeyRanges: keyRanges,
+			GroupID:           groupID,
+			KeyRanges:         keyRanges,
+			InheritPolicyFrom: input.InheritPolicyFrom,
 		})
 	}
-
-	// Create affinity groups with their key ranges
-	// The manager will handle storage persistence, label creation, and in-memory updates atomically
-	if skipExistCheck {
-		err = manager.CreateAffinityGroupsIfNotExists(groups)
-	} else {
-		err = manager.CreateAffinityGroups(groups)
-	}
+	states, err := manager.CreateAffinityGroupsWithContext(c.Request.Context(), groups, skipExistCheck)
 	if handleAffinityError(c, err) {
 		return
 	}
-
-	// Convert internal manager output to API output.
-	resp := AffinityGroupsResponse{
-		AffinityGroups: make(map[string]*affinity.GroupState, len(req.AffinityGroups)),
-	}
-	for _, group := range groups {
-		state := manager.GetAffinityGroupState(group.GroupID)
-		if state == nil {
-			state = &affinity.GroupState{}
-		}
-		resp.AffinityGroups[group.GroupID] = state
-	}
-	if skipExistCheck {
-		for groupID := range req.AffinityGroups {
-			if _, ok := resp.AffinityGroups[groupID]; ok {
-				continue
-			}
-			state := manager.GetAffinityGroupState(groupID)
-			if state == nil {
-				state = &affinity.GroupState{}
-			}
-			resp.AffinityGroups[groupID] = state
-		}
-	}
-	c.IndentedJSON(http.StatusOK, resp)
+	c.IndentedJSON(http.StatusOK, AffinityGroupsResponse{AffinityGroups: states})
 }
 
 // deleteAffinityGroups deletes multiple affinity groups in batch.
@@ -254,18 +237,10 @@ func deleteAffinityGroups(c *gin.Context) {
 		return
 	}
 
-	// Validate all group IDs
-	for _, id := range req.IDs {
-		if err := affinity.ValidateGroupID(id); err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-
 	// Semantics are enforced in manager:
 	// - force=false: missing IDs will cause an error
 	// - force=true: missing IDs are ignored while existing groups are deleted
-	err = manager.DeleteAffinityGroups(req.IDs, req.Force)
+	err = manager.DeleteAffinityGroupsWithContext(c.Request.Context(), req.IDs, req.Force)
 	if handleAffinityError(c, err) {
 		return
 	}
@@ -280,10 +255,13 @@ func deleteAffinityGroups(c *gin.Context) {
 //	@Tags		affinity-groups
 //	@Summary	Batch modify key ranges for affinity groups. Add operations are persisted before remove operations; a partial failure keeps the committed prefix in this order.
 //	@Param		body	body	BatchModifyAffinityGroupsRequest	true	"Batch modify request with add and remove operations"
-//	@Produce	json
+//	@Produce	json,plain
 //	@Success	200	{object}	AffinityGroupsResponse	"Updated affinity groups"
 //	@Failure	400	{string}	string					"The input is invalid."
-//	@Failure	500	{string}	string					"PD server failed to proceed the request."
+//	@Failure	404	{string}	string					"An affinity group is not found or does not contain a key range requested for removal."
+//	@Failure	409	{string}	string					"The request repeats a key range to remove from the same affinity group."
+//	@Failure	500	{string}	string					"PD failed to process the request. Forwarding failures can return plain text."
+//	@Failure	503	{string}	string					"No PD leader is available."
 //	@Router		/affinity-groups [patch]
 func BatchModifyAffinityGroups(c *gin.Context) {
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
@@ -328,7 +306,7 @@ func BatchModifyAffinityGroups(c *gin.Context) {
 	}
 
 	// Call manager to perform batch modify
-	err = manager.UpdateAffinityGroupKeyRanges(addOps, removeOps)
+	err = manager.UpdateAffinityGroupKeyRangesWithContext(c.Request.Context(), addOps, removeOps)
 	if handleAffinityError(c, err) {
 		return
 	}
@@ -354,11 +332,12 @@ func BatchModifyAffinityGroups(c *gin.Context) {
 //	@Summary	Update leader and voter stores of an affinity group.
 //	@Param		group_id	path	string							true	"The group id of the affinity group"
 //	@Param		body		body	UpdateAffinityGroupPeersRequest	true	"New leader and voter store IDs"
-//	@Produce	json
+//	@Produce	json,plain
 //	@Success	200	{object}	affinity.GroupState	"Updated affinity group state"
 //	@Failure	400	{string}	string				"The input is invalid."
 //	@Failure	404	{string}	string				"Affinity group not found."
-//	@Failure	500	{string}	string				"PD server failed to proceed the request."
+//	@Failure	500	{string}	string				"PD failed to process the request. Forwarding failures can return plain text."
+//	@Failure	503	{string}	string				"No PD leader is available."
 //	@Router		/affinity-groups/{group_id} [put]
 func UpdateAffinityGroupPeers(c *gin.Context) {
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
@@ -385,12 +364,129 @@ func UpdateAffinityGroupPeers(c *gin.Context) {
 	}
 
 	// Note: Duplicate store ID and leader-in-voters validation is performed by AdjustGroup in the manager layer
-	state, err := manager.UpdateAffinityGroupPeers(groupID, req.LeaderStoreID, req.VoterStoreIDs)
+	state, err := manager.UpdateAffinityGroupPeersWithContext(c.Request.Context(), groupID, req.LeaderStoreID, req.VoterStoreIDs)
 	if handleAffinityError(c, err) {
 		return
 	}
 
 	c.IndentedJSON(http.StatusOK, state)
+}
+
+// UpdateAffinityGroupPolicy updates the balance policy of an affinity group.
+//
+//	@Tags		affinity-groups
+//	@Summary	Update the balance policy of an affinity group.
+//	@Param		group_id	path	string								true	"The group id of the affinity group"
+//	@Param		body		body	UpdateAffinityGroupPolicyRequest	true	"New balance policy: auto or fixed"
+//	@Produce	json,plain
+//	@Success	200	{object}	affinity.GroupState	"Updated affinity group state"
+//	@Failure	400	{string}	string				"The input is invalid."
+//	@Failure	404	{string}	string				"Affinity group not found."
+//	@Failure	500	{string}	string				"PD failed to process the request. Forwarding failures can return plain text."
+//	@Failure	503	{string}	string				"No PD leader is available."
+//	@Router		/affinity-groups/{group_id}/policy [patch]
+func UpdateAffinityGroupPolicy(c *gin.Context) {
+	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
+	manager, err := svr.GetAffinityManager()
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	groupID := c.Param("group_id")
+	req := &UpdateAffinityGroupPolicyRequest{}
+	if err := c.BindJSON(req); err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrBindJSON.Wrap(err).GenWithStackByCause().Error())
+		return
+	}
+	state, err := manager.UpdateAffinityGroupPolicyWithContext(c.Request.Context(), groupID, req.BalancePolicy)
+	if handleAffinityError(c, err) {
+		return
+	}
+
+	c.IndentedJSON(http.StatusOK, state)
+}
+
+// UpdateAffinityGroupPolicies updates the balance policy of several affinity groups.
+// If prevalidation finds a missing group, nothing is written. Each chunk uses
+// one etcd transaction. A storage error or stale state detected during execution
+// leaves previously acknowledged chunks in place. Repeating the request is safe.
+//
+//	@Tags			affinity-groups
+//	@Summary		Update the balance policy of several affinity groups.
+//	@Description	If any group is missing during prevalidation, no policy changes are written. If a later transaction fails, earlier committed policy changes remain in place. Repeating the request is safe.
+//	@Param			body	body	UpdateAffinityGroupPoliciesRequest	true	"Group IDs and the new balance policy: auto or fixed"
+//	@Produce		json,plain
+//	@Success		200	{object}	AffinityGroupsResponse	"Updated affinity group states"
+//	@Failure		400	{string}	string					"The input is invalid."
+//	@Failure		404	{string}	string					"An affinity group is not found."
+//	@Failure		500	{string}	string					"PD failed to process the request. Forwarding failures can return plain text."
+//	@Failure		503	{string}	string					"No PD leader is available."
+//	@Router			/affinity-groups/policies [patch]
+func UpdateAffinityGroupPolicies(c *gin.Context) {
+	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
+	manager, err := svr.GetAffinityManager()
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	req := &UpdateAffinityGroupPoliciesRequest{}
+	if err := c.BindJSON(req); err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrBindJSON.Wrap(err).GenWithStackByCause().Error())
+		return
+	}
+	states, err := manager.UpdateAffinityGroupPoliciesWithContext(c.Request.Context(), req.IDs, req.BalancePolicy)
+	if handleAffinityError(c, err) {
+		return
+	}
+
+	resp := AffinityGroupsResponse{
+		AffinityGroups: make(map[string]*affinity.GroupState, len(states)),
+	}
+	for _, state := range states {
+		resp.AffinityGroups[state.ID] = state
+	}
+	c.IndentedJSON(http.StatusOK, resp)
+}
+
+// UpdateAffinityGroupTargets writes leader and voter targets for several affinity groups.
+// A target is written only if the stored group matches the expected contents and any supplied modification revision.
+// The scheduling service uses it to store the targets it decides.
+// Targets commit independently. Canceling the request stops further work and preserves commits already made.
+//
+//	@Tags			affinity-groups
+//	@Summary		Write leader and voter targets for affinity groups whose stored groups are unchanged.
+//	@Description	Each target commits independently. If target processing fails, the response includes the error and any write confirmations or policy mismatches collected before the failure.
+//	@Description	Before target processing, request body binding failures return a JSON string with HTTP 400. An unbootstrapped cluster or failure to obtain the affinity manager returns a JSON string with HTTP 500.
+//	@Param			body	body	affinity.GroupTargetsRequest	true	"Targets with the groups they were decided from"
+//	@Produce		json,plain
+//	@Success		200	{object}	affinity.GroupTargetsResponse	"written_group_ids and written_revisions confirm stored targets; policy_mismatch_group_ids identifies groups requiring policy revalidation"
+//	@Failure		400	{object}	affinity.GroupTargetsResponse	"Target validation error. A request body binding failure returns a JSON string."
+//	@Failure		500	{object}	affinity.GroupTargetsResponse	"Target processing error with any partial results. Bootstrap and affinity manager lookup failures return a JSON string. Forwarding failures can return plain text."
+//	@Failure		503	{string}	string							"No PD leader is available."
+//	@Router			/affinity-groups/targets [post]
+func UpdateAffinityGroupTargets(c *gin.Context) {
+	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
+	manager, err := svr.GetAffinityManager()
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	req := &affinity.GroupTargetsRequest{}
+	if err := c.BindJSON(req); err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, errs.ErrBindJSON.Wrap(err).GenWithStackByCause().Error())
+		return
+	}
+	result, err := manager.UpdateAffinityGroupTargets(c.Request.Context(), req.Targets)
+	if err != nil {
+		result.Error = err.Error()
+		c.AbortWithStatusJSON(affinityErrorStatus(err), &result)
+		return
+	}
+
+	c.IndentedJSON(http.StatusOK, &result)
 }
 
 // DeleteAffinityGroup deletes a specific affinity group by group id.
@@ -399,13 +495,14 @@ func UpdateAffinityGroupPeers(c *gin.Context) {
 //	@Summary		Delete an affinity group by group id.
 //	@Param			group_id	path	string	true	"The group id of the affinity group"
 //	@Param			force		query	bool	false	"Force delete even if the group has key ranges"
-//	@Produce		json
+//	@Produce		json,plain
 //	@Success		200	{string}	string	"Affinity group deleted successfully."
 //	@Failure		400	{string}	string	"The input is invalid or group has ranges without force flag."
 //	@Failure		404	{string}	string	"Affinity group not found."
-//	@Failure		500	{string}	string	"PD server failed to proceed the request."
+//	@Failure		500	{string}	string	"PD failed to process the request. Forwarding failures can return plain text."
+//	@Failure		503	{string}	string	"No PD leader is available."
 //	@Router			/affinity-groups/{group_id} [delete]
-//	@Description	force=false: missing group returns 404; force=true: missing group is ignored, existing group is deleted.
+//	@Description	force=false: missing group returns 404; force=true: the group and its label rule are deleted if they exist, so a label rule left without its group is deleted too.
 func DeleteAffinityGroup(c *gin.Context) {
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
 	manager, err := svr.GetAffinityManager()
@@ -430,36 +527,33 @@ func DeleteAffinityGroup(c *gin.Context) {
 	}
 	force := queryParams.Force
 
-	if !manager.IsGroupExist(groupID) {
-		if !force {
-			c.AbortWithStatusJSON(http.StatusNotFound, errs.ErrAffinityGroupNotFound.GenWithStackByArgs(groupID).Error())
-			return
-		}
-		// If force is true and group does not exist, succeed silently
-		c.JSON(http.StatusOK, "Affinity group deleted successfully.")
+	if !force && !manager.IsGroupExist(groupID) {
+		c.AbortWithStatusJSON(http.StatusNotFound, errs.ErrAffinityGroupNotFound.GenWithStackByArgs(groupID).Error())
 		return
 	}
 
-	// Delete the affinity group from manager
-	err = manager.DeleteAffinityGroups([]string{groupID}, force)
+	// A forced delete also runs when the group does not exist, so that it
+	// removes a label rule left without its group, for example by a creation
+	// request that failed after some of its transactions committed.
+	err = manager.DeleteAffinityGroupsWithContext(c.Request.Context(), []string{groupID}, force)
 	if handleAffinityError(c, err) {
 		return
 	}
 
-	// Note: Label deletion is now handled inside the DeleteAffinityGroup method
-
 	c.JSON(http.StatusOK, "Affinity group deleted successfully.")
 }
 
-// GetAllAffinityGroups lists affinity groups, with optional range details.
+// GetAllAffinityGroups lists affinity groups filtered by IDs or prefix.
 //
 //	@Tags		affinity-groups
 //	@Summary	List all affinity groups.
-//	@Param		ids	query	[]string	false	"Optional affinity group IDs. Repeat as ids=a&ids=b."
-//	@Produce	json
+//	@Param		ids		query	[]string	false	"Optional affinity group IDs. Repeat as ids=a&ids=b."	collectionFormat(multi)
+//	@Param		prefix	query	string		false	"Optional group ID prefix. If ids is provided, only matching IDs with this prefix are returned."
+//	@Produce	json,plain
 //	@Success	200	{object}	AffinityGroupsResponse
 //	@Failure	400	{string}	string	"The input is invalid."
-//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Failure	500	{string}	string	"PD failed to process the request. Forwarding failures can return plain text."
+//	@Failure	503	{string}	string	"No PD leader is available, or the Scheduling primary or affinity manager is unavailable."
 //	@Router		/affinity-groups [get]
 func GetAllAffinityGroups(c *gin.Context) {
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
@@ -469,18 +563,10 @@ func GetAllAffinityGroups(c *gin.Context) {
 		return
 	}
 
-	rawIDs := c.QueryArray("ids")
-	var (
-		groupStates map[string]*affinity.GroupState
-	)
-	if len(rawIDs) == 0 {
-		groupStates = affinity.CollectAllGroupStates(manager)
-	} else {
-		groupStates, err = affinity.CollectGroupStates(manager, rawIDs)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
-			return
-		}
+	groupStates, err := affinity.CollectGroupStatesByQuery(manager, c.QueryArray("ids"), c.Query("prefix"))
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
+		return
 	}
 
 	response := AffinityGroupsResponse{
@@ -489,16 +575,17 @@ func GetAllAffinityGroups(c *gin.Context) {
 	c.IndentedJSON(http.StatusOK, response)
 }
 
-// GetAffinityGroup gets a specific affinity group by group id, with optional range details.
+// GetAffinityGroup gets a specific affinity group by ID.
 //
 //	@Tags		affinity-groups
 //	@Summary	Get an affinity group by group id.
 //	@Param		group_id	path	string	true	"The group id of the affinity group"
-//	@Produce	json
-//	@Success	200	{object}	*affinity.GroupState
+//	@Produce	json,plain
+//	@Success	200	{object}	affinity.GroupState
 //	@Failure	400	{string}	string	"Invalid affinity group ID."
 //	@Failure	404	{string}	string	"Affinity group not found."
-//	@Failure	500	{string}	string	"PD server failed to proceed the request."
+//	@Failure	500	{string}	string	"PD failed to process the request. Forwarding failures can return plain text."
+//	@Failure	503	{string}	string	"No PD leader is available, or the Scheduling primary or affinity manager is unavailable."
 //	@Router		/affinity-groups/{group_id} [get]
 func GetAffinityGroup(c *gin.Context) {
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
@@ -522,40 +609,26 @@ func handleAffinityError(c *gin.Context, err error) bool {
 	if err == nil {
 		return false
 	}
+	c.AbortWithStatusJSON(affinityErrorStatus(err), err.Error())
+	return true
+}
+
+func affinityErrorStatus(err error) int {
 	switch {
 	case errs.ErrAffinityGroupNotFound.Equal(err):
-		c.AbortWithStatusJSON(http.StatusNotFound, err.Error())
+		return http.StatusNotFound
 	case errs.ErrAffinityGroupContent.Equal(err),
 		errs.ErrInvalidGroupID.Equal(err),
 		errs.ErrEmptyRequest.Equal(err),
 		errs.ErrAffinityGroupConflict.Equal(err),
 		errs.ErrInvalidKeyFormat.Equal(err):
-		c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
+		return http.StatusBadRequest
 	case errs.ErrAffinityGroupExist.Equal(err):
-		c.AbortWithStatusJSON(http.StatusConflict, err.Error())
+		return http.StatusConflict
 	default:
 		// such as ErrAffinityInternal
-		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
+		return http.StatusInternalServerError
 	}
-	return true
-}
-
-// validateKeyRange checks if a key range is valid.
-// It ensures that StartKey < EndKey unless both are empty (representing the entire key space).
-func validateKeyRange(startKey, endKey []byte) error {
-	// Both empty means the entire key space, which is valid
-	if len(startKey) == 0 && len(endKey) == 0 {
-		return nil
-	}
-	// If only one is empty, it's invalid
-	if len(startKey) == 0 || len(endKey) == 0 {
-		return errs.ErrAffinityGroupContent.FastGenByArgs("key range must have both start_key and end_key, or both empty for entire key space")
-	}
-	// StartKey must be less than EndKey
-	if bytes.Compare(startKey, endKey) >= 0 {
-		return errs.ErrAffinityGroupContent.FastGenByArgs("start_key must be less than end_key")
-	}
-	return nil
 }
 
 // convertAndValidateRangeOps validates group operations and converts them to GroupKeyRanges format.
@@ -563,7 +636,7 @@ func validateKeyRange(startKey, endKey []byte) error {
 // Multiple operations for the same group are automatically merged.
 func convertAndValidateRangeOps(ops []GroupRangesModification, manager *affinity.Manager, affectedGroups map[string]bool) ([]affinity.GroupKeyRanges, error) {
 	grouped := make(map[string][]keyutil.KeyRange)
-
+	order := make([]string, 0, len(ops))
 	for _, op := range ops {
 		if err := affinity.ValidateGroupID(op.ID); err != nil {
 			return nil, err
@@ -576,10 +649,12 @@ func convertAndValidateRangeOps(ops []GroupRangesModification, manager *affinity
 			return nil, errs.ErrAffinityGroupContent.FastGenByArgs("no key ranges provided")
 		}
 
+		if _, ok := grouped[op.ID]; !ok {
+			order = append(order, op.ID)
+		}
 		// Validate and merge ranges for this group
 		for _, kr := range op.Ranges {
-			// Validate key range
-			if err := validateKeyRange(kr.StartKey, kr.EndKey); err != nil {
+			if err := affinity.ValidateKeyRange(op.ID, kr.StartKey, kr.EndKey); err != nil {
 				return nil, err
 			}
 			grouped[op.ID] = append(grouped[op.ID], keyutil.KeyRange{
@@ -589,12 +664,12 @@ func convertAndValidateRangeOps(ops []GroupRangesModification, manager *affinity
 		}
 	}
 
-	// Convert to slice (order is not significant as it will be converted to map later)
+	// Preserve the first occurrence of each group in the request.
 	result := make([]affinity.GroupKeyRanges, 0, len(grouped))
-	for groupID, keyRanges := range grouped {
+	for _, groupID := range order {
 		result = append(result, affinity.GroupKeyRanges{
 			GroupID:   groupID,
-			KeyRanges: keyRanges,
+			KeyRanges: grouped[groupID],
 		})
 	}
 

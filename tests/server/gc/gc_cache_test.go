@@ -39,7 +39,8 @@ func TestGetGCStateCacheAfterLeaderTransfer(t *testing.T) {
 	scope := makeKeyspaceScope(constant.NullKeyspaceID)
 	advanceWatchGCStatesTxnSafePoint(t, oldClient, header, constant.NullKeyspaceID, 100)
 
-	// Admit the write on the old leader, then transfer leadership before it commits.
+	// A fresh cluster has no migration cutoff, so a write admitted by the old
+	// leader can commit after leadership transfers.
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	write := enableBlockingFailpoint(re, "github.com/tikv/pd/pkg/gc/txnSafePointKeyspaceLoaded")

@@ -425,6 +425,10 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 	}
 	resignOnFailure := sync.OnceFunc(func() {
 		if !bootstrap {
+			// Classify lease loss before Resign clears the captured lease.
+			if errorspkg.Is(err, errs.ErrEtcdTxnConflict) && !c.member.IsLeaseValid(lease) {
+				err = errs.ErrNotLeader
+			}
 			// Bootstrap does not own the leadership, but an election may already
 			// be serving embedded TSO. Resign before any failure log or cleanup.
 			c.member.Resign()
@@ -470,7 +474,7 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 	}
 	if c.opt.IsPlacementRulesEnabled() {
 		ruleInitStart := time.Now()
-		err := c.ruleManager.Initialize(c.opt.GetMaxReplicas(), c.opt.GetLocationLabels(), c.opt.GetIsolationLevel(), false)
+		err = c.ruleManager.Initialize(c.opt.GetMaxReplicas(), c.opt.GetLocationLabels(), c.opt.GetIsolationLevel(), false)
 		if err != nil {
 			resignOnFailure()
 			log.Warn("failed to initialize placement rules", errs.ZapError(err), zap.Duration("cost", time.Since(ruleInitStart)))
@@ -1390,13 +1394,7 @@ func (c *RaftCluster) persistStoreHeartbeat(storeID uint64, heartbeatTime time.T
 	persisted := false
 	err := c.storage.RunInTxn(ctx, func(txn kv.Txn) error {
 		key := keypath.StorePath(storeID)
-		var value string
-		var err error
-		if revisionTxn, ok := txn.(kv.RevisionTxn); ok {
-			value, err = revisionTxn.LoadWithRevision(key)
-		} else {
-			value, err = txn.Load(key)
-		}
+		value, _, err := kv.LoadWithRevision(txn, key)
 		if err != nil || value == "" {
 			return err
 		}

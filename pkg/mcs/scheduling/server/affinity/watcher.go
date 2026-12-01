@@ -81,74 +81,89 @@ func NewWatcher(
 	return w, nil
 }
 
+func (w *Watcher) applyGroupPut(kv *mvccpb.KeyValue) error {
+	log.Info("update affinity group", zap.String("key", string(kv.Key)), zap.String("value", string(kv.Value)))
+	group := &affinity.Group{}
+	if err := json.Unmarshal(kv.Value, group); err != nil {
+		log.Warn("failed to unmarshal affinity group", zap.String("key", string(kv.Key)), zap.Error(err))
+		return err
+	}
+	w.affinityManager.SyncGroupFromEtcdWithRevision(group, kv.ModRevision)
+	return nil
+}
+
+func (w *Watcher) applyGroupDelete(kv *mvccpb.KeyValue) error {
+	key := string(kv.Key)
+	log.Info("delete affinity group", zap.String("key", key))
+	groupID := strings.TrimPrefix(key, keypath.AffinityGroupsPrefix())
+	w.affinityManager.SyncGroupDeleteFromEtcdWithRevision(groupID, kv.ModRevision)
+	return nil
+}
+
 // initializeGroupWatcher initializes the watcher for affinity group changes.
 func (w *Watcher) initializeGroupWatcher(ctx context.Context) error {
-	putFn := func(kv *mvccpb.KeyValue) error {
-		log.Info("update affinity group", zap.String("key", string(kv.Key)), zap.String("value", string(kv.Value)))
-		group := &affinity.Group{}
-		if err := json.Unmarshal(kv.Value, group); err != nil {
-			log.Warn("failed to unmarshal affinity group", zap.String("key", string(kv.Key)), zap.Error(err))
-			return err
-		}
-		w.affinityManager.SyncGroupFromEtcd(group)
-		return nil
-	}
-
-	deleteFn := func(kv *mvccpb.KeyValue) error {
-		key := string(kv.Key)
-		log.Info("delete affinity group", zap.String("key", key))
-		groupID := strings.TrimPrefix(key, keypath.AffinityGroupsPrefix())
-		w.affinityManager.SyncGroupDeleteFromEtcd(groupID)
-		return nil
-	}
-
 	w.groupWatcher = etcdutil.NewLoopWatcher(
 		ctx, w.wg,
 		w.etcdClient,
 		"scheduling-affinity-group-watcher",
 		strings.TrimSuffix(keypath.AffinityGroupsPrefix(), "/"),
 		func([]*clientv3.Event) error { return nil },
-		putFn, deleteFn,
+		w.applyGroupPut, w.applyGroupDelete,
 		w.reconcileRangeConflicts,
 		true, /* withPrefix */
 	)
 	w.groupWatcher.SetReconcileDeletedKeys()
+	w.groupWatcher.SetAdditionalDeleteKeys(func() []string {
+		ids := w.affinityManager.GroupIDsAwaitingTargetRevision()
+		for i, id := range ids {
+			ids[i] = keypath.AffinityGroupPath(id)
+		}
+		return ids
+	})
 	w.groupWatcher.StartWatchLoop()
 	return w.groupWatcher.WaitLoad()
 }
 
 // initializeAffinityLabelWatcher initializes the watcher for affinity label rule changes.
 // It watches the region_label path but only processes rules with affinity group prefix.
+// Fully expired stored rules are handled as local deletes while awaiting PD garbage collection.
 func (w *Watcher) initializeAffinityLabelWatcher(ctx context.Context) error {
-	putFn := func(kv *mvccpb.KeyValue) error {
-		key := string(kv.Key)
-		log.Info("update affinity label rule", zap.String("key", key), logutil.ZapRedactByteString("value", kv.Value))
-		rule, err := labeler.NewLabelRuleFromJSON(kv.Value)
-		if err != nil {
-			log.Warn("failed to unmarshal affinity label rule", zap.String("key", key), zap.Error(err))
-			return err
-		}
-		return w.affinityManager.SyncKeyRangesFromEtcd(rule)
-	}
-
-	deleteFn := func(kv *mvccpb.KeyValue) error {
+	deleteFn := func(kv *mvccpb.KeyValue) {
 		key := string(kv.Key)
 		log.Info("delete affinity label rule", zap.String("key", key))
 		ruleID := strings.TrimPrefix(key, keypath.RegionLabelPathPrefix())
 		w.affinityManager.SyncKeyRangesDeleteFromEtcd(ruleID)
-		return nil
+	}
+
+	putFn := func(kv *mvccpb.KeyValue) error {
+		key := string(kv.Key)
+		log.Info("update affinity label rule", zap.String("key", key), logutil.ZapRedactByteString("value", kv.Value))
+		rule, err := labeler.LoadLabelRuleFromJSON(kv.Value)
+		if err != nil {
+			log.Warn("failed to unmarshal affinity label rule", zap.String("key", key), zap.Error(err))
+			return err
+		}
+		if rule == nil {
+			deleteFn(kv)
+			return nil
+		}
+		return w.affinityManager.SyncKeyRangesFromEtcd(rule)
 	}
 
 	w.labelWatcher = etcdutil.NewLoopWatcher(
 		ctx, w.wg,
 		w.etcdClient,
 		"scheduling-affinity-label-watcher",
-		strings.TrimSuffix(keypath.RegionLabelKeyPath(affinity.LabelRuleIDPrefix), "/"), // Filter: only process affinity group label rules
+		keypath.RegionLabelKeyPath(affinity.LabelRuleIDPrefix), // Filter: only process affinity group label rules
 		func([]*clientv3.Event) error {
 			w.affinityManager.SetLabelRuleBatchInProgress(true)
 			return nil
 		},
-		putFn, deleteFn,
+		putFn,
+		func(kv *mvccpb.KeyValue) error {
+			deleteFn(kv)
+			return nil
+		},
 		func(events []*clientv3.Event) error {
 			w.affinityManager.SetLabelRuleBatchInProgress(false)
 			return w.reconcileRangeConflicts(events)

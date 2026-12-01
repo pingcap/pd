@@ -206,22 +206,44 @@ func NewRegionInfo(region *metapb.Region, leader *metapb.Peer, opts ...RegionCre
 
 // classifyVoterAndLearner sorts out voter and learner from peers into different slice.
 func classifyVoterAndLearner(region *RegionInfo) {
-	region.learners = make([]*metapb.Peer, 0, 1)
-	region.voters = make([]*metapb.Peer, 0, len(region.meta.Peers))
-	region.witnesses = make([]*metapb.Peer, 0, 1)
-	for _, p := range region.meta.Peers {
+	region.learners = []*metapb.Peer{}
+	region.voters = []*metapb.Peer{}
+	region.witnesses = []*metapb.Peer{}
+	peers := region.meta.Peers
+	if len(peers) == 0 {
+		return
+	}
+	sorted := true
+	for i, p := range peers {
 		if IsLearner(p) {
 			region.learners = append(region.learners, p)
-		} else {
-			region.voters = append(region.voters, p)
 		}
 		if IsWitness(p) {
 			region.witnesses = append(region.witnesses, p)
 		}
+		if i > 0 && peers[i-1].GetId() > p.GetId() {
+			sorted = false
+		}
 	}
-	sort.Sort(peerSlice(region.learners))
-	sort.Sort(peerSlice(region.voters))
-	sort.Sort(peerSlice(region.witnesses))
+	if len(region.learners) == 0 && sorted {
+		// RegionInfo peers are read-only after construction, so the already
+		// sorted metadata slice can also serve as the voter slice.
+		region.voters = peers
+	} else {
+		region.voters = make([]*metapb.Peer, 0, len(peers)-len(region.learners))
+		for _, p := range peers {
+			if !IsLearner(p) {
+				region.voters = append(region.voters, p)
+			}
+		}
+		sort.Sort(peerSlice(region.voters))
+	}
+	if len(region.learners) > 1 {
+		sort.Sort(peerSlice(region.learners))
+	}
+	if len(region.witnesses) > 1 {
+		sort.Sort(peerSlice(region.witnesses))
+	}
 }
 
 // peersEqualTo returns true when the peers are not changed, which may caused by: the region leader not changed,
@@ -1074,6 +1096,10 @@ func GenerateRegionGuideFunc(enableLog bool) RegionGuideFunc {
 			if region.IsFlashbackChanged(origin) {
 				saveCache = true
 				return
+			}
+			// Split scatter retries use the cached region read CPU to project leader moves.
+			if region.GetReadCPUUsage() != origin.GetReadCPUUsage() {
+				saveCache = true
 			}
 		}
 		return
