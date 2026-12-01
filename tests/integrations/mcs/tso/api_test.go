@@ -31,7 +31,6 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/tsopb"
 
-	bs "github.com/tikv/pd/pkg/basicserver"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
@@ -41,7 +40,6 @@ import (
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/pkg/utils/grpcutil"
-	"github.com/tikv/pd/pkg/utils/tempurl"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/versioninfo"
 	"github.com/tikv/pd/server/apiv2/handlers"
@@ -72,7 +70,9 @@ func (suite *tsoAPITestSuite) SetupTest() {
 
 	var err error
 	suite.ctx, suite.cancel = context.WithCancel(context.Background())
-	suite.pdCluster, err = tests.NewTestClusterWithKeyspaceGroup(suite.ctx, 1)
+	suite.pdCluster, err = tests.NewTestClusterWithKeyspaceGroup(suite.ctx, 1, func(cfg *config.Config, _ string) {
+		cfg.Keyspace.WaitRegionSplit = false
+	})
 	re.NoError(err)
 	err = suite.pdCluster.RunInitialServers()
 	re.NoError(err)
@@ -105,6 +105,39 @@ func (suite *tsoAPITestSuite) TestGetKeyspaceGroupMembers() {
 	primaryMember, err := primary.GetMember(constant.DefaultKeyspaceID, constant.DefaultKeyspaceGroupID)
 	re.NoError(err)
 	re.Equal(primaryMember.(*member.Participant).GetPrimaryID(), defaultGroupMember.PrimaryID)
+
+	// Keep the primary's watch behind while PD assigns a new keyspace.
+	const watch = "github.com/tikv/pd/pkg/tso/SkipKeyspaceWatch"
+	re.NoError(failpoint.Enable(watch, fmt.Sprintf("return(%q)", primary.GetAddr())))
+	defer func() { re.NoError(failpoint.Disable(watch)) }()
+	pdServer := suite.pdCluster.GetLeaderServer()
+	standard := endpoint.Standard.String()
+	handlersutil.MustCreateKeyspaceGroup(re, pdServer, &handlers.CreateKeyspaceGroupParams{
+		KeyspaceGroups: []*endpoint.KeyspaceGroup{{ID: 7, UserKind: standard}},
+	})
+	meta := handlersutil.MustCreateKeyspaceByID(re, pdServer, &handlers.CreateKeyspaceByIDParams{
+		ID: new(uint32(100)), Name: "custom-group", Config: map[string]string{keyspace.UserKindKey: standard},
+	})
+	ctx, cancel := context.WithTimeout(suite.T().Context(), time.Minute)
+	defer cancel()
+	conn, err := grpcutil.GetClientConn(ctx, primary.GetAddr(), nil)
+	re.NoError(err)
+	defer func() { re.NoError(conn.Close()) }()
+	client := tsopb.NewTSOClient(conn)
+	req := &tsopb.FindGroupByKeyspaceIDRequest{
+		Header:   &tsopb.RequestHeader{ClusterId: pdServer.GetClusterID()},
+		Keyspace: &tsopb.FindGroupByKeyspaceIDRequest_KeyspaceId{KeyspaceId: meta.GetId()},
+	}
+	assigned, err := client.FindGroupByKeyspaceID(ctx, req)
+	re.NoError(err)
+	re.Contains(assigned.GetHeader().GetError().GetMessage(), errs.ErrKeyspaceNotAssigned.FastGenByArgs(meta.GetId()).Error())
+	re.Nil(assigned.GetKeyspaceGroup())
+	req.Keyspace = &tsopb.FindGroupByKeyspaceIDRequest_KeyspaceId{KeyspaceId: meta.GetId() + 1}
+	unassigned, err := client.FindGroupByKeyspaceID(ctx, req)
+	re.NoError(err)
+	re.Nil(unassigned.GetHeader().GetError())
+	re.NotNil(unassigned.GetKeyspaceGroup())
+	re.Equal(constant.DefaultKeyspaceGroupID, unassigned.GetKeyspaceGroup().GetId())
 }
 
 func (suite *tsoAPITestSuite) TestForwardResetTS() {
@@ -139,64 +172,6 @@ func mustGetKeyspaceGroupMembers(re *require.Assertions, server *tso.Server) map
 	var resp map[uint32]*apis.KeyspaceGroupMember
 	re.NoError(json.Unmarshal(data, &resp))
 	return resp
-}
-
-func TestDefaultGroupFallback(t *testing.T) {
-	re := require.New(t)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	cluster, err := tests.NewTestClusterWithKeyspaceGroup(ctx, 1, func(conf *config.Config, _ string) {
-		conf.Keyspace.WaitRegionSplit = false
-	})
-	re.NoError(err)
-	defer cluster.Destroy()
-	re.NoError(cluster.RunInitialServers())
-	re.NotEmpty(cluster.WaitLeader())
-	pdServer := cluster.GetLeaderServer()
-	re.NoError(pdServer.BootstrapCluster())
-	tsoServer, cleanup := tests.StartSingleTSOTestServer(ctx, re, pdServer.GetAddr(), tempurl.Alloc())
-	defer cleanup()
-	tests.WaitForPrimaryServing(re, map[string]bs.Server{tsoServer.GetAddr(): tsoServer})
-
-	const watch = "github.com/tikv/pd/pkg/tso/SkipKeyspaceWatch"
-	re.NoError(failpoint.Enable(watch, fmt.Sprintf("return(%q)", tsoServer.GetAddr())))
-	defer func() { re.NoError(failpoint.Disable(watch)) }()
-	const groupID = uint32(7)
-	handlersutil.MustCreateKeyspaceGroup(re, pdServer, &handlers.CreateKeyspaceGroupParams{
-		KeyspaceGroups: []*endpoint.KeyspaceGroup{{
-			ID:       groupID,
-			UserKind: endpoint.Standard.String(),
-		}},
-	})
-	id := uint32(100)
-	handlersutil.MustCreateKeyspaceByID(re, pdServer, &handlers.CreateKeyspaceByIDParams{
-		ID:   &id,
-		Name: "custom-group",
-		Config: map[string]string{
-			keyspace.UserKindKey: endpoint.Standard.String(),
-		},
-	})
-
-	conn, err := grpcutil.GetClientConn(ctx, tsoServer.GetAddr(), nil)
-	re.NoError(err)
-	defer conn.Close()
-	client := tsopb.NewTSOClient(conn)
-	findGroup := func(id uint32) *tsopb.FindGroupByKeyspaceIDResponse {
-		resp, err := client.FindGroupByKeyspaceID(ctx, &tsopb.FindGroupByKeyspaceIDRequest{
-			Header:   &tsopb.RequestHeader{ClusterId: pdServer.GetClusterID()},
-			Keyspace: &tsopb.FindGroupByKeyspaceIDRequest_KeyspaceId{KeyspaceId: id},
-		})
-		re.NoError(err)
-		return resp
-	}
-	resp := findGroup(id)
-	re.Contains(resp.GetHeader().GetError().GetMessage(), errs.ErrKeyspaceNotAssigned.FastGenByArgs(id).Error())
-	re.Nil(resp.GetKeyspaceGroup())
-
-	resp = findGroup(id + 1)
-	re.Nil(resp.GetHeader().GetError())
-	re.NotNil(resp.GetKeyspaceGroup())
-	re.Equal(constant.DefaultKeyspaceGroupID, resp.GetKeyspaceGroup().GetId())
 }
 
 func TestTSOServerStartFirst(t *testing.T) {

@@ -551,7 +551,6 @@ func (suite *keyspaceGroupManagerTestSuite) TestInitDefaultKeyspaceGroup() {
 	})
 }
 
-// TestGetKeyspaceGroupMetaWithCheck tests GetKeyspaceGroupMetaWithCheck.
 func (suite *keyspaceGroupManagerTestSuite) TestGetKeyspaceGroupMetaWithCheck() {
 	re := suite.Require()
 
@@ -559,15 +558,8 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetKeyspaceGroupMetaWithCheck() 
 	re.NotNil(mgr)
 	defer mgr.Close()
 
-	var (
-		allocator *Allocator
-		kg        *endpoint.KeyspaceGroup
-		kgid      uint32
-		err       error
-	)
-
 	// Create keyspace group 0 which contains keyspace 0, 1, 2.
-	err = addKeyspaceGroupAssignment(
+	err := addKeyspaceGroupAssignment(
 		suite.ctx, suite.etcdClient, uint32(0),
 		[]string{mgr.tsoServiceID.ServiceAddr}, []int{0}, []uint32{0, 1, 2})
 	re.NoError(err)
@@ -575,44 +567,19 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetKeyspaceGroupMetaWithCheck() 
 	err = mgr.Initialize()
 	re.NoError(err)
 
-	// Should be able to get the allocators for the default/null keyspace and keyspace 1, 2 in keyspace group 0.
-	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, constant.DefaultKeyspaceID, 0)
-	re.NoError(err)
-	re.Equal(constant.DefaultKeyspaceGroupID, kgid)
-	re.NotNil(allocator)
-	re.NotNil(kg)
-	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, constant.NullKeyspaceID, 0)
-	re.NoError(err)
-	re.Equal(constant.DefaultKeyspaceGroupID, kgid)
-	re.NotNil(allocator)
-	re.NotNil(kg)
-	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, 1, 0)
-	re.NoError(err)
-	re.Equal(constant.DefaultKeyspaceGroupID, kgid)
-	re.NotNil(allocator)
-	re.NotNil(kg)
-	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, 2, 0)
-	re.NoError(err)
-	re.Equal(constant.DefaultKeyspaceGroupID, kgid)
-	re.NotNil(allocator)
-	re.NotNil(kg)
-	// Should still succeed even keyspace 3 isn't explicitly assigned to any
-	// keyspace group. It will be assigned to the default keyspace group.
-	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, 3, 0)
-	re.NoError(err)
-	re.Equal(constant.DefaultKeyspaceGroupID, kgid)
-	re.NotNil(allocator)
-	re.NotNil(kg)
-	// Should succeed and get the meta of keyspace group 0, because keyspace 0
-	// belongs to group 0, though the specified group 1 doesn't exist.
-	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, constant.DefaultKeyspaceID, 1)
-	re.NoError(err)
-	re.Equal(constant.DefaultKeyspaceGroupID, kgid)
-	re.NotNil(allocator)
-	re.NotNil(kg)
+	for _, tc := range []struct{ keyspace, requested uint32 }{
+		{constant.DefaultKeyspaceID, 0}, {constant.NullKeyspaceID, 0}, {1, 0}, {2, 0},
+		{3, 0}, {constant.DefaultKeyspaceID, 1},
+	} {
+		allocator, kg, kgid, _, err := mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, tc.keyspace, tc.requested)
+		re.NoError(err)
+		re.Equal(constant.DefaultKeyspaceGroupID, kgid)
+		re.NotNil(allocator)
+		re.NotNil(kg)
+	}
 	// Should fail because keyspace 3 isn't explicitly assigned to any keyspace
 	// group, and the specified group isn't the default keyspace group.
-	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, 3, 100)
+	allocator, kg, kgid, _, err := mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, 3, 100)
 	re.Error(err)
 	re.Equal(uint32(100), kgid)
 	re.Nil(allocator)
@@ -788,17 +755,46 @@ func (suite *keyspaceGroupManagerTestSuite) TestKeyspaceMovementConsistency() {
 	re.NotNil(kg)
 }
 
-// TestHandleTSORequestWithWrongMembership tests the case that HandleTSORequest receives
-// a tso request with mismatched keyspace and keyspace group.
+// TestHandleTSORequestWithWrongMembership tests routing while metadata and watched membership differ.
 func (suite *keyspaceGroupManagerTestSuite) TestHandleTSORequestWithWrongMembership() {
-	re := suite.Require()
-
+	re, ctx := suite.Require(), suite.ctx
 	mgr := suite.newUniqueKeyspaceGroupManager(1)
 	re.NotNil(mgr)
+	const assigned, invalid, watchID, group uint32 = 101, 102, 103, 7
+	const defaultID, configKey = constant.DefaultKeyspaceGroupID, constant.TSOKeyspaceGroupIDKey
+	var reads atomic.Int64
+	var failRead func(context.Context) error
+	intercept := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		txn, _ := req.(*etcdserverpb.TxnRequest)
+		for _, op := range txn.GetSuccess() {
+			if strings.HasPrefix(string(op.GetRequestRange().GetKey()), keypath.KeyspaceMetaPrefix()) {
+				reads.Add(1)
+				if failRead != nil {
+					return failRead(ctx)
+				}
+			}
+		}
+		return invoke(ctx, method, req, reply, cc, opts...)
+	}
+	client, err := clientv3.New(clientv3.Config{
+		Endpoints:   suite.etcdClient.Endpoints(),
+		DialOptions: []grpc.DialOption{grpc.WithChainUnaryInterceptor(intercept)},
+	})
+	re.NoError(err)
+	defer func() { re.NoError(client.Close()) }()
 	defer mgr.Close()
+	mgr.storage = endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
+
+	mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{ID: defaultID})
+	for _, id := range []uint32{constant.NullKeyspaceID, getBootstrapKeyspaceID()} {
+		_, _, got, _, err := mgr.FindGroupByKeyspaceID(ctx, id)
+		re.NoError(err)
+		re.Equal(defaultID, got)
+	}
+	re.Zero(reads.Load())
 
 	// Create keyspace group 0 which contains keyspace 0, 1, 2.
-	err := addKeyspaceGroupAssignment(
+	err = addKeyspaceGroupAssignment(
 		suite.ctx, suite.etcdClient, uint32(0),
 		[]string{mgr.tsoServiceID.ServiceAddr}, []int{0}, []uint32{0, 1, 2})
 	re.NoError(err)
@@ -815,188 +811,107 @@ func (suite *keyspaceGroupManagerTestSuite) TestHandleTSORequestWithWrongMembers
 		return member.IsServing()
 	}, testutil.WithWaitFor(5*time.Second), testutil.WithTickInterval(50*time.Millisecond))
 
-	// Should succeed because keyspace 0 is actually in keyspace group 0, which is served
-	// by the current keyspace group manager, instead of keyspace group 1 in ask, and
-	// keyspace group 0 is returned in the response.
 	_, keyspaceGroupBelongTo, err := mgr.HandleTSORequest(suite.ctx, 0, 1, 1)
 	re.NoError(err)
 	re.Equal(uint32(0), keyspaceGroupBelongTo)
-
-	// Should succeed because keyspace 100 doesn't belong to any keyspace group, so it will
-	// be served by the default keyspace group 0, and keyspace group 0 is returned in the response.
-	_, keyspaceGroupBelongTo, err = mgr.HandleTSORequest(suite.ctx, 100, 0, 1)
-	re.NoError(err)
-	re.Equal(uint32(0), keyspaceGroupBelongTo)
-
-	// Should fail because keyspace 100 doesn't belong to any keyspace group, and the keyspace group
-	// 1 in ask doesn't exist.
 	_, keyspaceGroupBelongTo, err = mgr.HandleTSORequest(suite.ctx, 100, 1, 1)
 	re.Error(err)
 	re.Equal(uint32(1), keyspaceGroupBelongTo)
-}
 
-func (suite *keyspaceGroupManagerTestSuite) TestDefaultGroupFallbackChecksKeyspaceAssignment() {
-	re := suite.Require()
-	mgr := suite.newUniqueKeyspaceGroupManager(1)
-	const (
-		keyspaceID  uint32 = 100
-		readErrorID uint32 = 101
-		groupID     uint32 = 7
-		defaultID          = constant.DefaultKeyspaceGroupID
-	)
-	group := generateKeyspaceGroupPutEvent(groupID, []uint32{keyspaceID}, []string{mgr.tsoServiceID.ServiceAddr}).ksg
-	group.UserKind = endpoint.Standard.String()
-
-	var reads atomic.Int64
-	var lookupFailure func(context.Context) error
-	client, err := clientv3.New(clientv3.Config{
-		Endpoints: suite.etcdClient.Endpoints(),
-		DialOptions: []grpc.DialOption{grpc.WithChainUnaryInterceptor(
-			func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-				txn, _ := req.(*etcdserverpb.TxnRequest)
-				for _, op := range txn.GetSuccess() {
-					key := string(op.GetRequestRange().GetKey())
-					if !strings.HasPrefix(key, keypath.KeyspaceMetaPrefix()) {
-						continue
-					}
-					reads.Add(1)
-					if key == keypath.KeyspaceMetaPath(keyspaceID) && lookupFailure != nil {
-						return lookupFailure(ctx)
-					}
-					if key == keypath.KeyspaceMetaPath(readErrorID) {
-						// Let the watcher learn the assignment before the metadata read fails.
-						updated := *group
-						updated.Keyspaces = []uint32{keyspaceID, readErrorID}
-						re.NoError(putKeyspaceGroupToEtcd(ctx, suite.etcdClient, &updated))
-						testutil.Eventually(re, func() bool {
-							mgr.RLock()
-							defer mgr.RUnlock()
-							return mgr.keyspaceLookupTable[readErrorID] == groupID
-						})
-						return status.Error(codes.InvalidArgument, "injected metadata read failure")
-					}
-				}
-				return invoke(ctx, method, req, reply, cc, opts...)
-			},
-		)},
-	})
-	re.NoError(err)
-	defer client.Close()
-	defer mgr.Close()
-	mgr.storage = endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
-
-	saveMeta := func(id uint32, config map[string]string) {
-		re.NoError(mgr.storage.RunInTxn(suite.ctx, func(txn kv.Txn) error {
-			return mgr.storage.SaveKeyspaceMeta(txn, &keyspacepb.KeyspaceMeta{
-				Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id},
-				Config:   config,
-			})
-		}))
-	}
-	checkGroup := func(id, wantGroupID uint32) {
-		_, _, gotGroupID, _, err := mgr.FindGroupByKeyspaceID(suite.ctx, id)
-		re.NoError(err)
-		re.Equal(wantGroupID, gotGroupID)
-		_, gotGroupID, err = mgr.HandleTSORequest(suite.ctx, id, defaultID, 1)
-		re.NoError(err)
-		re.Equal(wantGroupID, gotGroupID)
+	re.NoError(mgr.storage.RunInTxn(ctx, func(txn kv.Txn) error {
+		for id, config := range map[uint32]map[string]string{
+			assigned: {configKey: "7"}, invalid: {configKey: "invalid"},
+			104: nil, 105: {configKey: ""}, 106: {configKey: "0"}, 107: {configKey: "00"},
+		} {
+			meta := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id}, Config: config}
+			if err := mgr.storage.SaveKeyspaceMeta(txn, meta); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	for _, id := range []uint32{assigned, invalid} {
+		_, _, _, _, findErr := mgr.FindGroupByKeyspaceID(ctx, id)
+		_, _, tsoErr := mgr.HandleTSORequest(ctx, id, defaultID, 1)
+		re.ErrorIs(findErr, errs.ErrKeyspaceNotAssigned)
+		re.ErrorIs(tsoErr, errs.ErrKeyspaceNotAssigned)
 	}
 
-	defaultGroup := mgr.genDefaultKeyspaceGroupMeta()
-	defaultGroup.Keyspaces = nil
-	mgr.updateKeyspaceGroup(defaultGroup)
-	for _, id := range []uint32{constant.NullKeyspaceID, getBootstrapKeyspaceID()} {
-		_, _, gotGroupID, _, err := mgr.FindGroupByKeyspaceID(suite.ctx, id)
-		re.NoError(err)
-		re.Equal(defaultID, gotGroupID)
-	}
-	re.Zero(reads.Load())
-
-	saveMeta(keyspaceID, map[string]string{constant.TSOKeyspaceGroupIDKey: "7"})
-	re.NoError(putKeyspaceGroupToEtcd(suite.ctx, suite.etcdClient, group))
-
-	canceled, cancel := context.WithCancel(suite.ctx)
+	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	_, _, _, _, err = mgr.FindGroupByKeyspaceID(canceled, keyspaceID)
+	_, _, _, _, err = mgr.FindGroupByKeyspaceID(canceled, assigned)
 	re.ErrorIs(err, context.Canceled)
-	_, _, err = mgr.HandleTSORequest(canceled, keyspaceID, defaultID, 1)
-	re.ErrorIs(err, context.Canceled)
-
-	for _, tc := range []struct {
-		name string
-		rpc  error
-		want error
-	}{
-		{name: "leader changed", rpc: rpctypes.ErrGRPCLeaderChanged, want: rpctypes.ErrLeaderChanged},
-		{name: "leader unavailable", rpc: rpctypes.ErrGRPCNoLeader, want: rpctypes.ErrNoLeader},
-		{name: "etcd timeout", rpc: rpctypes.ErrGRPCTimeout, want: rpctypes.ErrTimeout},
-		{name: "storage deadline", rpc: context.DeadlineExceeded, want: context.DeadlineExceeded},
-	} {
-		suite.Run(tc.name, func() {
-			lookupFailure = func(context.Context) error { return tc.rpc }
-			ts, _, err := mgr.HandleTSORequest(suite.ctx, keyspaceID, defaultID, 1)
-			re.NoError(suite.ctx.Err())
-			re.ErrorIs(err, tc.want)
-			re.ErrorContains(err, errs.NotServedErr)
-			re.Zero(ts)
-		})
+	checkTSOError := func(requestCtx context.Context, want error, retryable bool) {
+		suite.T().Helper()
+		ts, _, err := mgr.HandleTSORequest(requestCtx, assigned, defaultID, 1)
+		re.ErrorIs(err, want)
+		re.Equal(retryable, strings.Contains(err.Error(), errs.NotServedErr))
+		re.Zero(ts)
 	}
-
-	lookupFailure = func(ctx context.Context) error {
+	checkTSOError(canceled, context.Canceled, false)
+	denied := status.Error(codes.PermissionDenied, "keyspace metadata read denied")
+	for _, tc := range []struct {
+		rpc, want error
+		retryable bool
+	}{
+		{rpctypes.ErrGRPCLeaderChanged, rpctypes.ErrLeaderChanged, true},
+		{rpctypes.ErrGRPCNoLeader, rpctypes.ErrNoLeader, true},
+		{rpctypes.ErrGRPCTimeout, rpctypes.ErrTimeout, true},
+		{context.DeadlineExceeded, context.DeadlineExceeded, true},
+		{denied, denied, false},
+	} {
+		failRead = func(context.Context) error { return tc.rpc }
+		checkTSOError(ctx, tc.want, tc.retryable)
+	}
+	re.NoError(ctx.Err())
+	requestCtx, cancelRequest := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancelRequest()
+	failRead = func(ctx context.Context) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	requestCtx, cancelRequest := context.WithTimeout(suite.ctx, 100*time.Millisecond)
-	defer cancelRequest()
-	ts, _, err := mgr.HandleTSORequest(requestCtx, keyspaceID, defaultID, 1)
+	checkTSOError(requestCtx, context.DeadlineExceeded, false)
 	re.ErrorIs(requestCtx.Err(), context.DeadlineExceeded)
-	re.ErrorIs(err, context.DeadlineExceeded)
-	re.NotContains(err.Error(), errs.NotServedErr)
-	re.Zero(ts)
 
-	permissionDenied := status.Error(codes.PermissionDenied, "keyspace metadata read denied")
-	lookupFailure = func(context.Context) error { return permissionDenied }
-	ts, _, err = mgr.HandleTSORequest(suite.ctx, keyspaceID, defaultID, 1)
-	re.ErrorIs(err, permissionDenied)
-	re.NotContains(err.Error(), errs.NotServedErr)
-	re.Zero(ts)
-	lookupFailure = nil
-
-	const invalidID uint32 = 102
-	saveMeta(invalidID, map[string]string{constant.TSOKeyspaceGroupIDKey: "invalid"})
-	for _, id := range []uint32{keyspaceID, invalidID} {
-		_, _, _, _, err := mgr.FindGroupByKeyspaceID(suite.ctx, id)
-		re.True(errs.ErrKeyspaceNotAssigned.Equal(err), "unexpected discovery error: %v", err)
-		_, _, err = mgr.HandleTSORequest(suite.ctx, id, defaultID, 1)
-		re.True(errs.ErrKeyspaceNotAssigned.Equal(err), "unexpected TSO error: %v", err)
+	putGroup := func(ctx context.Context, ids ...uint32) {
+		re.NoError(addKeyspaceGroupAssignment(ctx, suite.etcdClient, group,
+			[]string{mgr.tsoServiceID.ServiceAddr}, []int{0}, ids))
 	}
-
-	re.NoError(mgr.Initialize())
-	for _, id := range []uint32{defaultID, groupID} {
-		testutil.Eventually(re, func() bool {
-			allocator, err := mgr.GetAllocator(id)
-			return err == nil && allocator.GetMember().IsServing()
-		})
-	}
-	before := reads.Load()
-	checkGroup(keyspaceID, groupID)
-	re.Equal(before, reads.Load())
-
-	checkGroup(readErrorID, groupID)
-	re.NoError(suite.ctx.Err())
-	re.Equal(before+1, reads.Load())
-
-	checkGroup(103, defaultID) // No metadata.
-	for i, config := range []map[string]string{
-		nil,
-		{constant.TSOKeyspaceGroupIDKey: ""},
-		{constant.TSOKeyspaceGroupIDKey: "0"},
-		{constant.TSOKeyspaceGroupIDKey: "00"},
+	putGroup(ctx, assigned)
+	failRead = nil
+	testutil.Eventually(re, func() bool {
+		allocator, err := mgr.GetAllocator(group)
+		return err == nil && allocator.GetMember().IsServing()
+	})
+	reads.Store(0)
+	for _, tc := range []struct {
+		id, group uint32
+		reads     int64
+	}{
+		{assigned, group, 0}, {watchID, group, 1}, {100, defaultID, 2},
+		{104, defaultID, 2}, {105, defaultID, 2}, {106, defaultID, 2}, {107, defaultID, 2},
 	} {
-		id := 104 + uint32(i)
-		saveMeta(id, config)
-		checkGroup(id, defaultID)
+		if tc.id == watchID {
+			failRead = func(ctx context.Context) error {
+				putGroup(ctx, assigned, watchID)
+				testutil.Eventually(re, func() bool {
+					mgr.RLock()
+					defer mgr.RUnlock()
+					return mgr.keyspaceLookupTable[watchID] == group
+				})
+				return status.Error(codes.InvalidArgument, "injected metadata read failure")
+			}
+		}
+		_, _, found, _, err := mgr.FindGroupByKeyspaceID(ctx, tc.id)
+		re.NoError(err)
+		re.Equal(tc.group, found)
+		_, served, err := mgr.HandleTSORequest(ctx, tc.id, defaultID, 1)
+		re.NoError(err)
+		re.Equal(tc.group, served)
+		re.Equal(tc.reads, reads.Swap(0), "metadata reads for keyspace %d", tc.id)
+		failRead = nil
 	}
+	re.NoError(ctx.Err())
 }
 
 type etcdEvent struct {

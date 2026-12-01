@@ -20,16 +20,24 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptrace"
+	"slices"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/server/apiv2/handlers"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
@@ -77,6 +85,111 @@ func (suite *metaServiceGroupTestSuite) TearDownTest() {
 	suite.cleanup()
 	suite.cluster.Destroy()
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/keyspace/skipSplitRegion"))
+}
+
+func (suite *metaServiceGroupTestSuite) TestSplitTimeoutRollbackWithStatusPatch() {
+	re, srv := suite.Require(), suite.server.GetServer()
+	old := srv.GetPersistOptions().GetKeyspaceConfig()
+	cfg := old.Clone()
+	cfg.WaitRegionSplit, cfg.WaitRegionSplitTimeout.Duration = true, 500*time.Millisecond
+	cfg.CheckRegionSplitInterval.Duration = 50 * time.Millisecond
+	re.NoError(srv.SetKeyspaceConfig(old, cfg))
+	const group = "etcd-group-0"
+	const skipSplit = "github.com/tikv/pd/pkg/keyspace/skipSplitRegion"
+	const commit = "github.com/tikv/pd/pkg/storage/kv/beforeTxnCommit"
+	for _, params := range []*handlers.CreateKeyspaceByIDParams{
+		{Name: "allocated-id"}, {Name: "explicit-id", ID: new(uint32(100))},
+	} {
+		suite.Run(params.Name, func() {
+			t, re := suite.T(), suite.Require()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			etcd := suite.server.GetEtcdClient()
+			load := func(path string) []byte {
+				value, err := etcdutil.GetValue(etcd, path)
+				re.NoError(err)
+				return value
+			}
+			checkStatus := func(enabled bool, count int) {
+				var status endpoint.MetaServiceGroupStatus
+				re.NoError(json.Unmarshal(load(keypath.MetaServiceGroupStatusPath(group)), &status))
+				re.Equal(endpoint.MetaServiceGroupStatus{Enabled: enabled, AssignmentCount: count}, status)
+			}
+			patch := func(ctx context.Context, enabled bool, count *int) {
+				mustPatchMetaServiceGroupStatus(ctx, re, suite.server, group, &keyspace.MetaServiceGroupStatusPatch{Enabled: &enabled, AssignmentCount: count})
+			}
+			patch(ctx, true, new(0))
+			re.NoError(failpoint.Disable(skipSplit))
+			defer func() { re.NoError(failpoint.Enable(skipSplit, "return(true)")) }()
+			namePath := keypath.KeyspaceIDPath(params.Name)
+			ready, reached := context.WithCancel(ctx)
+			defer reached()
+			resume, release := context.WithCancelCause(ctx)
+			defer release(nil)
+			re.NoError(failpoint.EnableCall(commit, func(ops []clientv3.Op) {
+				if slices.ContainsFunc(ops, func(op clientv3.Op) bool { return op.IsDelete() && string(op.KeyBytes()) == namePath }) {
+					reached()
+					<-resume.Done()
+				}
+			}))
+			defer func() { re.NoError(failpoint.Disable(commit)) }()
+			var body []byte
+			var code int
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				body, code, err = PostKeyspace(ctx, suite.server, params)
+				done <- err
+			}()
+			select {
+			case <-ready.Done():
+				re.NoError(ctx.Err(), "rollback never reached commit")
+			case err := <-done:
+				t.Fatalf("create returned HTTP %d before rollback reached commit: %s (%v)", code, body, err)
+			}
+
+			pendingID, err := strconv.ParseUint(string(load(namePath)), endpoint.SpaceIDBase, 32)
+			re.NoError(err)
+			id := uint32(pendingID)
+			metaPath := keypath.KeyspaceMetaPath(id)
+			// The regular keyspace loader would wait for the paused group's lock.
+			var pending keyspacepb.KeyspaceMeta
+			re.NoError(pending.Unmarshal(load(metaPath)))
+			re.Equal(keyspacepb.KeyspaceState_DISABLED, pending.GetState())
+			re.Equal(group, pending.GetConfig()[keyspace.MetaServiceGroupIDKey])
+			checkStatus(true, 1)
+			if manager := srv.GetMetaServiceGroupManager(); manager.TryRLock() {
+				manager.RUnlock()
+				t.Fatal("status PATCH can acquire its lock before rollback commits")
+			}
+			// Write the real PATCH request before releasing the paused transaction.
+			trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) { release(info.Err) }}
+			patch(httptrace.WithClientTrace(ctx, trace), false, nil)
+			re.ErrorIs(context.Cause(resume), context.Canceled)
+			checkStatus(false, 0)
+			patch(ctx, true, new(20))
+			checkStatus(true, 20)
+			re.NoError(<-done)
+			re.Equal(http.StatusInternalServerError, code, string(body))
+			re.Contains(string(body), errs.ErrRegionSplitTimeout.Error())
+			for _, path := range []string{metaPath, namePath, keypath.RegionLabelKeyPath(keyspace.MakeTxnLabelRule(id).ID)} {
+				re.Nil(load(path), path)
+			}
+
+			re.NoError(failpoint.Enable(skipSplit, "return(true)"))
+			retried := mustPostKeyspace(ctx, re, suite.server, params)
+			re.Equal(params.Name, retried.GetName())
+			re.Equal(keyspacepb.KeyspaceState_ENABLED, retried.GetState())
+			re.Equal(group, retried.GetConfig()[keyspace.MetaServiceGroupIDKey])
+			if params.ID == nil {
+				re.NotEqual(id, retried.GetId())
+			} else {
+				re.Equal(*params.ID, retried.GetId())
+			}
+			re.Equal(strconv.FormatUint(uint64(retried.GetId()), endpoint.SpaceIDBase), string(load(namePath)))
+			checkStatus(true, 21)
+		})
+	}
 }
 
 func collectStatus(re *require.Assertions, keyspaces []*keyspacepb.KeyspaceMeta) map[string]*handlers.MetaServiceGroupStatus {
