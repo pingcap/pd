@@ -958,6 +958,55 @@ func TestGCStateLoadOverlappingBatchesCompleteOwnedScopesIndependently(t *testin
 	require.Empty(t, reads, "overlapping scope B must be read only by the first batch")
 }
 
+func TestGCStateLoadPreservesNewerSnapshot(t *testing.T) {
+	_, provider, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{})
+	defer clean()
+	defer cancel()
+	ctx := t.Context()
+	id := constant.NullKeyspaceID
+	require.NoError(t, provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+		return wb.SetTxnSafePoint(id, 100)
+	}))
+
+	// Hold a cold shared load after it reads (100, 0).
+	const hook = "github.com/tikv/pd/pkg/gc/afterGCStateLoadBatchRead"
+	read := make(chan struct{})
+	resume := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	require.NoError(t, failpoint.EnableCall(hook, func(context.Context, *GCStateManager, []uint32) {
+		close(read)
+		<-resume
+	}))
+	defer func() { require.NoError(t, failpoint.Disable(hook)) }()
+	defer unblock()
+	done := make(chan struct{})
+	var loaded GCState
+	var loadErr error
+	go func() {
+		defer close(done)
+		loaded, loadErr = m.GetGCState(ctx, id, true)
+	}()
+	gcWarmupWait(t, read)
+
+	// A writer on another PD advances only the GC safe point. A dedicated
+	// read on this PD publishes the new pair before the shared load resumes.
+	require.NoError(t, provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+		return wb.SetGCSafePoint(id, 80)
+	}))
+	state, _, err := m.GetGCStateWithGlobalGCBarriers(ctx, id, true)
+	require.NoError(t, err)
+	require.Equal(t, uint64(100), state.TxnSafePoint)
+	require.Equal(t, uint64(80), state.GCSafePoint)
+
+	unblock()
+	gcWarmupWait(t, done)
+	require.NoError(t, loadErr)
+	require.Equal(t, state, loaded)
+	next, err := m.GetGCState(ctx, id, true)
+	require.NoError(t, err)
+	require.Equal(t, state, next)
+}
+
 func TestGCStateLoadPublicationPrecedesSafePointWriter(t *testing.T) {
 	for _, tc := range []struct {
 		name string

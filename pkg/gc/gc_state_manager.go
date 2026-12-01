@@ -147,7 +147,7 @@ func (c *gcStateCache) store(keyspaceID uint32, entry gcStateCacheEntry) {
 	shard := c.getShard(keyspaceID)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
-	shard.gcStateCache[keyspaceID] = entry
+	shard.storeLocked(keyspaceID, entry)
 }
 
 func (c *gcStateCache) storeWithContext(ctx context.Context, keyspaceID uint32, entry gcStateCacheEntry) error {
@@ -160,8 +160,17 @@ func (c *gcStateCache) storeWithContext(ctx context.Context, keyspaceID uint32, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	shard.gcStateCache[keyspaceID] = entry
+	shard.storeLocked(keyspaceID, entry)
 	return nil
+}
+
+func (shard *gcStateCacheShard) storeLocked(keyspaceID uint32, entry gcStateCacheEntry) {
+	// Readers can publish out of order when a previous leader commits an in-flight write.
+	// Keep the two safe points from the same snapshot and only advance the cached pair.
+	current := shard.gcStateCache[keyspaceID]
+	if entry.TxnSafePoint >= current.TxnSafePoint && entry.GCSafePoint >= current.GCSafePoint {
+		shard.gcStateCache[keyspaceID] = entry
+	}
 }
 
 func (c *gcStateCache) remove(keyspaceID uint32) {
@@ -982,23 +991,23 @@ func (m *GCStateManager) getGCStateImplSlow(ctx context.Context, keyspaceID uint
 	failpoint.InjectCall("getGCStateCacheAccess", "miss")
 	gcStateCacheAccessMissCounter.Inc()
 
-	state, _, err := m.getGCStateSnapshotLocked(ctx, keyspaceID, excludeGCBarriers, false)
+	state, _, err := m.getGCStateSnapshotLocked(ctx, keyspaceID, !excludeGCBarriers, false)
 	return state, err
 }
 
 // getGCStateSnapshotLocked reads the effective GC scope while the caller holds m.mu for reading.
-func (m *GCStateManager) getGCStateSnapshotLocked(ctx context.Context, keyspaceID uint32, excludeGCBarriers, includeGlobalGCBarriers bool) (GCState, []*endpoint.GlobalGCBarrier, error) {
-	snapshot, err := m.gcMetaStorage.LoadGCStateSnapshot(ctx, keyspaceID, !excludeGCBarriers, includeGlobalGCBarriers)
+func (m *GCStateManager) getGCStateSnapshotLocked(ctx context.Context, keyspaceID uint32, includeLocal, includeGlobal bool) (GCState, []*endpoint.GlobalGCBarrier, error) {
+	snapshot, err := m.gcMetaStorage.LoadGCStateSnapshot(ctx, keyspaceID, includeLocal, includeGlobal)
 	if err != nil {
 		return GCState{}, nil, err
 	}
-	if includeGlobalGCBarriers {
+	if includeGlobal {
 		failpoint.InjectCall("getGCStateWithGlobalGCBarriersAfterRead")
 	}
 
 	// Local-barrier reads bypass the cache. Preserve cache fills for the reads
 	// that asked for safe points without local barriers.
-	if excludeGCBarriers {
+	if !includeLocal {
 		if err := m.gcStateCache.storeWithContext(ctx, keyspaceID, gcStateCacheEntry{
 			TxnSafePoint: snapshot.TxnSafePoint,
 			GCSafePoint:  snapshot.GCSafePoint,
@@ -1051,7 +1060,7 @@ func (m *GCStateManager) GetGCStateWithGlobalGCBarriers(ctx context.Context, key
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	state, globalBarriers, err := m.getGCStateSnapshotLocked(ctx, keyspaceID, excludeGCBarriers, true)
+	state, globalBarriers, err := m.getGCStateSnapshotLocked(ctx, keyspaceID, !excludeGCBarriers, true)
 	if err != nil && ctx.Err() == nil {
 		log.Error("failed to get GC state with global GC barriers",
 			zap.Uint32("keyspace-id", keyspaceID),
