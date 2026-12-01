@@ -822,6 +822,62 @@ func (suite *ruleCheckerTestSuite) TestFixLeaderRoleWithEarlierRules() {
 	}
 }
 
+func (suite *ruleCheckerTestSuite) TestFixLeaderRolePreservesRackIsolation() {
+	for i, labels := range []struct{ zone, rack, host string }{
+		{"z1", "a", "h1"}, {"z1", "a", "h2"}, {"z1", "b", "h3"},
+		{"z2", "a", "h4"}, {"z1", "c", "h5"}, {"z2", "a", "h6"},
+		{"z1", "d", "h7"}, {"z2", "b", "h9"}, {"z2", "a", "h9"},
+	} {
+		suite.cluster.AddLabelsStore(uint64(i+1), 1, map[string]string{
+			"store": strconv.Itoa(i + 1), "zone": labels.zone, "rack": labels.rack, "host": labels.host,
+		})
+	}
+	const (
+		hostRule = "2/follower/store=6+8+9/host/host"
+		rackRule = "5/follower/store=1+2+3+4+5+9/zone,rack/rack"
+		leader   = "1/leader/store=7/"
+	)
+	for _, tc := range []struct {
+		name  string
+		rules []string
+	}{
+		{"direct", []string{hostRule, leader, rackRule, "1/voter/store=5+6/"}},
+		{"fallback", []string{"1/voter/store=6+7/", hostRule, rackRule, leader}},
+	} {
+		suite.Run(tc.name, func() {
+			re := suite.Require()
+			suite.setOrderedRules(tc.rules...)
+			region := suite.cluster.AddLeaderRegion(1, 6, 1, 2, 3, 4, 5, 7, 8, 9)
+			// Store 5 is the loose match the rack rule can give up when store 9 becomes available.
+			region = region.Clone(core.WithWitness(region.GetStorePeer(5).GetId()))
+			suite.markRemoving(5)
+			defer suite.cluster.SetStoreUp(5)
+			candidate := region.GetStorePeer(7)
+			before := suite.fit(region)
+			after := suite.fit(region.Clone(core.WithLeader(candidate)))
+			leaderFit := before.GetRuleFit(candidate.GetId())
+			re.Equal(placement.Leader, leaderFit.Rule.Role)
+			suite.checkFitPeers(region, leaderFit.PeersWithDifferentRole, 7)
+			suite.checkFitPeers(region, before.RuleFits[2].Peers, 1, 2, 3, 4, 5)
+			suite.checkFitPeers(region, after.RuleFits[2].Peers, 1, 2, 3, 4, 9)
+			re.Equal(float64(405), before.RuleFits[2].IsolationScore)
+			re.Equal(float64(602), after.RuleFits[2].IsolationScore)
+			re.True(after.KeepsHealthyPeersMatched(before, region, candidate))
+			if tc.name == "fallback" {
+				re.Equal(placement.Voter, after.GetRuleFit(candidate.GetId()).Rule.Role)
+				re.False(before.RuleFits[1].IsIsolationSatisfied())
+				re.True(after.RuleFits[1].IsIsolationSatisfied())
+			} else {
+				re.True(after.GetRuleFit(candidate.GetId()).IsSatisfied())
+			}
+			op, err := suite.rc.fixLooseMatchPeer(region, before, leaderFit, candidate)
+			re.ErrorIs(err, errs.ErrPeerCannotBeLeader)
+			re.Nil(op)
+			re.Nil(suite.rc.Check(region))
+		})
+	}
+}
+
 func (suite *ruleCheckerTestSuite) markRemoving(store uint64) {
 	suite.T().Helper()
 	suite.cluster.SetStoreOffline(store)
@@ -932,6 +988,7 @@ func (suite *ruleCheckerTestSuite) TestFixLeaderRuleFittedToLearner() {
 		{"evicted learner without alternative", []string{leader, "2/follower/store=2+3/"}, twoVoters, 0, 1, 0},
 		{"eligible learner must be promoted", withoutAlternative, base, 1, 0, 0},
 		{"witness learner must be promoted and converted", []string{leader, "2/follower//"}, witness, 1, 0, 0},
+		{"evicted witness learner is promoted", []string{leader, "2/follower//"}, witness, 0, 1, 0},
 	} {
 		suite.Run(scenario.name, func() {
 			re := suite.Require()
@@ -950,15 +1007,31 @@ func (suite *ruleCheckerTestSuite) TestFixLeaderRuleFittedToLearner() {
 				op := suite.ruleOperator(region, "fix-peer-role")
 				re.Equal(1, op.Len())
 				re.Equal(operator.PromoteLearner{ToStore: 1, PeerID: learnerID, IsWitness: witness}, op.Step(0))
+				if witness && scenario.target == 0 {
+					leaderStore := region.GetLeader().GetStoreId()
+					suite.markRemoving(leaderStore)
+					defer suite.cluster.SetStoreUp(leaderStore)
+					fit := suite.fit(region)
+					removingOp, err := suite.rc.fixLooseMatchPeer(region, fit, fit.RuleFits[0], learner)
+					re.NoError(err)
+					re.NotNil(removingOp)
+					re.Equal(1, removingOp.Len())
+					re.Equal(op.Step(0), removingOp.Step(0))
+					suite.cluster.SetStoreUp(leaderStore)
+				}
 				region = operator.ApplyOperatorStep(region, op)
 				re.True(core.IsVoter(region.GetStorePeer(1)))
 				if witness {
-					region = suite.convertRuleWitness(region.Clone(core.WithWitness(learnerID)))
+					region = region.Clone(core.WithWitness(learnerID))
+					if scenario.target != 0 {
+						region = suite.convertRuleWitness(region)
+					}
 				}
 			}
 			if scenario.target == 0 {
 				re.Len(region.GetVoters(), 3)
 				re.Equal(scenario.region.GetLeader(), region.GetLeader())
+				re.Equal(core.IsWitness(learner), core.IsWitness(region.GetStoreVoter(1)))
 				fit := suite.fit(region)
 				op, err := suite.rc.fixLooseMatchPeer(region, fit, fit.RuleFits[0], region.GetStorePeer(1))
 				re.ErrorIs(err, errs.ErrPeerCannotBeLeader)

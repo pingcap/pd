@@ -394,7 +394,7 @@ func (c *RuleChecker) fixLooseMatchPeer(region *core.RegionInfo, fit *placement.
 		}
 		store := c.cluster.GetStore(peer.GetStoreId())
 		canPrepareLeader := core.IsLearner(peer) && store != nil && store.IsUp() && !store.IsDisconnected()
-		if core.IsWitness(peer) {
+		if !core.IsLearner(peer) && core.IsWitness(peer) {
 			canPrepareLeader = c.allowLeaderStore(store)
 		}
 		if !canPrepareLeader || (rf.Rule.IsWitness && isWitnessEnabled(c.cluster)) {
@@ -405,7 +405,7 @@ func (c *RuleChecker) fixLooseMatchPeer(region *core.RegionInfo, fit *placement.
 	if core.IsLearner(peer) && rf.Rule.Role != placement.Learner {
 		ruleCheckerFixPeerRoleCounter.Inc()
 		builder := operator.NewBuilder("fix-peer-role", c.cluster, region).PromoteLearner(peer.GetStoreId())
-		if rf.Rule.Role == placement.Leader && !core.IsWitness(peer) {
+		if rf.Rule.Role == placement.Leader {
 			leaderStoreID := region.GetLeader().GetStoreId()
 			if store := c.cluster.GetStore(leaderStoreID); store == nil || !store.IsUp() {
 				builder.SetLeader(leaderStoreID)
