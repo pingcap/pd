@@ -100,6 +100,7 @@ type Cli struct {
 	// recoveryMu protects recovery notifications and the updater's pending recovery.
 	recoveryMu        sync.Mutex
 	recoveryChangedCh chan struct{}
+	recoveryDoneCh    chan struct{}
 	pendingRecovery   *pendingRecovery
 	conCtxMgr         *cctx.Manager[*tsoStream]
 	updateConCtxsCh   chan struct{}
@@ -123,6 +124,7 @@ func NewClient(
 		svcDiscovery:            svcDiscovery,
 		tsoStreamBuilderFactory: factory,
 		recoveryChangedCh:       make(chan struct{}),
+		recoveryDoneCh:          make(chan struct{}),
 		conCtxMgr:               newConnectionCtxManager(),
 		updateConCtxsCh:         make(chan struct{}, 1),
 		tsoReqPool: &sync.Pool{
@@ -183,12 +185,15 @@ func (c *Cli) Close() {
 	log.Info("[tso] tso client is closed")
 }
 
-// scheduleUpdateTSOConnectionCtxs schedules the update of the TSO connection contexts.
-func (c *Cli) scheduleUpdateTSOConnectionCtxs() {
+// scheduleUpdateTSOConnectionCtxs schedules recovery and returns its completion notification.
+func (c *Cli) scheduleUpdateTSOConnectionCtxs() <-chan struct{} {
+	c.recoveryMu.Lock()
+	defer c.recoveryMu.Unlock()
 	select {
 	case c.updateConCtxsCh <- struct{}{}:
 	default:
 	}
+	return c.recoveryDoneCh
 }
 
 // GetTSORequest gets a TSO request from the pool.
@@ -357,6 +362,7 @@ func (c *Cli) connectionCtxsUpdater() {
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
 	var updateDone chan struct{}
+	var updateErr error
 	updatePending := true
 	for {
 		if updatePending && updateDone == nil {
@@ -364,7 +370,7 @@ func (c *Cli) connectionCtxsUpdater() {
 			updateDone = make(chan struct{})
 			go func(done chan struct{}) {
 				defer close(done)
-				c.updateConnectionCtxs(ctx)
+				updateErr = c.updateConnectionCtxs(ctx)
 			}(updateDone)
 		}
 		select {
@@ -401,20 +407,31 @@ func (c *Cli) connectionCtxsUpdater() {
 			updatePending = true
 		case <-updateDone:
 			updateDone = nil
+			if updateErr == context.Canceled && ctx.Err() == nil {
+				// Finish recovery for the current target before notifying waiters.
+				updatePending = true
+			} else {
+				c.recoveryMu.Lock()
+				close(c.recoveryDoneCh)
+				c.recoveryDoneCh = make(chan struct{})
+				c.recoveryMu.Unlock()
+			}
 		}
 	}
 }
 
 // updateConnectionCtxs will choose the proper way to update the connections.
-func (c *Cli) updateConnectionCtxs(ctx context.Context) {
+func (c *Cli) updateConnectionCtxs(ctx context.Context) error {
 	// Normal connection creating, it will be affected by the `enableForwarding`.
 	createTSOConnection := c.tryConnectToTSO
 	if c.option.GetEnableTSOFollowerProxy() {
 		createTSOConnection = c.tryConnectToTSOWithProxy
 	}
-	if err := createTSOConnection(ctx); err != nil {
+	err := createTSOConnection(ctx)
+	if err != nil && err != context.Canceled {
 		log.Warn("[tso] update connection contexts failed", errs.ZapError(err))
 	}
+	return err
 }
 
 // tryConnectToTSO will try to connect to the TSO leader. If the connection becomes unreachable
@@ -439,7 +456,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 		}
 		// Let the updater process the pending option change and use proxy recovery.
 		if c.option.GetEnableTSOFollowerProxy() {
-			return nil
+			return context.Canceled
 		}
 		// The next attempt starts one interval after this one starts, or earlier if the leader
 		// switches, so a slow attempt does not add a full interval on top of itself.
@@ -533,9 +550,8 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 		recovery := c.trackRecovery(cancel, url, forwardingRecovery)
 		if recovery == nil {
 			cancel()
-			return nil
+			return context.Canceled
 		}
-		defer c.finishRecovery(cctx, recovery)
 		// encounter the network error
 		backupClientConn, backupURL := c.backupClientConn(cctx)
 		if backupClientConn != nil {
@@ -543,9 +559,12 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 			// create the follower stream
 			forwardCtx := grpcutil.BuildForwardContext(cctx, url)
 			stream, err = c.tsoStreamBuilderFactory.makeBuilder(backupClientConn).build(forwardCtx, cancel, c.option.Timeout)
-			valid, _ := c.finishRecovery(cctx, recovery)
+			valid, superseded := c.finishRecovery(cctx, recovery)
 			if !valid {
 				cancel()
+				if superseded {
+					return context.Canceled
+				}
 				return err
 			}
 			if err == nil {
@@ -561,6 +580,13 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 				metrics.RequestForwarded.WithLabelValues(forwardedHostTrim, addr).Set(1)
 				return nil
 			}
+		} else {
+			_, superseded := c.finishRecovery(cctx, recovery)
+			cancel()
+			if superseded {
+				return context.Canceled
+			}
+			return err
 		}
 		cancel()
 	}
@@ -636,7 +662,7 @@ func (c *Cli) tryConnectToTSOWithProxy(ctx context.Context) error {
 	recovery := c.trackRecovery(recoveryCancel, forwardedHost, proxyRecovery)
 	if recovery == nil {
 		recoveryCancel()
-		return nil
+		return context.Canceled
 	}
 	defer recoveryCancel()
 	defer c.finishRecovery(recoveryCtx, recovery)
@@ -693,7 +719,7 @@ func (c *Cli) tryConnectToTSOWithProxy(ctx context.Context) error {
 			zap.String("addr", addr), errs.ZapError(err))
 		cancel()
 	}
-	return nil
+	return recoveryCtx.Err()
 }
 
 // getAllTSOStreamBuilders returns a TSO stream builder for every service endpoint of TSO leader/followers

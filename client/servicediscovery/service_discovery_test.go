@@ -612,6 +612,65 @@ func TestUpdateMemberEndpointSelection(t *testing.T) {
 	}
 }
 
+func TestUpdateMemberNotifiesBeforeFollowerDial(t *testing.T) {
+	const leaderURL, oldURL, newURL = "http://leader", "http://old", "http://new"
+	leader := &pdpb.Member{MemberId: 1, ClientUrls: []string{leaderURL}}
+	oldFollower := &pdpb.Member{MemberId: 2, ClientUrls: []string{oldURL}}
+	newFollower := &pdpb.Member{MemberId: 3, ClientUrls: []string{newURL}}
+	var members atomic.Pointer[pdpb.GetMembersResponse]
+	members.Store(&pdpb.GetMembersResponse{
+		Header: &pdpb.ResponseHeader{ClusterId: 42}, Leader: leader,
+		Members: []*pdpb.Member{leader, oldFollower},
+	})
+	interceptor := grpc.WithUnaryInterceptor(func(_ context.Context, _ string, _, reply any,
+		_ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption,
+	) error {
+		*reply.(*pdpb.GetMembersResponse) = *members.Load()
+		return nil
+	})
+	cli := newMemberProbeTestDiscovery(t, []string{leaderURL}, "")
+	cli.option.GRPCDialOptions = []grpc.DialOption{interceptor}
+	require.NoError(t, cli.updateMember())
+
+	observed := make(chan []string, 1)
+	cli.AddMembersChangedCallback(func() { observed <- cli.GetBackupURLs() })
+	dialStarted := make(chan struct{})
+	var once sync.Once
+	cli.option.GRPCDialOptions = []grpc.DialOption{
+		interceptor,
+		grpc.WithBlock(), //nolint:staticcheck // Exercise the supported blocking dial option.
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			once.Do(func() { close(dialStarted) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}),
+	}
+	members.Store(&pdpb.GetMembersResponse{
+		Header: &pdpb.ResponseHeader{ClusterId: 42}, Leader: leader,
+		Members: []*pdpb.Member{leader, newFollower},
+	})
+	done := make(chan struct{})
+	go func() {
+		_ = cli.updateMember()
+		close(done)
+	}()
+	defer func() {
+		cli.cancel()
+		<-done
+	}()
+	select {
+	case <-dialStarted:
+	case <-time.After(time.Second):
+		t.Fatal("new follower dial did not start")
+	}
+	select {
+	case backups := <-observed:
+		require.ElementsMatch(t, []string{newURL}, backups)
+	default:
+		t.Fatal("membership notification must publish the new snapshot before follower dial")
+	}
+}
+
 type memberProbeTestStatsHandler struct {
 	onConnEnd func()
 }

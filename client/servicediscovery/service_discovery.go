@@ -935,12 +935,7 @@ func (c *serviceDiscovery) updateMember() error {
 				continue
 			}
 		}
-		membersChanged := c.updateURLs(members.GetMembers())
-		err = c.updateServiceClient(members.GetMembers(), members.GetLeader())
-		if membersChanged {
-			c.callbacks.onMembersChanged()
-		}
-		return err
+		return c.updateServiceClient(members.GetMembers(), members.GetLeader())
 	}
 	return errs.ErrClientGetMember.FastGenByArgs()
 }
@@ -1072,13 +1067,9 @@ func (c *serviceDiscovery) updateFollowers(members []*pdpb.Member, leaderID uint
 		followers[key.(string)] = value.(*serviceClient)
 		return true
 	})
-	var followerURLs []string
 	for _, member := range members {
 		if member.GetMemberId() != leaderID {
 			if len(member.GetClientUrls()) > 0 {
-				// Now we don't apply ServiceClient for TSO Follower Proxy, so just keep the all URLs.
-				followerURLs = append(followerURLs, member.GetClientUrls()...)
-
 				// FIXME: How to safely compare sortedUrls(also for leader)? For now, only allows one client url.
 				url := tlsutil.PickMatchedURL(member.GetClientUrls(), c.tlsCfg)
 				if client, ok := c.followers.Load(url); ok {
@@ -1111,14 +1102,24 @@ func (c *serviceDiscovery) updateFollowers(members []*pdpb.Member, leaderID uint
 			c.followers.Delete(key)
 		}
 	}
-	c.followerURLs.Store(followerURLs)
 	return
 }
 
 func (c *serviceDiscovery) updateServiceClient(members []*pdpb.Member, leader *pdpb.Member) error {
+	membersChanged := c.updateURLs(members)
+	var followerURLs []string
+	for _, member := range members {
+		if member.GetMemberId() != leader.GetMemberId() {
+			followerURLs = append(followerURLs, member.GetClientUrls()...)
+		}
+	}
+	c.followerURLs.Store(followerURLs)
 	// FIXME: How to safely compare leader sortedUrls? For now, only allows one client url.
 	leaderURL := tlsutil.PickMatchedURL(leader.GetClientUrls(), c.tlsCfg)
 	leaderChanged, err := c.switchLeader(leaderURL)
+	if membersChanged {
+		c.callbacks.onMembersChanged()
+	}
 	followerChanged := c.updateFollowers(members, leader.GetMemberId(), leaderURL)
 	// don't need to recreate balancer if no changes.
 	if !followerChanged && !leaderChanged {
