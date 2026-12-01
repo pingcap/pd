@@ -673,7 +673,6 @@ func (m *Manager) updateGroupPeers(reqCtx context.Context, groupID string, obser
 				},
 				groupInfoPtr: observed.groupInfoPtr,
 				affinityVer:  observed.affinityVer,
-				persistOnly:  group.AffinitySchedulingAllowed && group.targetUnpersisted,
 			}
 			m.RLock()
 			current := m.groups[groupID]
@@ -682,25 +681,38 @@ func (m *Manager) updateGroupPeers(reqCtx context.Context, groupID string, obser
 				return m.GetAffinityGroupState(groupID), nil
 			}
 			conditionsKnown := m.storeConditionsKnown
-			observation.target.Expected = current.storedGroup()
+			observation.target.Expected = current.Group
 			observation.target.Expected.VoterStoreIDs = slices.Clone(observation.target.Expected.VoterStoreIDs)
 			m.RUnlock()
-			if !conditionsKnown && !group.targetUnpersisted && group.LeaderStoreID != 0 && len(group.VoterStoreIDs) != 0 {
+			if !conditionsKnown && group.LeaderStoreID != 0 && len(group.VoterStoreIDs) != 0 {
 				return group, nil
 			}
-			result := observation.target.result()
-			matchesStored := sameStoredGroup(&observation.target.Expected, result)
-			if !group.AffinitySchedulingAllowed && (matchesStored || sameStoredGroup(&group.Group, result)) {
-				m.recoverLocalObservedTarget(&observation, matchesStored)
+			matchesStored := sameStoredGroup(&observation.target.Expected, observation.target.result())
+			if !group.AffinitySchedulingAllowed && matchesStored {
+				observation.localOnly = true
+				m.recoverLocalObservedTarget(&observation)
 			}
 			if !matchesStored {
 				m.sendObservedTarget(observation)
 			}
 			return m.GetAffinityGroupState(groupID), nil
 		}
+		m.RLock()
+		current := m.groups[groupID]
+		if current == nil || current != observed.groupInfoPtr || current.AffinityVer != observed.affinityVer || current.rangeConflict {
+			m.RUnlock()
+			return m.GetAffinityGroupState(groupID), nil
+		}
+		conditionsKnown := m.storeConditionsKnown
+		m.RUnlock()
+		// Before the first scan, patrol may confirm a healthy target or learn one for an empty or expired group.
+		if !conditionsKnown && !group.RegularSchedulingAllowed &&
+			(leaderStoreID != group.LeaderStoreID || !slices.Equal(voterStoreIDs, group.VoterStoreIDs)) {
+			return group, nil
+		}
 		// Recheck the persisted target and policy before a classic first-win write.
 		target := GroupTarget{Expected: group.Group, LeaderStoreID: leaderStoreID, VoterStoreIDs: voterStoreIDs}
-		if _, _, err := m.updateGroupTargetLocked(m.ctx, target, true); err != nil {
+		if _, _, _, err := m.updateGroupTargetLocked(m.ctx, target, observed); err != nil {
 			return nil, err
 		}
 		return m.GetAffinityGroupState(groupID), nil
@@ -727,6 +739,8 @@ func (m *Manager) updateGroupPeers(reqCtx context.Context, groupID string, obser
 	defer m.Unlock()
 	groupInfo := m.groups[groupID]
 	groupInfo.lastSentWritten = false
+	groupInfo.confirmedRevision = 0
+	groupInfo.awaitingTarget = false
 	delete(m.sendingTargets, groupID)
 	return newGroupState(m.applyAdminGroupTargetLocked(groupInfo, &group.Group)), nil
 }

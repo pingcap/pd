@@ -110,6 +110,8 @@ func createIndentRender() *render.Render {
 }
 
 // NewService returns a new Service.
+//
+// @BasePath /scheduling/api/v1
 func NewService(srv *scheserver.Service) *Service {
 	apiHandlerEngine := gin.New()
 	apiHandlerEngine.Use(gin.Recovery())
@@ -1701,12 +1703,13 @@ func getBasicCluster(c *gin.Context, svr *scheserver.Server) (*pdcore.BasicClust
 
 // @Tags     affinity-groups
 // @Summary  List all affinity groups.
-// @Param    ids  query  []string  false  "Optional affinity group IDs. Repeat as ids=a&ids=b."
-// @Param    prefix  query  string  false  "Optional prefix that the IDs of the listed groups start with."
-// @Produce  json
+// @Param    ids  query  []string  false  "Optional affinity group IDs. Repeat as ids=a&ids=b." collectionFormat(multi)
+// @Param    prefix  query  string  false  "Optional group ID prefix. If ids is provided, only matching IDs with this prefix are returned."
+// @Produce  json,plain
 // @Success  200  {object}  AffinityGroupsResponse
 // @Failure  400  {string}  string  "The input is invalid."
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
+// @Failure  500  {string}  string  "Scheduling failed to process the request. Forwarding failures can return plain text."
+// @Failure  503  {string}  string  "The Scheduling primary or affinity manager is unavailable."
 // @Router   /affinity-groups [get]
 func getAllAffinityGroups(c *gin.Context) {
 	manager, ok := getAffinityManager(c)
@@ -1729,11 +1732,12 @@ func getAllAffinityGroups(c *gin.Context) {
 // @Tags     affinity-groups
 // @Summary  Get an affinity group by group id.
 // @Param    group_id  path  string  true  "The group id of the affinity group"
-// @Produce  json
-// @Success  200  {object}  *affinity.GroupState
+// @Produce  json,plain
+// @Success  200  {object}  affinity.GroupState
 // @Failure  400  {string}  string  "The input is invalid."
 // @Failure  404  {string}  string  "Affinity group not found."
-// @Failure  500  {string}  string  "PD server failed to proceed the request."
+// @Failure  500  {string}  string  "Scheduling failed to process the request. Forwarding failures can return plain text."
+// @Failure  503  {string}  string  "The Scheduling primary or affinity manager is unavailable."
 // @Router   /affinity-groups/{group_id} [get]
 func getAffinityGroup(c *gin.Context) {
 	manager, ok := getAffinityManager(c)

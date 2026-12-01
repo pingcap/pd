@@ -18,24 +18,25 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"slices"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
 	"go.uber.org/goleak"
 	"go.uber.org/zap"
+	"google.golang.org/grpc"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/core"
-	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/schedule/affinity"
 	"github.com/tikv/pd/pkg/schedule/labeler"
@@ -425,196 +426,233 @@ func TestAffinityLabelWatcherReloadsAfterCompaction(t *testing.T) {
 
 func TestAffinityGroupWatcherReloadsAfterCompaction(t *testing.T) {
 	re := require.New(t)
-	ctx, client, clean := prepare(t)
-	defer clean()
+	disconnect, compacted := make(chan struct{}), make(chan struct{})
+	ctx, client, newManager := setupWatcherTargetTest(t, func(cfg *clientv3.Config) {
+		cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainStreamInterceptor(
+			func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, stream grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+				cs, err := stream(ctx, desc, cc, method, opts...)
+				if err != nil || method != "/etcdserverpb.Watch/Watch" {
+					return cs, err
+				}
+				select {
+				case <-compacted:
+					return cs, nil
+				default:
+					return &compactionWatchStream{ClientStream: cs, disconnect: disconnect, compacted: compacted}, nil
+				}
+			},
+		))
+	})
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 
 	keepGroup := makeTestGroup("group-compaction-keep", 1, []uint64{1})
 	deleteGroup := makeTestGroup("group-compaction-delete", 2, []uint64{2})
+	pendingGroup := makeTestGroup("group-compaction-pending", 2, []uint64{2, 3})
+	pendingKey := keypath.AffinityGroupPath(pendingGroup.ID)
 	re.NoError(putGroup(ctx, client, keepGroup))
 	re.NoError(putGroup(ctx, client, deleteGroup))
+	re.NoError(putGroup(ctx, client, pendingGroup))
 
-	manager, watcher, err := setupAffinityManager(ctx, client)
+	manager := newManager(kv.NewMemoryKV())
+	watcher, err := NewWatcher(ctx, client, manager)
 	re.NoError(err)
-	failpointEnabled := false
-	defer func() {
-		if failpointEnabled {
-			_ = failpoint.Disable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock")
-		}
-		watcher.Close()
-	}()
+	defer watcher.Close()
 
 	re.NotNil(manager.GetAffinityGroupState(keepGroup.ID))
 	re.NotNil(manager.GetAffinityGroupState(deleteGroup.ID))
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock", "return(true)"))
-	failpointEnabled = true
+	testutil.Eventually(re, func() bool {
+		state := manager.GetAffinityGroupState(pendingGroup.ID)
+		return state != nil && state.AffinitySchedulingAllowed
+	})
+	manager.ExpireAffinityGroup(pendingGroup.ID)
+	started := make(chan []affinity.GroupTarget, 1)
+	confirmed := make(chan int64, 1)
+	manager.SetTargetWriter(targetWriterFunc(func(ctx context.Context, targets []affinity.GroupTarget) (affinity.GroupTargetsResponse, error) {
+		started <- targets
+		select {
+		case revision := <-confirmed:
+			id := targets[0].Expected.ID
+			return affinity.GroupTargetsResponse{
+				WrittenGroupIDs:  []string{id},
+				WrittenRevisions: map[string]int64{id: revision},
+			}, nil
+		case <-ctx.Done():
+			return affinity.GroupTargetsResponse{}, ctx.Err()
+		}
+	}))
+	peers := []*metapb.Peer{{Id: 2, StoreId: 2}, {Id: 3, StoreId: 3}}
+	region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[1])
+	manager.ObserveAvailableRegion(region, manager.GetAffinityGroupState(pendingGroup.ID))
+	select {
+	case targets := <-started:
+		re.Len(targets, 1)
+		re.Equal(pendingGroup.ID, targets[0].Expected.ID)
+		re.Equal(uint64(3), targets[0].LeaderStoreID)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for the affinity target write")
+	}
 
+	// The live delete removes the group from the watcher's tracked keys while
+	// the target write is still in flight.
+	_, err = client.Delete(ctx, pendingKey)
+	re.NoError(err)
+	testutil.Eventually(re, func() bool { return !manager.IsGroupExist(pendingGroup.ID) })
+	re.Equal([]string{pendingGroup.ID}, manager.GroupIDsAwaitingTargetRevision())
+
+	close(disconnect)
+	// The target is persisted and deleted again while the watcher is behind.
+	pendingGroup.LeaderStoreID = 3
+	re.NoError(putGroup(ctx, client, pendingGroup))
+	targetRevision := mustGetGroupKV(ctx, re, client, pendingGroup.ID).ModRevision
+	_, err = client.Delete(ctx, pendingKey)
+	re.NoError(err)
 	keepGroup.LeaderStoreID = 3
 	re.NoError(putGroup(ctx, client, keepGroup))
 	deleteResp, err := client.Delete(ctx, keypath.AffinityGroupPath(deleteGroup.ID))
 	re.NoError(err)
 	_, err = client.Compact(ctx, deleteResp.Header.Revision)
 	re.NoError(err)
+	close(compacted)
 
 	testutil.Eventually(re, func() bool {
-		watcher.groupWatcher.ForceLoad()
 		keepState := manager.GetAffinityGroupState(keepGroup.ID)
 		return keepState != nil && keepState.LeaderStoreID == keepGroup.LeaderStoreID &&
 			!manager.IsGroupExist(deleteGroup.ID)
 	})
-	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock"))
-	failpointEnabled = false
+
+	// The snapshot must record the missing group's deletion at a revision
+	// newer than the delayed confirmation, even though the live watch
+	// already removed its key.
+	confirmed <- targetRevision
+	testutil.Eventually(re, func() bool {
+		return len(manager.GroupIDsAwaitingTargetRevision()) == 0
+	})
+	re.False(manager.IsGroupExist(pendingGroup.ID))
 }
 
-func TestAffinityWatcherReconcilesLocalTargets(t *testing.T) {
+type compactionWatchStream struct {
+	grpc.ClientStream
+	disconnect <-chan struct{}
+	compacted  <-chan struct{}
+}
+
+func (s *compactionWatchStream) RecvMsg(msg any) error {
+	if err := s.ClientStream.RecvMsg(msg); err != nil {
+		return err
+	}
+	select {
+	case <-s.disconnect:
+		// Hold back responses until the missed events have been compacted.
+		select {
+		case <-s.compacted:
+			return rpctypes.ErrGRPCNoLeader
+		case <-s.Context().Done():
+			return s.Context().Err()
+		}
+	default:
+		return nil
+	}
+}
+
+func setupWatcherTargetTest(t *testing.T, opts ...etcdutil.CreateEtcdClientOpt) (context.Context, *clientv3.Client, func(kv.Base) *affinity.Manager) {
 	re := require.New(t)
-	ctx, client, _ := prepare(t)
+	ctx, client, _ := prepare(t, opts...)
 	const checkInterval = "github.com/tikv/pd/pkg/schedule/affinity/changeAvailabilityCheckInterval"
 	re.NoError(failpoint.Enable(checkInterval, "return(true)"))
-	defer func() { re.NoError(failpoint.Disable(checkInterval)) }()
+	t.Cleanup(func() { re.NoError(failpoint.Disable(checkInterval)) })
 
 	stores := core.NewStoresInfo()
-	for id := uint64(1); id <= 2; id++ {
+	for id := uint64(1); id <= 3; id++ {
 		stores.PutStore(core.NewStoreInfo(&metapb.Store{Id: id, NodeState: metapb.NodeState_Serving}, core.SetLastHeartbeatTS(time.Now())))
 	}
-	newManager := func(store *endpoint.StorageEndpoint) *affinity.Manager {
+	newManager := func(kvBase kv.Base) *affinity.Manager {
+		store := endpoint.NewStorageEndpoint(kvBase, nil)
 		labels, err := labeler.NewRegionLabeler(ctx, store, time.Hour)
 		re.NoError(err)
 		manager, err := affinity.NewManager(ctx, store, stores, mockconfig.NewTestOptions(), labels)
 		re.NoError(err)
 		return manager
 	}
-	const reloadID, adminID = "reload-target", "admin-target"
-	read := func(id string) *mvccpb.KeyValue {
-		resp, err := client.Get(ctx, keypath.AffinityGroupPath(id))
-		re.NoError(err)
-		re.Len(resp.Kvs, 1)
-		return resp.Kvs[0]
-	}
-	initial := make(map[string]*mvccpb.KeyValue, 2)
-	expected := make(map[string]affinity.GroupTarget, 2)
-	for _, id := range []string{reloadID, adminID} {
-		group := makeTestGroup(id, 2, []uint64{1, 2})
-		re.NoError(putGroup(ctx, client, group))
-		initial[id] = read(id)
-		expected[id] = affinity.GroupTarget{
-			Expected: *group, ExpectedModRevision: initial[id].ModRevision,
-			LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2},
-		}
-	}
+	return ctx, client, newManager
+}
 
-	pd := newManager(endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil))
-	manager := newManager(endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil))
-	var upgraded atomic.Bool
-	sent := make(chan affinity.GroupTarget, 2)
-	allowAdminRetry := make(chan struct{})
-	adminDone := make(chan struct{})
-	var adminWritten affinity.GroupTargetsResponse
-	var adminErr error
-	manager.SetTargetWriter(targetWriterFunc(func(ctx context.Context, targets []affinity.GroupTarget) (affinity.GroupTargetsResponse, error) {
-		if !upgraded.Load() {
-			return affinity.GroupTargetsResponse{}, affinity.ErrTargetWriterUnsupported
-		}
-		target := targets[0]
-		select {
-		case sent <- target:
-		case <-ctx.Done():
-			return affinity.GroupTargetsResponse{}, ctx.Err()
-		}
-		if target.Expected.ID == adminID {
-			select {
-			case <-allowAdminRetry:
-			case <-ctx.Done():
-				return affinity.GroupTargetsResponse{}, ctx.Err()
-			}
-			adminWritten, adminErr = pd.UpdateAffinityGroupTargets(ctx, targets)
-			close(adminDone)
-			return adminWritten, adminErr
-		}
-		return pd.UpdateAffinityGroupTargets(ctx, targets)
+func mustGetGroupKV(ctx context.Context, re *require.Assertions, client *clientv3.Client, id string) *mvccpb.KeyValue {
+	resp, err := client.Get(ctx, keypath.AffinityGroupPath(id))
+	re.NoError(err)
+	re.Len(resp.Kvs, 1)
+	return resp.Kvs[0]
+}
+
+func TestAffinityWatcherSkipsEventsBeforePDConfirmation(t *testing.T) {
+	re := require.New(t)
+	ctx, client, newManager := setupWatcherTargetTest(t)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	group := makeTestGroup("confirmed", 1, []uint64{1, 2, 3})
+	key := keypath.AffinityGroupPath(group.ID)
+	re.NoError(putGroup(ctx, client, group))
+	first := mustGetGroupKV(ctx, re, client, group.ID)
+	mcs := newManager(kv.NewMemoryKV())
+	watcher := &Watcher{affinityManager: mcs}
+	re.NoError(watcher.applyGroupPut(first))
+	testutil.Eventually(re, func() bool { return mcs.GetAffinityGroupState(group.ID).AffinitySchedulingAllowed })
+	mcs.ExpireAffinityGroup(group.ID)
+
+	// Consume the actual etcd watch events after delivering PD's confirmation.
+	events := client.Watch(ctx, key, clientv3.WithRev(first.ModRevision+1))
+	group.LeaderStoreID = 3
+	re.NoError(putGroup(ctx, client, group))
+	_, err := client.Delete(ctx, key)
+	re.NoError(err)
+	group.LeaderStoreID = 2
+	re.NoError(putGroup(ctx, client, group))
+	stored := mustGetGroupKV(ctx, re, client, group.ID)
+	pd := newManager(kv.NewEtcdKVBase(client))
+
+	response := make(chan affinity.GroupTargetsResponse, 1)
+	mcs.SetTargetWriter(targetWriterFunc(func(ctx context.Context, targets []affinity.GroupTarget) (affinity.GroupTargetsResponse, error) {
+		result, err := pd.UpdateAffinityGroupTargets(ctx, targets)
+		response <- result
+		return result, err
 	}))
-	startWatcher := func() *Watcher {
-		watcher, err := NewWatcher(ctx, client, manager)
-		re.NoError(err)
-		return watcher
-	}
-	watcher := startWatcher()
-	defer func() { watcher.Close() }()
-	state := manager.GetAffinityGroupState
-	testutil.Eventually(re, func() bool { return state(reloadID).AffinitySchedulingAllowed })
-	store2 := stores.GetStore(2)
-	stores.PutStore(store2.Clone(core.PauseLeaderTransfer(constant.In)))
-	peers := []*metapb.Peer{{Id: 1, StoreId: 1}, {Id: 2, StoreId: 2}}
-	region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[0])
-	observe := func(id string) { manager.ObserveAvailableRegion(region, state(id)) }
-	for _, id := range []string{reloadID, adminID} {
-		testutil.Eventually(re, func() bool {
-			observe(id)
-			group := state(id)
-			return group.HasUnpersistedTarget() && group.LeaderStoreID == 1
-		})
-	}
-
-	watcher.Close()
-	// Advance the cluster revision without changing either group's key.
-	marker, err := client.Put(ctx, "affinity-watcher-compaction-marker", "")
-	re.NoError(err)
-	_, err = client.Compact(ctx, marker.Header.Revision)
-	re.NoError(err)
-	watcher = startWatcher()
-	local := state(reloadID)
-	re.True(local.HasUnpersistedTarget())
-	re.Equal(uint64(1), local.LeaderStoreID)
-
-	// Hold the upgrade retry until the same-peers PUT reaches the watcher.
-	upgraded.Store(true)
-	var retry affinity.GroupTarget
+	peers := []*metapb.Peer{{Id: 1, StoreId: 1}, {Id: 2, StoreId: 2}, {Id: 3, StoreId: 3}}
+	region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[1])
+	mcs.ObserveAvailableRegion(region, mcs.GetAffinityGroupState(group.ID))
 	testutil.Eventually(re, func() bool {
-		observe(adminID)
+		return slices.Equal(mcs.GroupIDsAwaitingTargetRevision(), []string{group.ID})
+	})
+	confirmed := <-response
+	re.Equal([]string{group.ID}, confirmed.WrittenGroupIDs)
+	re.Equal(stored.ModRevision, confirmed.WrittenRevisions[group.ID])
+
+	for applied := 0; applied < 3; {
 		select {
-		case retry = <-sent:
-			return true
-		default:
-			return false
+		case batch := <-events:
+			re.NoError(batch.Err())
+			for _, event := range batch.Events {
+				if event.Type == clientv3.EventTypeDelete {
+					re.NoError(watcher.applyGroupDelete(event.Kv))
+				} else {
+					re.NoError(watcher.applyGroupPut(event.Kv))
+				}
+				state := mcs.GetAffinityGroupState(group.ID)
+				re.NotNil(state)
+				if event.Kv.ModRevision < stored.ModRevision {
+					re.Equal(uint64(1), state.LeaderStoreID)
+					re.False(state.AffinitySchedulingAllowed)
+				} else {
+					re.Equal(*group, state.Group)
+					re.True(state.AffinitySchedulingAllowed)
+				}
+				applied++
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for the affinity watch events")
 		}
-	})
-	re.Equal(expected[adminID], retry)
-	admin := expected[adminID].Expected
-	stores.PutStore(store2)
-	testutil.Eventually(re, func() bool {
-		_, err := pd.UpdateAffinityGroupPeers(adminID, admin.LeaderStoreID, admin.VoterStoreIDs)
-		return err == nil
-	})
-	reasserted := read(adminID)
-	re.Equal(initial[adminID].Value, reasserted.Value)
-	re.Greater(reasserted.ModRevision, initial[adminID].ModRevision)
-	testutil.Eventually(re, func() bool {
-		group := state(adminID)
-		return !group.HasUnpersistedTarget() && group.AffinitySchedulingAllowed && group.LeaderStoreID == admin.LeaderStoreID
-	})
-	close(allowAdminRetry)
-	select {
-	case <-adminDone:
-		re.NoError(adminErr)
-		re.Empty(adminWritten.WrittenGroupIDs, "the in-flight retry must not overwrite the admin target")
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for in-flight retry")
 	}
-
-	observe(reloadID)
-	select {
-	case retry := <-sent:
-		re.Equal(expected[reloadID], retry)
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for the reload group retry")
-	}
-	testutil.Eventually(re, func() bool { return !state(reloadID).HasUnpersistedTarget() })
-	persisted := read(reloadID)
-	re.Greater(persisted.ModRevision, initial[reloadID].ModRevision)
-	var group affinity.Group
-	re.NoError(json.Unmarshal(persisted.Value, &group))
-	re.Equal(local.Group, group)
-	re.Equal(admin, state(adminID).Group)
-	re.Equal(reasserted, read(adminID))
+	re.Equal(stored, mustGetGroupKV(ctx, re, client, group.ID), "confirming an already stored target must not rewrite it")
 }
 
 // TestConcurrentLabelRuleUpdates tests multiple label rule updates happening concurrently.
@@ -725,7 +763,7 @@ func TestLabelRuleBeforeGroup(t *testing.T) {
 	})
 }
 
-func prepare(t testing.TB) (context.Context, *clientv3.Client, func()) {
+func prepare(t testing.TB, opts ...etcdutil.CreateEtcdClientOpt) (context.Context, *clientv3.Client, func()) {
 	re := require.New(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cfg := etcdutil.NewTestEtcdConfig()
@@ -747,7 +785,7 @@ func prepare(t testing.TB) (context.Context, *clientv3.Client, func()) {
 		})
 	}
 	t.Cleanup(cleanup)
-	client, err = etcdutil.CreateEtcdClient(nil, cfg.ListenClientUrls, etcdutil.TestEtcdClientPurpose, true)
+	client, err = etcdutil.CreateEtcdClient(nil, cfg.ListenClientUrls, etcdutil.TestEtcdClientPurpose, true, opts...)
 	re.NoError(err)
 	<-etcd.Server.ReadyNotify()
 
