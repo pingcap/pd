@@ -176,6 +176,38 @@ func TestLoadGCSafePointPairsBatchBounds(t *testing.T) {
 	}
 }
 
+func TestLoadGCStateSnapshotWithOnlyGlobalBarriers(t *testing.T) {
+	re := require.New(t)
+	var requests []*etcdserverpb.TxnRequest
+	se := newGCBatchTestStorage(t, func(ctx context.Context, method string, req, reply any,
+		cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if txn, ok := req.(*etcdserverpb.TxnRequest); ok {
+			requests = append(requests, txn)
+		}
+		return invoker(ctx, method, req, reply, cc, opts...)
+	})
+	const id = uint32(7)
+	_, err := se.GetGCStateProvider().LoadGCStateSnapshot(t.Context(), id, false, true)
+	re.NoError(err)
+	re.Len(requests, 1)
+	txn := requests[0]
+	re.Empty(txn.Compare)
+	re.Empty(txn.Failure)
+	var ranges [][2]string
+	for _, op := range txn.Success {
+		r := op.GetRequestRange()
+		re.NotNil(r)
+		re.False(r.Serializable)
+		ranges = append(ranges, [2]string{string(r.Key), string(r.RangeEnd)})
+	}
+	prefix := keypath.GlobalGCBarrierPrefix()
+	re.ElementsMatch([][2]string{
+		{keypath.TxnSafePointPath(id), ""},
+		{keypath.GCSafePointPath(id), ""},
+		{prefix, clientv3.GetPrefixRangeEnd(prefix)},
+	}, ranges)
+}
+
 func TestLoadGCSafePointPairsUnsupported(t *testing.T) {
 	provider := NewStorageEndpoint(kv.NewMemoryKV(), nil).GetGCStateProvider()
 	results, err := provider.LoadGCSafePointPairs(context.Background(), []uint32{1})

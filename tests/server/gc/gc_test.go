@@ -31,7 +31,10 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -1283,6 +1286,53 @@ func TestGCReadRequestContextAtAPIEntryPoints(t *testing.T) {
 			tc.handler.ServeHTTP(recorder, httptest.NewRequestWithContext(ctx, http.MethodGet, tc.path, nil))
 			require.Equal(t, http.StatusInternalServerError, recorder.Code)
 			require.Contains(t, recorder.Body.String(), context.Canceled.Error())
+		})
+	}
+}
+
+func TestGetGCStateGRPCCancelsInFlightSnapshot(t *testing.T) {
+	const hook = "github.com/tikv/pd/pkg/utils/etcdutil/configureEtcdClient"
+	type onSnapshotTxnKey struct{}
+	require.NoError(t, failpoint.EnableCall(hook, func(cfg *clientv3.Config) {
+		cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+			txn, ok := req.(*etcdserverpb.TxnRequest)
+			onTxn, tagged := ctx.Value(onSnapshotTxnKey{}).(func(context.Context))
+			if ok && tagged && len(txn.Success) > 0 && string(txn.Success[0].GetRequestRange().GetKey()) == keypath.TxnSafePointPath(constant.NullKeyspaceID) {
+				onTxn(ctx)
+			}
+			return invoke(ctx, method, req, reply, cc, opts...)
+		}))
+	}))
+	defer func() { require.NoError(t, failpoint.Disable(hook)) }()
+	leader := newWatchGCStatesCluster(t, 1, true).GetLeaderServer()
+	grpcServer := &server.GrpcServer{Server: leader.GetServer()}
+
+	for _, tc := range []struct {
+		name          string
+		excludeLocal  bool
+		includeGlobal bool
+	}{
+		{name: "local barriers"},
+		{name: "global barriers only", excludeLocal: true, includeGlobal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var storageErr error
+			// Cancel at the etcd client boundary, while the target snapshot is in flight.
+			ctx = context.WithValue(ctx, onSnapshotTxnKey{}, func(storageCtx context.Context) {
+				cancel()
+				storageErr = storageCtx.Err()
+			})
+			resp, err := grpcServer.GetGCState(ctx, &pdpb.GetGCStateRequest{
+				Header:                  testutil.NewRequestHeader(leader.GetClusterID()),
+				KeyspaceScope:           makeKeyspaceScope(constant.NullKeyspaceID),
+				ExcludeGcBarriers:       tc.excludeLocal,
+				IncludeGlobalGcBarriers: tc.includeGlobal,
+			})
+			require.ErrorIs(t, storageErr, context.Canceled)
+			require.Nil(t, resp)
+			require.Equal(t, codes.Canceled, status.Code(err))
 		})
 	}
 }
