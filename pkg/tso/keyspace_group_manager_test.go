@@ -36,6 +36,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
@@ -847,6 +848,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestDefaultGroupFallbackChecksKeyspa
 	group.UserKind = endpoint.Standard.String()
 
 	var reads atomic.Int64
+	var etcdLeaderChanging atomic.Bool
 	client, err := clientv3.New(clientv3.Config{
 		Endpoints: suite.etcdClient.Endpoints(),
 		DialOptions: []grpc.DialOption{grpc.WithChainUnaryInterceptor(
@@ -858,6 +860,9 @@ func (suite *keyspaceGroupManagerTestSuite) TestDefaultGroupFallbackChecksKeyspa
 						continue
 					}
 					reads.Add(1)
+					if key == keypath.KeyspaceMetaPath(keyspaceID) && etcdLeaderChanging.Load() {
+						return rpctypes.ErrGRPCLeaderChanged
+					}
 					if key == keypath.KeyspaceMetaPath(readErrorID) {
 						// Let the watcher learn the assignment before the metadata read fails.
 						updated := *group
@@ -916,6 +921,13 @@ func (suite *keyspaceGroupManagerTestSuite) TestDefaultGroupFallbackChecksKeyspa
 	re.ErrorIs(err, context.Canceled)
 	_, _, err = mgr.HandleTSORequest(canceled, keyspaceID, defaultID, 1)
 	re.ErrorIs(err, context.Canceled)
+
+	etcdLeaderChanging.Store(true)
+	ts, _, err := mgr.HandleTSORequest(suite.ctx, keyspaceID, defaultID, 1)
+	re.ErrorIs(err, rpctypes.ErrLeaderChanged)
+	re.ErrorContains(err, errs.NotServedErr)
+	re.Zero(ts)
+	etcdLeaderChanging.Store(false)
 
 	const invalidID uint32 = 102
 	saveMeta(invalidID, map[string]string{constant.TSOKeyspaceGroupIDKey: "invalid"})

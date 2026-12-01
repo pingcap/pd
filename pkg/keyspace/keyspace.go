@@ -1230,7 +1230,6 @@ func (manager *Manager) persistKeyspaceState(
 	defer manager.metaLock.Unlock(id)
 
 	var meta *keyspacepb.KeyspaceMeta
-	var oldState keyspacepb.KeyspaceState
 	err := manager.store.RunInTxn(manager.ctx, func(txn kv.Txn) error {
 		var err error
 		meta, err = manager.store.LoadKeyspaceMeta(txn, id)
@@ -1249,13 +1248,13 @@ func (manager *Manager) persistKeyspaceState(
 				return errs.ErrKeyspaceNotFound
 			}
 		}
-		oldState = meta.GetState()
 		if err := manager.transformKeyspaceState(txn, meta, newState, now); err != nil {
 			return err
 		}
 		return manager.store.SaveKeyspaceMeta(txn, meta)
 	})
-	if err == nil && oldState != newState {
+	if err == nil {
+		// A previous attempt may have committed without updating the cache.
 		manager.cacheKeyspaceState(meta)
 	}
 	return meta, err

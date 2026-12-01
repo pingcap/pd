@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 
@@ -1185,6 +1186,11 @@ func (kgm *KeyspaceGroupManager) HandleTSORequest(
 	}
 	allocator, _, curKeyspaceGroupID, _, err := kgm.getKeyspaceGroupMetaWithCheck(ctx, keyspaceID, keyspaceGroupID)
 	if err != nil {
+		if errors.Is(err, rpctypes.ErrLeaderChanged) {
+			// GetTS retries the existing "is not served" error.
+			err = fmt.Errorf("keyspace %d %s while checking its TSO group assignment: %w",
+				keyspaceID, errs.NotServedErr, err)
+		}
 		return pdpb.Timestamp{}, curKeyspaceGroupID, err
 	}
 	err = kgm.checkTSOSplit(curKeyspaceGroupID)

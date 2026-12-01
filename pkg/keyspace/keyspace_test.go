@@ -792,7 +792,7 @@ func (suite *keyspaceTestSuite) TestUpdateKeyspaceState() {
 
 type keyspaceStorageWithCommitHook struct {
 	endpoint.KeyspaceStorage
-	afterCommit func()
+	afterCommit func() error
 }
 
 func (s *keyspaceStorageWithCommitHook) RunInTxn(ctx context.Context, f func(kv.Txn) error) error {
@@ -801,9 +801,53 @@ func (s *keyspaceStorageWithCommitHook) RunInTxn(ctx context.Context, f func(kv.
 	}
 	if hook := s.afterCommit; hook != nil {
 		s.afterCommit = nil
-		hook()
+		return hook()
 	}
 	return nil
+}
+
+func (suite *keyspaceTestSuite) TestUpdateKeyspaceStateRefreshesCacheOnRetry() {
+	re := suite.Require()
+	_, client, cleanup := etcdutil.NewTestEtcdCluster(suite.T(), 1, nil)
+	defer cleanup()
+	storage := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
+	store := &keyspaceStorageWithCommitHook{KeyspaceStorage: storage}
+	kgm := NewKeyspaceGroupManager(suite.ctx, storage, nil)
+	manager := NewKeyspaceManager(suite.ctx, store, nil, mockid.NewIDAllocator(), &mockConfig{}, kgm, nil)
+	re.NoError(kgm.Bootstrap(suite.ctx))
+	re.NoError(manager.Bootstrap())
+
+	const name = "retry-enable"
+	meta, err := manager.CreateKeyspace(&CreateKeyspaceRequest{Name: name, CreateTime: 1})
+	re.NoError(err)
+	id := meta.GetId()
+	_, err = manager.UpdateKeyspaceStateByID(id, keyspacepb.KeyspaceState_DISABLED, 2)
+	re.NoError(err)
+	state, err := manager.GetKeyspaceStateByID(id)
+	re.NoError(err)
+	re.Equal(keyspacepb.KeyspaceState_DISABLED, state)
+
+	store.afterCommit = func() error { return context.DeadlineExceeded }
+	meta, err = manager.UpdateKeyspaceStateByID(id, keyspacepb.KeyspaceState_ENABLED, 3)
+	re.ErrorIs(err, context.DeadlineExceeded)
+	re.Nil(meta)
+	persisted, err := manager.LoadKeyspaceByID(id)
+	re.NoError(err)
+	re.Equal(keyspacepb.KeyspaceState_ENABLED, persisted.GetState())
+	re.Equal(int64(3), persisted.GetStateChangedAt())
+	state, err = manager.GetKeyspaceStateByID(id)
+	re.NoError(err)
+	re.Equal(keyspacepb.KeyspaceState_DISABLED, state)
+
+	updated, err := manager.UpdateKeyspaceStateByID(id, keyspacepb.KeyspaceState_ENABLED, 4)
+	re.NoError(err)
+	re.Equal(persisted, updated)
+	state, err = manager.GetKeyspaceStateByID(id)
+	re.NoError(err)
+	re.Equal(keyspacepb.KeyspaceState_ENABLED, state)
+	enabledName, err := manager.GetEnabledKeyspaceNameByID(id)
+	re.NoError(err)
+	re.Equal(name, enabledName)
 }
 
 func (suite *keyspaceTestSuite) TestUpdateKeyspaceStateRejectsReusedID() {
@@ -816,7 +860,7 @@ func (suite *keyspaceTestSuite) TestUpdateKeyspaceStateRejectsReusedID() {
 
 	store := &keyspaceStorageWithCommitHook{KeyspaceStorage: manager.store}
 	manager.store = store
-	store.afterCommit = func() {
+	store.afterCommit = func() error {
 		// The pending name-based update has resolved the original ID.
 		_, err := manager.UpdateKeyspaceStateByID(id, keyspacepb.KeyspaceState_DISABLED, 2)
 		re.NoError(err)
@@ -826,6 +870,7 @@ func (suite *keyspaceTestSuite) TestUpdateKeyspaceStateRejectsReusedID() {
 		re.NoError(err)
 		_, err = manager.CreateKeyspaceByID(&CreateKeyspaceByIDRequest{ID: &id, Name: replacementName, CreateTime: 4})
 		re.NoError(err)
+		return nil
 	}
 
 	meta, err := manager.UpdateKeyspaceState(originalName, keyspacepb.KeyspaceState_DISABLED, 5)
