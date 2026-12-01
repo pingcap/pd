@@ -474,6 +474,7 @@ func TestRegionCountStaleCache(t *testing.T) {
 	re.Equal(1, groupInfo.AffinityRegionCount)
 	re.Len(groupInfo.Regions, 1)
 
+	const lookupHook = "github.com/tikv/pd/pkg/schedule/affinity/afterRegionLabelLookup"
 	t.Run("cached region leaves group", func(t *testing.T) {
 		re := require.New(t)
 		other := generateRegionForTest(101, []uint64{1, 2, 3}, ranges[1]).Clone(core.WithIncVersion())
@@ -494,7 +495,6 @@ func TestRegionCountStaleCache(t *testing.T) {
 		newer := other.Clone(core.WithIncConfVer())
 		t.Run("cache refreshed during lookup", func(t *testing.T) {
 			re := require.New(t)
-			const lookupHook = "github.com/tikv/pd/pkg/schedule/affinity/afterRegionLabelLookup"
 			refreshed := false
 			re.NoError(failpoint.EnableCall(lookupHook, func() {
 				if !refreshed {
@@ -503,7 +503,7 @@ func TestRegionCountStaleCache(t *testing.T) {
 				}
 			}))
 			defer func() { re.NoError(failpoint.Disable(lookupHook)) }()
-			group, _ := manager.GetAndCacheRegionAffinityGroupState(outside)
+			group, _ := manager.GetAndCacheRegionAffinityGroupState(outside.Clone(core.WithDecVersion()))
 			re.Nil(group)
 			re.Same(newer, getGroupForTest(re, manager, "g").Regions[other.GetID()].region)
 		})
@@ -530,6 +530,76 @@ func TestRegionCountStaleCache(t *testing.T) {
 		re.Equal(1, state.AffinityRegionCount)
 		re.Equal(PhaseStable, state.Phase)
 	})
+
+	for i, tt := range []struct {
+		name       string
+		cacheNewer bool
+		invalidate bool
+		unrelated  bool
+	}{
+		{name: "range exit after newer snapshot was cached", cacheNewer: true},
+		{name: "range exit before any snapshot was cached"},
+		{name: "invalidation during an uncached lookup", invalidate: true},
+		{name: "invalidation of another Region", invalidate: true, unrelated: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			re := require.New(t)
+			old := generateRegionForTest(uint64(102+i), []uint64{1, 2, 3}, ranges[1]).Clone(core.WithIncVersion())
+			newer := old.Clone(core.WithIncVersion())
+			outside := newer.Clone(core.WithIncVersion(), core.WithStartKey(keyForTest(nonOverlappingRange.StartKey)),
+				core.WithEndKey(keyForTest(nonOverlappingRange.EndKey)))
+			reentered := newer.Clone(core.WithIncVersion(), core.WithIncVersion())
+			defer manager.InvalidCache(old.GetID())
+
+			checked := false
+			re.NoError(failpoint.EnableCall(lookupHook, func() {
+				if checked {
+					return
+				}
+				checked = true
+				if tt.invalidate {
+					id := old.GetID()
+					if tt.unrelated {
+						id = 999
+					}
+					manager.InvalidCache(id)
+					return
+				}
+				if tt.cacheNewer {
+					state, aligned := manager.GetAndCacheRegionAffinityGroupState(newer)
+					re.NotNil(state)
+					re.True(aligned)
+					re.Equal(2, manager.GetAffinityGroupState("g").RegionCount)
+				}
+				state, aligned := manager.GetAndCacheRegionAffinityGroupState(outside)
+				re.Nil(state)
+				re.False(aligned)
+			}))
+			defer func() { re.NoError(failpoint.Disable(lookupHook)) }()
+			manager.GetAndCacheRegionAffinityGroupState(old)
+			re.True(checked)
+
+			manager.RLock()
+			_, cached := manager.regions[old.GetID()]
+			manager.RUnlock()
+			re.Equal(tt.unrelated, cached)
+			wantCount := 1
+			if tt.unrelated {
+				wantCount++
+			}
+			state := manager.GetAffinityGroupState("g")
+			re.Equal(wantCount, state.RegionCount)
+			re.Equal(wantCount, state.AffinityRegionCount)
+
+			state, aligned := manager.GetAndCacheRegionAffinityGroupState(reentered)
+			re.NotNil(state)
+			re.True(aligned)
+			re.Same(reentered, getGroupForTest(re, manager, "g").Regions[old.GetID()].region)
+			state = manager.GetAffinityGroupState("g")
+			re.Equal(2, state.RegionCount)
+			re.Equal(2, state.AffinityRegionCount)
+		})
+	}
 
 	// Change peers, which bumps AffinityVer and invalidates affinity for the cached region.
 	_, err = manager.UpdateAffinityGroupPeers("g", 4, []uint64{4, 5, 6})

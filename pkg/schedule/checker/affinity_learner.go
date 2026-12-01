@@ -37,7 +37,7 @@ import (
 // checks. A temporary result asks the caller to retry later. A rejection means
 // the bounded search found no usable layout.
 func (c *AffinityChecker) moveConflictingLearners(region *core.RegionInfo, group *affinity.GroupState, fit *placement.RegionFit,
-	roles map[uint64]placement.PeerRoleType) (bool, affinityPlacementStatus) {
+	roles map[uint64]placement.PeerRoleType, witnessProbe *core.RegionInfo) (bool, affinityPlacementStatus) {
 	var conflicts []*metapb.Peer
 	for _, learner := range region.GetLearners() {
 		if roles[learner.GetStoreId()] != placement.Learner {
@@ -59,6 +59,11 @@ func (c *AffinityChecker) moveConflictingLearners(region *core.RegionInfo, group
 
 	accept := func(target map[uint64]placement.PeerRoleType) affinityPlacementStatus {
 		layout := regionWithRoles(region, group.LeaderStoreID, target)
+		if witnessProbe != nil {
+			for _, peer := range layout.GetVoters() {
+				peer.IsWitness = witnessProbe.GetStoreVoter(peer.GetStoreId()).GetIsWitness()
+			}
+		}
 		return c.checkRegionPlacement(layout, c.ruleManager.FitRegionWithoutCache(c.cluster, layout))
 	}
 	remaining := 64
@@ -86,8 +91,8 @@ func (c *AffinityChecker) moveConflictingLearners(region *core.RegionInfo, group
 	return false, affinityPlacementTemporary
 }
 
-// placeLearners tries each eligible swap in location score order, then up to
-// one addition candidate per remaining conflict. It backtracks when later
+// placeLearners tries swaps for the learner's rule first, then for other learner
+// rules, then up to one addition candidate per remaining conflict. It backtracks when later
 // learners cannot move or accept rejects the complete layout, and reports if
 // any attempted destination or layout was temporarily blocked.
 func (c *AffinityChecker) placeLearners(region *core.RegionInfo, fit *placement.RegionFit,
@@ -119,18 +124,29 @@ func (c *AffinityChecker) placeLearners(region *core.RegionInfo, fit *placement.
 	tryStore := func(store *core.StoreInfo) map[uint64]placement.PeerRoleType {
 		next := maps.Clone(roles)
 		next[store.GetID()] = placement.Learner
-		isolationStores[rule] = append(peers, store)
+		if placement.MatchLabelConstraints(store, rule.LabelConstraints) {
+			isolationStores[rule] = append(peers, store)
+		}
 		target, blocked := c.placeLearners(region, fit, next, isolationStores, conflicts[1:], remaining, accept)
 		isolationStores[rule] = peers
 		temporary = temporary || blocked
 		return target
 	}
-	swaps := c.learnerSwapStores(region, rule, roles)
-	if len(rule.LocationLabels) > 0 && len(peers) > 0 {
-		slices.SortStableFunc(swaps, func(a, b *core.StoreInfo) int {
+	swaps := c.learnerSwapStores(region, fit, rule, learnerStore, roles)
+	slices.SortStableFunc(swaps, func(a, b *core.StoreInfo) int {
+		matchA := placement.MatchLabelConstraints(a, rule.LabelConstraints)
+		matchB := placement.MatchLabelConstraints(b, rule.LabelConstraints)
+		if matchA != matchB {
+			if matchA {
+				return -1
+			}
+			return 1
+		}
+		if len(rule.LocationLabels) > 0 && len(peers) > 0 {
 			return cmp.Compare(core.DistinctScore(rule.LocationLabels, peers, b), core.DistinctScore(rule.LocationLabels, peers, a))
-		})
-	}
+		}
+		return 0
+	})
 	for _, store := range swaps {
 		if *remaining == 0 {
 			return nil, temporary
@@ -188,19 +204,26 @@ func (c *AffinityChecker) selectLearnerStore(region *core.RegionInfo, fit *place
 	return strategy.SelectStoreToAdd(stores, filter.NewExcludedFilter(c.Name(), nil, excluded))
 }
 
-// learnerSwapStores returns the voter stores of region that roles does not
-// keep and that rule allows, in the order of the voters. The voter on such a
-// store becomes the learner.
-func (c *AffinityChecker) learnerSwapStores(region *core.RegionInfo, rule *placement.Rule, roles map[uint64]placement.PeerRoleType) []*core.StoreInfo {
+// learnerSwapStores finds retiring data voters on the same engine that can
+// become learners. The final fit can reassign the existing learners to rules.
+func (c *AffinityChecker) learnerSwapStores(region *core.RegionInfo, fit *placement.RegionFit, rule *placement.Rule,
+	learnerStore *core.StoreInfo, roles map[uint64]placement.PeerRoleType) []*core.StoreInfo {
 	state := &filter.StoreStateFilter{ActionScope: c.Name(), MoveRegion: true, AllowTemporaryStates: true}
 	var stores []*core.StoreInfo
+	engine := learnerStore.GetLabelValue(core.EngineKey)
 	for _, voter := range region.GetVoters() {
 		if _, kept := roles[voter.GetStoreId()]; kept || voter.GetIsWitness() {
 			continue
 		}
 		store := c.cluster.GetStore(voter.GetStoreId())
-		if store != nil && placement.MatchLabelConstraints(store, rule.LabelConstraints) &&
-			state.Target(c.cluster.GetCheckerConfig(), store).IsOK() {
+		if store == nil || store.GetLabelValue(core.EngineKey) != engine ||
+			!state.Target(c.cluster.GetCheckerConfig(), store).IsOK() {
+			continue
+		}
+		if placement.MatchLabelConstraints(store, rule.LabelConstraints) ||
+			slices.ContainsFunc(fit.GetRules(), func(r *placement.Rule) bool {
+				return r.Role == placement.Learner && placement.MatchLabelConstraints(store, r.LabelConstraints)
+			}) {
 			stores = append(stores, store)
 		}
 	}

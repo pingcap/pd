@@ -2303,16 +2303,27 @@ func TestAffinityMergeCheckWithOperatorController(t *testing.T) {
 }
 
 // Unschedulable target stores cannot receive affinity operators.
-func TestAffinityOperatorTargetStores(t *testing.T) {
+func TestAffinityTargetStoreConditions(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		leader bool
+		name    string
+		leader  bool
+		policy  affinity.BalancePolicy
+		relearn affinityRelearnReason
 	}{
-		{"removing", false}, {"down", false}, {"special use", false}, {"low space", false},
-		{"busy", false}, {"store limit", false}, {"store limit and snapshots", false}, {"removing", true}, {"busy", true},
-		{"reject-leader", true}, {"evict-leader", true},
+		{name: "removing"},
+		{name: "down"},
+		{name: "special use", policy: affinity.BalancePolicyAuto, relearn: affinityRelearnSpecialUse},
+		{name: "special use", policy: affinity.BalancePolicyFixed},
+		{name: "low space"},
+		{name: "busy"},
+		{name: "store limit"},
+		{name: "store limit and snapshots"},
+		{name: "removing", leader: true},
+		{name: "busy", leader: true},
+		{name: "reject-leader", leader: true},
+		{name: "evict-leader", leader: true},
 	} {
-		t.Run(fmt.Sprintf("%s/leader=%t", tc.name, tc.leader), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/leader=%t/policy=%s", tc.name, tc.leader, tc.policy), func(t *testing.T) {
 			re := require.New(t)
 			f := newAffinityBalanceTest(t, 4)
 			ids := f.seed("100", 1, 1)
@@ -2323,19 +2334,26 @@ func TestAffinityOperatorTargetStores(t *testing.T) {
 			}
 			_, err := f.affinityManager.UpdateAffinityGroupPeers(ids[0], leader, voters)
 			re.NoError(err)
+			if tc.policy != "" {
+				f.policy(tc.policy, ids[0])
+			}
 			region, group := f.GetRegion(1), f.affinityManager.GetAffinityGroupState(ids[0])
-			re.NotNil(f.targetOperator(region, group))
+			op, reason := f.targetOperator(region, group)
+			re.NotNil(op)
+			re.Equal(affinityKeepTarget, reason)
 			counter := affinityCheckerTargetStoreRejectedCounter
 			if f.blockStore(store, tc.name) == balanceTemporarilyBlocked {
 				counter = affinityCheckerTargetStoreBlockedCounter
 			}
 			before := promtestutil.ToFloat64(counter)
+			op, reason = f.targetOperator(region, group)
+			re.Equal(tc.relearn, reason)
 			if tc.name == "store limit" {
-				re.NotNil(f.targetOperator(region, group))
+				re.NotNil(op)
 				re.Equal(before, promtestutil.ToFloat64(counter))
 				return
 			}
-			re.Nil(f.targetOperator(region, group))
+			re.Nil(op)
 			re.Equal(1.0, promtestutil.ToFloat64(counter)-before)
 		})
 	}

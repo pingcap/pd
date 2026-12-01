@@ -15,10 +15,12 @@
 package checker
 
 import (
+	"slices"
 	"strconv"
 	"testing"
 	"time"
 
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
@@ -31,6 +33,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/hbstream"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
+	"github.com/tikv/pd/pkg/utils/keyutil"
 )
 
 func newLearnerConflictController(t *testing.T) (*Controller, *mockcluster.Cluster, *operator.Controller) {
@@ -256,6 +259,51 @@ func TestAffinityCheckerLearnerSwapReassignsRules(t *testing.T) {
 	re.Equal(affinity.PhaseStable, state.Phase)
 }
 
+func TestAffinityCheckerLearnerSwapAcrossDisjointRules(t *testing.T) {
+	re := require.New(t)
+	c, tc, _ := newLearnerConflictController(t)
+	tc.AddRegionStore(6, 10)
+	ruleA := newLearnerRule("4", "5")
+	ruleA.ID = "learner-a"
+	ruleB := newLearnerRule("3", "6")
+	ruleB.ID = "learner-b"
+	ruleC := newLearnerRule("5", "6")
+	ruleC.ID = "learner-c"
+	rules := tc.GetRuleManager()
+	for _, rule := range []*placement.Rule{ruleA, ruleB, ruleC} {
+		re.NoError(rules.SetRule(rule))
+	}
+	region := putLearners(tc, 1, 4, 5, 6)
+	fit := rules.FitRegionWithoutCache(tc, region)
+	re.True(fit.IsSatisfied())
+	re.Equal(ruleA.ID, fit.GetRuleFit(region.GetStoreLearner(4).GetId()).Rule.ID)
+	re.Equal(ruleB.ID, fit.GetRuleFit(region.GetStoreLearner(6).GetId()).Rule.ID)
+	re.Equal(ruleC.ID, fit.GetRuleFit(region.GetStoreLearner(5).GetId()).Rule.ID)
+
+	manager := tc.GetAffinityManager()
+	const id = "learner-swap-disjoint-rules"
+	target := []uint64{1, 2, 4}
+	re.NoError(createAffinityGroupForTest(manager, &affinity.Group{
+		ID: id, LeaderStoreID: 1, VoterStoreIDs: target,
+	}, affinityTestRange("a", "b")))
+
+	// Retiring voter 3 can only cover rule B. The retained learners are
+	// reassigned from B to C and from C to A when learner 4 becomes a voter.
+	ops := c.CheckRegion(region)
+	re.Len(ops, 1)
+	re.Zero(ops[0].Kind() & operator.OpRegion)
+	swapped := applyLearnerOperator(t, tc, ops[0])
+	re.Equal(region.GetStoreVoter(3).GetId(), swapped.GetStoreLearner(3).GetId())
+	re.Equal(region.GetStoreLearner(4).GetId(), swapped.GetStoreVoter(4).GetId())
+	fit = rules.FitRegionWithoutCache(tc, swapped)
+	re.True(fit.IsSatisfied())
+	re.Equal(ruleA.ID, fit.GetRuleFit(swapped.GetStoreLearner(5).GetId()).Rule.ID)
+	re.Equal(ruleB.ID, fit.GetRuleFit(swapped.GetStoreLearner(3).GetId()).Rule.ID)
+	re.Equal(ruleC.ID, fit.GetRuleFit(swapped.GetStoreLearner(6).GetId()).Rule.ID)
+	re.Empty(c.CheckRegion(swapped))
+	re.Equal(target, manager.GetAffinityGroupState(id).VoterStoreIDs)
+}
+
 func TestAffinityCheckerLearnerOverlappingConstraints(t *testing.T) {
 	for _, test := range []struct {
 		name string
@@ -424,4 +472,105 @@ func TestAffinityCheckerLearnerSwapKeepsTiFlash(t *testing.T) {
 	re.Equal(region.GetStoreVoter(3).GetId(), moved.GetStoreLearner(3).GetId())
 	re.Equal(region.GetStoreLearner(5), moved.GetStoreLearner(5))
 	re.Empty(c.CheckRegion(moved))
+}
+
+func TestAffinityCheckerUnpinnedWitness(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		leader  uint64
+		voter   uint64
+		witness uint64
+		learner bool
+	}{
+		{"removed-witness", 1, 2, 4, false},
+		{"witness-on-target-leader", 2, 3, 2, false},
+		{"conflicting-learner", 1, 2, 4, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			re := require.New(t)
+			c, tc, _ := newLearnerConflictController(t)
+			tc.SetEnableWitness(true)
+			rule := tc.GetRuleManager().GetRule(placement.DefaultGroupID, placement.DefaultRuleID)
+			rule.Count = 2
+			re.NoError(tc.GetRuleManager().SetRule(rule))
+			re.NoError(tc.GetRuleManager().SetRule(&placement.Rule{
+				GroupID: placement.DefaultGroupID, ID: "witness", Role: placement.Voter, Count: 1, IsWitness: true,
+			}))
+			r1Range, r2Range := affinityTestRange("a", "b"), affinityTestRange("b", "c")
+			tc.AddLeaderRegionWithRange(1, string(r1Range.StartKey), string(r1Range.EndKey), tt.leader, 3-tt.leader, 3)
+			r1 := tc.GetRegion(1)
+			r1 = r1.Clone(core.WithWitness(r1.GetStorePeer(3).GetId()))
+			tc.PutRegion(r1)
+			tc.AddLeaderRegionWithRange(2, string(r2Range.StartKey), string(r2Range.EndKey), 1, tt.voter, tt.witness)
+			r2 := tc.GetRegion(2)
+			r2 = r2.Clone(core.WithWitness(r2.GetStorePeer(tt.witness).GetId()))
+			tc.PutRegion(r2)
+			if tt.learner {
+				re.NoError(tc.GetRuleManager().SetRule(newLearnerRule("3", "5")))
+				r1 = putLearners(tc, 1, 5)
+				r2 = putLearners(tc, 2, 3)
+			}
+			checker := c.affinityChecker
+			manager := tc.GetAffinityManager()
+			const id = "unpinned-witness"
+			re.NoError(createAffinityGroupForTest(manager, &affinity.Group{
+				ID: id, LeaderStoreID: tt.leader, VoterStoreIDs: []uint64{1, 2, 3},
+			}, affinityTestRange("a", "c")))
+			failed := promtestutil.ToFloat64(affinityCheckerCreateOpFailedCounter)
+			for range 5 {
+				for _, region := range []*core.RegionInfo{r2, r1} {
+					re.True(checker.isRegionPlacementRuleSatisfiedWithBestLocation(region, true))
+					re.Empty(checker.Check(region))
+					state := manager.GetAffinityGroupState(id)
+					re.True(state.AffinitySchedulingAllowed)
+					re.Equal(tt.leader, state.LeaderStoreID)
+					re.Equal([]uint64{1, 2, 3}, state.VoterStoreIDs)
+				}
+			}
+			re.Equal(failed, promtestutil.ToFloat64(affinityCheckerCreateOpFailedCounter))
+
+			// A changed voter count still invalidates the old target.
+			rule.Count = 3
+			re.NoError(tc.GetRuleManager().SetRule(rule))
+			r2 = r2.Clone(core.WithAddPeer(&metapb.Peer{Id: 200, StoreId: 5}))
+			tc.PutRegion(r2)
+			re.True(checker.isRegionPlacementRuleSatisfiedWithBestLocation(r2, true))
+			re.Empty(checker.Check(r2))
+			state := manager.GetAffinityGroupState(id)
+			re.True(state.AffinitySchedulingAllowed)
+			re.Equal(uint64(1), state.LeaderStoreID)
+			storeIDsEq(re, slices.Clone(state.VoterStoreIDs), r2.GetVoters())
+		})
+	}
+}
+
+func TestAffinityCheckerWitnessRuleChange(t *testing.T) {
+	re := require.New(t)
+	c, tc, _ := newLearnerConflictController(t)
+	tc.SetEnableWitness(true)
+	rule := tc.GetRuleManager().GetRule(placement.DefaultGroupID, placement.DefaultRuleID)
+	rule.Count = 2
+	re.NoError(tc.GetRuleManager().SetRule(rule))
+	re.NoError(tc.GetRuleManager().SetRule(&placement.Rule{
+		GroupID: placement.DefaultGroupID, ID: "witness", Role: placement.Voter, Count: 1, IsWitness: true,
+	}))
+	region := tc.GetRegion(1)
+	region = region.Clone(core.WithWitness(region.GetStorePeer(3).GetId()))
+	tc.PutRegion(region)
+	manager := tc.GetAffinityManager()
+	const id = "witness-rule-change"
+	re.NoError(createAffinityGroupForTest(manager, &affinity.Group{
+		ID: id, LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3},
+	}, keyutil.KeyRange{StartKey: region.GetStartKey(), EndKey: region.GetEndKey()}))
+	re.Empty(c.affinityChecker.Check(region))
+	rule.LabelConstraints = []placement.LabelConstraint{{Key: "ID", Op: placement.In, Values: []string{"1", "4"}}}
+	re.NoError(tc.GetRuleManager().SetRule(rule))
+	region = region.Clone(core.WithRemoveStorePeer(2), core.WithAddPeer(&metapb.Peer{Id: 200, StoreId: 4}))
+	tc.PutRegion(region)
+	re.True(c.affinityChecker.isRegionPlacementRuleSatisfiedWithBestLocation(region, true))
+	re.Empty(c.affinityChecker.Check(region))
+	state := manager.GetAffinityGroupState(id)
+	re.True(state.AffinitySchedulingAllowed)
+	re.Equal(uint64(1), state.LeaderStoreID)
+	re.Equal([]uint64{1, 3, 4}, state.VoterStoreIDs)
 }

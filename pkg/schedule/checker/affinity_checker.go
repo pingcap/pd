@@ -169,9 +169,11 @@ func (c *AffinityChecker) Check(region *core.RegionInfo) []*operator.Operator {
 		// so expire the group first, then provide the available Region information and fetch the Group state again.
 		if !isAffinity {
 			targetRegion := cloneRegionWithReplacePeerStores(region, group.LeaderStoreID, group.VoterStoreIDs...)
+			hasWitness := false
 			witnessDisplaced := false
 			for _, peer := range region.GetVoters() {
 				if peer.GetIsWitness() {
+					hasWitness = true
 					if !slices.Contains(group.VoterStoreIDs, peer.GetStoreId()) || peer.GetStoreId() == group.LeaderStoreID {
 						witnessDisplaced = true
 						break
@@ -197,6 +199,9 @@ func (c *AffinityChecker) Check(region *core.RegionInfo) []*operator.Operator {
 				}
 			}
 			if rejected {
+				if targetRegion != nil && hasWitness && c.witnessTargetMayBeValid(region, group, fit, targetRegion.Clone()) {
+					return nil
+				}
 				if c.cluster.GetRegion(regionID) == nil {
 					return nil
 				}
@@ -249,6 +254,13 @@ func (c *AffinityChecker) Check(region *core.RegionInfo) []*operator.Operator {
 	// Create operator to adjust region according to affinity group
 	op, relearn := c.createAffinityOperator(region, group, fit)
 	if relearn != affinityKeepTarget {
+		if relearn == affinityRelearnLearnerConflict {
+			if targetRegion := cloneRegionWithReplacePeerStores(region, group.LeaderStoreID, group.VoterStoreIDs...); targetRegion != nil &&
+				slices.ContainsFunc(region.GetVoters(), (*metapb.Peer).GetIsWitness) &&
+				c.witnessTargetMayBeValid(region, group, fit, targetRegion.Clone()) {
+				return nil
+			}
+		}
 		if c.cluster.GetRegion(regionID) == nil {
 			return nil
 		}
@@ -310,7 +322,7 @@ func (c *AffinityChecker) createAffinityOperator(region *core.RegionInfo, group 
 		return nil, affinityKeepTarget
 	}
 	roles := affinityRoles(region, group)
-	movedLearners, status := c.moveConflictingLearners(region, group, fit, roles)
+	movedLearners, status := c.moveConflictingLearners(region, group, fit, roles, nil)
 	if status != affinityPlacementReady {
 		if status == affinityPlacementRejected {
 			return nil, affinityRelearnLearnerConflict
@@ -666,6 +678,62 @@ func (c *AffinityChecker) targetVotersRejected(target *core.RegionInfo, fit *pla
 		}
 	}
 	return false
+}
+
+// witnessTargetMayBeValid probes at most 16 witness layouts on a private target.
+func (c *AffinityChecker) witnessTargetMayBeValid(region *core.RegionInfo, group *affinity.GroupState, fit *placement.RegionFit, target *core.RegionInfo) bool {
+	witnesses := 0
+	for _, peer := range region.GetVoters() {
+		if peer.GetIsWitness() {
+			witnesses++
+		}
+	}
+	target.GetLeader().IsWitness = false
+	candidates := make([]*metapb.Peer, 0, len(target.GetVoters()))
+	for _, peer := range target.GetVoters() {
+		peer.IsWitness = false
+		if peer.GetStoreId() != group.LeaderStoreID {
+			candidates = append(candidates, peer)
+		}
+	}
+	if witnesses > len(candidates) {
+		return false
+	}
+	roles := affinityRoles(region, group)
+	hasConflictingLearner := slices.ContainsFunc(region.GetLearners(), func(peer *metapb.Peer) bool {
+		return roles[peer.GetStoreId()] != placement.Learner
+	})
+	remaining := 16
+	exhausted := false
+	var probe func(int, int) bool
+	probe = func(start, count int) bool {
+		if count == 0 {
+			remaining--
+			if hasConflictingLearner {
+				if c.targetVotersRejected(target, fit) {
+					return false
+				}
+				_, status := c.moveConflictingLearners(region, group, fit, roles, target)
+				return status != affinityPlacementRejected
+			}
+			return c.checkRegionPlacement(target, c.ruleManager.FitRegionWithoutCache(c.cluster, target)) != affinityPlacementRejected
+		}
+		for i := start; i <= len(candidates)-count; i++ {
+			if remaining == 0 {
+				exhausted = true
+				return false
+			}
+			candidates[i].IsWitness = true
+			allowed := probe(i+1, count-1)
+			candidates[i].IsWitness = false
+			if allowed {
+				return true
+			}
+		}
+		return false
+	}
+	// Preserve the target when the budget leaves an untested combination.
+	return probe(0, witnesses) || exhausted
 }
 
 func affinityRoles(region *core.RegionInfo, group *affinity.GroupState) map[uint64]placement.PeerRoleType {

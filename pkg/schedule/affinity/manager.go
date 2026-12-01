@@ -25,6 +25,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/cache"
@@ -43,6 +44,7 @@ const (
 	// After a group becomes degraded , it will automatically
 	// expire after this duration if the stores don't recover.
 	defaultDegradedExpirationSeconds = 600 // 10 minutes
+	regionCacheEvictionLimit         = 8192
 )
 
 type regionCache struct {
@@ -50,6 +52,11 @@ type regionCache struct {
 	groupInfo   *runtimeGroupInfo
 	affinityVer uint64
 	isAffinity  bool
+}
+
+type regionCacheEviction struct {
+	epoch          *metapb.RegionEpoch
+	invalidatedVer uint64
 }
 
 // Manager is the manager of all affinity information.
@@ -92,7 +99,10 @@ type Manager struct {
 	affinityRegionCount int
 	groups              map[string]*runtimeGroupInfo // {group_id} -> runtimeGroupInfo
 	regions             map[uint64]regionCache       // {region_id} -> regionCache
-	unavailableStores   map[uint64]storeCondition    // {store_id} -> storeCondition
+	// Keep recent evictions so delayed lookups cannot resurrect them.
+	evictedRegions      cache.Cache // Region ID -> regionCacheEviction
+	cacheInvalidatedVer uint64
+	unavailableStores   map[uint64]storeCondition // {store_id} -> storeCondition
 	// storeConditionsKnown reports whether unavailableStores has been populated by a store check.
 	storeConditionsKnown bool
 	// storeConditionsGeneration changes when the last group is deleted, so a
@@ -137,6 +147,7 @@ func NewManager(ctx context.Context, storage endpoint.AffinityStorage, storeSetI
 		affinityRegionCount: 0,
 		groups:              make(map[string]*runtimeGroupInfo),
 		regions:             make(map[uint64]regionCache),
+		evictedRegions:      cache.NewCache(regionCacheEvictionLimit, cache.TwoQueueCache),
 		unavailableStores:   make(map[uint64]storeCondition),
 		balanceTables:       make(map[TableID]*balanceTable),
 		keyRanges:           make(map[string]GroupKeyRanges),
@@ -390,29 +401,59 @@ func (m *Manager) deleteCacheLocked(regionID uint64) {
 	delete(cache.groupInfo.Regions, regionID)
 }
 
-func isRegionSnapshotStale(region, cached *core.RegionInfo) bool {
-	epoch, cachedEpoch := region.GetRegionEpoch(), cached.GetRegionEpoch()
+func isRegionSnapshotStale(region *core.RegionInfo, cachedEpoch *metapb.RegionEpoch) bool {
+	epoch := region.GetRegionEpoch()
 	if epoch.GetVersion() != cachedEpoch.GetVersion() {
 		return epoch.GetVersion() < cachedEpoch.GetVersion()
 	}
 	return epoch.GetConfVer() < cachedEpoch.GetConfVer()
 }
 
-func (m *Manager) saveCache(cache *regionCache, labelRuleVer uint64) {
+func (m *Manager) regionCacheEvictionLocked(regionID uint64) regionCacheEviction {
+	if value, ok := m.evictedRegions.Peek(regionID); ok {
+		return value.(regionCacheEviction)
+	}
+	return regionCacheEviction{}
+}
+
+func (m *Manager) canUpdateRegionCacheLocked(region *core.RegionInfo, eviction regionCacheEviction, labelRuleVer, lookupVer uint64) bool {
+	if m.labelRuleVer.Load() != labelRuleVer || lookupVer < eviction.invalidatedVer || isRegionSnapshotStale(region, eviction.epoch) {
+		return false
+	}
+	current, exists := m.regions[region.GetID()]
+	return !exists || !isRegionSnapshotStale(region, current.region.GetRegionEpoch())
+}
+
+func (m *Manager) evictRegionCache(region *core.RegionInfo, labelRuleVer, lookupVer uint64) {
+	regionID := region.GetID()
+	m.Lock()
+	defer m.Unlock()
+	eviction := m.regionCacheEvictionLocked(regionID)
+	if m.canUpdateRegionCacheLocked(region, eviction, labelRuleVer, lookupVer) {
+		// Record the range exit even if the Region has never been cached.
+		eviction.epoch = region.GetRegionEpoch()
+		m.evictedRegions.Put(regionID, eviction)
+		m.deleteCacheLocked(regionID)
+	}
+}
+
+func (m *Manager) saveCache(cache *regionCache, labelRuleVer, lookupVer uint64) {
 	regionID := cache.region.GetID()
 	m.Lock()
 	defer m.Unlock()
-	// If a label rule has changed since the lookup read the labeler, the result may be outdated.
-	if m.labelRuleVer.Load() != labelRuleVer {
-		return
-	}
-	if current, exists := m.regions[regionID]; exists && isRegionSnapshotStale(cache.region, current.region) {
+	eviction := m.regionCacheEvictionLocked(regionID)
+	if !m.canUpdateRegionCacheLocked(cache.region, eviction, labelRuleVer, lookupVer) {
 		return
 	}
 	// If the Group has changed, update it but do not save it afterward.
 	groupInfo, ok := m.groups[cache.groupInfo.ID]
 	if ok && groupInfo == cache.groupInfo && groupInfo.AffinityVer == cache.affinityVer {
 		m.deleteCacheLocked(regionID)
+		// The new entry now guards its epoch. Keep explicit invalidations
+		// because lookups started before them may still be in flight.
+		if eviction.invalidatedVer == 0 {
+			m.evictedRegions.Remove(regionID)
+		}
 		m.regions[regionID] = *cache
 		groupInfo.Regions[regionID] = *cache
 		if cache.isAffinity {
@@ -423,17 +464,16 @@ func (m *Manager) saveCache(cache *regionCache, labelRuleVer uint64) {
 }
 
 // InvalidCache invalidates the cache of the corresponding Region in the manager by its Region ID.
-// Since cache misses for Region are more likely when InvalidCache is called, check for existence under a read lock first.
 func (m *Manager) InvalidCache(regionID uint64) {
-	m.RLock()
-	_, ok := m.regions[regionID]
-	m.RUnlock()
-	if !ok {
-		return
-	}
-
 	m.Lock()
 	defer m.Unlock()
+	eviction := m.regionCacheEvictionLocked(regionID)
+	if current, ok := m.regions[regionID]; ok {
+		eviction.epoch = current.region.GetRegionEpoch()
+	}
+	m.cacheInvalidatedVer++
+	eviction.invalidatedVer = m.cacheInvalidatedVer
+	m.evictedRegions.Put(regionID, eviction)
 	m.deleteCacheLocked(regionID)
 }
 
@@ -463,6 +503,7 @@ func (m *Manager) calcRegionAffinityGroupState(region *core.RegionInfo, saveCach
 	if cached, ok := m.regions[region.GetID()]; ok {
 		cache, group = &cached, newGroupState(cached.groupInfo)
 	}
+	lookupVer := m.cacheInvalidatedVer
 	m.RUnlock()
 	if cache == nil || group == nil || cache.affinityVer != group.affinityVer || region != cache.region {
 		labelRuleVer := m.labelRuleVer.Load()
@@ -470,14 +511,8 @@ func (m *Manager) calcRegionAffinityGroupState(region *core.RegionInfo, saveCach
 		failpoint.InjectCall("afterRegionLabelLookup")
 		group = m.GetAffinityGroupState(groupID)
 		if group == nil || group.rangeConflict {
-			if saveCache && cache != nil {
-				m.Lock()
-				if m.labelRuleVer.Load() == labelRuleVer {
-					if current, ok := m.regions[region.GetID()]; ok && current.region == cache.region && !isRegionSnapshotStale(region, current.region) {
-						m.deleteCacheLocked(region.GetID())
-					}
-				}
-				m.Unlock()
+			if saveCache {
+				m.evictRegionCache(region, labelRuleVer, lookupVer)
 			}
 			return nil, false
 		}
@@ -488,7 +523,7 @@ func (m *Manager) calcRegionAffinityGroupState(region *core.RegionInfo, saveCach
 			isAffinity:  group.isRegionAffinity(region),
 		}
 		if saveCache {
-			m.saveCache(cache, labelRuleVer)
+			m.saveCache(cache, labelRuleVer, lookupVer)
 		}
 	}
 
