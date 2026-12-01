@@ -35,6 +35,7 @@ import (
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/pdpb"
@@ -431,6 +432,125 @@ func TestUpdateURLs(t *testing.T) {
 	re.Equal(getURLs([]*pdpb.Member{members[3], members[2]}), cli.GetServiceURLs())
 	cli.updateURLs(members[3:])
 	re.Equal(getURLs([]*pdpb.Member{members[3]}), cli.GetServiceURLs())
+}
+
+func newDiscoveryTestConn(t *testing.T, interceptor grpc.UnaryServerInterceptor) *grpc.ClientConn {
+	t.Helper()
+	listener := bufconn.Listen(1 << 20)
+	server := grpc.NewServer(grpc.UnaryInterceptor(interceptor))
+	pdpb.RegisterPDServer(server, &pdpb.UnimplementedPDServer{})
+	healthpb.RegisterHealthServer(server, health.NewServer())
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		if err := <-serveErr; !errors.Is(err, grpc.ErrServerStopped) {
+			require.NoError(t, err)
+		}
+	})
+
+	conn, err := grpc.NewClient("passthrough:///discovery-test",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		}))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	return conn
+}
+
+func TestGetMembersSharedRPCTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		conn := newDiscoveryTestConn(t, func(ctx context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+			calls.Add(1)
+			timer := time.NewTimer(100 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				return &pdpb.GetMembersResponse{Header: &pdpb.ResponseHeader{ClusterId: 42}}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+		cli := &serviceDiscovery{ctx: t.Context(), option: opt.NewOption()}
+		const endpoint = "http://discovery-test"
+		cli.clientConns.Store(endpoint, conn)
+
+		start := time.Now()
+		shortCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+		defer cancel()
+		firstErr := make(chan error, 1)
+		go func() {
+			_, err := cli.getMembers(shortCtx, endpoint, 500*time.Millisecond)
+			firstErr <- err
+		}()
+		synctest.Wait()
+		require.Equal(t, int32(1), calls.Load())
+
+		secondErr := make(chan error, 1)
+		var members *pdpb.GetMembersResponse
+		go func() {
+			var err error
+			members, err = cli.getMembers(t.Context(), endpoint, 500*time.Millisecond)
+			secondErr <- err
+		}()
+		synctest.Wait()
+		require.ErrorContains(t, <-firstErr, context.DeadlineExceeded.Error())
+		require.Equal(t, 30*time.Millisecond, time.Since(start))
+		require.NoError(t, <-secondErr)
+		require.Equal(t, 100*time.Millisecond, time.Since(start))
+		require.Equal(t, uint64(42), members.GetHeader().GetClusterId())
+		require.Equal(t, int32(1), calls.Load())
+	})
+
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		conn := newDiscoveryTestConn(t, func(ctx context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+			if calls.Add(1) == 1 {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return &pdpb.GetMembersResponse{Header: &pdpb.ResponseHeader{ClusterId: 42}}, nil
+		})
+		cli := &serviceDiscovery{ctx: t.Context(), option: opt.NewOption()}
+		const endpoint = "http://discovery-test"
+		cli.clientConns.Store(endpoint, conn)
+
+		start := time.Now()
+		_, err := cli.getMembers(t.Context(), endpoint, UpdateMemberTimeout)
+		require.ErrorContains(t, err, context.DeadlineExceeded.Error())
+		require.Equal(t, UpdateMemberTimeout, time.Since(start))
+		require.Equal(t, int32(1), calls.Load())
+
+		time.Sleep(UpdateMemberBackOffBaseTime)
+		members, err := cli.getMembers(t.Context(), endpoint, UpdateMemberTimeout)
+		require.Equal(t, int32(2), calls.Load())
+		require.NoError(t, err)
+		require.Equal(t, uint64(42), members.GetHeader().GetClusterId())
+	})
+}
+
+func TestCheckLeaderHealthTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		conn := newDiscoveryTestConn(t, func(ctx context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+			calls.Add(1)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		cli := &serviceDiscovery{option: opt.NewOption()}
+		cli.option.Timeout = 5 * time.Second
+		leader := newPDServiceClient("http://discovery-test", "http://discovery-test", conn, true)
+		cli.leader.Store(leader)
+
+		start := time.Now()
+		cli.checkLeaderHealth(t.Context())
+
+		require.Equal(t, MemberHealthCheckInterval/3, time.Since(start))
+		require.False(t, leader.Available())
+		require.Equal(t, int32(1), calls.Load())
+	})
 }
 
 func TestGRPCDialOption(t *testing.T) {

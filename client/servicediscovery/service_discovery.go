@@ -625,7 +625,7 @@ func (c *serviceDiscovery) memberHealthCheckLoop() {
 }
 
 func (c *serviceDiscovery) checkLeaderHealth(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, c.option.Timeout)
+	ctx, cancel := context.WithTimeout(ctx, min(c.option.Timeout, MemberHealthCheckInterval/3))
 	defer cancel()
 	leader := c.getLeaderServiceClient()
 	leader.checkNetworkAvailable(ctx)
@@ -923,8 +923,8 @@ func (c *serviceDiscovery) updateMember() error {
 }
 
 func (c *serviceDiscovery) getClusterInfo(ctx context.Context, url string, timeout time.Duration) (*pdpb.GetClusterInfoResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	callerCtx, callerCancel := context.WithTimeout(ctx, timeout)
+	defer callerCancel()
 	cc, err := c.GetOrCreateGRPCConn(url)
 	if err != nil {
 		return nil, err
@@ -933,7 +933,10 @@ func (c *serviceDiscovery) getClusterInfo(ctx context.Context, url string, timeo
 	defer func() { metrics.InternalCmdDurationGetClusterInfo.Observe(time.Since(start).Seconds()) }()
 	key := "GetClusterInfo-" + url
 	r := c.flight.DoChan(key, func() (any, error) {
-		return pdpb.NewPDClient(cc).GetClusterInfo(ctx, &pdpb.GetClusterInfoRequest{})
+		// The shared RPC can outlive any one caller's wait.
+		rpcCtx, rpcCancel := context.WithTimeout(c.ctx, timeout)
+		defer rpcCancel()
+		return pdpb.NewPDClient(cc).GetClusterInfo(rpcCtx, &pdpb.GetClusterInfoRequest{})
 	})
 	select {
 	case res := <-r:
@@ -951,16 +954,16 @@ func (c *serviceDiscovery) getClusterInfo(ctx context.Context, url string, timeo
 			return nil, errs.ErrClientGetClusterInfo.Wrap(attachErr).GenWithStackByCause()
 		}
 		return clusterInfo, nil
-	case <-ctx.Done():
-		attachErr := errors.Errorf("error:%s target:%s status:%s", ctx.Err(), cc.Target(), cc.GetState().String())
+	case <-callerCtx.Done():
+		attachErr := errors.Errorf("error:%s target:%s status:%s", callerCtx.Err(), cc.Target(), cc.GetState().String())
 		metrics.InternalCmdFailedDurationGetClusterInfo.Observe(time.Since(start).Seconds())
 		return nil, errs.ErrClientGetClusterInfo.Wrap(attachErr).GenWithStackByCause()
 	}
 }
 
 func (c *serviceDiscovery) getMembers(ctx context.Context, url string, timeout time.Duration) (*pdpb.GetMembersResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	callerCtx, callerCancel := context.WithTimeout(ctx, timeout)
+	defer callerCancel()
 	cc, err := c.GetOrCreateGRPCConn(url)
 	if err != nil {
 		return nil, err
@@ -969,7 +972,9 @@ func (c *serviceDiscovery) getMembers(ctx context.Context, url string, timeout t
 	defer func() { metrics.InternalCmdDurationGetMembers.Observe(time.Since(start).Seconds()) }()
 	key := "GetMembers-" + url
 	r := c.flight.DoChan(key, func() (any, error) {
-		return pdpb.NewPDClient(cc).GetMembers(ctx, &pdpb.GetMembersRequest{})
+		rpcCtx, rpcCancel := context.WithTimeout(c.ctx, timeout)
+		defer rpcCancel()
+		return pdpb.NewPDClient(cc).GetMembers(rpcCtx, &pdpb.GetMembersRequest{})
 	})
 	select {
 	case res := <-r:
@@ -987,8 +992,8 @@ func (c *serviceDiscovery) getMembers(ctx context.Context, url string, timeout t
 			return nil, errs.ErrClientGetMember.Wrap(attachErr).GenWithStackByCause()
 		}
 		return members, nil
-	case <-ctx.Done():
-		attachErr := errors.Errorf("error:%s target:%s status:%s", ctx.Err(), cc.Target(), cc.GetState().String())
+	case <-callerCtx.Done():
+		attachErr := errors.Errorf("error:%s target:%s status:%s", callerCtx.Err(), cc.Target(), cc.GetState().String())
 		metrics.InternalCmdFailedDurationGetMembers.Observe(time.Since(start).Seconds())
 		return nil, errs.ErrClientGetMember.Wrap(attachErr).GenWithStackByCause()
 	}
