@@ -440,20 +440,33 @@ func (c *RuleChecker) canRemoveOrphanBeforeLeaderTransfer(region *core.RegionInf
 		return false
 	}
 
-	// The surviving voters must be able to commit the removal with the old quorum.
 	voters := region.GetVoters()
-	available := 0
+	available, surviving := 0, 0
 	for _, voter := range voters {
 		id := voter.GetId()
-		if id == orphan.GetId() || region.GetDownPeer(id) != nil || region.GetPendingPeer(id) != nil {
+		if region.GetDownPeer(id) != nil || region.GetPendingPeer(id) != nil {
 			continue
 		}
 		store := c.cluster.GetStore(voter.GetStoreId())
 		if store != nil && !store.IsRemoved() && !store.IsPhysicallyDestroyed() && !store.IsDisconnected() {
 			available++
+			if id != orphan.GetId() {
+				surviving++
+			}
 		}
 	}
-	if available <= len(voters)/2 {
+	// The surviving voters must be able to commit the removal with the old quorum.
+	oldQuorum := len(voters)/2 + 1
+	if surviving < oldQuorum {
+		return false
+	}
+	remainingVoters := len(voters)
+	if core.IsVoter(orphan) {
+		remainingVoters--
+	}
+	newQuorum := remainingVoters/2 + 1
+	// Preserve the spare votes while an unavailable voter needs repair.
+	if available < len(voters) && surviving-newQuorum < available-oldQuorum {
 		return false
 	}
 

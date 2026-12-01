@@ -862,6 +862,56 @@ func (suite *ruleCheckerTestSuite) TestFixUniqueLeaderRoleAfterRemovingOrphan() 
 	re.Equal(peers[:3], region.GetVoters())
 	re.True(suite.ruleManager.FitRegionWithoutCache(suite.cluster, region).IsSatisfied())
 	re.Nil(suite.rc.Check(region))
+
+	suite.Run("replace down voter before pruning", func() {
+		re := suite.Require()
+		suite.cluster.SetEnableWitness(false)
+		for _, storeID := range []uint64{5, 6} {
+			suite.cluster.AddLabelsStore(storeID, 1, map[string]string{"store": strconv.FormatUint(storeID, 10)})
+		}
+		re.NoError(suite.ruleManager.SetRule(&placement.Rule{
+			GroupID: placement.DefaultGroupID,
+			ID:      "last-voter",
+			Index:   3,
+			Role:    placement.Voter,
+			Count:   1,
+			LabelConstraints: []placement.LabelConstraint{
+				{Key: "store", Op: placement.In, Values: []string{"5", "6"}},
+			},
+		}))
+
+		suite.cluster.AddLeaderRegionWithRange(2, "", "", 2, 1, 3, 4, 5)
+		region := suite.cluster.GetRegion(2)
+		suite.cluster.SetStoreDown(5)
+		region = region.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: region.GetStorePeer(5), DownSeconds: 60000}}))
+		suite.cluster.PutRegion(region)
+		re.Len(region.GetVoters(), 5)
+		fit := suite.ruleManager.FitRegionWithoutCache(suite.cluster, region)
+		re.Equal([]*metapb.Peer{region.GetStorePeer(4)}, fit.OrphanPeers)
+		re.Equal([]*metapb.Peer{region.GetStorePeer(1)}, fit.RuleFits[0].PeersWithDifferentRole)
+		re.Equal([]*metapb.Peer{region.GetStorePeer(5)}, fit.RuleFits[3].Peers)
+
+		op := suite.rc.Check(region)
+		re.NotNil(op)
+		re.Equal("replace-rule-down-peer", op.Desc())
+		operatorutil.CheckTransferPeer(re, op, operator.OpReplica, 5, 6)
+		operator.ApplyOperator(suite.cluster, op)
+		region = suite.cluster.GetRegion(2).Clone(core.WithDownPeers(nil))
+		suite.cluster.PutRegion(region)
+		re.NotNil(region.GetStoreVoter(4))
+		re.NotNil(region.GetStoreVoter(6))
+		re.Nil(region.GetStorePeer(5))
+
+		op = suite.rc.Check(region)
+		operatorutil.CheckRemovePeer(re, op, 4)
+		operator.ApplyOperator(suite.cluster, op)
+		op = suite.rc.Check(suite.cluster.GetRegion(2))
+		operatorutil.CheckTransferLeader(re, op, 0, 2, 1)
+		operator.ApplyOperator(suite.cluster, op)
+		region = suite.cluster.GetRegion(2)
+		re.True(suite.ruleManager.FitRegionWithoutCache(suite.cluster, region).IsSatisfied())
+		re.Nil(suite.rc.Check(region))
+	})
 }
 
 func (suite *ruleCheckerTestSuite) TestFindAlternativeLeader() {
