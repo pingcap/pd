@@ -341,3 +341,38 @@ func TestSyncStoreLimitConcurrent(t *testing.T) {
 	watcher.refreshStoreRateLimits(finalCfg)
 	re.Equal(finalCfg.StoreLimitVersion, basicCluster.GetStore(1).GetStoreLimit().Version())
 }
+
+func TestSyncStoreLimitDoesNotOverwriteNewerRates(t *testing.T) {
+	re := require.New(t)
+	persistConfig := NewPersistConfig(&Config{Schedule: sc.ScheduleConfig{
+		StoreLimitVersion: storelimit.VersionV1,
+		StoreLimit: map[uint64]sc.StoreLimitConfig{
+			1: {AddPeer: 60, RemovePeer: 60, TransferLeaderIn: 60},
+		},
+	}}, nil)
+	basicCluster := core.NewBasicCluster()
+	limiter := storelimit.NewStoreRateLimit(15 / operator.StoreBalanceBaseTime)
+	basicCluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1}, core.SetStoreLimit(limiter)))
+	watcher := &Watcher{basicCluster: basicCluster, PersistConfig: persistConfig}
+
+	const newerRate = 0.00006
+	// Publish a newer v1 configuration and refresh the limiter after reconcileStoreLimit
+	// has observed the previous version/config, before it applies the v1 reset.
+	persistConfig.reconcileStoreLimit(basicCluster, 1, func() {
+		updated := persistConfig.GetScheduleConfig().Clone()
+		updated.StoreLimit[1] = sc.StoreLimitConfig{
+			AddPeer:          newerRate,
+			RemovePeer:       newerRate,
+			TransferLeaderIn: newerRate,
+		}
+		persistConfig.SetScheduleConfig(updated)
+		watcher.refreshStoreRateLimits(updated)
+	})
+
+	rateLimit, ok := basicCluster.GetStore(1).GetStoreLimit().(*storelimit.StoreRateLimit)
+	re.True(ok)
+	re.Same(limiter, rateLimit)
+	for _, typ := range []storelimit.Type{storelimit.AddPeer, storelimit.RemovePeer, storelimit.TransferLeaderIn} {
+		re.Equal(newerRate/operator.StoreBalanceBaseTime, rateLimit.Rate(typ), typ.String())
+	}
+}

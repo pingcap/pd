@@ -204,17 +204,12 @@ func resetStoreRateLimit(limit *storelimit.StoreRateLimit, storeID uint64, cfg *
 	limit.Reset(storeLimit.TransferLeaderIn/operator.StoreBalanceBaseTime, storelimit.TransferLeaderIn)
 }
 
-func syncStoreLimitInPlace(store *core.StoreInfo, cfg *sc.ScheduleConfig) bool {
-	limit := store.GetStoreLimit()
-	if normalizeStoreLimitVersion(cfg.StoreLimitVersion) == storelimit.VersionV2 {
-		return limit != nil && limit.Version() == storelimit.VersionV2
+func (o *PersistConfig) refreshStoreRateLimit(limit *storelimit.StoreRateLimit, storeID uint64) {
+	for _, typ := range []storelimit.Type{storelimit.AddPeer, storelimit.RemovePeer, storelimit.TransferLeaderIn} {
+		limit.Refresh(typ, func() float64 {
+			return o.PeekStoreLimitByType(storeID, typ) / operator.StoreBalanceBaseTime
+		})
 	}
-	rateLimit, ok := limit.(*storelimit.StoreRateLimit)
-	if !ok {
-		return false
-	}
-	resetStoreRateLimit(rateLimit, store.GetID(), cfg)
-	return true
 }
 
 func syncStoreLimitOnClone(store *core.StoreInfo, cfg *sc.ScheduleConfig) {
@@ -238,8 +233,11 @@ func syncStoreLimitOnClone(store *core.StoreInfo, cfg *sc.ScheduleConfig) {
 func (o *PersistConfig) NewStoreLimitOption() core.StoreCreateOption {
 	return func(store *core.StoreInfo) {
 		cfg := o.GetScheduleConfig()
-		if syncStoreLimitInPlace(store, cfg) {
-			return
+		if normalizeStoreLimitVersion(cfg.StoreLimitVersion) != storelimit.VersionV2 {
+			if rateLimit, ok := store.GetStoreLimit().(*storelimit.StoreRateLimit); ok {
+				resetStoreRateLimit(rateLimit, store.GetID(), cfg)
+				return
+			}
 		}
 		syncStoreLimitOnClone(store, cfg)
 	}
@@ -257,12 +255,27 @@ func (o *PersistConfig) SyncStoreLimitOption() core.StoreCreateOption {
 // SyncStoreLimit reconciles a store's limiter in basicCluster with the latest
 // schedule configuration.
 func (o *PersistConfig) SyncStoreLimit(basicCluster *core.BasicCluster, storeID uint64) {
+	o.reconcileStoreLimit(basicCluster, storeID, nil)
+}
+
+func (o *PersistConfig) reconcileStoreLimit(basicCluster *core.BasicCluster, storeID uint64, beforeApply func()) {
 	store := basicCluster.GetStore(storeID)
 	if store == nil {
 		return
 	}
-	cfg := o.GetScheduleConfig()
-	if syncStoreLimitInPlace(store, cfg) {
+	targetVersion := normalizeStoreLimitVersion(o.GetStoreLimitVersion())
+	if beforeApply != nil {
+		beforeApply()
+	}
+	if targetVersion == storelimit.VersionV2 {
+		if limit := store.GetStoreLimit(); limit != nil && limit.Version() == storelimit.VersionV2 {
+			return
+		}
+		basicCluster.PutStore(store, o.SyncStoreLimitOption())
+		return
+	}
+	if rateLimit, ok := store.GetStoreLimit().(*storelimit.StoreRateLimit); ok {
+		o.refreshStoreRateLimit(rateLimit, storeID)
 		return
 	}
 	basicCluster.PutStore(store, o.SyncStoreLimitOption())
@@ -270,7 +283,16 @@ func (o *PersistConfig) SyncStoreLimit(basicCluster *core.BasicCluster, storeID 
 
 func (cw *Watcher) refreshStoreRateLimits(cfg *sc.ScheduleConfig) {
 	for _, store := range cw.basicCluster.GetStores() {
-		if syncStoreLimitInPlace(store, cfg) {
+		if normalizeStoreLimitVersion(cfg.StoreLimitVersion) == storelimit.VersionV2 {
+			if limit := store.GetStoreLimit(); limit != nil && limit.Version() == storelimit.VersionV2 {
+				continue
+			}
+		} else if rateLimit, ok := store.GetStoreLimit().(*storelimit.StoreRateLimit); ok {
+			if cw.PersistConfig != nil {
+				cw.refreshStoreRateLimit(rateLimit, store.GetID())
+			} else {
+				resetStoreRateLimit(rateLimit, store.GetID(), cfg)
+			}
 			continue
 		}
 		cw.basicCluster.PutStore(store, func(s *core.StoreInfo) {
