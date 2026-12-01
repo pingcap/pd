@@ -28,6 +28,8 @@ import (
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
+	"github.com/tikv/pd/pkg/core/storelimit"
+	"github.com/tikv/pd/pkg/utils/syncutil"
 )
 
 const (
@@ -87,7 +89,41 @@ type Operator struct {
 	additionalInfos  opAdditionalInfo
 	ApproximateSize  int64
 	timeout          time.Duration
+<<<<<<< HEAD
 	influence        *OpInfluence
+=======
+	influence        atomic.Pointer[OpInfluence]
+	// needStoreHealthCheck marks whether the in-progress check should also
+	// reject a target store that has become unhealthy mid-execution. It is
+	// not set at creation time; callers opt in after the operator is built
+	// (see SetStoreHealthCheck), similar to additionalInfos.
+	needStoreHealthCheck atomic.Bool
+	// limitCharged records store-limit tokens this operator actually took.
+	// A refund deletes the record under limitChargeMu, so each token is
+	// acknowledged once. The same lock covers Take and the record, so removal
+	// cannot ack a token that was taken but not yet recorded. An urgent
+	// operator can still run after Take returns false.
+	limitChargeMu syncutil.Mutex
+	limitCharged  map[storeLimitCharge]struct{}
+}
+
+type storeLimitCharge struct {
+	storeID uint64
+	typ     storelimit.Type
+}
+
+// SetStoreHealthCheck marks whether the operator's in-progress steps should
+// additionally reject a target store that has become unhealthy. It can be
+// called at any time after the operator is created.
+func (o *Operator) SetStoreHealthCheck(need bool) {
+	o.needStoreHealthCheck.Store(need)
+}
+
+// NeedStoreHealthCheck returns whether the operator's in-progress steps
+// should additionally reject a target store that has become unhealthy.
+func (o *Operator) NeedStoreHealthCheck() bool {
+	return o.needStoreHealthCheck.Load()
+>>>>>>> a7beaca694 (operator: refund only a store-limit token that was taken (#11746))
 }
 
 // NewOperator creates a new operator.
@@ -408,6 +444,48 @@ func (o *Operator) ConfVerChanged(region *core.RegionInfo) (total uint64) {
 // SetPriorityLevel sets the priority level for operator.
 func (o *Operator) SetPriorityLevel(level constant.PriorityLevel) {
 	o.level = level
+}
+
+// takeStoreLimit takes one store-limit token. The charge lock covers Take and
+// the record, so removal cannot refund between them. stillRunning is called
+// under that lock and must not acquire it again. If the operator is already
+// gone, the token is refunded here and left unrecorded, so removal does not
+// refund it a second time.
+func (o *Operator) takeStoreLimit(limit storelimit.StoreLimit, storeID uint64, cost int64, typ storelimit.Type, stillRunning func() bool) {
+	o.limitChargeMu.Lock()
+	defer o.limitChargeMu.Unlock()
+	if !limit.Take(cost, typ, o.GetPriorityLevel()) {
+		return
+	}
+	if !stillRunning() {
+		limit.Ack(cost, typ)
+		return
+	}
+	if o.limitCharged == nil {
+		o.limitCharged = make(map[storeLimitCharge]struct{})
+	}
+	o.limitCharged[storeLimitCharge{storeID: storeID, typ: typ}] = struct{}{}
+}
+
+// consumeStoreLimitCharge takes ownership of one recorded refund.
+func (o *Operator) consumeStoreLimitCharge(storeID uint64, typ storelimit.Type) bool {
+	o.limitChargeMu.Lock()
+	defer o.limitChargeMu.Unlock()
+	key := storeLimitCharge{storeID: storeID, typ: typ}
+	if _, ok := o.limitCharged[key]; !ok {
+		return false
+	}
+	delete(o.limitCharged, key)
+	return true
+}
+
+func (o *Operator) restoreStoreLimitCharge(storeID uint64, typ storelimit.Type) {
+	o.limitChargeMu.Lock()
+	defer o.limitChargeMu.Unlock()
+	if o.limitCharged == nil {
+		o.limitCharged = make(map[storeLimitCharge]struct{})
+	}
+	o.limitCharged[storeLimitCharge{storeID: storeID, typ: typ}] = struct{}{}
 }
 
 // GetPriorityLevel gets the priority level.
