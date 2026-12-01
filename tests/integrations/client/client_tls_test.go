@@ -28,7 +28,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gogo/protobuf/proto"
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/client/pkg/v3/transport"
 	"google.golang.org/grpc"
@@ -137,7 +136,7 @@ func TestTLSWatchServerClose(t *testing.T) {
 				Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 42}, Name: "tls-shutdown", State: keyspacepb.KeyspaceState_ENABLED,
 				Config: map[string]string{"watch-test-payload": value},
 			}
-			data, err := proto.Marshal(meta)
+			data, err := meta.Marshal()
 			re.NoError(err)
 			_, err = srv.GetClient().Put(ctx, keypath.KeyspaceMetaPath(meta.GetId()), string(data))
 			re.NoError(err)
@@ -150,7 +149,7 @@ func TestTLSWatchServerClose(t *testing.T) {
 			streams := []struct {
 				method  string
 				stream  grpc.ClientStream
-				message proto.Message
+				message any
 			}{
 				{"/keyspacepb.Keyspace/WatchKeyspaces", keyspaces, &keyspacepb.WatchKeyspacesResponse{}},
 				{"/pdpb.PD/WatchGlobalConfig", configs, &pdpb.WatchGlobalConfigResponse{}},
