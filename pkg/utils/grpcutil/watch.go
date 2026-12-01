@@ -67,38 +67,33 @@ func forwardEtcdWatchAttempt(ctx context.Context, client *clientv3.Client, key s
 		// Retain the creation cursor before any event can pause the pump.
 		*revision = created.Header.Revision + 1
 	}
-	responses := make(chan clientv3.WatchResponse, 1)
-	canReload := slices.Contains(metadata.ValueFromIncomingContext(ctx, WatchCompactionRecoveryMetadataKey), "true")
+	responses := watch
 	// Read paused only after responses closes, which joins the pump.
 	var paused bool
-	go func() {
-		defer close(responses)
-		defer cancel()
-		for response := range watch {
-			select {
-			case responses <- response:
-			case <-watchCtx.Done():
-				return
-			default:
-				if !canReload {
-					select {
-					case responses <- response:
-						continue
-					case <-watchCtx.Done():
-						return
-					}
+	if slices.Contains(metadata.ValueFromIncomingContext(ctx, WatchCompactionRecoveryMetadataKey), "true") {
+		buffered := make(chan clientv3.WatchResponse, 1)
+		responses = buffered
+		go func() {
+			defer close(buffered)
+			defer cancel()
+			for response := range watch {
+				select {
+				case buffered <- response:
+				case <-watchCtx.Done():
+					return
+				default:
+					paused = true
+					return
 				}
-				paused = true
-				return
 			}
-		}
-	}()
-	defer func() {
-		cancel()
-		// Join even if Send failed, without retaining the queued response.
-		for range responses {
-		}
-	}()
+		}()
+		defer func() {
+			cancel()
+			// Join even if Send failed, without retaining the queued response.
+			for range buffered {
+			}
+		}()
+	}
 	for response := range responses {
 		watchErr := response.Err()
 		if response.CompactRevision != 0 && *revision > response.CompactRevision {

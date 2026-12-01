@@ -110,10 +110,25 @@ func (s *observedWatchStream) RecvMsg(message any) error {
 }
 
 func TestWatchResumesAfterConnectionLoss(t *testing.T) {
-	for _, name := range []string{"before first event", "between historical batches", "compacted while disconnected"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		history   bool
+		compacted bool
+		legacy    bool
+	}{
+		{name: "before first event"},
+		{name: "between historical batches", history: true},
+		{name: "compacted while disconnected", compacted: true},
+		{name: "legacy before first event", legacy: true},
+		{name: "legacy between historical batches", history: true, legacy: true},
+		{name: "legacy compacted while disconnected", compacted: true, legacy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			re := require.New(t)
 			service, ctx := newWatchTestService(t, 30*time.Second)
+			if tc.legacy {
+				ctx = metadata.NewIncomingContext(ctx, nil)
+			}
 			client := service.manager.client
 			var revisions []int64
 			write := func() {
@@ -123,7 +138,7 @@ func TestWatchResumesAfterConnectionLoss(t *testing.T) {
 				revisions = append(revisions, response.Header.Revision)
 			}
 			var startRevision int64
-			if name == "between historical batches" {
+			if tc.history {
 				// etcd sends at most 1000 historical revisions in one batch.
 				for range 1002 {
 					write()
@@ -193,20 +208,20 @@ func TestWatchResumesAfterConnectionLoss(t *testing.T) {
 			}
 			re.NoError(connection.Load().Close())
 			write()
-			if name == "compacted while disconnected" {
+			if tc.compacted {
 				write()
 				_, err := client.Compact(ctx, revisions[len(revisions)-1])
 				re.NoError(err)
 			}
 			close(resume)
 			err = receiveWatch(t, ctx, result)
-			if name == "compacted while disconnected" {
+			if tc.compacted {
 				re.ErrorIs(err, rpctypes.ErrCompacted)
 			} else {
 				re.ErrorIs(err, completed)
 			}
 			re.GreaterOrEqual(attempts.Load(), int64(2))
-			if name == "compacted while disconnected" {
+			if tc.compacted {
 				re.Empty(events)
 				re.NotNil(compacted)
 				re.Equal(meta_storagepb.ErrorType_DATA_COMPACTED, compacted.Header.Error.Type)
