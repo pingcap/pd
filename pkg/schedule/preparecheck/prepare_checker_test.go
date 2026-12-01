@@ -60,6 +60,40 @@ func TestRunIfPrepared(t *testing.T) {
 	re.False(ran)
 }
 
+func TestRunIfPreparedDoesNotWaitForReset(t *testing.T) {
+	checker := NewChecker(func() (int, error) { return 0, nil })
+	checker.SetPrepared()
+	resetStarted := make(chan struct{})
+	finishReset := make(chan struct{})
+	resetDone := make(chan struct{})
+	go func() {
+		checker.ResetPreparedAndRun(func() {
+			close(resetStarted)
+			<-finishReset
+		})
+		close(resetDone)
+	}()
+	<-resetStarted
+
+	result := make(chan bool, 1)
+	finished := make(chan struct{})
+	go func() {
+		result <- checker.RunIfPrepared(func() {})
+		close(finished)
+	}()
+	defer func() {
+		close(finishReset)
+		<-resetDone
+		<-finished
+	}()
+	select {
+	case ran := <-result:
+		require.False(t, ran)
+	case <-time.After(time.Second):
+		t.Fatal("dispatch waited for the cache reset")
+	}
+}
+
 func TestResetPreparedAndRunFencesPrepareCheck(t *testing.T) {
 	re := require.New(t)
 	var resetFinished atomic.Bool

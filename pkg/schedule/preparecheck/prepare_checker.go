@@ -131,13 +131,16 @@ func (checker *Checker) IsPrepared() bool {
 	return checker.prepared
 }
 
-// RunIfPrepared runs fn while the checker remains prepared.
+// RunIfPrepared runs fn while the checker remains prepared, skipping work if a
+// preparation check or reset holds the write lock.
 // fn runs under the read lock and must not re-enter locking methods on this checker.
 func (checker *Checker) RunIfPrepared(fn func()) bool {
 	if checker == nil {
 		return false
 	}
-	checker.RLock()
+	if !checker.TryRLock() {
+		return false
+	}
 	defer checker.RUnlock()
 	if !checker.prepared {
 		return false

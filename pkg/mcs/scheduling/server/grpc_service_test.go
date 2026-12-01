@@ -21,7 +21,9 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,6 +46,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/affinity"
 	sc "github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/hbstream"
+	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/keypath"
@@ -252,6 +255,78 @@ func TestAskBatchSplitRejectsAffinityAutoSplit(t *testing.T) {
 	})
 	re.NoError(err)
 	re.Contains(resp.GetHeader().GetError().GetMessage(), "cannot split affinity region")
+}
+
+func TestRegionHeartbeatsDoNotWaitForPrepareCount(t *testing.T) {
+	re := require.New(t)
+	_, cluster, _ := newTestSchedulingServiceForSplit(t, false)
+	coordinator := cluster.GetCoordinator()
+	checker := coordinator.GetPrepareChecker()
+	checker.SetPrepared()
+	region := newAffinitySplitTestRegion().Clone(core.WithStartKey(nil), core.WithEndKey(nil), core.SetSource(core.Heartbeat))
+	cluster.PutRegion(region)
+	op := operator.NewTestOperator(region.GetID(), region.GetRegionEpoch(), operator.OpLeader,
+		operator.TransferLeader{FromStore: 1, ToStore: 2})
+	re.True(coordinator.GetOperatorController().AddOperator(op))
+	streams := coordinator.GetHeartbeatStreams()
+	re.NotNil(streams.PopMsg())
+	cluster.ResetPreparedAndResetRegionCache()
+
+	countStarted := make(chan struct{})
+	started := sync.OnceFunc(func() { close(countStarted) })
+	releaseCount := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseCount) })
+	pd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		started()
+		<-releaseCount
+		_, _ = fmt.Fprint(w, `{"count":1}`)
+	}))
+	t.Cleanup(pd.Close)
+	t.Cleanup(release)
+	cluster.backendAddress = pd.URL
+	cluster.httpClient = pd.Client()
+	checkDone := make(chan struct{})
+	go func() {
+		checker.Check(cluster.BasicCluster)
+		close(checkDone)
+	}()
+	t.Cleanup(func() { release(); <-checkDone })
+	<-countStarted
+
+	heartbeatDone := make(chan error, 1)
+	heartbeatFinished := make(chan struct{})
+	go func() {
+		err := cluster.HandleRegionHeartbeat(region)
+		if err == nil {
+			err = cluster.HandleRegionHeartbeat(region.Clone(core.SetApproximateSize(6), core.SetSource(core.Heartbeat)))
+		}
+		heartbeatDone <- err
+		close(heartbeatFinished)
+	}()
+	t.Cleanup(func() { release(); <-heartbeatFinished })
+	select {
+	case err := <-heartbeatDone:
+		re.NoError(err)
+	case <-time.After(time.Second):
+		t.Fatal("region heartbeat waited for the PD count request")
+	}
+	select {
+	case <-checkDone:
+		t.Fatal("PD count request finished before the heartbeats")
+	default:
+	}
+	re.Equal(int64(6), cluster.GetRegion(region.GetID()).GetApproximateSize())
+	re.Nil(streams.PopMsg(), "unprepared heartbeats must not dispatch the existing operator")
+	re.Same(op, coordinator.GetOperatorController().GetOperator(region.GetID()))
+
+	// This fixture does not run the background subtree updater.
+	cluster.CheckAndPutSubTree(cluster.GetRegion(region.GetID()))
+	cluster.UpdateAllStoreStatus()
+	release()
+	<-checkDone
+	re.True(checker.Check(cluster.BasicCluster))
+	re.NoError(cluster.HandleRegionHeartbeat(region))
+	re.NotNil(streams.PopMsg(), "dispatch must resume after preparation")
 }
 
 func TestRegionHeartbeatRecoversAffinitySplitAfterSchedulingResumes(t *testing.T) {
