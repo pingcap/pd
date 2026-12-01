@@ -27,10 +27,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
@@ -123,6 +125,128 @@ func (m *MockResourceGroupProvider) Get(ctx context.Context, key []byte, opts ..
 func (m *MockResourceGroupProvider) Put(ctx context.Context, key []byte, value []byte, opts ...opt.MetaStorageOption) (*meta_storagepb.PutResponse, error) {
 	args := m.Called(ctx, key, value, opts)
 	return args.Get(0).(*meta_storagepb.PutResponse), args.Error(1)
+}
+
+func TestWatchCompactionReloadsControllerState(t *testing.T) {
+	for _, failReload := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reload failure=%t", failReload), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				re := require.New(t)
+				ctx := t.Context()
+				provider := &MockResourceGroupProvider{}
+				initial := DefaultConfig()
+				initialData, err := json.Marshal(initial)
+				re.NoError(err)
+				initialResponse := &meta_storagepb.GetResponse{
+					Header: &meta_storagepb.ResponseHeader{Revision: 10},
+					Kvs:    []*meta_storagepb.KeyValue{{Value: initialData}},
+				}
+				provider.On("Get", mock.Anything, []byte(controllerConfigPath), mock.Anything).Return(initialResponse, nil).Twice()
+				updated := DefaultConfig()
+				updated.RUVersionPolicy = &RUVersionPolicy{Default: 2}
+				updatedData, err := json.Marshal(updated)
+				re.NoError(err)
+				provider.On("Get", mock.Anything, []byte(controllerConfigPath), mock.Anything).Return(&meta_storagepb.GetResponse{
+					Header: &meta_storagepb.ResponseHeader{Revision: 20},
+					Kvs:    []*meta_storagepb.KeyValue{{Value: updatedData}},
+				}, nil).Once()
+				provider.On("AcquireTokenBuckets", mock.Anything, mock.Anything).Return([]*rmpb.TokenBucketResponse(nil), nil)
+				group := func(name string, priority uint32) *rmpb.ResourceGroup {
+					return &rmpb.ResourceGroup{Name: name, Mode: rmpb.GroupMode_RUMode, Priority: priority,
+						RUSettings: &rmpb.GroupRequestUnitSettings{RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 1000000}}}}
+				}
+				controller, err := NewResourceGroupController(ctx, 1, provider, nil, constants.NullKeyspaceID)
+				re.NoError(err)
+				for _, name := range []string{defaultResourceGroupName, "changed", "deleted", "revived"} {
+					provider.On("GetResourceGroup", mock.Anything, name, mock.Anything).Return(group(name, 1), nil)
+					cached, err := controller.tryGetResourceGroupController(ctx, name, false)
+					re.NoError(err)
+					if name == "revived" {
+						cached.tombstone.Store(true)
+					}
+				}
+				if failReload {
+					provider.On("LoadResourceGroups", mock.Anything).Return([]*rmpb.ResourceGroup(nil), int64(0), errors.New("snapshot unavailable")).Once()
+				}
+				provider.On("LoadResourceGroups", mock.Anything).Return([]*rmpb.ResourceGroup{
+					group(defaultResourceGroupName, 1), group("changed", 8), group("revived", 8), group("uncached", 8),
+				}, int64(20), nil).Once()
+				meta, configs := make(chan *metastorage.WatchResponse, 1), make(chan *metastorage.WatchResponse, 1)
+				nextMeta, nextConfigs := make(chan *metastorage.WatchResponse, 1), make(chan *metastorage.WatchResponse, 1)
+				prefix := pd.GroupSettingsPathPrefixBytes(constants.NullKeyspaceID)
+				watchOptions := func(revision int64) any {
+					return mock.MatchedBy(func(options []opt.MetaStorageOption) bool {
+						op := &opt.MetaStorageOp{}
+						for _, option := range options {
+							option(op)
+						}
+						return op.Revision == revision
+					})
+				}
+				var metaRevision, configRevision int64
+				var resumedContexts []context.Context
+				captureWatch := func(revision *int64) func(mock.Arguments) {
+					return func(args mock.Arguments) {
+						op := &opt.MetaStorageOp{}
+						for _, option := range args.Get(2).([]opt.MetaStorageOption) {
+							option(op)
+						}
+						*revision = op.Revision
+						resumedContexts = append(resumedContexts, args.Get(0).(context.Context))
+					}
+				}
+				provider.On("Watch", mock.Anything, prefix, watchOptions(0)).Return(meta, nil).Once()
+				provider.On("Watch", mock.Anything, pd.ControllerConfigPathPrefixBytes, watchOptions(10)).Return(configs, nil).Once()
+				provider.On("Watch", mock.Anything, prefix, mock.Anything).Run(captureWatch(&metaRevision)).Return(nextMeta, nil).Once()
+				provider.On("Watch", mock.Anything, pd.ControllerConfigPathPrefixBytes, mock.Anything).Run(captureWatch(&configRevision)).Return(nextConfigs, nil).Once()
+				controller.Start(ctx)
+				defer func() { re.NoError(controller.Stop()) }()
+				synctest.Wait()
+				meta <- &metastorage.WatchResponse{CompactRevision: 15}
+				configs <- &metastorage.WatchResponse{CompactRevision: 15}
+				close(meta)
+				close(configs)
+				synctest.Wait()
+				time.Sleep(watchRetryInterval)
+				synctest.Wait()
+				if failReload {
+					cached, ok := controller.loadGroupController("changed")
+					re.True(ok)
+					re.Equal(uint32(1), cached.getMeta().Priority, "failed snapshots must preserve cached state")
+					time.Sleep(watchRetryInterval)
+					synctest.Wait()
+				}
+				for _, name := range []string{"changed", "revived"} {
+					cached, ok := controller.loadGroupController(name)
+					re.True(ok)
+					re.Equal(uint32(8), cached.getMeta().Priority)
+					re.False(cached.tombstone.Load())
+				}
+				deleted, ok := controller.loadGroupController("deleted")
+				re.True(ok)
+				re.True(deleted.tombstone.Load())
+				_, ok = controller.loadGroupController("uncached")
+				re.False(ok, "snapshot reload must preserve lazy cache population")
+				re.Equal(RUVersion(2), controller.GetRUVersion())
+				re.Equal(int64(21), metaRevision)
+				re.Equal(int64(21), configRevision)
+				for _, watchCtx := range resumedContexts {
+					md, _ := metadata.FromOutgoingContext(watchCtx)
+					re.Equal([]string{"true"}, md.Get("pd-watch-compaction-recovery"))
+				}
+				data, err := proto.Marshal(group("changed", 16))
+				re.NoError(err)
+				nextMeta <- &metastorage.WatchResponse{Events: []*meta_storagepb.Event{{
+					Type: meta_storagepb.Event_PUT, Kv: &meta_storagepb.KeyValue{Value: data, ModRevision: 21},
+				}}}
+				synctest.Wait()
+				cached, ok := controller.loadGroupController("changed")
+				re.True(ok)
+				re.Equal(uint32(16), cached.getMeta().Priority, "updates after the snapshot must still apply")
+				provider.AssertExpectations(t)
+			})
+		})
+	}
 }
 
 func TestSendTokenBucketRequestsStopsWhenContextIsCanceled(t *testing.T) {

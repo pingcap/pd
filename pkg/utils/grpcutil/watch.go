@@ -16,15 +16,20 @@ package grpcutil
 
 import (
 	"context"
+	"slices"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/pingcap/errors"
 )
 
-// ForwardEtcdWatch forwards complete responses synchronously. A slow sender
-// pauses its native etcd subscription and resumes after the last delivered
-// revision, while the client continues serving other subscriptions.
+// WatchCompactionRecoveryMetadataKey matches the PD client's watch capability.
+const WatchCompactionRecoveryMetadataKey = "pd-watch-compaction-recovery"
+
+// ForwardEtcdWatch forwards complete responses synchronously. Consumers that
+// advertise compaction recovery can pause a slow subscription and replay after
+// the last delivered revision. Legacy consumers retain their native subscription.
 func ForwardEtcdWatch(ctx context.Context, client *clientv3.Client, key string, revision int64, send func(clientv3.WatchResponse, error) error, opts ...clientv3.OpOption) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -63,6 +68,7 @@ func forwardEtcdWatchAttempt(ctx context.Context, client *clientv3.Client, key s
 		*revision = created.Header.Revision + 1
 	}
 	responses := make(chan clientv3.WatchResponse, 1)
+	canReload := slices.Contains(metadata.ValueFromIncomingContext(ctx, WatchCompactionRecoveryMetadataKey), "true")
 	// Read paused only after responses closes, which joins the pump.
 	var paused bool
 	go func() {
@@ -74,6 +80,14 @@ func forwardEtcdWatchAttempt(ctx context.Context, client *clientv3.Client, key s
 			case <-watchCtx.Done():
 				return
 			default:
+				if !canReload {
+					select {
+					case responses <- response:
+						continue
+					case <-watchCtx.Done():
+						return
+					}
+				}
 				paused = true
 				return
 			}

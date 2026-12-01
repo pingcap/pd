@@ -33,12 +33,14 @@ import (
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/kvproto/pkg/meta_storagepb"
 
 	bs "github.com/tikv/pd/pkg/basicserver"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/grpcutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 )
@@ -69,6 +71,7 @@ func newWatchTestService(t *testing.T, timeout time.Duration) (*Service, context
 	t.Cleanup(cleanup)
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	t.Cleanup(cancel)
+	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs(grpcutil.WatchCompactionRecoveryMetadataKey, "true"))
 	return &Service{ctx: ctx, manager: &Manager{srv: &watchServingServer{}, client: client}}, ctx
 }
 
@@ -268,13 +271,20 @@ func TestWatchPreservesRevisionAndPreviousValue(t *testing.T) {
 }
 
 func TestWatchSlowConsumerPreservesEvents(t *testing.T) {
-	for _, compacted := range []bool{false, true} {
-		t.Run("compacted="+strconv.FormatBool(compacted), func(t *testing.T) {
+	for _, mode := range []string{"replay", "replay compacted", "legacy compacted"} {
+		t.Run(mode, func(t *testing.T) {
 			re := require.New(t)
 			service, ctx := newWatchTestService(t, 30*time.Second)
+			legacy := mode == "legacy compacted"
+			compacted := mode != "replay"
+			if legacy {
+				ctx = metadata.NewIncomingContext(ctx, nil)
+			}
 			client := service.manager.client
 			var streams atomic.Int64
 			paused := make(chan struct{})
+			const watchers, slowWatchers, updates = 32, 16, 256
+			upstreamCaughtUp := make(chan struct{}, watchers)
 			var pauseOnce sync.Once
 			watchClient, err := clientv3.New(clientv3.Config{
 				Endpoints: client.Endpoints(), DialTimeout: 5 * time.Second,
@@ -288,6 +298,13 @@ func TestWatchSlowConsumerPreservesEvents(t *testing.T) {
 						if response.Canceled && response.WatchId < 16 {
 							pauseOnce.Do(func() { close(paused) })
 						}
+						if legacy {
+							for _, event := range response.Events {
+								if string(event.Kv.Value) == strconv.Itoa(updates-1) {
+									upstreamCaughtUp <- struct{}{}
+								}
+							}
+						}
 					}}, nil
 				})},
 			})
@@ -296,7 +313,6 @@ func TestWatchSlowConsumerPreservesEvents(t *testing.T) {
 			put, err := client.Put(ctx, "/ms/watch/slow", "0")
 			re.NoError(err)
 			service.manager.client = watchClient
-			const watchers, slowWatchers, updates = 32, 16, 256
 			started, caughtUp := make(chan struct{}, watchers), make(chan int, watchers)
 			released := make(chan struct{})
 			var release sync.Once
@@ -344,7 +360,19 @@ func TestWatchSlowConsumerPreservesEvents(t *testing.T) {
 				_, err := client.Put(ctx, "/ms/watch/slow", strconv.Itoa(i))
 				re.NoError(err)
 			}
-			receiveWatch(t, ctx, paused)
+			if legacy {
+				// Compaction cannot invalidate events already buffered by the native client.
+				for range watchers {
+					receiveWatch(t, ctx, upstreamCaughtUp)
+				}
+				select {
+				case <-paused:
+					t.Fatal("legacy subscription was canceled under backpressure")
+				default:
+				}
+			} else {
+				receiveWatch(t, ctx, paused)
+			}
 			for range watchers - slowWatchers {
 				index := receiveWatch(t, ctx, caughtUp)
 				re.GreaterOrEqual(index, slowWatchers, "healthy senders must catch up while slow senders are blocked")
@@ -358,7 +386,7 @@ func TestWatchSlowConsumerPreservesEvents(t *testing.T) {
 				re.NoError(err)
 			}
 			release.Do(func() { close(released) })
-			if compacted {
+			if compacted && !legacy {
 				for range slowWatchers {
 					err := receiveWatch(t, ctx, results)
 					re.ErrorIs(err, rpctypes.ErrCompacted)
@@ -377,7 +405,7 @@ func TestWatchSlowConsumerPreservesEvents(t *testing.T) {
 				re.ErrorIs(err, completed)
 			}
 			for index, received := range events {
-				if compacted && index < slowWatchers {
+				if compacted && !legacy && index < slowWatchers {
 					response := compactedResponses[index]
 					re.NotNil(response)
 					re.Equal(meta_storagepb.ErrorType_DATA_COMPACTED, response.Header.GetError().GetType())

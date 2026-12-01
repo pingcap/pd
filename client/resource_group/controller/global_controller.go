@@ -39,6 +39,7 @@ import (
 	"github.com/tikv/pd/client/clients/metastorage"
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/opt"
+	"github.com/tikv/pd/client/pkg/utils/grpcutil"
 	"github.com/tikv/pd/client/resource_group/controller/metrics"
 )
 
@@ -198,7 +199,7 @@ func NewResourceGroupController(
 	keyspaceID uint32,
 	opts ...ResourceControlCreateOption,
 ) (*ResourceGroupsController, error) {
-	config, err := loadServerConfig(ctx, provider)
+	config, _, err := loadServerConfig(ctx, provider)
 	if err != nil {
 		return nil, err
 	}
@@ -229,23 +230,23 @@ func NewResourceGroupController(
 	return controller, nil
 }
 
-func loadServerConfig(ctx context.Context, provider ResourceGroupProvider) (*Config, error) {
+func loadServerConfig(ctx context.Context, provider ResourceGroupProvider) (*Config, int64, error) {
 	resp, err := provider.Get(ctx, []byte(controllerConfigPath))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	config := DefaultConfig()
 	defer config.Adjust()
 	kvs := resp.GetKvs()
 	if len(kvs) == 0 {
 		log.Warn("[resource group controller] server does not save config, load config failed")
-		return config, nil
+		return config, resp.GetHeader().GetRevision(), nil
 	}
 	err = json.Unmarshal(kvs[0].GetValue(), config)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return config, nil
+	return config, resp.GetHeader().GetRevision(), nil
 }
 
 // GetConfig returns the config of controller.
@@ -333,16 +334,17 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 			}
 		})
 		var watchMetaChannel, watchConfigChannel chan *metastorage.WatchResponse
+		watchCtx := grpcutil.WithWatchCompactionRecovery(c.loopCtx)
 		if !c.ruConfig.isSingleGroupByKeyspace {
 			// Use WithPrevKV() to get the previous key-value pair when get Delete Event.
 			prefix := pd.GroupSettingsPathPrefixBytes(c.keyspaceID)
-			watchMetaChannel, err = c.provider.Watch(ctx, prefix, opt.WithPrefix(), opt.WithPrevKV())
+			watchMetaChannel, err = c.provider.Watch(watchCtx, prefix, opt.WithPrefix(), opt.WithPrevKV())
 			if err != nil {
 				log.Warn("watch resource group meta failed", zap.Error(err))
 			}
 		}
 
-		watchConfigChannel, err = c.provider.Watch(ctx, pd.ControllerConfigPathPrefixBytes, opt.WithRev(cfgRevision))
+		watchConfigChannel, err = c.provider.Watch(watchCtx, pd.ControllerConfigPathPrefixBytes, opt.WithRev(cfgRevision))
 		if err != nil {
 			log.Warn("watch resource group config failed", zap.Error(err))
 		}
@@ -362,9 +364,12 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 				}
 			case <-watchRetryTimer.C:
 				if !c.ruConfig.isSingleGroupByKeyspace && watchMetaChannel == nil {
-					// Use WithPrevKV() to get the previous key-value pair when get Delete Event.
-					prefix := pd.GroupSettingsPathPrefixBytes(c.keyspaceID)
-					watchMetaChannel, err = c.provider.Watch(ctx, prefix, opt.WithPrefix(), opt.WithPrevKV())
+					var revision int64
+					revision, err = c.reloadResourceGroupMeta(c.loopCtx)
+					if err == nil {
+						prefix := pd.GroupSettingsPathPrefixBytes(c.keyspaceID)
+						watchMetaChannel, err = c.provider.Watch(watchCtx, prefix, opt.WithPrefix(), opt.WithPrevKV(), opt.WithRev(revision+1))
+					}
 					if err != nil {
 						log.Warn("watch resource group meta failed", zap.Error(err))
 						watchRetryTimer.Reset(watchRetryInterval)
@@ -374,7 +379,13 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 					}
 				}
 				if watchConfigChannel == nil {
-					watchConfigChannel, err = c.provider.Watch(ctx, pd.ControllerConfigPathPrefixBytes, opt.WithRev(cfgRevision))
+					var config *Config
+					var revision int64
+					config, revision, err = loadServerConfig(c.loopCtx, c.provider)
+					if err == nil {
+						c.applyConfig(config)
+						watchConfigChannel, err = c.provider.Watch(watchCtx, pd.ControllerConfigPathPrefixBytes, opt.WithRev(revision+1))
+					}
 					if err != nil {
 						log.Warn("watch resource group config failed", zap.Error(err))
 						watchRetryTimer.Reset(watchRetryInterval)
@@ -428,32 +439,7 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 						if err = proto.Unmarshal(item.Kv.Value, group); err != nil {
 							continue
 						}
-						name := group.GetName()
-						gc, ok := c.loadGroupController(name)
-						if !ok {
-							continue
-						}
-						if !gc.tombstone.Load() {
-							gc.modifyMeta(group)
-							continue
-						}
-						// If the resource group is marked as tombstone before, re-create the resource group controller.
-						newGC, err := newGroupCostController(
-							group,
-							c.ruConfig,
-							c.lowTokenNotifyChan,
-							c.tokenBucketUpdateChan,
-							c.getOrCreateRequestSourceMetricsState(name),
-						)
-						if err != nil {
-							log.Warn("[resource group controller] re-create resource group cost controller for tombstone failed",
-								zap.String("name", name), zap.Error(err))
-							continue
-						}
-						if c.groupsController.CompareAndSwap(name, gc, newGC) {
-							log.Info("[resource group controller] re-create resource group cost controller for tombstone",
-								zap.String("name", name))
-						}
+						c.updateResourceGroupMeta(group)
 					case meta_storagepb.Event_DELETE:
 						// Prev-kv is compacted means there must have been a delete event before this event,
 						// which means that this is just a duplicated event, so we can just ignore it.
@@ -477,36 +463,72 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 					})
 					continue
 				}
-				if resp.CompactRevision > cfgRevision {
-					cfgRevision = resp.CompactRevision
-				}
 				for _, item := range resp.Events {
-					cfgRevision = item.Kv.ModRevision
 					config := DefaultConfig()
 					if err := json.Unmarshal(item.Kv.Value, config); err != nil {
 						continue
 					}
-					config.Adjust()
-					c.ruConfig = GenerateRUConfig(config)
-
-					// Stay compatible with serverless
-					for _, opt := range c.opts {
-						opt(c)
-					}
-					copyCfg := *c.ruConfig
-					c.safeRuConfig.Store(&copyCfg)
-					if enableControllerTraceLog.Load() != config.EnableControllerTraceLog {
-						enableControllerTraceLog.Store(config.EnableControllerTraceLog)
-					}
-					// Update ru version from the controller config RUVersionPolicy.
-					c.updateRUVersionFromConfig(config)
-					log.Info("load resource controller config after config changed", zap.Reflect("config", config), zap.Reflect("ruConfig", c.ruConfig))
+					c.applyConfig(config)
 				}
 			case gc := <-c.tokenBucketUpdateChan:
 				go gc.handleTokenBucketUpdateEvent(c.loopCtx)
 			}
 		}
 	})
+}
+
+func (c *ResourceGroupsController) updateResourceGroupMeta(group *rmpb.ResourceGroup) {
+	name := group.GetName()
+	gc, ok := c.loadGroupController(name)
+	if !ok {
+		return
+	}
+	if !gc.tombstone.Load() {
+		gc.modifyMeta(group)
+		return
+	}
+	newGC, err := newGroupCostController(group, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan, c.getOrCreateRequestSourceMetricsState(name))
+	if err != nil {
+		log.Warn("[resource group controller] re-create resource group cost controller for tombstone failed", zap.String("name", name), zap.Error(err))
+		return
+	}
+	if c.groupsController.CompareAndSwap(name, gc, newGC) {
+		log.Info("[resource group controller] re-create resource group cost controller for tombstone", zap.String("name", name))
+	}
+}
+
+func (c *ResourceGroupsController) reloadResourceGroupMeta(ctx context.Context) (int64, error) {
+	groups, revision, err := c.provider.LoadResourceGroups(ctx)
+	if err != nil {
+		return 0, err
+	}
+	present := make(map[string]struct{}, len(groups))
+	for _, group := range groups {
+		present[group.GetName()] = struct{}{}
+		c.updateResourceGroupMeta(group)
+	}
+	c.groupsController.Range(func(key, _ any) bool {
+		name := key.(string)
+		if _, ok := present[name]; !ok {
+			c.tombstoneGroupCostController(name)
+		}
+		return true
+	})
+	return revision, nil
+}
+
+func (c *ResourceGroupsController) applyConfig(config *Config) {
+	config.Adjust()
+	c.ruConfig = GenerateRUConfig(config)
+	// Preserve deployment-specific options when the server config is reloaded.
+	for _, opt := range c.opts {
+		opt(c)
+	}
+	copyCfg := *c.ruConfig
+	c.safeRuConfig.Store(&copyCfg)
+	enableControllerTraceLog.Store(config.EnableControllerTraceLog)
+	c.updateRUVersionFromConfig(config)
+	log.Info("load resource controller config after config changed", zap.Reflect("config", config), zap.Reflect("ruConfig", c.ruConfig))
 }
 
 // Stop stops ResourceGroupController service.
