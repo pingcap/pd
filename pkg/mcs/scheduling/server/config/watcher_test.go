@@ -337,9 +337,55 @@ func TestSyncStoreLimitConcurrent(t *testing.T) {
 	}()
 	wg.Wait()
 
-	finalCfg := persistConfig.GetScheduleConfig()
-	watcher.refreshStoreRateLimits(finalCfg)
-	re.Equal(finalCfg.StoreLimitVersion, basicCluster.GetStore(1).GetStoreLimit().Version())
+	re.Equal(persistConfig.GetScheduleConfig().StoreLimitVersion, basicCluster.GetStore(1).GetStoreLimit().Version())
+}
+
+func TestSyncStoreLimitOptionStaleWriterDoesNotRevertVersion(t *testing.T) {
+	re := require.New(t)
+	persistConfig := NewPersistConfig(&Config{Schedule: sc.ScheduleConfig{
+		StoreLimitVersion: storelimit.VersionV1,
+		DefaultStoreLimit: sc.StoreLimitConfig{
+			AddPeer:          60,
+			RemovePeer:       120,
+			TransferLeaderIn: 180,
+		},
+	}}, nil)
+	basicCluster := core.NewBasicCluster()
+	basicCluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1}))
+	watcher := &Watcher{basicCluster: basicCluster, PersistConfig: persistConfig}
+
+	runStaleWriter := func(nextVersion string) {
+		t.Helper()
+		staleCaptured := make(chan struct{})
+		releaseStale := make(chan struct{})
+		staleDone := make(chan struct{})
+		go func() {
+			defer close(staleDone)
+			// Capture store snapshot and option before the config version switches,
+			// then apply them after the watcher has already switched the store.
+			staleStore := basicCluster.GetStore(1)
+			staleOpt := persistConfig.SyncStoreLimitOption()
+			close(staleCaptured)
+			<-releaseStale
+			basicCluster.PutStore(staleStore, staleOpt)
+		}()
+
+		<-staleCaptured
+		nextCfg := persistConfig.GetScheduleConfig().Clone()
+		nextCfg.StoreLimitVersion = nextVersion
+		persistConfig.SetScheduleConfig(nextCfg)
+		watcher.refreshStoreRateLimits(nextCfg)
+		expectedLimiter := basicCluster.GetStore(1).GetStoreLimit()
+		re.Equal(nextVersion, expectedLimiter.Version())
+
+		close(releaseStale)
+		<-staleDone
+		re.Equal(nextVersion, basicCluster.GetStore(1).GetStoreLimit().Version())
+		re.Same(expectedLimiter, basicCluster.GetStore(1).GetStoreLimit())
+	}
+
+	runStaleWriter(storelimit.VersionV2)
+	runStaleWriter(storelimit.VersionV1)
 }
 
 func TestSyncStoreLimitDoesNotOverwriteNewerRates(t *testing.T) {
