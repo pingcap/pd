@@ -1241,6 +1241,63 @@ func TestDispatcherStreamRecoveryShutdown(t *testing.T) {
 }
 
 func TestDispatcherStreamRecoveryTimeout(t *testing.T) {
+	t.Run("queued-recovery", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			option := opt.NewOption()
+			option.Timeout = 50 * time.Millisecond
+			oldBuild, releaseOld := make(chan struct{}), make(chan struct{})
+			newBuild, releaseNew := make(chan struct{}), make(chan struct{})
+			var builds atomic.Int32
+			builder := reconnectTestBuilder(func(ctx context.Context, _ context.CancelFunc, _ time.Duration) (*tsoStream, error) {
+				attempt := builds.Add(1)
+				if attempt <= int32(constants.MaxRetryTimes) {
+					if attempt == int32(constants.MaxRetryTimes) {
+						close(oldBuild)
+						select {
+						case <-releaseOld:
+						case <-ctx.Done():
+						}
+					}
+					return nil, status.Error(codes.Unavailable, "leader unavailable")
+				}
+				close(newBuild)
+				select {
+				case <-releaseNew:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return newTSOStream(ctx, "leader", newMockTSOStreamImpl(ctx, resultModeGenerated)), nil
+			})
+			discovery := &countingServiceDiscovery{conn: new(grpc.ClientConn), servingURL: "leader"}
+			client := newRecoveryTestClient(t, option, discovery, builder)
+			client.leaderURL.Store("leader")
+			client.wg.Add(1)
+			go client.connectionCtxsUpdater()
+			waitForRecovery(t, oldBuild, constants.MaxRetryTimes*constants.RetryInterval, "old recovery did not reach its final attempt")
+
+			td := newTSODispatcher(client.ctx, client)
+			client.dispatcher.Store(td)
+			client.wg.Add(1)
+			go td.handleDispatcher(&client.wg)
+			t.Cleanup(client.Close)
+			req := pushRecoveryRequest(td)
+			synctest.Wait()
+			time.Sleep(option.Timeout)
+			close(releaseOld)
+			waitForRecovery(t, newBuild, constants.RetryInterval, "queued recovery did not start")
+			synctest.Wait()
+			select {
+			case err := <-req.done:
+				t.Fatalf("old recovery completed the request before queued recovery finished: %v", err)
+			default:
+			}
+			close(releaseNew)
+			physical, _, err := req.waitTimeout(time.Second)
+			require.NoError(t, err)
+			require.Positive(t, physical)
+			require.Equal(t, int32(constants.MaxRetryTimes+1), builds.Load())
+		})
+	})
 	for _, tc := range []struct {
 		name       string
 		forwarding bool

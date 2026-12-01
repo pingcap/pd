@@ -362,15 +362,23 @@ func (c *Cli) connectionCtxsUpdater() {
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
 	var updateDone chan struct{}
-	var updateErr error
 	updatePending := true
 	for {
 		if updatePending && updateDone == nil {
 			updatePending = false
-			updateDone = make(chan struct{})
+			c.recoveryMu.Lock()
+			// Later requests must wait for the next cycle, not this worker's completion.
+			updateDone = c.recoveryDoneCh
+			c.recoveryDoneCh = make(chan struct{})
+			c.recoveryMu.Unlock()
 			go func(done chan struct{}) {
 				defer close(done)
-				updateErr = c.updateConnectionCtxs(ctx)
+				for {
+					if err := c.updateConnectionCtxs(ctx); err != context.Canceled || ctx.Err() != nil {
+						return
+					}
+					// Superseded work still owes its waiters recovery for the current target.
+				}
 			}(updateDone)
 		}
 		select {
@@ -407,15 +415,6 @@ func (c *Cli) connectionCtxsUpdater() {
 			updatePending = true
 		case <-updateDone:
 			updateDone = nil
-			if updateErr == context.Canceled && ctx.Err() == nil {
-				// Finish recovery for the current target before notifying waiters.
-				updatePending = true
-			} else {
-				c.recoveryMu.Lock()
-				close(c.recoveryDoneCh)
-				c.recoveryDoneCh = make(chan struct{})
-				c.recoveryMu.Unlock()
-			}
 		}
 	}
 }

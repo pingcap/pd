@@ -940,14 +940,8 @@ func (suite *tsoClientTestSuite) TestTSOStreamSetupRace() {
 	}()
 
 	dispatcherWaiting := make(chan struct{})
-	var emptyLookups atomic.Int32
-	re.NoError(failpoint.EnableCall(tsoFailpointPrefix+"beforeSubscribeTSOStreamUpdates", func() {
-		// A second empty lookup proves the dispatcher has scheduled recovery and
-		// retried while the background stream remains unpublished.
-		if emptyLookups.Add(1) == 2 {
-			close(dispatcherWaiting)
-		}
-	}))
+	re.NoError(failpoint.EnableCall(tsoFailpointPrefix+"beforeSubscribeTSOStreamUpdates",
+		sync.OnceFunc(func() { close(dispatcherWaiting) })))
 	defer func() {
 		re.NoError(failpoint.Disable(tsoFailpointPrefix + "beforeSubscribeTSOStreamUpdates"))
 	}()
