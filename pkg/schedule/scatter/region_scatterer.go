@@ -476,6 +476,32 @@ func (r *RegionScatterer) applyRunningScatterOpsDelta(state *scatterState, group
 	}
 }
 
+func (r *RegionScatterer) applyRunningScatterReadCPUDelta(readCPUByStore map[uint64]float64) {
+	if readCPUByStore == nil {
+		return
+	}
+	// Incoming leaders share the destination's read pool across scatter groups.
+	// Their CPU may not be reflected in store heartbeats until they arrive.
+	for _, op := range r.opController.GetOperatorsOfKind(operator.OpSplitScatter) {
+		if op.IsEnd() || op.Desc() != InternalScatterOperatorDesc {
+			continue
+		}
+		region := r.cluster.GetRegion(op.RegionID())
+		if region == nil || region.GetLeader() == nil {
+			continue
+		}
+		_, targetLeader := finalPlacementAfterOperator(region, op)
+		if targetLeader == region.GetLeader().GetStoreId() {
+			continue
+		}
+		// Keep outgoing CPU charged to its source until store feedback changes;
+		// only reserve the additional load on the incoming leader's store.
+		// Store heartbeats do not identify the peer's leader, so keep this
+		// reservation even if store CPU updates before the region leader does.
+		readCPUByStore[targetLeader] += float64(region.GetReadCPUUsage())
+	}
+}
+
 // ScatterRegionsByRange directly scatter regions by ScatterRegions
 func (r *RegionScatterer) ScatterRegionsByRange(startKey, endKey []byte, group string, retryLimit int) (int, map[uint64]error, error) {
 	regions := r.cluster.ScanRegions(startKey, endKey, -1)
@@ -801,12 +827,15 @@ func (r *RegionScatterer) scatterRegionWithType(region *core.RegionInfo, group s
 	readPoolThreadCount := uint64(0)
 	leaderBlockedByReadPoolPressure := false
 	if internalScatter {
-		var recentMaxProvider storeReadCPURecentMaxProvider
-		if provider, ok := r.cluster.(storeReadCPURecentMaxProvider); ok {
-			recentMaxProvider = provider
-		}
-		readCPUByStore = splitScatterReadCPUByStore(r.cluster.GetStores(), recentMaxProvider)
 		readPoolThreadCount = r.getReadPoolThreadCount()
+		if readPoolThreadCount > 0 {
+			var recentMaxProvider storeReadCPURecentMaxProvider
+			if provider, ok := r.cluster.(storeReadCPURecentMaxProvider); ok {
+				recentMaxProvider = provider
+			}
+			readCPUByStore = splitScatterReadCPUByStore(r.cluster.GetStores(), recentMaxProvider)
+			r.applyRunningScatterReadCPUDelta(readCPUByStore)
+		}
 		leaderCandidateStores, leaderBlockedByReadPoolPressure = r.filterAllowedLeaderCandidateStores(region, targetPeers, leaderCandidateStores, readCPUByStore, readPoolThreadCount)
 	}
 	// FIXME: target leader only considers the ordinary stores, maybe we need to consider the
