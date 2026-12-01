@@ -36,7 +36,8 @@ type RegionFit struct {
 	rules        []*Rule
 }
 
-// Replace return true if the replacement store is fit all constraints and isolation score is not less than the origin.
+// Replace checks whether replacing the source store matches the rule's constraints
+// and preserves its required isolation and isolation score.
 func (f *RegionFit) Replace(srcStoreID uint64, dstStore *core.StoreInfo) bool {
 	if dstStore == nil {
 		return false
@@ -64,9 +65,9 @@ func (f *RegionFit) Replace(srcStoreID uint64, dstStore *core.StoreInfo) bool {
 		return false
 	}
 
-	score := isolationStoreScore(srcStoreID, dstStore, fit.Stores, fit.Rule.LocationLabels)
-	// restore the source store.
-	return fit.IsolationScore <= score
+	prefix, _ := fit.Rule.isolationPrefix()
+	score, violatesIsolation := isolationStoreScore(srcStoreID, dstStore, fit.Stores, fit.Rule.LocationLabels, len(prefix))
+	return (fit.violatesIsolation || !violatesIsolation) && score >= fit.IsolationScore
 }
 
 func (f *RegionFit) getRuleFitByStoreID(storeID uint64) *RuleFit {
@@ -94,6 +95,25 @@ func (f *RegionFit) IsSatisfied() bool {
 	return len(f.OrphanPeers) == 0
 }
 
+// IsIsolationSatisfied reports whether every rule fit meets its required isolation level.
+func (f *RegionFit) IsIsolationSatisfied() bool {
+	return !slices.ContainsFunc(f.RuleFits, func(rf *RuleFit) bool { return rf.violatesIsolation })
+}
+
+// PreservesIsolation reports whether the same rules have no new isolation violations.
+func (f *RegionFit) PreservesIsolation(previous *RegionFit) bool {
+	if len(f.RuleFits) != len(previous.RuleFits) {
+		return false
+	}
+	for i, before := range previous.RuleFits {
+		after := f.RuleFits[i]
+		if after.Rule != before.Rule || (!before.violatesIsolation && after.violatesIsolation) {
+			return false
+		}
+	}
+	return true
+}
+
 // KeepsHealthyPeersMatched checks whether transferring leadership to target
 // would orphan any healthy, strictly matched peer outside a swap for a Leader rule.
 func (f *RegionFit) KeepsHealthyPeersMatched(previous *RegionFit, region *core.RegionInfo, target *metapb.Peer) bool {
@@ -118,25 +138,49 @@ func (f *RegionFit) KeepsHealthyPeersMatched(previous *RegionFit, region *core.R
 	return true
 }
 
+// ImprovesRulesBefore reports whether the first differing fit before the target
+// rule improves and meets isolation, with no new isolation violations elsewhere.
+func (f *RegionFit) ImprovesRulesBefore(previous *RegionFit, targetRule *Rule) bool {
+	if len(f.RuleFits) != len(previous.RuleFits) {
+		return false
+	}
+	comparison, foundTarget := 0, false
+	for i, before := range previous.RuleFits {
+		after := f.RuleFits[i]
+		if before.Rule != after.Rule || (!before.violatesIsolation && after.violatesIsolation) {
+			return false
+		}
+		if before.Rule == targetRule {
+			foundTarget = true
+		} else if !foundTarget && comparison == 0 {
+			comparison = compareRuleFit(before, after)
+			if comparison > 0 || (comparison < 0 && after.violatesIsolation) {
+				return false
+			}
+		}
+	}
+	return foundTarget && comparison < 0
+}
+
 // PreservesRuleFits reports whether transferring leadership to target preserves
 // the fit of each rule and keeps healthy peers matched.
 func (f *RegionFit) PreservesRuleFits(previous *RegionFit, region *core.RegionInfo, target *metapb.Peer) bool {
 	if len(previous.RuleFits) != len(f.RuleFits) || !f.KeepsHealthyPeersMatched(previous, region, target) {
 		return false
 	}
-	// Fitting prioritizes earlier rules. Check every rule for regressions.
 	for i, before := range previous.RuleFits {
 		after := f.RuleFits[i]
 		beforeCount, afterCount := len(before.Peers), len(after.Peers)
 		beforeMatched := beforeCount - len(before.PeersWithDifferentRole)
 		afterMatched := afterCount - len(after.PeersWithDifferentRole)
 		if after.Rule != before.Rule || afterCount < beforeCount || afterMatched < beforeMatched ||
-			after.IsolationScore < before.IsolationScore ||
+			(!before.violatesIsolation && after.violatesIsolation) ||
+			(after.IsolationScore < before.IsolationScore && (!before.violatesIsolation || after.violatesIsolation)) ||
 			(afterCount == beforeCount && after.WitnessScore > before.WitnessScore) {
 			return false
 		}
 		healthyLoss := before.healthyPeerCount(region) - after.healthyPeerCount(region)
-		if healthyLoss > 1 || (healthyLoss == 1 && !after.swapsInRemovingLeader(before, region, target)) {
+		if healthyLoss > 1 || (healthyLoss == 1 && !after.swapsInRemovingLeader(before, previous.GetRuleFit(target.GetId()), region, target)) {
 			return false
 		}
 	}
@@ -189,6 +233,8 @@ type RuleFit struct {
 	WitnessScore   int     `json:"witness-score"`
 	// Stores is the stores that the peers are placed in.
 	Stores []*core.StoreInfo `json:"-"`
+
+	violatesIsolation bool
 }
 
 // IsSatisfied returns if the rule is properly satisfied.
@@ -196,26 +242,44 @@ func (f *RuleFit) IsSatisfied() bool {
 	return len(f.Peers) == f.Rule.Count && len(f.PeersWithDifferentRole) == 0
 }
 
+// IsIsolationSatisfied reports whether the peers meet the rule's required isolation.
+func (f *RuleFit) IsIsolationSatisfied() bool {
+	return !f.violatesIsolation
+}
+
 func (f *RuleFit) healthyPeerCount(region *core.RegionInfo) int {
 	count := 0
 	for i, peer := range f.Peers {
-		store := f.Stores[i]
-		if store.IsUp() && isPeerAvailable(region, peer, store) {
+		if store := f.Stores[i]; store.IsUp() && isPeerAvailable(region, peer, store) {
 			count++
 		}
 	}
 	return count
 }
 
-// A connected Removing leader can take the rule slot vacated by the new leader.
-func (f *RuleFit) swapsInRemovingLeader(before *RuleFit, region *core.RegionInfo, target *metapb.Peer) bool {
+// A connected Removing leader can take a slot vacated by a healthy peer
+// during reassignment across rules.
+func (f *RuleFit) swapsInRemovingLeader(before, targetBefore *RuleFit, region *core.RegionInfo, target *metapb.Peer) bool {
 	source := region.GetLeader()
-	sourceStore := getStoreByID(f.Stores, source.GetStoreId())
-	if sourceStore == nil || !sourceStore.IsRemoving() || !isPeerAvailable(region, source, sourceStore) || before.contain(source.GetStoreId()) {
+	if targetBefore == nil || f.contain(target.GetStoreId()) || before.contain(source.GetStoreId()) {
 		return false
 	}
-	targetStore := getStoreByID(before.Stores, target.GetStoreId())
-	return targetStore != nil && targetStore.IsUp() && isPeerAvailable(region, target, targetStore) && !f.contain(target.GetStoreId())
+	sourceStore := getStoreByID(f.Stores, source.GetStoreId())
+	targetStore := getStoreByID(targetBefore.Stores, target.GetStoreId())
+	if sourceStore == nil || !sourceStore.IsRemoving() || !isPeerAvailable(region, source, sourceStore) ||
+		!targetStore.IsUp() || !isPeerAvailable(region, target, targetStore) {
+		return false
+	}
+	// The outgoing leader is the only new peer that can account for the loss.
+	for i, peer := range f.Peers {
+		if peer.GetId() == source.GetId() || before.contain(peer.GetStoreId()) {
+			continue
+		}
+		if store := f.Stores[i]; !store.IsUp() || !isPeerAvailable(region, peer, store) {
+			return false
+		}
+	}
+	return true
 }
 
 func isPeerAvailable(region *core.RegionInfo, peer *metapb.Peer, store *core.StoreInfo) bool {
@@ -241,6 +305,10 @@ func compareRuleFit(a, b *RuleFit) int {
 	case len(a.PeersWithDifferentRole) > len(b.PeersWithDifferentRole):
 		return -1
 	case len(a.PeersWithDifferentRole) < len(b.PeersWithDifferentRole):
+		return 1
+	case a.violatesIsolation && !b.violatesIsolation:
+		return -1
+	case !a.violatesIsolation && b.violatesIsolation:
 		return 1
 	case a.IsolationScore < b.IsolationScore:
 		return -1
@@ -618,7 +686,9 @@ func (w *fitWorker) updateOrphanPeers(index int) {
 }
 
 func newRuleFit(rule *Rule, peers []*fitPeer, supportWitness bool) *RuleFit {
-	rf := &RuleFit{Rule: rule, IsolationScore: isolationScore(peers, rule.LocationLabels), WitnessScore: witnessScore(peers, supportWitness && rule.IsWitness)}
+	prefix, _ := rule.isolationPrefix()
+	rf := &RuleFit{Rule: rule, WitnessScore: witnessScore(peers, supportWitness && rule.IsWitness)}
+	rf.IsolationScore, rf.violatesIsolation = scoreIsolation(peers, rule.LocationLabels, len(prefix))
 	for _, p := range peers {
 		rf.Peers = append(rf.Peers, p.Peer)
 		rf.Stores = append(rf.Stores, p.store)
@@ -652,10 +722,9 @@ func (p *fitPeer) matchRoleStrict(role PeerRoleType) bool {
 	return false
 }
 
-func isolationStoreScore(srcStoreID uint64, dstStore *core.StoreInfo, stores []*core.StoreInfo, labels []string) float64 {
-	var score float64
+func isolationStoreScore(srcStoreID uint64, dstStore *core.StoreInfo, stores []*core.StoreInfo, labels []string, prefixLen int) (score float64, violatesIsolation bool) {
 	if len(labels) == 0 || len(stores) <= 1 {
-		return 0
+		return 0, false
 	}
 	for i := range stores {
 		store1 := stores[i]
@@ -666,18 +735,21 @@ func isolationStoreScore(srcStoreID uint64, dstStore *core.StoreInfo, stores []*
 			if store2.GetID() == srcStoreID {
 				store2 = dstStore
 			}
-			if index := store1.CompareLocation(store2, labels); index != -1 {
+			index := store1.CompareLocation(store2, labels)
+			if index >= 0 {
 				score += math.Pow(replicaBaseScore, float64(len(labels)-index-1))
+			}
+			if prefixLen > 0 && (index < 0 || index >= prefixLen) {
+				violatesIsolation = true
 			}
 		}
 	}
-	return score
+	return score, violatesIsolation
 }
 
-func isolationScore(peers []*fitPeer, labels []string) float64 {
-	var score float64
+func scoreIsolation(peers []*fitPeer, labels []string, prefixLen int) (score float64, violatesIsolation bool) {
 	if len(labels) == 0 || len(peers) <= 1 {
-		return 0
+		return 0, false
 	}
 	// NOTE: following loop is partially duplicated with `core.DistinctScore`.
 	// The reason not to call it directly is that core.DistinctScore only
@@ -687,12 +759,16 @@ func isolationScore(peers []*fitPeer, labels []string) float64 {
 	// reuse `core.DistinctScore`.
 	for i, p1 := range peers {
 		for _, p2 := range peers[i+1:] {
-			if index := p1.store.CompareLocation(p2.store, labels); index != -1 {
+			index := p1.store.CompareLocation(p2.store, labels)
+			if index >= 0 {
 				score += math.Pow(replicaBaseScore, float64(len(labels)-index-1))
+			}
+			if prefixLen > 0 && (index < 0 || index >= prefixLen) {
+				violatesIsolation = true
 			}
 		}
 	}
-	return score
+	return score, violatesIsolation
 }
 
 func needIsolation(rules []*Rule) bool {

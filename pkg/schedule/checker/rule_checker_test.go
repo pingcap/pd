@@ -38,6 +38,7 @@ import (
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/schedule/config"
+	"github.com/tikv/pd/pkg/schedule/filter"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/utils/operatorutil"
@@ -480,50 +481,34 @@ func (suite *ruleCheckerTestSuite) TestFixRole() {
 }
 
 func (suite *ruleCheckerTestSuite) TestFixRoleLeader() {
-	re := suite.Require()
-	suite.cluster.AddLabelsStore(1, 1, map[string]string{"role": "follower"})
-	suite.cluster.AddLabelsStore(2, 1, map[string]string{"role": "follower"})
-	suite.cluster.AddLabelsStore(3, 1, map[string]string{"role": "voter"})
-	suite.cluster.AddLeaderRegionWithRange(1, "", "", 1, 2, 3)
-	err := suite.ruleManager.SetRule(&placement.Rule{
-		GroupID:  placement.DefaultGroupID,
-		ID:       "r1",
-		Index:    100,
-		Override: true,
-		Role:     placement.Voter,
-		Count:    1,
-		LabelConstraints: []placement.LabelConstraint{
-			{Key: "role", Op: "in", Values: []string{"voter"}},
-		},
-	})
-	re.NoError(err)
-	err = suite.ruleManager.SetRule(&placement.Rule{
-		GroupID: placement.DefaultGroupID,
-		ID:      "r2",
-		Index:   101,
-		Role:    placement.Follower,
-		Count:   2,
-		LabelConstraints: []placement.LabelConstraint{
-			{Key: "role", Op: "in", Values: []string{"follower"}},
-		},
-	})
-	re.NoError(err)
-	op := suite.rc.Check(suite.cluster.GetRegion(1))
-	re.NotNil(op)
-	re.Equal("fix-follower-role", op.Desc())
-	re.Equal(uint64(3), op.Step(0).(operator.TransferLeader).ToStore)
+	suite.addRuleStores(1, 2, 3)
+	region := suite.cluster.AddLeaderRegion(1, 1, 2, 3)
+	const follower = "2/follower/store=1+2/"
+	for _, tc := range []struct {
+		name  string
+		rules []string
+	}{
+		{"restricted voter first", []string{"1/voter/store=3/", follower}},
+		{"follower before unrestricted leader", []string{follower, "1/leader//"}},
+	} {
+		suite.Run(tc.name, func() {
+			re := suite.Require()
+			suite.setOrderedRules(tc.rules...)
+			op := suite.ruleOperator(region, "fix-follower-role")
+			operatorutil.CheckTransferLeader(re, op, 0, 1, 3)
+			suite.checkRuleRepairComplete(operator.ApplyOperatorStep(region, op))
 
-	suite.cluster.SetStoreLimit(3, storelimit.TransferLeaderIn, 0.00006)
-	suite.cluster.ResetStoreLimit(3, storelimit.TransferLeaderIn, 0.000001)
-	limiter := suite.cluster.GetStore(3).GetStoreLimit()
-	re.True(limiter.Take(storelimit.RegionInfluence[storelimit.TransferLeaderIn], storelimit.TransferLeaderIn, constant.Medium))
-	re.Nil(suite.rc.Check(suite.cluster.GetRegion(1)))
+			suite.cluster.SetStoreLimit(3, storelimit.TransferLeaderIn, 0.00006)
+			suite.cluster.ResetStoreLimit(3, storelimit.TransferLeaderIn, 0.000001)
+			limiter := suite.cluster.GetStore(3).GetStoreLimit()
+			re.True(limiter.Take(storelimit.RegionInfluence[storelimit.TransferLeaderIn], storelimit.TransferLeaderIn, constant.Medium))
+			re.Nil(suite.rc.Check(region))
 
-	suite.cluster.SetStoreLimit(3, storelimit.TransferLeaderIn, storelimit.Unlimited)
-	suite.cluster.ResetStoreLimit(3, storelimit.TransferLeaderIn, storelimit.Unlimited/time.Minute.Seconds())
-	op = suite.rc.Check(suite.cluster.GetRegion(1))
-	re.NotNil(op)
-	re.Equal(uint64(3), op.Step(0).(operator.TransferLeader).ToStore)
+			suite.cluster.SetStoreLimit(3, storelimit.TransferLeaderIn, storelimit.Unlimited)
+			suite.cluster.ResetStoreLimit(3, storelimit.TransferLeaderIn, storelimit.Unlimited/time.Minute.Seconds())
+			operatorutil.CheckTransferLeader(re, suite.rc.Check(region), 0, 1, 3)
+		})
+	}
 }
 
 func (suite *ruleCheckerTestSuite) TestFixRoleLeaderIssue3130() {
@@ -560,535 +545,418 @@ func (suite *ruleCheckerTestSuite) TestFixRoleLeaderIssue3130() {
 	re.Equal(uint64(1), op.Step(0).(operator.RemovePeer).FromStore)
 }
 
-func (suite *ruleCheckerTestSuite) TestFixLeaderRoleWithEvictedPeerAndOrphan() {
-	re := suite.Require()
-	suite.cluster.SetLeaderScheduleLimit(0)
-	for _, storeID := range []uint64{1001, 1004, 1005, 1006, 2001} {
-		suite.cluster.AddLabelsStore(storeID, 1, map[string]string{"store": strconv.FormatUint(storeID, 10)})
+func (suite *ruleCheckerTestSuite) setOrderedRules(specifications ...string) {
+	suite.T().Helper()
+	rules := make([]*placement.Rule, 0, len(specifications))
+	for index, specification := range specifications {
+		rule, err := makeRule(specification)
+		suite.Require().NoError(err)
+		rule.ID, rule.Index = strconv.Itoa(index), index
+		if specification[len(specification)-1] == '/' {
+			rule.LocationLabels = nil
+		}
+		rules = append(rules, rule)
 	}
-	suite.cluster.SetStoreEvictLeader(1006, true)
-	re.NoError(suite.ruleManager.SetRules([]*placement.Rule{
-		{
-			GroupID:  placement.DefaultGroupID,
-			ID:       "leader",
-			Index:    1000,
-			Override: true,
-			Role:     placement.Leader,
-			Count:    1,
-			LabelConstraints: []placement.LabelConstraint{
-				{Key: "store", Op: placement.In, Values: []string{"1001", "1004", "1006"}},
-			},
-		},
-		{
-			GroupID: placement.DefaultGroupID,
-			ID:      "followers",
-			Index:   1001,
-			Role:    placement.Follower,
-			Count:   2,
-			LabelConstraints: []placement.LabelConstraint{
-				{Key: "store", Op: placement.In, Values: []string{"1001", "1004", "1005", "1006"}},
-			},
-		},
-	}))
-	peers := []*metapb.Peer{
-		{Id: 10, StoreId: 1005},
-		{Id: 11, StoreId: 1006},
-		{Id: 12, StoreId: 2001},
-		{Id: 20, StoreId: 1001},
-	}
-	region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[2])
-	suite.cluster.PutRegion(region)
-	fit := suite.ruleManager.FitRegion(suite.cluster, region)
-	re.Equal([]*metapb.Peer{peers[1]}, fit.RuleFits[0].PeersWithDifferentRole)
-	re.Equal([]*metapb.Peer{peers[2]}, fit.OrphanPeers)
+	suite.Require().NoError(suite.ruleManager.SetGroupBundle(placement.GroupBundle{ID: placement.DefaultGroupID, Rules: rules}))
+}
 
+func (suite *ruleCheckerTestSuite) addRuleStores(ids ...uint64) {
+	for _, id := range ids {
+		suite.cluster.AddLabelsStore(id, 1, map[string]string{"store": strconv.FormatUint(id, 10)})
+	}
+}
+
+func (suite *ruleCheckerTestSuite) fit(region *core.RegionInfo) *placement.RegionFit {
+	return suite.ruleManager.FitRegionWithoutCache(suite.cluster, region)
+}
+
+func (suite *ruleCheckerTestSuite) checkFitPeers(region *core.RegionInfo, peers []*metapb.Peer, stores ...uint64) {
+	suite.T().Helper()
+	wanted := make([]*metapb.Peer, 0, len(stores))
+	for _, store := range stores {
+		wanted = append(wanted, region.GetStorePeer(store))
+	}
+	suite.Require().ElementsMatch(wanted, peers)
+}
+
+func (suite *ruleCheckerTestSuite) restrictLeader(evict, reject uint64) {
+	if evict != 0 {
+		suite.cluster.SetStoreEvictLeader(evict, true)
+		suite.T().Cleanup(func() { suite.cluster.SetStoreEvictLeader(evict, false) })
+	}
+	if reject != 0 {
+		tag := strconv.FormatUint(reject, 10)
+		suite.cluster.SetLabelProperty(config.RejectLeader, "store", tag)
+		suite.T().Cleanup(func() { suite.cluster.DeleteLabelProperty(config.RejectLeader, "store", tag) })
+	}
+}
+
+func (suite *ruleCheckerTestSuite) checkRulesSatisfied(rules []*placement.RuleFit) {
+	for _, rule := range rules {
+		suite.Require().True(rule.IsSatisfied())
+	}
+}
+
+func (suite *ruleCheckerTestSuite) checkRuleRepairComplete(region *core.RegionInfo) {
+	suite.T().Helper()
+	suite.Require().True(suite.fit(region).IsSatisfied())
+	suite.Require().Nil(suite.rc.Check(region))
+}
+
+func (suite *ruleCheckerTestSuite) ruleOperator(region *core.RegionInfo, description string) *operator.Operator {
+	suite.T().Helper()
 	op := suite.rc.Check(region)
-	operatorutil.CheckTransferLeader(re, op, 0, 2001, 1001)
-	re.Equal("fix-leader-role", op.Desc())
-	operator.ApplyOperator(suite.cluster, op)
+	suite.Require().NotNil(op)
+	suite.Require().Equal(description, op.Desc())
+	return op
+}
 
-	op = suite.rc.Check(suite.cluster.GetRegion(1))
-	operatorutil.CheckRemovePeer(re, op, 2001)
-	re.Equal("remove-orphan-peer", op.Desc())
-	operator.ApplyOperator(suite.cluster, op)
+func (suite *ruleCheckerTestSuite) applyRuleTransfer(region *core.RegionInfo, target uint64) *core.RegionInfo {
+	suite.T().Helper()
+	op := suite.ruleOperator(region, "fix-leader-role")
+	operatorutil.CheckTransferLeader(suite.Require(), op, 0, region.GetLeader().GetStoreId(), target)
+	return operator.ApplyOperatorStep(region, op)
+}
 
-	region = suite.cluster.GetRegion(1)
-	re.Len(region.GetVoters(), 3)
-	re.True(suite.ruleManager.FitRegion(suite.cluster, region).IsSatisfied())
-	re.Nil(suite.rc.Check(region))
+func (suite *ruleCheckerTestSuite) removeRuleOrphan(region *core.RegionInfo, store uint64) *core.RegionInfo {
+	suite.T().Helper()
+	op := suite.ruleOperator(region, "remove-orphan-peer")
+	operatorutil.CheckRemovePeer(suite.Require(), op, store)
+	suite.Require().Equal(1, op.Len())
+	return operator.ApplyOperatorStep(region, op)
 }
 
 func (suite *ruleCheckerTestSuite) TestFixLeaderRoleWithAlternativePeer() {
-	suite.cluster.AddLabelsStore(1006, 1, map[string]string{"store": "1006", "zone": "z1"})
-	suite.cluster.AddLabelsStore(1001, 1, map[string]string{"store": "1001", "zone": "z2"})
-	suite.cluster.AddLabelsStore(1005, 1, map[string]string{"store": "1005", "zone": "z1"})
-	peers := []*metapb.Peer{
-		{Id: 11, StoreId: 1006},
-		{Id: 20, StoreId: 1001},
-		{Id: 30, StoreId: 1005},
+	for i, zone := range []string{"z1", "z2", "z2", "z1"} {
+		suite.cluster.AddLabelsStore(uint64(i+1), 1, map[string]string{"store": strconv.Itoa(i + 1), "zone": zone})
 	}
-	region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[2])
-	allStores := []string{"1001", "1005", "1006"}
-	for _, testCase := range []struct {
-		name            string
-		rejectWithLabel bool
-		voterStores     []string
-		voterCount      int
-		lastVoterStores []string
-		locationLabels  []string
-		wantTransfer    bool
+	suite.addRuleStores(5, 1001, 1004, 1005, 1006, 2001)
+	region := suite.cluster.AddLeaderRegion(1, 4, 1, 2)
+	// Keep store 2's peer ID below store 4's for the follower fit tie.
+	withVoter := suite.cluster.MockRegionInfo(2, 0, []uint64{1, 2, 3, 4}, nil, nil)
+	withVoter = withVoter.Clone(core.WithLeader(withVoter.GetStorePeer(4)))
+	withRemoving := suite.cluster.AddLeaderRegion(3, 5, 1, 2, 3, 4)
+	orphanLeader := suite.cluster.MockRegionInfo(4, 0, []uint64{1005, 1006, 2001, 1001}, nil, nil)
+	orphanLeader = orphanLeader.Clone(core.WithLeader(orphanLeader.GetStorePeer(2001)))
+	firstPeer := withVoter.GetStorePeer(1)
+	const leader, voterRules = "1/leader/store=1+2/", "2/voter/store=1+2+4/"
+	fallbackRules := []string{leader, "1/follower/store=2+4/", "1/voter/store=3/"}
+	for _, scenario := range []struct {
+		name           string
+		rules          []string
+		target, orphan uint64
+		evict, reject  uint64
+		region         *core.RegionInfo
 	}{
-		{name: "evict-leader", voterStores: allStores, voterCount: 2, wantTransfer: true},
-		{name: "reject-leader", rejectWithLabel: true, voterStores: allStores, voterCount: 2, wantTransfer: true},
-		{name: "orphan candidate", voterStores: []string{"1005"}, voterCount: 1, wantTransfer: true},
-		{
-			name:            "reassign across two voter rules",
-			voterStores:     []string{"1001", "1005"},
-			voterCount:      1,
-			lastVoterStores: []string{"1005", "1006"},
-			wantTransfer:    true,
-		},
-		{name: "voter rule loses a peer", voterStores: []string{"1001", "1005"}, voterCount: 2},
-		{name: "voter rule loses isolation", voterStores: allStores, voterCount: 2, locationLabels: []string{"zone"}},
+		{name: "evict-leader", rules: []string{leader, voterRules}, target: 2, evict: 1},
+		{name: "reject-leader", rules: []string{leader, voterRules}, target: 2, reject: 1},
+		{name: "orphan candidate", rules: []string{leader, "1/voter/store=4/"}, target: 2, evict: 1},
+		{name: "reassign across two voter rules", rules: []string{leader, "1/voter/store=2+4/", "1/voter/store=1+4/"}, target: 2, evict: 1},
+		{name: "voter rule loses a peer", rules: []string{leader, "2/voter/store=2+4/"}, evict: 1},
+		{name: "voter rule loses isolation", rules: []string{leader, voterRules + "zone"}, evict: 1},
+		{name: "available fitted peer", rules: fallbackRules, region: withVoter, target: 1},
+		{name: "existing isolation violation", region: withVoter, target: 1,
+			rules: []string{"1/leader/store=1/", "2/follower/store=2+3/zone/zone", "1/voter/store=4/"}},
+		{name: "pending fitted peer", rules: fallbackRules, target: 2,
+			region: withVoter.Clone(core.WithPendingPeers([]*metapb.Peer{firstPeer}))},
+		{name: "down fitted peer", rules: fallbackRules, target: 2,
+			region: withVoter.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: firstPeer}}))},
+		{name: "earlier voter rule claims candidate", rules: []string{"1/voter/store=2/", leader, "2/voter//"}, region: withVoter, evict: 1},
+		{name: "skip reject-leader candidate", rules: []string{"1/leader/store=1+2+3/", "3/voter//"},
+			region: withVoter, evict: 1, reject: 2, target: 3},
+		{name: "keep healthy peer over removing peer", region: withRemoving, evict: 1, target: 4, orphan: 3,
+			rules: []string{"1/leader/store=1+2+4/", "1/follower/store=2+3/", "1/follower/store=1+4/", "1/voter/store=5/"}},
+		{name: "evicted peer and orphan leader", region: orphanLeader, evict: 1006, target: 1001, orphan: 2001,
+			rules: []string{"1/leader/store=1001+1004+1006/", "2/follower/store=1001+1004+1005+1006/"}},
 	} {
-		suite.Run(testCase.name, func() {
+		suite.Run(scenario.name, func() {
 			re := suite.Require()
-			suite.cluster.SetStoreEvictLeader(1006, !testCase.rejectWithLabel)
-			if testCase.rejectWithLabel {
-				suite.cluster.SetLabelProperty(config.RejectLeader, "store", "1006")
-				defer suite.cluster.DeleteLabelProperty(config.RejectLeader, "store", "1006")
+			suite.restrictLeader(scenario.evict, scenario.reject)
+			suite.setOrderedRules(scenario.rules...)
+			current, fittedStore := region, uint64(1)
+			if scenario.region != nil {
+				current = scenario.region
 			}
-			rules := []*placement.Rule{
-				{
-					ID:    "leader",
-					Role:  placement.Leader,
-					Count: 1,
-					LabelConstraints: []placement.LabelConstraint{
-						{Key: "store", Op: placement.In, Values: []string{"1001", "1006"}},
-					},
-				},
-				{
-					ID:             "voters",
-					Index:          1,
-					Role:           placement.Voter,
-					Count:          testCase.voterCount,
-					LocationLabels: testCase.locationLabels,
-					LabelConstraints: []placement.LabelConstraint{
-						{Key: "store", Op: placement.In, Values: testCase.voterStores},
-					},
-				},
+			if scenario.orphan != 0 {
+				fittedStore = scenario.evict
 			}
-			if len(testCase.lastVoterStores) > 0 {
-				rules = append(rules, &placement.Rule{
-					ID:    "last-voter",
-					Index: 2,
-					Role:  placement.Voter,
-					Count: 1,
-					LabelConstraints: []placement.LabelConstraint{
-						{Key: "store", Op: placement.In, Values: testCase.lastVoterStores},
-					},
-				})
+			if current == withRemoving {
+				suite.markRemoving(3)
 			}
-			re.NoError(suite.ruleManager.SetGroupBundle(placement.GroupBundle{ID: placement.DefaultGroupID, Rules: rules}))
-			fit := suite.ruleManager.FitRegion(suite.cluster, region)
-			re.Equal([]*metapb.Peer{peers[0]}, fit.RuleFits[0].PeersWithDifferentRole)
-			for _, ruleFit := range fit.RuleFits[1:] {
-				re.True(ruleFit.IsSatisfied())
+			if current == orphanLeader {
+				suite.cluster.SetLeaderScheduleLimit(0)
 			}
-
-			op := suite.rc.Check(region)
-			if !testCase.wantTransfer {
-				transferred := region.Clone(core.WithLeader(peers[1]))
-				newFit := suite.ruleManager.FitRegion(suite.cluster, transferred)
-				re.True(newFit.RuleFits[0].IsSatisfied())
-				if len(testCase.locationLabels) > 0 {
-					re.True(newFit.IsSatisfied())
-					re.Less(newFit.RuleFits[1].IsolationScore, fit.RuleFits[1].IsolationScore)
-				} else {
-					re.False(newFit.RuleFits[1].IsSatisfied())
-				}
-				re.Nil(op)
-				return
+			before := suite.fit(current)
+			if scenario.name == "existing isolation violation" {
+				re.False(before.IsIsolationSatisfied())
 			}
-			operatorutil.CheckTransferLeader(re, op, 0, 1005, 1001)
-			re.Equal("fix-leader-role", op.Desc())
-			transferred := operator.ApplyOperatorStep(region, op)
-			fit = suite.ruleManager.FitRegion(suite.cluster, transferred)
-			for _, ruleFit := range fit.RuleFits {
-				re.True(ruleFit.IsSatisfied())
-			}
-		})
-	}
-}
-
-func (suite *ruleCheckerTestSuite) TestFixLeaderRoleKeepsHealthyPeerOverRemovingPeer() {
-	re := suite.Require()
-	for _, storeID := range []uint64{1, 2, 3, 4, 5} {
-		suite.cluster.AddLabelsStore(storeID, 1, map[string]string{"store": strconv.FormatUint(storeID, 10)})
-	}
-	suite.cluster.SetStoreEvictLeader(1, true)
-	re.NoError(suite.ruleManager.SetGroupBundle(placement.GroupBundle{
-		ID: placement.DefaultGroupID,
-		Rules: []*placement.Rule{
-			{
-				ID: "leader", Role: placement.Leader, Count: 1,
-				LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"1", "2", "4"}}},
-			},
-			{
-				ID: "first-follower", Index: 1, Role: placement.Follower, Count: 1,
-				LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"2", "3"}}},
-			},
-			{
-				ID: "second-follower", Index: 2, Role: placement.Follower, Count: 1,
-				LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"1", "4"}}},
-			},
-			{
-				ID: "voter", Index: 3, Role: placement.Voter, Count: 1,
-				LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"5"}}},
-			},
-		},
-	}))
-	suite.cluster.SetStoreOffline(3)
-	removing := suite.cluster.GetStore(3)
-	re.True(removing.IsRemoving())
-	re.False(removing.IsDisconnected())
-
-	peers := []*metapb.Peer{
-		{Id: 1, StoreId: 1},
-		{Id: 2, StoreId: 2},
-		{Id: 3, StoreId: 3},
-		{Id: 4, StoreId: 4},
-		{Id: 5, StoreId: 5},
-	}
-	region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[4])
-	suite.cluster.PutRegion(region)
-	fit := suite.ruleManager.FitRegionWithoutCache(suite.cluster, region)
-	re.Equal(peers[:1], fit.RuleFits[0].PeersWithDifferentRole)
-	re.Equal(peers[1:2], fit.RuleFits[1].Peers)
-	re.Equal(peers[3:4], fit.RuleFits[2].Peers)
-	re.Equal(peers[2:3], fit.OrphanPeers)
-
-	// The first candidate leaves the Removing peer matched and a healthy peer orphaned.
-	badTransfer := region.Clone(core.WithLeader(peers[1]))
-	badFit := suite.ruleManager.FitRegionWithoutCache(suite.cluster, badTransfer)
-	for _, ruleFit := range badFit.RuleFits {
-		re.True(ruleFit.IsSatisfied())
-	}
-	re.Equal(peers[2:3], badFit.RuleFits[1].Peers)
-	re.Equal(peers[3:4], badFit.OrphanPeers)
-
-	transfer := suite.rc.Check(region)
-	re.NotNil(transfer)
-	re.Equal("fix-leader-role", transfer.Desc())
-	operator.ApplyOperator(suite.cluster, transfer)
-
-	remove := suite.rc.Check(suite.cluster.GetRegion(1))
-	re.NotNil(remove)
-	re.Equal("remove-orphan-peer", remove.Desc())
-	suite.Equal(operator.TransferLeader{FromStore: 5, ToStore: 4}, transfer.Step(0))
-	suite.Equal(uint64(3), remove.Step(0).(operator.RemovePeer).FromStore)
-}
-
-func (suite *ruleCheckerTestSuite) TestFixUniqueLeaderRoleAfterRemovingOrphan() {
-	re := suite.Require()
-	for _, storeID := range []uint64{1, 2, 3, 4} {
-		suite.cluster.AddLabelsStore(storeID, 1, map[string]string{"store": strconv.FormatUint(storeID, 10)})
-	}
-	suite.cluster.SetStoreOffline(4)
-	re.True(suite.cluster.GetStore(4).IsRemoving())
-	re.False(suite.cluster.GetStore(4).IsDisconnected())
-	re.NoError(suite.ruleManager.SetGroupBundle(placement.GroupBundle{
-		ID: placement.DefaultGroupID,
-		Rules: []*placement.Rule{
-			{
-				ID: "leader", Role: placement.Leader, Count: 1,
-				LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"1"}}},
-			},
-			{
-				ID: "follower", Index: 1, Role: placement.Follower, Count: 1,
-				LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"2", "3"}}},
-			},
-			{
-				ID: "voter", Index: 2, Role: placement.Voter, Count: 1,
-				LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"2", "4"}}},
-			},
-		},
-	}))
-
-	peers := []*metapb.Peer{
-		{Id: 1, StoreId: 1},
-		{Id: 2, StoreId: 2},
-		{Id: 3, StoreId: 3},
-		{Id: 4, StoreId: 4},
-	}
-	region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[1])
-	suite.cluster.PutRegion(region)
-	fit := suite.ruleManager.FitRegionWithoutCache(suite.cluster, region)
-	re.Equal(peers[:1], fit.RuleFits[0].PeersWithDifferentRole)
-	re.Equal(peers[3:], fit.OrphanPeers)
-	transferred := region.Clone(core.WithLeader(peers[0]))
-	fit = suite.ruleManager.FitRegionWithoutCache(suite.cluster, transferred)
-	re.Equal(peers[2:3], fit.OrphanPeers)
-
-	suite.Run("serving orphan", func() {
-		suite.cluster.SetStoreUp(4)
-		defer suite.cluster.SetStoreOffline(4)
-		suite.Require().Nil(suite.rc.Check(region))
-	})
-	suite.Run("remaining voters cannot form old quorum", func() {
-		suite.cluster.SetStoreDisconnect(2)
-		defer suite.cluster.SetStoreUp(2)
-		suite.Require().Nil(suite.rc.Check(region))
-	})
-	suite.Run("pending leader target", func() {
-		pending := region.Clone(core.WithPendingPeers(peers[:1]))
-		suite.Require().Nil(suite.rc.Check(pending))
-	})
-
-	op := suite.rc.Check(region)
-	operatorutil.CheckRemovePeer(re, op, 4)
-	re.Equal(1, op.Len())
-	re.Equal("remove-orphan-peer", op.Desc())
-	operator.ApplyOperator(suite.cluster, op)
-	region = suite.cluster.GetRegion(1)
-	re.Equal(peers[:3], region.GetVoters())
-	re.Equal(peers[1], region.GetLeader())
-
-	op = suite.rc.Check(region)
-	operatorutil.CheckTransferLeader(re, op, 0, 2, 1)
-	re.Equal("fix-leader-role", op.Desc())
-	operator.ApplyOperator(suite.cluster, op)
-	region = suite.cluster.GetRegion(1)
-	re.Equal(peers[:3], region.GetVoters())
-	re.True(suite.ruleManager.FitRegionWithoutCache(suite.cluster, region).IsSatisfied())
-	re.Nil(suite.rc.Check(region))
-
-	suite.Run("replace down voter before pruning", func() {
-		re := suite.Require()
-		suite.cluster.SetEnableWitness(false)
-		for _, storeID := range []uint64{5, 6} {
-			suite.cluster.AddLabelsStore(storeID, 1, map[string]string{"store": strconv.FormatUint(storeID, 10)})
-		}
-		re.NoError(suite.ruleManager.SetRule(&placement.Rule{
-			GroupID: placement.DefaultGroupID,
-			ID:      "last-voter",
-			Index:   3,
-			Role:    placement.Voter,
-			Count:   1,
-			LabelConstraints: []placement.LabelConstraint{
-				{Key: "store", Op: placement.In, Values: []string{"5", "6"}},
-			},
-		}))
-
-		suite.cluster.AddLeaderRegionWithRange(2, "", "", 2, 1, 3, 4, 5)
-		region := suite.cluster.GetRegion(2)
-		suite.cluster.SetStoreDown(5)
-		region = region.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: region.GetStorePeer(5), DownSeconds: 60000}}))
-		suite.cluster.PutRegion(region)
-		re.Len(region.GetVoters(), 5)
-		fit := suite.ruleManager.FitRegionWithoutCache(suite.cluster, region)
-		re.Equal([]*metapb.Peer{region.GetStorePeer(4)}, fit.OrphanPeers)
-		re.Equal([]*metapb.Peer{region.GetStorePeer(1)}, fit.RuleFits[0].PeersWithDifferentRole)
-		re.Equal([]*metapb.Peer{region.GetStorePeer(5)}, fit.RuleFits[3].Peers)
-
-		op := suite.rc.Check(region)
-		re.NotNil(op)
-		re.Equal("replace-rule-down-peer", op.Desc())
-		operatorutil.CheckTransferPeer(re, op, operator.OpReplica, 5, 6)
-		operator.ApplyOperator(suite.cluster, op)
-		region = suite.cluster.GetRegion(2).Clone(core.WithDownPeers(nil))
-		suite.cluster.PutRegion(region)
-		re.NotNil(region.GetStoreVoter(4))
-		re.NotNil(region.GetStoreVoter(6))
-		re.Nil(region.GetStorePeer(5))
-
-		op = suite.rc.Check(region)
-		operatorutil.CheckRemovePeer(re, op, 4)
-		operator.ApplyOperator(suite.cluster, op)
-		op = suite.rc.Check(suite.cluster.GetRegion(2))
-		operatorutil.CheckTransferLeader(re, op, 0, 2, 1)
-		operator.ApplyOperator(suite.cluster, op)
-		region = suite.cluster.GetRegion(2)
-		re.True(suite.ruleManager.FitRegionWithoutCache(suite.cluster, region).IsSatisfied())
-		re.Nil(suite.rc.Check(region))
-	})
-}
-
-func (suite *ruleCheckerTestSuite) TestFindAlternativeLeader() {
-	for _, storeID := range []uint64{1, 2, 3, 4} {
-		suite.cluster.AddLabelsStore(storeID, 1, map[string]string{"store": strconv.FormatUint(storeID, 10)})
-	}
-	suite.cluster.SetStoreEvictLeader(1, true)
-	peers := []*metapb.Peer{
-		{Id: 1, StoreId: 1},
-		{Id: 2, StoreId: 2},
-		{Id: 3, StoreId: 3},
-		{Id: 4, StoreId: 4},
-	}
-	region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[3])
-	for _, tc := range []struct {
-		name            string
-		earlierVoter    bool
-		wantLeaderStore uint64
-	}{
-		{name: "earlier voter rule claims candidate", earlierVoter: true},
-		{name: "skip reject-leader candidate", wantLeaderStore: 3},
-	} {
-		suite.Run(tc.name, func() {
-			re := suite.Require()
-			leader := &placement.Rule{
-				ID: "leader", Index: 1, Role: placement.Leader, Count: 1,
-				LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"1", "2", "3"}}},
-			}
-			voters := &placement.Rule{ID: "voters", Index: 2, Role: placement.Voter, Count: 3}
-			rules := []*placement.Rule{leader, voters}
-			if tc.earlierVoter {
-				leader.LabelConstraints[0].Values = []string{"1", "2"}
-				voters.Count = 2
-				rules = append(rules, &placement.Rule{
-					ID: "earlier-voter", Role: placement.Voter, Count: 1,
-					LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"2"}}},
-				})
-			} else {
-				suite.cluster.SetLabelProperty(config.RejectLeader, "store", "2")
-				defer suite.cluster.DeleteLabelProperty(config.RejectLeader, "store", "2")
-			}
-			re.NoError(suite.ruleManager.SetGroupBundle(placement.GroupBundle{ID: placement.DefaultGroupID, Rules: rules}))
-			fit := suite.ruleManager.FitRegionWithoutCache(suite.cluster, region)
-			leaderFit := fit.GetRuleFit(peers[0].GetId())
+			leaderFit := before.GetRuleFit(current.GetStorePeer(fittedStore).GetId())
 			re.Equal(placement.Leader, leaderFit.Rule.Role)
-			re.Equal(peers[:1], leaderFit.PeersWithDifferentRole)
-
-			firstTransfer := region.Clone(core.WithLeader(peers[1]))
-			firstFit := suite.ruleManager.FitRegionWithoutCache(suite.cluster, firstTransfer).GetRuleFit(peers[1].GetId())
-			re.True(firstFit.IsSatisfied())
-			if tc.earlierVoter {
-				re.Equal("earlier-voter", firstFit.Rule.ID)
-				re.Nil(suite.rc.findAlternativeLeader(region, leaderFit, peers[0]))
-				re.Nil(suite.rc.Check(region))
+			suite.checkFitPeers(current, leaderFit.PeersWithDifferentRole, fittedStore)
+			if current == region {
+				suite.checkRulesSatisfied(before.RuleFits[1:])
+			}
+			if scenario.orphan != 0 {
+				suite.checkFitPeers(current, before.OrphanPeers, scenario.orphan)
+			}
+			if current != orphanLeader {
+				candidate := current.GetStorePeer(2)
+				after := suite.fit(current.Clone(core.WithLeader(candidate)))
+				switch scenario.name {
+				case "available fitted peer", "pending fitted peer", "down fitted peer":
+					suite.checkFitPeers(current, before.RuleFits[1].Peers, 2)
+				case "earlier voter rule claims candidate", "skip reject-leader candidate":
+					match := after.GetRuleFit(candidate.GetId())
+					re.True(match.IsSatisfied())
+					re.Same(before.RuleFits[0].Rule, match.Rule)
+				case "voter rule loses a peer":
+					re.True(after.RuleFits[0].IsSatisfied())
+					re.False(after.RuleFits[1].IsSatisfied())
+				case "voter rule loses isolation":
+					re.True(after.IsSatisfied())
+					re.Less(after.RuleFits[1].IsolationScore, before.RuleFits[1].IsolationScore)
+				case "keep healthy peer over removing peer":
+					suite.checkFitPeers(current, before.RuleFits[1].Peers, 2)
+					suite.checkFitPeers(current, before.RuleFits[2].Peers, 4)
+					suite.checkFitPeers(current, after.RuleFits[1].Peers, 3)
+					suite.checkFitPeers(current, after.OrphanPeers, 4)
+					suite.checkRulesSatisfied(after.RuleFits)
+				}
+			}
+			if scenario.target == 0 {
+				re.Nil(suite.rc.Check(current))
 				return
 			}
-			re.Same(leaderFit.Rule, firstFit.Rule)
-			op := suite.rc.Check(region)
-			operatorutil.CheckTransferLeader(re, op, 0, 4, tc.wantLeaderStore)
-			re.Equal("fix-leader-role", op.Desc())
+			after := suite.applyRuleTransfer(current, scenario.target)
+			if scenario.orphan == 0 {
+				suite.checkRulesSatisfied(suite.fit(after).RuleFits)
+				return
+			}
+			after = suite.removeRuleOrphan(after, scenario.orphan)
+			if current == orphanLeader {
+				re.Len(after.GetVoters(), 3)
+				suite.checkRuleRepairComplete(after)
+			}
 		})
 	}
+}
+
+func (suite *ruleCheckerTestSuite) TestFixLeaderRoleWithEarlierRules() {
+	for _, scenario := range []struct {
+		name, voter, leader   string
+		source, spare, target uint64
+	}{
+		{"voter claims fitted peer", "1/voter/store=1+3/", "1/leader/store=1+2/", 3, 4, 2},
+		{"improve earlier follower rule", "1/voter/store=1+4/", "1/leader/store=1+5/", 4, 3, 1},
+	} {
+		suite.Run(scenario.name, func() {
+			re := suite.Require()
+			for store := uint64(1); store <= 5; store++ {
+				zone := "z1"
+				if store == scenario.source || store == 5 {
+					zone = "z2"
+				}
+				suite.cluster.AddLabelsStore(store, 1, map[string]string{"store": strconv.FormatUint(store, 10), "zone": zone})
+			}
+			suite.setOrderedRules(scenario.voter, "2/follower/store=2+3+4/zone", scenario.leader)
+			region := suite.cluster.AddLeaderRegion(1, scenario.source, 1, 2, scenario.spare)
+			if scenario.target == 1 {
+				suite.markRemoving(3)
+			}
+			candidate := region.GetStorePeer(1)
+			before := suite.fit(region)
+			proposed := region.Clone(core.WithLeader(candidate))
+			if scenario.target == 1 {
+				proposed = suite.applyRuleTransfer(region, 1)
+			}
+			after := suite.fit(proposed)
+			suite.checkFitPeers(region, before.RuleFits[2].PeersWithDifferentRole, 1)
+			suite.checkFitPeers(region, after.RuleFits[0].Peers, 1)
+			re.Greater(after.RuleFits[1].IsolationScore, before.RuleFits[1].IsolationScore)
+			if scenario.target == 2 {
+				re.False(after.RuleFits[2].IsSatisfied())
+				re.True(after.KeepsHealthyPeersMatched(before, region, candidate))
+				re.True(suite.fit(suite.applyRuleTransfer(region, 2)).IsSatisfied())
+				return
+			}
+			suite.checkFitPeers(region, before.RuleFits[0].Peers, 4)
+			suite.checkFitPeers(region, before.RuleFits[1].Peers, 2, 3)
+			suite.checkFitPeers(region, after.RuleFits[1].Peers, 2, 4)
+			suite.checkFitPeers(region, after.OrphanPeers, 3)
+			re.Empty(before.OrphanPeers)
+			re.Empty(after.RuleFits[2].Peers)
+			re.True(after.RuleFits[1].IsSatisfied())
+			conf := suite.cluster.GetSchedulerConfig()
+			safeguard := filter.NewPlacementLeaderSafeguard("balance-leader", conf, suite.cluster.GetBasicCluster(),
+				suite.ruleManager, proposed, suite.cluster.GetStore(1), false)
+			re.False(safeguard.Target(conf, suite.cluster.GetStore(4)).IsOK())
+			suite.cluster.PutRegion(proposed)
+			op := suite.ruleOperator(proposed, "add-rule-peer")
+			operatorutil.CheckAddPeer(re, op, operator.OpReplica, 5)
+			operator.ApplyOperator(suite.cluster, op)
+			suite.checkRuleRepairComplete(suite.removeRuleOrphan(suite.applyRuleTransfer(suite.cluster.GetRegion(1), 5), 3))
+		})
+	}
+}
+
+func (suite *ruleCheckerTestSuite) markRemoving(store uint64) {
+	suite.T().Helper()
+	suite.cluster.SetStoreOffline(store)
+	suite.Require().True(suite.cluster.GetStore(store).IsRemoving())
+	suite.Require().False(suite.cluster.GetStore(store).IsDisconnected())
+}
+
+func (suite *ruleCheckerTestSuite) TestFixLeaderRoleAfterRemovingOrphan() {
+	suite.addRuleStores(1, 2, 3, 4, 5, 6)
+	for _, scenario := range []struct {
+		name, leader, lastVoter string
+		target                  uint64
+		down                    bool
+	}{
+		{"unique leader", "1/leader/store=1/", "", 1, false},
+		{"alternative leader", "1/leader/store=1+5/", "1/voter/store=1+5/", 5, false},
+		{"replace down voter before pruning", "1/leader/store=1/", "1/voter/store=5+6/", 1, true},
+	} {
+		suite.Run(scenario.name, func() {
+			re := suite.Require()
+			rules := []string{scenario.leader, "1/follower/store=2+3/", "1/voter/store=2+4/"}
+			stores := []uint64{1, 3, 4}
+			if scenario.lastVoter != "" {
+				rules, stores = append(rules, scenario.lastVoter), append(stores, 5)
+			}
+			suite.setOrderedRules(rules...)
+			region := suite.cluster.AddLeaderRegion(1, 2, stores...)
+			suite.markRemoving(4)
+			defer suite.cluster.SetStoreUp(4)
+			if scenario.target == 5 {
+				suite.restrictLeader(1, 0)
+			}
+			if scenario.down {
+				suite.cluster.SetEnableWitness(false)
+				suite.cluster.SetStoreDown(5)
+				region = region.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: region.GetStorePeer(5), DownSeconds: 60000}}))
+			}
+			before := suite.fit(region)
+			suite.checkFitPeers(region, before.RuleFits[0].PeersWithDifferentRole, 1)
+			suite.checkFitPeers(region, before.OrphanPeers, 4)
+			if scenario.down {
+				re.Len(region.GetVoters(), 5)
+				suite.checkFitPeers(region, before.RuleFits[3].Peers, 5)
+				suite.cluster.PutRegion(region)
+				op := suite.ruleOperator(region, "replace-rule-down-peer")
+				operatorutil.CheckTransferPeer(re, op, operator.OpReplica, 5, 6)
+				operator.ApplyOperator(suite.cluster, op)
+				region = suite.cluster.GetRegion(1).Clone(core.WithDownPeers(nil))
+				re.NotNil(region.GetStoreVoter(4))
+				re.NotNil(region.GetStoreVoter(6))
+				re.Nil(region.GetStorePeer(5))
+			} else {
+				target := region.GetStorePeer(scenario.target)
+				suite.checkFitPeers(region, suite.fit(region.Clone(core.WithLeader(target))).OrphanPeers, 3)
+				suite.cluster.SetStoreEvictLeader(scenario.target, true)
+				re.Nil(suite.rc.Check(region), "no eligible leader after removal")
+				suite.cluster.SetStoreEvictLeader(scenario.target, false)
+				re.Nil(suite.rc.Check(region.Clone(core.WithPendingPeers([]*metapb.Peer{target}))))
+				if scenario.target == 1 {
+					suite.cluster.SetStoreDisconnect(2)
+					re.Nil(suite.rc.Check(region), "survivors cannot form old quorum")
+					suite.cluster.SetStoreUp(2)
+				} else {
+					pending := core.WithPendingPeers([]*metapb.Peer{region.GetStorePeer(1)})
+					re.Nil(suite.rc.Check(region.Clone(pending)), "removal would lose the spare vote")
+				}
+				suite.cluster.SetStoreUp(4)
+				suite.checkOrphanLeaderRepair(region, scenario.target)
+				suite.cluster.SetStoreOffline(4)
+			}
+			suite.checkOrphanLeaderRepair(region, scenario.target)
+		})
+	}
+}
+
+func (suite *ruleCheckerTestSuite) checkOrphanLeaderRepair(region *core.RegionInfo, target uint64) {
+	suite.T().Helper()
+	re := suite.Require()
+	after := suite.removeRuleOrphan(region, 4)
+	re.Equal(region.GetLeader(), after.GetLeader())
+	voters := region.Clone(core.WithRemoveStorePeer(4)).GetVoters()
+	re.Equal(voters, after.GetVoters())
+	after = suite.applyRuleTransfer(after, target)
+	re.Equal(voters, after.GetVoters())
+	suite.checkRuleRepairComplete(after)
 }
 
 func (suite *ruleCheckerTestSuite) TestFixLeaderRuleFittedToLearner() {
-	suite.cluster.AddLabelsStore(1, 1, map[string]string{"store": "a"})
-	suite.cluster.AddLabelsStore(2, 1, map[string]string{"store": "b"})
-	suite.cluster.AddLabelsStore(3, 1, map[string]string{"store": "c"})
-	suite.cluster.AddLabelsStore(4, 1, map[string]string{"store": "d"})
-	peers := []*metapb.Peer{
-		{Id: 1, StoreId: 1, Role: metapb.PeerRole_Learner},
-		{Id: 2, StoreId: 2},
-		{Id: 3, StoreId: 3},
-		{Id: 4, StoreId: 4},
-	}
-	for _, tc := range []struct {
-		name    string
-		evict   bool
-		reject  bool
-		pending bool
-		promote bool
+	suite.addRuleStores(1, 2, 3, 4)
+	base := suite.cluster.MockRegionInfo(1, 0, []uint64{1, 2, 3, 4}, nil, nil)
+	learnerID := base.GetStorePeer(1).GetId()
+	base = base.Clone(core.WithLeader(base.GetStorePeer(3)), core.WithRole(learnerID, metapb.PeerRole_Learner))
+	pending := base.Clone(core.WithPendingPeers([]*metapb.Peer{base.GetStorePeer(1)}))
+	twoVoters := base.Clone(core.WithRemoveStorePeer(4))
+	witness := base.Clone(core.WithRemoveStorePeer(4), core.WithLeader(base.GetStorePeer(2)), core.WithWitness(learnerID))
+	const leader = "1/leader/store=1/"
+	withAlternative := []string{"1/leader/store=1+2/", "2/follower/store=2+3+4/", "1/learner/store=1/"}
+	withoutAlternative := []string{leader, "3/follower/store=2+3+4/"}
+	for _, scenario := range []struct {
+		name                  string
+		rules                 []string
+		region                *core.RegionInfo
+		target, evict, reject uint64
 	}{
-		{name: "pending learner on evicted store", evict: true, pending: true},
-		{name: "learner on reject-leader store", reject: true},
-		{name: "eligible learner with an alternative"},
-		{name: "eligible learner must be promoted", promote: true},
+		{"eligible learner with alternative", withAlternative, base, 2, 0, 0},
+		{"reject-leader learner with alternative", withAlternative, base, 2, 0, 1},
+		{"pending evicted learner with alternative", withAlternative, pending, 2, 1, 0},
+		{"evicted learner without alternative", []string{leader, "2/follower/store=2+3/"}, twoVoters, 0, 1, 0},
+		{"eligible learner must be promoted", withoutAlternative, base, 1, 0, 0},
+		{"witness learner must be promoted and converted", []string{leader, "2/follower//"}, witness, 1, 0, 0},
 	} {
-		suite.Run(tc.name, func() {
+		suite.Run(scenario.name, func() {
 			re := suite.Require()
-			if tc.evict {
-				suite.cluster.SetStoreEvictLeader(1, true)
-				defer suite.cluster.SetStoreEvictLeader(1, false)
+			suite.restrictLeader(scenario.evict, scenario.reject)
+			suite.setOrderedRules(scenario.rules...)
+			region := scenario.region
+			learner := region.GetStorePeer(1)
+			suite.checkFitPeers(region, suite.fit(region).RuleFits[0].PeersWithDifferentRole, 1)
+			if scenario.target == 0 {
+				re.Len(region.GetVoters(), 2)
+				re.Nil(suite.rc.Check(region.Clone(core.WithPendingPeers([]*metapb.Peer{learner}))))
+				re.Nil(suite.rc.Check(region.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: learner}}))))
 			}
-			if tc.reject {
-				suite.cluster.SetLabelProperty(config.RejectLeader, "store", "a")
-				defer suite.cluster.DeleteLabelProperty(config.RejectLeader, "store", "a")
-			}
-			rules := []*placement.Rule{
-				{
-					ID: "leader", Role: placement.Leader, Count: 1,
-					LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"a", "b"}}},
-				},
-				{
-					ID: "followers", Index: 1, Role: placement.Follower, Count: 2,
-					LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"b", "c", "d"}}},
-				},
-			}
-			if tc.promote {
-				rules[0].LabelConstraints[0].Values = []string{"a"}
-				rules[1].Count = 3
-			} else {
-				rules = append(rules, &placement.Rule{
-					ID: "learner", Index: 2, Role: placement.Learner, Count: 1,
-					LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"a"}}},
-				})
-			}
-			re.NoError(suite.ruleManager.SetGroupBundle(placement.GroupBundle{ID: placement.DefaultGroupID, Rules: rules}))
-			region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[2])
-			if tc.pending {
-				region = region.Clone(core.WithPendingPeers(peers[:1]))
-			}
-			fit := suite.ruleManager.FitRegion(suite.cluster, region)
-			re.Equal(peers[:1], fit.RuleFits[0].PeersWithDifferentRole)
-
-			op := suite.rc.Check(region)
-			if tc.promote {
-				re.NotNil(op)
-				re.Equal("fix-peer-role", op.Desc())
-				re.Equal(uint64(1), op.Step(0).(operator.PromoteLearner).ToStore)
+			if scenario.target != 2 {
+				witness := core.IsWitness(learner)
+				op := suite.ruleOperator(region, "fix-peer-role")
+				re.Equal(1, op.Len())
+				re.Equal(operator.PromoteLearner{ToStore: 1, PeerID: learnerID, IsWitness: witness}, op.Step(0))
 				region = operator.ApplyOperatorStep(region, op)
-				op = suite.rc.Check(region)
-				operatorutil.CheckTransferLeader(re, op, 0, 3, 1)
-			} else {
-				operatorutil.CheckTransferLeader(re, op, 0, 3, 2)
+				re.True(core.IsVoter(region.GetStorePeer(1)))
+				if witness {
+					region = suite.convertRuleWitness(region.Clone(core.WithWitness(learnerID)))
+				}
 			}
-			region = operator.ApplyOperatorStep(region, op)
-			re.Equal(!tc.promote, core.IsLearner(region.GetStorePeer(1)))
-			re.True(suite.ruleManager.FitRegion(suite.cluster, region).IsSatisfied())
+			if scenario.target == 0 {
+				re.Len(region.GetVoters(), 3)
+				re.Equal(scenario.region.GetLeader(), region.GetLeader())
+				fit := suite.fit(region)
+				op, err := suite.rc.fixLooseMatchPeer(region, fit, fit.RuleFits[0], region.GetStorePeer(1))
+				re.ErrorIs(err, errs.ErrPeerCannotBeLeader)
+				re.Nil(op)
+				re.Nil(suite.rc.Check(region))
+				return
+			}
+			region = suite.applyRuleTransfer(region, scenario.target)
+			re.Equal(scenario.target == 2, core.IsLearner(region.GetStorePeer(1)))
+			re.Equal(region.GetStorePeer(scenario.target), region.GetLeader())
+			re.False(core.IsWitness(region.GetLeader()))
+			suite.checkRuleRepairComplete(region)
 		})
 	}
 }
 
-func (suite *ruleCheckerTestSuite) TestFixLeaderRuleFittedToWitnessLearner() {
+func (suite *ruleCheckerTestSuite) convertRuleWitness(region *core.RegionInfo) *core.RegionInfo {
+	suite.T().Helper()
 	re := suite.Require()
-	suite.cluster.AddLabelsStore(1, 1, map[string]string{"store": "a"})
-	suite.cluster.AddLabelsStore(2, 1, map[string]string{"store": "b"})
-	suite.cluster.AddLabelsStore(3, 1, map[string]string{"store": "c"})
-	re.NoError(suite.ruleManager.SetGroupBundle(placement.GroupBundle{
-		ID: placement.DefaultGroupID,
-		Rules: []*placement.Rule{
-			{
-				ID: "leader", Role: placement.Leader, Count: 1,
-				LabelConstraints: []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: []string{"a"}}},
-			},
-			{ID: "followers", Index: 1, Role: placement.Follower, Count: 2},
-		},
-	}))
-	peers := []*metapb.Peer{
-		{Id: 101, StoreId: 1, Role: metapb.PeerRole_Learner, IsWitness: true},
-		{Id: 102, StoreId: 2},
-		{Id: 103, StoreId: 3},
-	}
-	region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: peers}, peers[1])
-	fit := suite.ruleManager.FitRegion(suite.cluster, region)
-	re.Equal(peers[:1], fit.RuleFits[0].PeersWithDifferentRole)
-
-	op := suite.rc.Check(region)
-	re.NotNil(op)
-	re.Equal("fix-peer-role", op.Desc())
-	re.Equal(operator.PromoteLearner{ToStore: 1, PeerID: 101, IsWitness: true}, op.Step(0))
-	region = operator.ApplyOperatorStep(region, op).Clone(core.WithWitness(101))
-	re.True(core.IsVoter(region.GetStorePeer(1)))
 	re.True(core.IsWitness(region.GetStorePeer(1)))
-
-	op = suite.rc.Check(region)
-	re.NotNil(op)
-	re.Equal("fix-non-witness-peer", op.Desc())
+	op := suite.ruleOperator(region, "fix-non-witness-peer")
 	re.Equal(4, op.Len())
 	re.Equal(uint64(1), op.Step(0).(operator.RemovePeer).FromStore)
 	region = operator.ApplyOperatorStep(region, op)
@@ -1097,20 +965,12 @@ func (suite *ruleCheckerTestSuite) TestFixLeaderRuleFittedToWitnessLearner() {
 	re.True(add.IsWitness)
 	region = operator.ApplyOperatorStep(region, op).Clone(core.WithWitness(add.PeerID))
 	re.Equal(operator.BecomeNonWitness{StoreID: 1, PeerID: add.PeerID, SendStore: 2}, op.Check(region))
-	region = region.Clone(core.WithRemoveStorePeer(1), core.WithAddPeer(&metapb.Peer{
-		Id: add.PeerID, StoreId: 1, Role: metapb.PeerRole_Learner,
-	}))
+	region = region.Clone(core.WithRemoveStorePeer(1), core.WithAddPeer(&metapb.Peer{Id: add.PeerID, StoreId: 1, Role: metapb.PeerRole_Learner}))
 	re.Equal(operator.PromoteLearner{ToStore: 1, PeerID: add.PeerID}, op.Step(3))
 	region = operator.ApplyOperatorStep(region, op)
 	re.True(core.IsVoter(region.GetStorePeer(1)))
 	re.False(core.IsWitness(region.GetStorePeer(1)))
-
-	op = suite.rc.Check(region)
-	operatorutil.CheckTransferLeader(re, op, 0, 2, 1)
-	region = operator.ApplyOperatorStep(region, op)
-	re.Equal(region.GetStorePeer(1), region.GetLeader())
-	re.False(core.IsWitness(region.GetLeader()))
-	re.True(suite.ruleManager.FitRegion(suite.cluster, region).IsSatisfied())
+	return region
 }
 
 func (suite *ruleCheckerTestSuite) TestFixLeaderRoleWithUnhealthyRegion() {
@@ -3207,6 +3067,9 @@ func makeRule(def string) (*placement.Rule, error) {
 		})
 	}
 	rule.LocationLabels = strings.Split(splits[3], ",")
+	if len(splits) == 5 {
+		rule.IsolationLevel = splits[4]
+	}
 	return &rule, nil
 }
 
