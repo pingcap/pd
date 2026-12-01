@@ -45,6 +45,7 @@ const (
 	// expire after this duration if the stores don't recover.
 	defaultDegradedExpirationSeconds = 600 // 10 minutes
 	regionCacheEvictionLimit         = 8192
+	inFlightSaveLookupBuckets        = 1024
 )
 
 type regionCache struct {
@@ -94,15 +95,18 @@ type Manager struct {
 	// A lookup reads it before the region labeler and saves its result only if it is unchanged,
 	// because the labeler may have returned the group of an outdated label rule.
 	labelRuleVer atomic.Uint64
+	// An uncached Region only needs an eviction record if a lookup may still save it.
+	// Buckets can collide, which conservatively allows extra eviction records.
+	cacheInvalidatedVer atomic.Uint64
+	inFlightSaveLookups [inFlightSaveLookupBuckets]atomic.Int32
 
 	// The following members are protected by RWMutex.
 	affinityRegionCount int
 	groups              map[string]*runtimeGroupInfo // {group_id} -> runtimeGroupInfo
 	regions             map[uint64]regionCache       // {region_id} -> regionCache
 	// Keep recent evictions so delayed lookups cannot resurrect them.
-	evictedRegions      cache.Cache // Region ID -> regionCacheEviction
-	cacheInvalidatedVer uint64
-	unavailableStores   map[uint64]storeCondition // {store_id} -> storeCondition
+	evictedRegions    cache.Cache               // Region ID -> regionCacheEviction
+	unavailableStores map[uint64]storeCondition // {store_id} -> storeCondition
 	// storeConditionsKnown reports whether unavailableStores has been populated by a store check.
 	storeConditionsKnown bool
 	// storeConditionsGeneration changes when the last group is deleted, so a
@@ -424,10 +428,16 @@ func (m *Manager) canUpdateRegionCacheLocked(region *core.RegionInfo, eviction r
 	return !exists || !isRegionSnapshotStale(region, current.region.GetRegionEpoch())
 }
 
-func (m *Manager) evictRegionCache(region *core.RegionInfo, labelRuleVer, lookupVer uint64) {
+func (m *Manager) evictRegionCache(region *core.RegionInfo, group *GroupState, labelRuleVer, lookupVer uint64) {
 	regionID := region.GetID()
 	m.Lock()
 	defer m.Unlock()
+	if group != nil {
+		// A lookup that observed a conflict must not evict an entry saved after it cleared.
+		if currentGroup := m.groups[group.ID]; currentGroup != nil && !currentGroup.rangeConflict {
+			return
+		}
+	}
 	eviction := m.regionCacheEvictionLocked(regionID)
 	if m.canUpdateRegionCacheLocked(region, eviction, labelRuleVer, lookupVer) {
 		// Record the range exit even if the Region has never been cached.
@@ -465,14 +475,25 @@ func (m *Manager) saveCache(cache *regionCache, labelRuleVer, lookupVer uint64) 
 
 // InvalidCache invalidates the cache of the corresponding Region in the manager by its Region ID.
 func (m *Manager) InvalidCache(regionID uint64) {
+	m.RLock()
+	groupsEmpty := len(m.groups) == 0
+	_, cached := m.regions[regionID]
+	if groupsEmpty || (!cached && m.inFlightSaveLookups[regionID&(inFlightSaveLookupBuckets-1)].Load() == 0) {
+		m.RUnlock()
+		return
+	}
+	m.RUnlock()
+
 	m.Lock()
 	defer m.Unlock()
+	if len(m.groups) == 0 {
+		return
+	}
 	eviction := m.regionCacheEvictionLocked(regionID)
 	if current, ok := m.regions[regionID]; ok {
 		eviction.epoch = current.region.GetRegionEpoch()
 	}
-	m.cacheInvalidatedVer++
-	eviction.invalidatedVer = m.cacheInvalidatedVer
+	eviction.invalidatedVer = m.cacheInvalidatedVer.Add(1)
 	m.evictedRegions.Put(regionID, eviction)
 	m.deleteCacheLocked(regionID)
 }
@@ -494,40 +515,60 @@ func (m *Manager) calcRegionAffinityGroupState(region *core.RegionInfo, saveCach
 	if region == nil {
 		return nil, false
 	}
+	regionID := region.GetID()
 	m.RLock()
-	if len(m.groups) == 0 {
+	groupsEmpty := len(m.groups) == 0
+	cached, ok := m.regions[regionID]
+	if groupsEmpty {
 		m.RUnlock()
 		return nil, false
 	}
-	var cache *regionCache
-	if cached, ok := m.regions[region.GetID()]; ok {
-		cache, group = &cached, newGroupState(cached.groupInfo)
+	if ok && cached.affinityVer == cached.groupInfo.AffinityVer && region == cached.region {
+		group = newGroupState(cached.groupInfo)
+		m.RUnlock()
+		return group, cached.isAffinity
 	}
-	lookupVer := m.cacheInvalidatedVer
 	m.RUnlock()
-	if cache == nil || group == nil || cache.affinityVer != group.affinityVer || region != cache.region {
-		labelRuleVer := m.labelRuleVer.Load()
-		groupID := m.regionLabeler.GetRegionLabel(region, AffinityLabelKey)
-		failpoint.InjectCall("afterRegionLabelLookup")
-		group = m.GetAffinityGroupState(groupID)
-		if group == nil || group.rangeConflict {
-			if saveCache {
-				m.evictRegionCache(region, labelRuleVer, lookupVer)
+
+	var lookupVer uint64
+	var bucket *atomic.Int32
+	if saveCache {
+		// Sample the version before registering so an invalidation that sees this
+		// lookup in flight will record a newer version.
+		lookupVer = m.cacheInvalidatedVer.Load()
+		bucket = &m.inFlightSaveLookups[regionID&(inFlightSaveLookupBuckets-1)]
+		bucket.Add(1)
+		defer bucket.Add(-1)
+	}
+	labelRuleVer := m.labelRuleVer.Load()
+	groupID := m.regionLabeler.GetRegionLabel(region, AffinityLabelKey)
+	failpoint.InjectCall("afterRegionLabelLookup")
+	group = m.GetAffinityGroupState(groupID)
+	if group == nil || group.rangeConflict {
+		if saveCache {
+			if !ok {
+				// A competing lookup may have already saved an entry and left the bucket.
+				m.RLock()
+				_, ok = m.regions[regionID]
+				ok = ok || bucket.Load() > 1
+				m.RUnlock()
 			}
-			return nil, false
+			if ok {
+				m.evictRegionCache(region, group, labelRuleVer, lookupVer)
+			}
 		}
-		cache = &regionCache{
+		return nil, false
+	}
+	isAffinity = group.isRegionAffinity(region)
+	if saveCache {
+		m.saveCache(&regionCache{
 			region:      region,
 			groupInfo:   group.groupInfoPtr,
 			affinityVer: group.affinityVer,
-			isAffinity:  group.isRegionAffinity(region),
-		}
-		if saveCache {
-			m.saveCache(cache, labelRuleVer, lookupVer)
-		}
+			isAffinity:  isAffinity,
+		}, labelRuleVer, lookupVer)
 	}
-
-	return group, cache.isAffinity
+	return group, isAffinity
 }
 
 // IsGroupExist checks if a group exists.

@@ -280,6 +280,11 @@ func TestAffinityCheckerLearnerSwapAcrossDisjointRules(t *testing.T) {
 	re.Equal(ruleB.ID, fit.GetRuleFit(region.GetStoreLearner(6).GetId()).Rule.ID)
 	re.Equal(ruleC.ID, fit.GetRuleFit(region.GetStoreLearner(5).GetId()).Rule.ID)
 
+	// Without learner 5, no remaining learner can cover rule A.
+	withoutMatch := region.Clone(core.WithRemoveStorePeer(5))
+	roles := map[uint64]placement.PeerRoleType{1: placement.Leader, 2: placement.Voter, 4: placement.Voter, 6: placement.Learner}
+	re.Empty(c.affinityChecker.learnerSwapStores(withoutMatch, fit, ruleA, region.GetStoreLearner(4), tc.GetStore(4), roles))
+
 	manager := tc.GetAffinityManager()
 	const id = "learner-swap-disjoint-rules"
 	target := []uint64{1, 2, 4}
@@ -449,6 +454,7 @@ func TestAffinityCheckerLearnerBlockedOrRejected(t *testing.T) {
 func TestAffinityCheckerLearnerSwapKeepsTiFlash(t *testing.T) {
 	re := require.New(t)
 	c, tc, _ := newLearnerConflictController(t)
+	tc.SetStoreLabel(4, map[string]string{core.EngineKey: core.EngineTiKV})
 	tc.SetStoreLabel(5, map[string]string{"engine": "tiflash"})
 	voter := tc.GetRuleManager().GetRule(placement.DefaultGroupID, placement.DefaultRuleID)
 	rowStore := placement.LabelConstraint{Key: "engine", Op: placement.NotIn, Values: []string{"tiflash"}}
@@ -468,6 +474,7 @@ func TestAffinityCheckerLearnerSwapKeepsTiFlash(t *testing.T) {
 
 	ops := c.CheckRegion(region)
 	re.Len(ops, 1)
+	re.Zero(ops[0].Kind()&operator.OpRegion, "explicit and implicit TiKV engines can swap")
 	moved := applyLearnerOperator(t, tc, ops[0])
 	re.Equal(region.GetStoreVoter(3).GetId(), moved.GetStoreLearner(3).GetId())
 	re.Equal(region.GetStoreLearner(5), moved.GetStoreLearner(5))

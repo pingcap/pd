@@ -455,6 +455,9 @@ func TestRegionCountStaleCache(t *testing.T) {
 	manager, err := NewManager(ctx, store, storeInfos, conf, regionLabeler)
 	re.NoError(err)
 
+	manager.InvalidCache(99) // No affinity groups yet.
+	re.Zero(manager.evictedRegions.Len())
+
 	ranges := createGroupForTest(re, manager, "g", 2)
 	_, err = manager.UpdateAffinityGroupPeers("g", 1, []uint64{1, 2, 3})
 	re.NoError(err)
@@ -475,6 +478,16 @@ func TestRegionCountStaleCache(t *testing.T) {
 	re.Len(groupInfo.Regions, 1)
 
 	const lookupHook = "github.com/tikv/pd/pkg/schedule/affinity/afterRegionLabelLookup"
+	t.Run("groupless and uncached regions leave no eviction records", func(t *testing.T) {
+		re := require.New(t)
+		outside := generateRegionForTest(99, []uint64{1, 2, 3}, nonOverlappingRange)
+		group, aligned := manager.GetAndCacheRegionAffinityGroupState(outside)
+		re.Nil(group)
+		re.False(aligned)
+		manager.InvalidCache(outside.GetID())
+		re.Zero(manager.evictedRegions.Len())
+	})
+
 	t.Run("cached region leaves group", func(t *testing.T) {
 		re := require.New(t)
 		other := generateRegionForTest(101, []uint64{1, 2, 3}, ranges[1]).Clone(core.WithIncVersion())
@@ -560,9 +573,11 @@ func TestRegionCountStaleCache(t *testing.T) {
 				if tt.invalidate {
 					id := old.GetID()
 					if tt.unrelated {
-						id = 999
+						id += inFlightSaveLookupBuckets // Collide without invalidating old.
 					}
 					manager.InvalidCache(id)
+					_, recorded := manager.evictedRegions.Peek(id)
+					re.True(recorded)
 					return
 				}
 				if tt.cacheNewer {
@@ -574,6 +589,21 @@ func TestRegionCountStaleCache(t *testing.T) {
 				state, aligned := manager.GetAndCacheRegionAffinityGroupState(outside)
 				re.Nil(state)
 				re.False(aligned)
+				if !tt.cacheNewer {
+					// Keep old paused while patrol visits enough groupless Regions to
+					// overwrite its eviction record if those visits wrote to the cache.
+					evictionCount := manager.evictedRegions.Len()
+					for id, checked := old.GetID()+1, 0; checked < 10_000; id++ {
+						if id%inFlightSaveLookupBuckets == old.GetID()%inFlightSaveLookupBuckets {
+							continue
+						}
+						state, aligned := manager.GetAndCacheRegionAffinityGroupState(outside.Clone(core.WithNewRegionID(id)))
+						re.Nil(state)
+						re.False(aligned)
+						checked++
+					}
+					re.Equal(evictionCount, manager.evictedRegions.Len())
+				}
 			}))
 			defer func() { re.NoError(failpoint.Disable(lookupHook)) }()
 			manager.GetAndCacheRegionAffinityGroupState(old)
@@ -600,6 +630,27 @@ func TestRegionCountStaleCache(t *testing.T) {
 			re.Equal(2, state.AffinityRegionCount)
 		})
 	}
+
+	t.Run("range exit after a concurrent lookup saved an uncached region", func(t *testing.T) {
+		re := require.New(t)
+		inside := generateRegionForTest(106, []uint64{1, 2, 3}, ranges[1]).Clone(core.WithIncVersion())
+		outside := inside.Clone(core.WithIncVersion(), core.WithStartKey(keyForTest(nonOverlappingRange.StartKey)),
+			core.WithEndKey(keyForTest(nonOverlappingRange.EndKey)))
+		saved := false
+		re.NoError(failpoint.EnableCall(lookupHook, func() {
+			if !saved {
+				saved = true
+				manager.GetAndCacheRegionAffinityGroupState(inside)
+				re.Same(inside, getGroupForTest(re, manager, "g").Regions[inside.GetID()].region)
+			}
+		}))
+		defer func() { re.NoError(failpoint.Disable(lookupHook)) }()
+		group, aligned := manager.GetAndCacheRegionAffinityGroupState(outside)
+		re.Nil(group)
+		re.False(aligned)
+		re.True(saved)
+		re.NotContains(getGroupForTest(re, manager, "g").Regions, inside.GetID())
+	})
 
 	// Change peers, which bumps AffinityVer and invalidates affinity for the cached region.
 	_, err = manager.UpdateAffinityGroupPeers("g", 4, []uint64{4, 5, 6})

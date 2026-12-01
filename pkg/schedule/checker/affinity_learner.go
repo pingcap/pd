@@ -132,7 +132,7 @@ func (c *AffinityChecker) placeLearners(region *core.RegionInfo, fit *placement.
 		temporary = temporary || blocked
 		return target
 	}
-	swaps := c.learnerSwapStores(region, fit, rule, learnerStore, roles)
+	swaps := c.learnerSwapStores(region, fit, rule, learner, learnerStore, roles)
 	slices.SortStableFunc(swaps, func(a, b *core.StoreInfo) int {
 		matchA := placement.MatchLabelConstraints(a, rule.LabelConstraints)
 		matchB := placement.MatchLabelConstraints(b, rule.LabelConstraints)
@@ -186,7 +186,7 @@ func (c *AffinityChecker) selectLearnerStore(region *core.RegionInfo, fit *place
 	var stores []*core.StoreInfo
 	for id := range roles {
 		store := c.cluster.GetStore(id)
-		if store == nil || store.GetLabelValue(core.EngineKey) != learnerStore.GetLabelValue(core.EngineKey) {
+		if store == nil || !sameStoreEngine(store, learnerStore) {
 			continue
 		}
 		for _, r := range fit.GetRules() {
@@ -207,27 +207,38 @@ func (c *AffinityChecker) selectLearnerStore(region *core.RegionInfo, fit *place
 // learnerSwapStores finds retiring data voters on the same engine that can
 // become learners. The final fit can reassign the existing learners to rules.
 func (c *AffinityChecker) learnerSwapStores(region *core.RegionInfo, fit *placement.RegionFit, rule *placement.Rule,
-	learnerStore *core.StoreInfo, roles map[uint64]placement.PeerRoleType) []*core.StoreInfo {
+	learner *metapb.Peer, learnerStore *core.StoreInfo, roles map[uint64]placement.PeerRoleType) []*core.StoreInfo {
 	state := &filter.StoreStateFilter{ActionScope: c.Name(), MoveRegion: true, AllowTemporaryStates: true}
 	var stores []*core.StoreInfo
-	engine := learnerStore.GetLabelValue(core.EngineKey)
+	// A swap to another rule needs another learner that can cover this rule.
+	canReassign := slices.ContainsFunc(region.GetLearners(), func(other *metapb.Peer) bool {
+		return other.GetId() != learner.GetId() &&
+			placement.MatchLabelConstraints(c.cluster.GetStore(other.GetStoreId()), rule.LabelConstraints)
+	})
 	for _, voter := range region.GetVoters() {
 		if _, kept := roles[voter.GetStoreId()]; kept || voter.GetIsWitness() {
 			continue
 		}
 		store := c.cluster.GetStore(voter.GetStoreId())
-		if store == nil || store.GetLabelValue(core.EngineKey) != engine ||
+		if store == nil || !sameStoreEngine(store, learnerStore) ||
 			!state.Target(c.cluster.GetCheckerConfig(), store).IsOK() {
 			continue
 		}
 		if placement.MatchLabelConstraints(store, rule.LabelConstraints) ||
-			slices.ContainsFunc(fit.GetRules(), func(r *placement.Rule) bool {
+			canReassign && slices.ContainsFunc(fit.GetRules(), func(r *placement.Rule) bool {
 				return r.Role == placement.Learner && placement.MatchLabelConstraints(store, r.LabelConstraints)
 			}) {
 			stores = append(stores, store)
 		}
 	}
 	return stores
+}
+
+func sameStoreEngine(a, b *core.StoreInfo) bool {
+	if a.IsTiKV() || b.IsTiKV() {
+		return a.IsTiKV() && b.IsTiKV()
+	}
+	return a.GetLabelValue(core.EngineKey) == b.GetLabelValue(core.EngineKey)
 }
 
 // regionWithRoles returns region with the peers of roles and the leader on
