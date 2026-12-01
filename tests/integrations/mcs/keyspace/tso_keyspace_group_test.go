@@ -34,11 +34,13 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
+	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/opt"
 	bs "github.com/tikv/pd/pkg/basicserver"
+	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
@@ -48,7 +50,9 @@ import (
 	"github.com/tikv/pd/pkg/utils/tempurl"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/tsoutil"
+	"github.com/tikv/pd/pkg/utils/typeutil"
 	"github.com/tikv/pd/server/apiv2/handlers"
+	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
 	"github.com/tikv/pd/tests/integrations/mcs/utils"
 	handlersutil "github.com/tikv/pd/tests/server/apiv2/handlers"
@@ -423,6 +427,142 @@ func (suite *keyspaceGroupTestSuite) TestCreateKeyspaceAssignmentAndRollback() {
 	re.NoError(err)
 	re.Len(groupResp.Kvs, 1)
 	re.Equal(metaResp.Kvs[0].ModRevision, groupResp.Kvs[0].ModRevision)
+}
+
+func TestCreateKeyspaceWithConcurrentReassignment(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		explicitID  bool
+		deleteFirst bool
+	}{
+		{name: "allocated-id"},
+		{name: "explicit-id", explicitID: true},
+		{name: "delete-first", explicitID: true, deleteFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+			defer cancel()
+			cluster, err := tests.NewTestClusterWithKeyspaceGroup(ctx, 1, func(cfg *config.Config, _ string) {
+				cfg.Keyspace.WaitRegionSplit = true
+				cfg.Keyspace.WaitRegionSplitTimeout = typeutil.NewDuration(20 * time.Second)
+			})
+			re.NoError(err)
+			defer cluster.Destroy()
+			re.NoError(cluster.RunInitialServers())
+			re.NotEmpty(cluster.WaitLeader())
+			pdServer := cluster.GetLeaderServer()
+			re.NoError(pdServer.BootstrapCluster())
+
+			const (
+				name          = "create_reassign"
+				source uint32 = 7
+				target uint32 = 8
+			)
+			createGroup := func(id uint32) {
+				handlersutil.MustCreateKeyspaceGroup(re, pdServer, &handlers.CreateKeyspaceGroupParams{
+					KeyspaceGroups: []*endpoint.KeyspaceGroup{{ID: id, UserKind: endpoint.Standard.String()}},
+				})
+			}
+			createGroup(source)
+			keyspacesURL := pdServer.GetAddr() + "/pd/api/v2/keyspaces"
+			config := map[string]string{keyspace.UserKindKey: endpoint.Standard.String()}
+			createURL := keyspacesURL
+			var params any = &handlers.CreateKeyspaceParams{Name: name, Config: config}
+			if tc.explicitID {
+				id := uint32(100)
+				params = &handlers.CreateKeyspaceByIDParams{ID: &id, Name: name, Config: config}
+				createURL += "/id"
+			}
+			payload, err := json.Marshal(params)
+			re.NoError(err)
+			request, err := http.NewRequestWithContext(ctx, http.MethodPost, createURL, bytes.NewReader(payload))
+			re.NoError(err)
+			request.Header.Set("Content-Type", "application/json")
+			type createResult struct {
+				code int
+				body []byte
+				err  error
+			}
+			created := make(chan createResult, 1)
+			go func() {
+				resp, err := tests.TestDialClient.Do(request)
+				if err != nil {
+					created <- createResult{err: err}
+					return
+				}
+				defer resp.Body.Close()
+				body, err := io.ReadAll(resp.Body)
+				created <- createResult{code: resp.StatusCode, body: body, err: err}
+			}()
+
+			manager := pdServer.GetServer().GetKeyspaceManager()
+			re.Eventually(func() bool {
+				meta, err := manager.LoadKeyspace(name)
+				return err == nil && meta.GetState() == keyspacepb.KeyspaceState_DISABLED &&
+					meta.GetConfig()[keyspace.TSOKeyspaceGroupIDKey] == fmt.Sprint(source)
+			}, 10*time.Second, 20*time.Millisecond)
+			pending, err := manager.LoadKeyspace(name)
+			re.NoError(err)
+			id := pending.GetId()
+
+			createGroup(target)
+			patch := fmt.Appendf(nil, `{"config":{%q:%q}}`, keyspace.TSOKeyspaceGroupIDKey, fmt.Sprint(target))
+			patchURL := keyspacesURL + "/" + name + "/config"
+			if tc.deleteFirst {
+				handlersutil.MustDeleteKeyspaceGroup(re, pdServer, source)
+				re.NoError(testutil.CheckPatchJSON(tests.TestDialClient, patchURL, patch,
+					testutil.Status(re, http.StatusInternalServerError),
+					testutil.StringContain(re, fmt.Sprintf("keyspace group %d not found", source))))
+			} else {
+				re.NoError(testutil.CheckPatchJSON(tests.TestDialClient, patchURL, patch, testutil.StatusOK(re)))
+				handlersutil.MustDeleteKeyspaceGroup(re, pdServer, source)
+			}
+
+			// Let the pending create finish its normal region-split wait.
+			bounds := keyspace.MakeRegionBound(id)
+			basicCluster := pdServer.GetServer().GetBasicCluster()
+			basicCluster.PutRegion(core.NewRegionInfo(&metapb.Region{
+				Id: 101, StartKey: bounds.TxnLeftBound, EndKey: bounds.TxnRightBound,
+			}, nil))
+			basicCluster.PutRegion(core.NewRegionInfo(&metapb.Region{
+				Id: 102, StartKey: bounds.TxnRightBound,
+			}, nil))
+
+			result := <-created
+			re.NoError(result.err)
+			groupManager := pdServer.GetServer().GetKeyspaceGroupManager()
+			group, err := groupManager.GetKeyspaceGroupByID(target)
+			re.NoError(err)
+			if tc.deleteFirst {
+				re.Equal(http.StatusInternalServerError, result.code, string(result.body))
+				re.Contains(string(result.body), fmt.Sprintf("keyspace group %d", source))
+				_, err = manager.LoadKeyspace(name)
+				re.ErrorIs(err, errs.ErrKeyspaceNotFound)
+				_, err = manager.LoadKeyspaceByID(id)
+				re.ErrorIs(err, errs.ErrKeyspaceNotFound)
+				mapping, err := pdServer.GetEtcdClient().Get(ctx, keypath.KeyspaceIDPath(name))
+				re.NoError(err)
+				re.Empty(mapping.Kvs)
+				re.False(manager.KeyspaceExist(id))
+				re.NotContains(group.Keyspaces, id)
+				return
+			}
+			re.Equal(http.StatusOK, result.code, "POST body: %s, target members: %v", result.body, group.Keyspaces)
+			var response handlers.KeyspaceMeta
+			re.NoError(json.Unmarshal(result.body, &response))
+			re.Equal(id, response.GetId())
+			re.Equal(keyspacepb.KeyspaceState_ENABLED, response.GetState())
+			re.Equal(fmt.Sprint(target), response.GetConfig()[keyspace.TSOKeyspaceGroupIDKey])
+			meta, err := manager.LoadKeyspace(name)
+			re.NoError(err)
+			re.Equal(response.KeyspaceMeta, meta)
+			re.Equal([]uint32{id}, group.Keyspaces)
+			cachedGroupID, err := groupManager.GetGroupByKeyspaceID(id)
+			re.NoError(err)
+			re.Equal(target, cachedGroupID)
+		})
+	}
 }
 
 func (suite *keyspaceGroupTestSuite) TestDefaultKeyspaceGroup() {

@@ -337,7 +337,7 @@ func (manager *Manager) CreateKeyspace(request *CreateKeyspaceRequest) (*keyspac
 	}
 	tracer.OnSplitRegionFinished()
 
-	created, err := manager.enableKeyspaceAndAssignGroup(newID, request.CreateTime, userKind, config[TSOKeyspaceGroupIDKey])
+	created, err := manager.enableKeyspaceAndAssignGroup(newID, request.CreateTime)
 	if err != nil {
 		manager.rollbackKeyspaceCreation(keyspace, assignToMetaServiceGroup, regionLabeler)
 		log.Warn("[create-keyspace] failed to create keyspace",
@@ -444,7 +444,7 @@ func (manager *Manager) CreateKeyspaceByID(request *CreateKeyspaceByIDRequest) (
 		manager.rollbackKeyspaceCreation(keyspace, assignToMetaServiceGroup, nil)
 		return nil, err
 	}
-	created, err := manager.enableKeyspaceAndAssignGroup(id, request.CreateTime, userKind, config[TSOKeyspaceGroupIDKey])
+	created, err := manager.enableKeyspaceAndAssignGroup(id, request.CreateTime)
 	if err != nil {
 		manager.rollbackKeyspaceCreation(keyspace, assignToMetaServiceGroup, regionLabeler)
 		log.Warn("[keyspace] failed to create keyspace",
@@ -467,20 +467,11 @@ func (manager *Manager) CreateKeyspaceByID(request *CreateKeyspaceByIDRequest) (
 	return keyspace, nil
 }
 
-func (manager *Manager) enableKeyspaceAndAssignGroup(
-	id uint32, now int64, userKind endpoint.UserKind, groupID string,
-) (*keyspacepb.KeyspaceMeta, error) {
+func (manager *Manager) enableKeyspaceAndAssignGroup(id uint32, now int64) (*keyspacepb.KeyspaceMeta, error) {
 	if isProtectedKeyspaceID(id) {
 		return nil, newModifyProtectedKeyspaceError()
 	}
-	hasGroupID := manager.kgm != nil && groupID != ""
-	var parsedGroupID uint32
-	if hasGroupID {
-		parsed, err := strconv.ParseUint(groupID, 10, 32)
-		if err != nil {
-			return nil, err
-		}
-		parsedGroupID = uint32(parsed)
+	if manager.kgm != nil {
 		manager.kgm.injectExternalAllocNode()
 		// Match bulk removal's lock order and serialize with config updates
 		// that relocate keyspaces and take the metadata lock before the group lock.
@@ -511,16 +502,24 @@ func (manager *Manager) enableKeyspaceAndAssignGroup(
 		if err = manager.store.SaveKeyspaceMeta(txn, meta); err != nil {
 			return err
 		}
-		if hasGroupID {
-			group, err = manager.kgm.updateKeyspaceForGroupTxn(txn, userKind, parsedGroupID, id, opAdd)
+		// A config update may have reassigned the keyspace during the region split.
+		config := meta.GetConfig()
+		groupID := config[TSOKeyspaceGroupIDKey]
+		if manager.kgm == nil || groupID == "" {
+			return nil
+		}
+		parsedGroupID, err := strconv.ParseUint(groupID, 10, 32)
+		if err != nil {
 			return err
 		}
-		return nil
+		userKind := endpoint.StringUserKind(config[UserKindKey])
+		group, err = manager.kgm.updateKeyspaceForGroupTxn(txn, userKind, uint32(parsedGroupID), id, opAdd)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	if hasGroupID {
+	if group != nil {
 		manager.kgm.putKeyspaceGroupToCacheLocked(group)
 	}
 	manager.cacheKeyspaceState(meta)
