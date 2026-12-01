@@ -31,6 +31,8 @@ import (
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
 	"github.com/tikv/pd/pkg/core"
+	coreconstant "github.com/tikv/pd/pkg/core/constant"
+	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/config"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/ratelimit"
@@ -474,6 +476,104 @@ func TestClusterResourceGettersHandleNilReceiver(t *testing.T) {
 	re.Nil(cluster.GetHeartbeatStreams())
 	re.Nil(cluster.GetMetaWatcher())
 	re.Nil(cluster.GetStorage())
+}
+
+func TestHandleStoreHeartbeatV2LimiterAndFeedback(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+
+	basicCluster := core.NewBasicCluster()
+	basicCluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1, Address: "store-1"}))
+	persistConfig := config.NewPersistConfig(&config.Config{
+		Schedule: sc.ScheduleConfig{
+			StoreLimitVersion: storelimit.VersionV2,
+			DefaultStoreLimit: sc.StoreLimitConfig{
+				AddPeer:          60,
+				RemovePeer:       120,
+				TransferLeaderIn: 180,
+			},
+		},
+	}, nil)
+	c := &Cluster{
+		BasicCluster:  basicCluster,
+		persistConfig: persistConfig,
+		hotStat:       statistics.NewHotStat(ctx, basicCluster),
+	}
+
+	// First heartbeat switches the v1 store limiter to v2 SlidingWindows.
+	re.NoError(c.HandleStoreHeartbeat(&schedulingpb.StoreHeartbeatRequest{
+		Stats: &pdpb.StoreStats{StoreId: 1},
+	}))
+	sw, ok := c.GetStore(1).GetStoreLimit().(*storelimit.SlidingWindows)
+	re.True(ok, "store 1 should switch to v2 SlidingWindows on heartbeat")
+	re.Equal(int64(100), sw.GetCap())
+
+	// Saturate the low-priority window so SnapshotStats feedback adjusts capacity.
+	re.True(sw.Take(100, storelimit.SendSnapshot, coreconstant.Low))
+	re.False(sw.Available(10, storelimit.SendSnapshot, coreconstant.Low))
+
+	// dur = max(4+6, 5) = 10, e = 2*10 - 12 = 8 -> lastSum = 8, cap = 20*8 + 10*8 = 240.
+	re.NoError(c.HandleStoreHeartbeat(&schedulingpb.StoreHeartbeatRequest{
+		Stats: &pdpb.StoreStats{
+			StoreId: 1,
+			SnapshotStats: []*pdpb.SnapshotStat{
+				{
+					GenerateDurationSec: 4,
+					SendDurationSec:     6,
+					TotalDurationSec:    12,
+				},
+			},
+		},
+	}))
+	re.Same(sw, c.GetStore(1).GetStoreLimit(), "heartbeat while staying on v2 must preserve SlidingWindows")
+	re.Equal(int64(240), sw.GetCap())
+
+	// Saturate again and verify minSnapshotDurationSec (5s) floor is applied:
+	// dur = max(1+1, 5) = 5, e = 2*5 - 2 = 8 -> lastSum = 16, cap = 20*8 + 10*16 = 320.
+	re.True(sw.Take(150, storelimit.SendSnapshot, coreconstant.Low))
+	re.NoError(c.HandleStoreHeartbeat(&schedulingpb.StoreHeartbeatRequest{
+		Stats: &pdpb.StoreStats{
+			StoreId: 1,
+			SnapshotStats: []*pdpb.SnapshotStat{
+				{
+					GenerateDurationSec: 1,
+					SendDurationSec:     1,
+					TotalDurationSec:    2,
+				},
+			},
+		},
+	}))
+	re.Equal(int64(320), sw.GetCap())
+
+	// Negative error shrinks capacity back down to the floor (defaultWindowSize = 100):
+	// dur = max(2+3, 5) = 5, e = 2*5 - 30 = -20 -> lastSum = -4, cap = max(-440, 100) = 100.
+	re.True(sw.Take(80, storelimit.SendSnapshot, coreconstant.Low))
+	re.NoError(c.HandleStoreHeartbeat(&schedulingpb.StoreHeartbeatRequest{
+		Stats: &pdpb.StoreStats{
+			StoreId: 1,
+			SnapshotStats: []*pdpb.SnapshotStat{
+				{
+					GenerateDurationSec: 2,
+					SendDurationSec:     3,
+					TotalDurationSec:    30,
+				},
+			},
+		},
+	}))
+	re.Equal(int64(100), sw.GetCap())
+
+	// Switching config back to v1 switches the store back to StoreRateLimit on heartbeat.
+	v1Cfg := persistConfig.GetScheduleConfig().Clone()
+	v1Cfg.StoreLimitVersion = storelimit.VersionV1
+	persistConfig.SetScheduleConfig(v1Cfg)
+	re.NoError(c.HandleStoreHeartbeat(&schedulingpb.StoreHeartbeatRequest{
+		Stats: &pdpb.StoreStats{StoreId: 1},
+	}))
+	v1Limit, ok := c.GetStore(1).GetStoreLimit().(*storelimit.StoreRateLimit)
+	re.True(ok, "store 1 should switch back to v1 StoreRateLimit on heartbeat")
+	re.Equal(float64(60)/60, v1Limit.Rate(storelimit.AddPeer))
+	re.Equal(float64(120)/60, v1Limit.Rate(storelimit.RemovePeer))
+	re.Equal(float64(180)/60, v1Limit.Rate(storelimit.TransferLeaderIn))
 }
 
 type mockRegionHeartbeatStream struct {

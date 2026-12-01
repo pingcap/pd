@@ -186,20 +186,100 @@ func (cw *Watcher) initializeConfigWatcher() error {
 	return cw.configWatcher.WaitLoad()
 }
 
+func normalizeStoreLimitVersion(version string) string {
+	if version == storelimit.VersionV2 {
+		return storelimit.VersionV2
+	}
+	return storelimit.VersionV1
+}
+
+func resetStoreRateLimit(limit *storelimit.StoreRateLimit, storeID uint64, cfg *sc.ScheduleConfig) {
+	// Read without recreating missing entries, including tombstoned stores.
+	storeLimit, ok := cfg.StoreLimit[storeID]
+	if !ok {
+		storeLimit = cfg.GetDefaultStoreLimit()
+	}
+	limit.Reset(storeLimit.AddPeer/operator.StoreBalanceBaseTime, storelimit.AddPeer)
+	limit.Reset(storeLimit.RemovePeer/operator.StoreBalanceBaseTime, storelimit.RemovePeer)
+	limit.Reset(storeLimit.TransferLeaderIn/operator.StoreBalanceBaseTime, storelimit.TransferLeaderIn)
+}
+
+func syncStoreLimitInPlace(store *core.StoreInfo, cfg *sc.ScheduleConfig) bool {
+	limit := store.GetStoreLimit()
+	if normalizeStoreLimitVersion(cfg.StoreLimitVersion) == storelimit.VersionV2 {
+		return limit != nil && limit.Version() == storelimit.VersionV2
+	}
+	rateLimit, ok := limit.(*storelimit.StoreRateLimit)
+	if !ok {
+		return false
+	}
+	resetStoreRateLimit(rateLimit, store.GetID(), cfg)
+	return true
+}
+
+func syncStoreLimitOnClone(store *core.StoreInfo, cfg *sc.ScheduleConfig) {
+	targetVersion := normalizeStoreLimitVersion(cfg.StoreLimitVersion)
+	if limit := store.GetStoreLimit(); limit != nil && limit.Version() == targetVersion {
+		return
+	}
+	var next storelimit.StoreLimit
+	if targetVersion == storelimit.VersionV2 {
+		next = storelimit.NewSlidingWindows()
+	} else {
+		rateLimit := storelimit.NewStoreRateLimit(0.0).(*storelimit.StoreRateLimit)
+		resetStoreRateLimit(rateLimit, store.GetID(), cfg)
+		next = rateLimit
+	}
+	core.SetStoreLimit(next)(store)
+}
+
+// NewStoreLimitOption returns a StoreCreateOption that initializes a newly
+// constructed StoreInfo's limiter from the latest schedule configuration.
+func (o *PersistConfig) NewStoreLimitOption() core.StoreCreateOption {
+	return func(store *core.StoreInfo) {
+		cfg := o.GetScheduleConfig()
+		if syncStoreLimitInPlace(store, cfg) {
+			return
+		}
+		syncStoreLimitOnClone(store, cfg)
+	}
+}
+
+// SyncStoreLimitOption returns a StoreCreateOption that switches a store's
+// limiter on version mismatch using the latest schedule configuration while
+// preserving matching-version limiters.
+func (o *PersistConfig) SyncStoreLimitOption() core.StoreCreateOption {
+	return func(store *core.StoreInfo) {
+		syncStoreLimitOnClone(store, o.GetScheduleConfig())
+	}
+}
+
+// SyncStoreLimit reconciles a store's limiter in basicCluster with the latest
+// schedule configuration.
+func (o *PersistConfig) SyncStoreLimit(basicCluster *core.BasicCluster, storeID uint64) {
+	store := basicCluster.GetStore(storeID)
+	if store == nil {
+		return
+	}
+	cfg := o.GetScheduleConfig()
+	if syncStoreLimitInPlace(store, cfg) {
+		return
+	}
+	basicCluster.PutStore(store, o.SyncStoreLimitOption())
+}
+
 func (cw *Watcher) refreshStoreRateLimits(cfg *sc.ScheduleConfig) {
 	for _, store := range cw.basicCluster.GetStores() {
-		limit, ok := store.GetStoreLimit().(*storelimit.StoreRateLimit)
-		if !ok {
+		if syncStoreLimitInPlace(store, cfg) {
 			continue
 		}
-		// Read without recreating missing entries, including tombstoned stores.
-		storeLimit, ok := cfg.StoreLimit[store.GetID()]
-		if !ok {
-			storeLimit = cfg.GetDefaultStoreLimit()
-		}
-		limit.Reset(storeLimit.AddPeer/operator.StoreBalanceBaseTime, storelimit.AddPeer)
-		limit.Reset(storeLimit.RemovePeer/operator.StoreBalanceBaseTime, storelimit.RemovePeer)
-		limit.Reset(storeLimit.TransferLeaderIn/operator.StoreBalanceBaseTime, storelimit.TransferLeaderIn)
+		cw.basicCluster.PutStore(store, func(s *core.StoreInfo) {
+			latest := cfg
+			if cw.PersistConfig != nil {
+				latest = cw.GetScheduleConfig()
+			}
+			syncStoreLimitOnClone(s, latest)
+		})
 	}
 }
 

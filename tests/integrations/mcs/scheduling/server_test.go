@@ -37,6 +37,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
+	"github.com/tikv/pd/pkg/core"
 	coreconstant "github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/core/storelimit"
 	scheduling "github.com/tikv/pd/pkg/mcs/scheduling/server"
@@ -1014,6 +1015,159 @@ func (suite *serverTestSuite) TestStoreLimitInitialLoad() {
 		re.NoError(suite.pdLeader.GetRaftCluster().SetStoreLimit(2, limit.typ, rate))
 		testutil.Eventually(re, func() bool { return limiter.Rate(limit.typ) == rate/60 })
 	}
+}
+
+func (suite *serverTestSuite) TestStoreLimitV2() {
+	re := suite.Require()
+	grpcPDClient, conn := testutil.MustNewGrpcClient(re, suite.pdLeader.GetAddr())
+	defer conn.Close()
+	for i := uint64(1); i <= 2; i++ {
+		resp, err := grpcPDClient.PutStore(suite.ctx, &pdpb.PutStoreRequest{
+			Header: testutil.NewRequestHeader(suite.pdLeader.GetClusterID()),
+			Store: &metapb.Store{
+				Id:      i,
+				Address: fmt.Sprintf("mock://tikv-%d:%d", i, i),
+				State:   metapb.StoreState_Up,
+				Version: "7.0.0",
+			},
+		})
+		re.NoError(err)
+		re.Empty(resp.GetHeader().GetError())
+	}
+	re.NoError(suite.pdLeader.GetRaftCluster().SetStoreLimit(1, storelimit.AddPeer, 120))
+	re.NoError(suite.pdLeader.GetRaftCluster().SetStoreLimit(1, storelimit.RemovePeer, 180))
+
+	tc, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
+	re.NoError(err)
+	defer tc.Destroy()
+	tc.WaitForPrimaryServing(re)
+
+	setStoreLimitVersion := func(version string) {
+		url := fmt.Sprintf("%s/pd/api/v1/config", suite.pdLeader.GetAddr())
+		body := fmt.Sprintf(`{"schedule.store-limit-version":%q}`, version)
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, []byte(body), testutil.StatusOK(re)))
+	}
+	defer setStoreLimitVersion(storelimit.VersionV1)
+
+	cluster := tc.GetPrimaryServer().GetCluster()
+	oc := cluster.GetCoordinator().GetOperatorController()
+	// Seed two regions on store 1 so we can submit SendSnapshot operators against store 1.
+	for _, regionID := range []uint64{101, 102} {
+		peer := &metapb.Peer{Id: regionID, StoreId: 1}
+		cluster.PutRegion(core.NewRegionInfo(
+			&metapb.Region{
+				Id:       regionID,
+				Peers:    []*metapb.Peer{peer},
+				StartKey: fmt.Appendf(nil, "v2-%d", regionID),
+				EndKey:   fmt.Appendf(nil, "v2-%d-end", regionID),
+			},
+			peer,
+			core.SetApproximateSize(100),
+		))
+	}
+
+	// Switch to v2 via PD config API and verify existing stores adopt SlidingWindows.
+	setStoreLimitVersion(storelimit.VersionV2)
+	var sw *storelimit.SlidingWindows
+	testutil.Eventually(re, func() bool {
+		store := cluster.GetStore(1)
+		if store == nil {
+			return false
+		}
+		var ok bool
+		sw, ok = store.GetStoreLimit().(*storelimit.SlidingWindows)
+		return ok
+	})
+	re.Equal(int64(100), sw.GetCap())
+
+	// First 100 MiB SendSnapshot operator saturates the default 100 MiB window;
+	// a second low-priority SendSnapshot operator must be rejected while saturated.
+	op1 := operator.NewTestOperator(101, &metapb.RegionEpoch{}, operator.OpRegion,
+		operator.AddLearner{ToStore: 2, PeerID: 1001, SendStore: 1})
+	op1.SetPriorityLevel(coreconstant.Low)
+	re.True(oc.AddOperator(op1))
+	defer oc.RemoveOperator(op1)
+
+	op2 := operator.NewTestOperator(102, &metapb.RegionEpoch{}, operator.OpRegion,
+		operator.AddLearner{ToStore: 2, PeerID: 1002, SendStore: 1})
+	op2.SetPriorityLevel(coreconstant.Low)
+	re.False(oc.AddOperator(op2))
+
+	// Wait until PD's forwarding client to the standalone scheduling service is connected.
+	testutil.Eventually(re, func() bool {
+		hbResp, err := grpcPDClient.StoreHeartbeat(suite.ctx, &pdpb.StoreHeartbeatRequest{
+			Header: testutil.NewRequestHeader(suite.pdLeader.GetClusterID()),
+			Stats: &pdpb.StoreStats{
+				StoreId:   1,
+				Capacity:  100 * units.GiB,
+				Available: 80 * units.GiB,
+			},
+		})
+		re.NoError(err)
+		re.Empty(hbResp.GetHeader().GetError())
+		store := cluster.GetStore(1)
+		return store != nil && store.GetStoreStats().GetCapacity() == uint64(100*units.GiB)
+	})
+
+	// Send a StoreHeartbeat through PD (forwarded to standalone scheduling) carrying
+	// positive SnapshotStats feedback; the v2 window must expand and admit op2.
+	hbResp, err := grpcPDClient.StoreHeartbeat(suite.ctx, &pdpb.StoreHeartbeatRequest{
+		Header: testutil.NewRequestHeader(suite.pdLeader.GetClusterID()),
+		Stats: &pdpb.StoreStats{
+			StoreId:   1,
+			Capacity:  100 * units.GiB,
+			Available: 80 * units.GiB,
+			SnapshotStats: []*pdpb.SnapshotStat{
+				{
+					GenerateDurationSec: 4,
+					SendDurationSec:     6,
+					TotalDurationSec:    12,
+				},
+			},
+		},
+	})
+	re.NoError(err)
+	re.Empty(hbResp.GetHeader().GetError())
+	re.Equal(int64(240), sw.GetCap())
+
+	op3 := operator.NewTestOperator(102, &metapb.RegionEpoch{}, operator.OpRegion,
+		operator.AddLearner{ToStore: 2, PeerID: 1002, SendStore: 1})
+	op3.SetPriorityLevel(coreconstant.Low)
+	re.True(oc.AddOperator(op3))
+	defer oc.RemoveOperator(op3)
+
+	// A new store registered while store-limit-version=v2 must start with SlidingWindows
+	// even before sending any StoreHeartbeat.
+	resp, err := grpcPDClient.PutStore(suite.ctx, &pdpb.PutStoreRequest{
+		Header: testutil.NewRequestHeader(suite.pdLeader.GetClusterID()),
+		Store: &metapb.Store{
+			Id:      103,
+			Address: "mock://tikv-103:103",
+			State:   metapb.StoreState_Up,
+			Version: "7.0.0",
+		},
+	})
+	re.NoError(err)
+	re.Empty(resp.GetHeader().GetError())
+	testutil.Eventually(re, func() bool {
+		store := cluster.GetStore(103)
+		if store == nil {
+			return false
+		}
+		_, ok := store.GetStoreLimit().(*storelimit.SlidingWindows)
+		return ok
+	})
+
+	// Switching back to v1 restores StoreRateLimit with configured rates.
+	setStoreLimitVersion(storelimit.VersionV1)
+	testutil.Eventually(re, func() bool {
+		store := cluster.GetStore(1)
+		if store == nil {
+			return false
+		}
+		limit, ok := store.GetStoreLimit().(*storelimit.StoreRateLimit)
+		return ok && limit.Rate(storelimit.AddPeer) == 2.0 && limit.Rate(storelimit.RemovePeer) == 3.0
+	})
 }
 
 func checkOperatorSuccess(re *require.Assertions, oc *operator.Controller, op *operator.Operator) {

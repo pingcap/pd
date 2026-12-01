@@ -55,6 +55,23 @@ type Watcher struct {
 	// itself starts watching before that point, so it's read through an atomic
 	// pointer to stay safe against a store event racing the setup.
 	onStoreTombstoned atomic.Pointer[func(storeID uint64)]
+
+	newStoreLimitOpt core.StoreCreateOption
+	onStoreCreated   func(storeID uint64)
+}
+
+// WatcherOption configures a Watcher.
+type WatcherOption func(*Watcher)
+
+// WithNewStoreLimit hooks store limiter initialization when a new store is
+// added by the watcher: initOpt initializes the StoreInfo before it is placed
+// in BasicCluster, and postPut reconciles the store after PutStore so a
+// concurrent config update cannot leave the new store on a stale limiter.
+func WithNewStoreLimit(initOpt core.StoreCreateOption, postPut func(storeID uint64)) WatcherOption {
+	return func(w *Watcher) {
+		w.newStoreLimitOpt = initOpt
+		w.onStoreCreated = postPut
+	}
 }
 
 // NewWatcher creates a new watcher to watch the meta change from PD.
@@ -62,6 +79,7 @@ func NewWatcher(
 	ctx context.Context,
 	etcdClient *clientv3.Client,
 	basicCluster *core.BasicCluster,
+	opts ...WatcherOption,
 ) (*Watcher, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	w := &Watcher{
@@ -69,6 +87,11 @@ func NewWatcher(
 		cancel:       cancel,
 		etcdClient:   etcdClient,
 		basicCluster: basicCluster,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(w)
+		}
 	}
 	err := w.initializeStoreWatcher()
 	if err != nil {
@@ -89,7 +112,14 @@ func (w *Watcher) initializeStoreWatcher() error {
 		log.Debug("update store meta", zap.Stringer("store", store))
 		origin := w.basicCluster.GetStore(store.GetId())
 		if origin == nil {
-			w.basicCluster.PutStore(core.NewStoreInfo(store))
+			var opts []core.StoreCreateOption
+			if w.newStoreLimitOpt != nil {
+				opts = append(opts, w.newStoreLimitOpt)
+			}
+			w.basicCluster.PutStore(core.NewStoreInfo(store, opts...))
+			if w.onStoreCreated != nil {
+				w.onStoreCreated(store.GetId())
+			}
 		} else {
 			w.basicCluster.PutStore(origin, core.SetStoreMeta(store))
 		}
