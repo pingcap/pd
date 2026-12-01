@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -96,11 +97,10 @@ func keyspaceGroupPrimaryElectionPurpose(groupID uint32) string {
 
 type state struct {
 	syncutil.RWMutex
-	// allocators stores the allocators of the keyspace groups. Each keyspace group is
-	// assigned with a TSO allocator.
-	// Use a fixed size array to maximize the efficiency of concurrent access to
-	// different keyspace groups for tso service.
-	allocators [mcs.MaxKeyspaceGroupCountInUse]*Allocator
+	// Allocator changes are serialized with membership updates under the state lock.
+	// Split campaign checks also read the source allocator without the lock because
+	// closing an allocator under the lock can wait for a campaign check to finish.
+	allocators [mcs.MaxKeyspaceGroupCountInUse]atomic.Pointer[Allocator]
 	// kgs stores the keyspace groups' membership/distribution meta.
 	kgs [mcs.MaxKeyspaceGroupCountInUse]*endpoint.KeyspaceGroup
 	// keyspaceLookupTable is a map from keyspace to the keyspace group to which it belongs.
@@ -137,7 +137,8 @@ func (s *state) deInitialize() {
 	defer s.Unlock()
 
 	wg := sync.WaitGroup{}
-	for _, allocator := range s.allocators {
+	for i := range s.allocators {
+		allocator := s.allocators[i].Load()
 		if allocator == nil {
 			continue
 		}
@@ -160,7 +161,7 @@ func (s *state) getKeyspaceGroupMeta(
 ) (*Allocator, *endpoint.KeyspaceGroup) {
 	s.RLock()
 	defer s.RUnlock()
-	return s.allocators[groupID], s.kgs[groupID]
+	return s.allocators[groupID].Load(), s.kgs[groupID]
 }
 
 // SetModRevision sets the modification revision of the keyspace group state.
@@ -243,22 +244,22 @@ func (s *state) markGroupRequested(groupID uint32, checker func() error) error {
 
 func (s *state) checkGroupSplit(
 	targetGroupID uint32,
-) (splitTargetAllocator, splitSourceAllocator *Allocator, err error) {
+) (splitTargetAllocator, splitSourceAllocator *Allocator, splitTargetGroup *endpoint.KeyspaceGroup, err error) {
 	s.RLock()
 	defer s.RUnlock()
-	splitTargetAllocator, splitTargetGroup := s.allocators[targetGroupID], s.kgs[targetGroupID]
+	splitTargetGroup = s.kgs[targetGroupID]
 	// Only the split target keyspace group needs to check the TSO split.
 	if !splitTargetGroup.IsSplitTarget() {
-		return nil, nil, nil // it isn't in the split state
+		return nil, nil, nil, nil // it isn't in the split state
 	}
 	sourceGroupID := splitTargetGroup.SplitSource()
-	splitSourceAllocator, splitSourceGroup := s.allocators[sourceGroupID], s.kgs[sourceGroupID]
+	splitSourceAllocator, splitSourceGroup := s.allocators[sourceGroupID].Load(), s.kgs[sourceGroupID]
 	if splitSourceAllocator == nil || splitSourceGroup == nil {
 		log.Error("the split source keyspace group is not initialized",
 			zap.Uint32("source", sourceGroupID))
-		return nil, nil, errs.ErrKeyspaceGroupNotInitialized.FastGenByArgs(sourceGroupID)
+		return nil, nil, nil, errs.ErrKeyspaceGroupNotInitialized.FastGenByArgs(sourceGroupID)
 	}
-	return splitTargetAllocator, splitSourceAllocator, nil
+	return s.allocators[targetGroupID].Load(), splitSourceAllocator, splitTargetGroup, nil
 }
 
 // Reject any request if the keyspace group is in merging state,
@@ -279,7 +280,7 @@ func (s *state) checkGroupMerge(
 func (s *state) lookupKeyspaceGroupLocked(
 	keyspaceID, keyspaceGroupID uint32,
 ) (*Allocator, *endpoint.KeyspaceGroup, uint32, uint64, error) {
-	if allocator, kg := s.allocators[keyspaceGroupID], s.kgs[keyspaceGroupID]; allocator != nil && kg != nil {
+	if allocator, kg := s.allocators[keyspaceGroupID].Load(), s.kgs[keyspaceGroupID]; allocator != nil && kg != nil {
 		if _, ok := kg.KeyspaceLookupTable[keyspaceID]; ok {
 			return allocator, kg, keyspaceGroupID, s.modRevision, nil
 		}
@@ -288,8 +289,8 @@ func (s *state) lookupKeyspaceGroupLocked(
 	// The keyspace doesn't belong to this keyspace group, we should check if it belongs to any other
 	// keyspace groups, and return the correct keyspace group meta to the client.
 	if kgid, ok := s.keyspaceLookupTable[keyspaceID]; ok {
-		if s.allocators[kgid] != nil {
-			return s.allocators[kgid], s.kgs[kgid], kgid, s.modRevision, nil
+		if allocator := s.allocators[kgid].Load(); allocator != nil {
+			return allocator, s.kgs[kgid], kgid, s.modRevision, nil
 		}
 		return nil, s.kgs[kgid], kgid, s.modRevision, genNotServedErr(errs.ErrGetAllocator, keyspaceGroupID)
 	}
@@ -348,11 +349,12 @@ func (kgm *KeyspaceGroupManager) getKeyspaceGroupMetaWithCheck(
 	}
 	defer s.RUnlock()
 
-	if s.allocators[constant.DefaultKeyspaceGroupID] == nil {
+	allocator = s.allocators[constant.DefaultKeyspaceGroupID].Load()
+	if allocator == nil {
 		return nil, nil, constant.DefaultKeyspaceGroupID, s.modRevision,
 			errs.ErrKeyspaceNotAssigned.FastGenByArgs(keyspaceID)
 	}
-	return s.allocators[constant.DefaultKeyspaceGroupID],
+	return allocator,
 		s.kgs[constant.DefaultKeyspaceGroupID],
 		constant.DefaultKeyspaceGroupID, s.modRevision, nil
 }
@@ -363,11 +365,11 @@ func (s *state) getNextPrimaryToReset(
 	s.RLock()
 	defer s.RUnlock()
 
-	// Both s.ams and s.kgs are arrays with the fixed size defined by the const value MaxKeyspaceGroupCountInUse.
+	// Both s.allocators and s.kgs are arrays with the fixed size MaxKeyspaceGroupCountInUse.
 	groupSize := int(mcs.MaxKeyspaceGroupCountInUse)
 	groupID %= groupSize
 	for j := 0; j < groupSize; groupID, j = (groupID+1)%groupSize, j+1 {
-		allocator := s.allocators[groupID]
+		allocator := s.allocators[groupID].Load()
 		kg := s.kgs[groupID]
 		if allocator != nil && kg != nil && allocator.GetMember().IsServing() {
 			maxPriority := math.MinInt32
@@ -870,7 +872,7 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroup(group *endpoint.KeyspaceGro
 			return
 		}
 		participant.SetCampaignChecker(func(*election.Leadership) bool {
-			return splitSourceAM.GetMember().IsServing()
+			return kgm.allocators[splitSource].Load().isServing()
 		})
 	}
 	// Initialize all kinds of maps.
@@ -885,7 +887,7 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroup(group *endpoint.KeyspaceGro
 		kgm.keyspaceLookupTable[kid] = group.ID
 	}
 	kgm.kgs[group.ID] = group
-	kgm.allocators[group.ID] = allocator
+	kgm.allocators[group.ID].Store(allocator)
 	delete(kgm.deletedGroups, group.ID)
 	// If the group is the split target, add it to the splitting group map.
 	if group.IsSplitTarget() {
@@ -1002,17 +1004,10 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroupMembership(
 		kgm.checkReserveKeyspace(newGroup, newKeyspaces, keyspaceID)
 	}
 	// Check the split state.
+	if !newGroup.IsSplitting() {
+		kgm.completeSplitTargetLocked(groupID)
+	}
 	if oldGroup != nil {
-		// SplitTarget -> !Splitting
-		if oldGroup.IsSplitTarget() && !newGroup.IsSplitting() {
-			if allocator := kgm.allocators[groupID]; allocator != nil {
-				allocator.GetMember().(*member.Participant).SetCampaignChecker(nil)
-			}
-			splitTime := kgm.splittingGroups[groupID]
-			delete(kgm.splittingGroups, groupID)
-			kgm.metrics.splitTargetGauge.Dec()
-			kgm.metrics.splitDuration.Observe(time.Since(splitTime).Seconds())
-		}
 		// SplitSource -> !SplitSource
 		if oldGroup.IsSplitSource() && !newGroup.IsSplitting() {
 			kgm.metrics.splitSourceGauge.Dec()
@@ -1023,6 +1018,20 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroupMembership(
 		}
 	}
 	kgm.kgs[groupID] = newGroup
+}
+
+// completeSplitTargetLocked releases the split target's dependency on the source and records its duration once.
+func (kgm *KeyspaceGroupManager) completeSplitTargetLocked(groupID uint32) {
+	splitTime, splitting := kgm.splittingGroups[groupID]
+	if !splitting {
+		return
+	}
+	if allocator := kgm.allocators[groupID].Load(); allocator != nil {
+		allocator.GetMember().(*member.Participant).SetCampaignChecker(nil)
+	}
+	delete(kgm.splittingGroups, groupID)
+	kgm.metrics.splitTargetGauge.Dec()
+	kgm.metrics.splitDuration.Observe(time.Since(splitTime).Seconds())
 }
 
 func (kgm *KeyspaceGroupManager) checkReserveKeyspace(newGroup *endpoint.KeyspaceGroup, newKeyspaces []uint32, reserveKeyspace uint32) {
@@ -1086,10 +1095,8 @@ func (kgm *KeyspaceGroupManager) deleteKeyspaceGroup(groupID uint32) {
 	}
 	delete(kgm.requestedGroups, groupID)
 
-	allocator := kgm.allocators[groupID]
-	if allocator != nil {
+	if allocator := kgm.allocators[groupID].Swap(nil); allocator != nil {
 		allocator.Close()
-		kgm.allocators[groupID] = nil
 	}
 
 	kgm.deletedGroups[groupID] = struct{}{}
@@ -1115,10 +1122,8 @@ func (kgm *KeyspaceGroupManager) exitElectionMembership(group *endpoint.Keyspace
 	kgm.Lock()
 	defer kgm.Unlock()
 
-	allocator := kgm.allocators[group.ID]
-	if allocator != nil {
+	if allocator := kgm.allocators[group.ID].Swap(nil); allocator != nil {
 		allocator.Close()
-		kgm.allocators[group.ID] = nil
 	}
 
 	oldGroup := kgm.kgs[group.ID]
@@ -1178,8 +1183,8 @@ func (kgm *KeyspaceGroupManager) GetServingKeyspaceGroups() map[uint32]*endpoint
 	kgm.RLock()
 	defer kgm.RUnlock()
 	result := make(map[uint32]*endpoint.KeyspaceGroup)
-	for i, allocator := range kgm.allocators {
-		if allocator != nil {
+	for i := range kgm.allocators {
+		if kgm.allocators[i].Load() != nil {
 			result[uint32(i)] = kgm.kgs[i]
 		}
 	}
@@ -1267,7 +1272,8 @@ func (kgm *KeyspaceGroupManager) GetMinTS() (_ pdpb.Timestamp, kgAskedCount, kgT
 	defer kgm.RUnlock()
 
 	var minTS *pdpb.Timestamp
-	for i, allocator := range kgm.allocators {
+	for i := range kgm.allocators {
+		allocator := kgm.allocators[i].Load()
 		if kgm.kgs[i] != nil {
 			kgTotalCount++
 		}
@@ -1322,7 +1328,7 @@ func genNotServedErr(perr *perrors.Error, keyspaceGroupID uint32) error {
 func (kgm *KeyspaceGroupManager) checkTSOSplit(
 	keyspaceGroupID uint32,
 ) error {
-	splitTargetAllocator, splitSourceAllocator, err := kgm.checkGroupSplit(keyspaceGroupID)
+	splitTargetAllocator, splitSourceAllocator, splitTargetGroup, err := kgm.checkGroupSplit(keyspaceGroupID)
 	if err != nil || splitTargetAllocator == nil {
 		return err
 	}
@@ -1342,7 +1348,7 @@ func (kgm *KeyspaceGroupManager) checkTSOSplit(
 			zap.Int64("split-tso-physical", splitTargetTSO.Physical),
 			zap.Int64("split-tso-logical", splitTargetTSO.Logical))
 		// Finish the split state directly.
-		return kgm.finishSplitKeyspaceGroup(keyspaceGroupID)
+		return kgm.finishSplitKeyspaceGroup(keyspaceGroupID, splitTargetGroup)
 	}
 	// If the split source TSO is greater than the newly split TSO, we need to update the split
 	// TSO to make sure the following TSO will be greater than the split keyspaces ever had
@@ -1360,7 +1366,7 @@ func (kgm *KeyspaceGroupManager) checkTSOSplit(
 		zap.Int64("split-tso-physical", splitTargetTSO.Physical),
 		zap.Int64("split-tso-logical", splitTargetTSO.Logical))
 	// Finish the split state.
-	return kgm.finishSplitKeyspaceGroup(keyspaceGroupID)
+	return kgm.finishSplitKeyspaceGroup(keyspaceGroupID, splitTargetGroup)
 }
 
 const keyspaceGroupsAPIPrefix = "/pd/api/v2/tso/keyspace-groups"
@@ -1443,14 +1449,14 @@ func (kgm *KeyspaceGroupManager) sendDeleteRequestToKeyspaceGroupsAPI(suffix str
 	return nil, errs.ErrURLParse.FastGenByArgs("no valid backend endpoint configured")
 }
 
-func (kgm *KeyspaceGroupManager) finishSplitKeyspaceGroup(id uint32) error {
+func (kgm *KeyspaceGroupManager) finishSplitKeyspaceGroup(id uint32, expectedSplitGroup *endpoint.KeyspaceGroup) error {
 	start := time.Now()
 	kgm.finishSplitMu.Lock()
 	defer kgm.finishSplitMu.Unlock()
 
 	kgm.RLock()
 	splitGroup := kgm.kgs[id]
-	canFinish := splitGroup.IsSplitTarget() && kgm.httpClient != nil
+	canFinish := splitGroup == expectedSplitGroup && splitGroup.IsSplitTarget() && kgm.httpClient != nil
 	kgm.RUnlock()
 	if !canFinish {
 		return nil
@@ -1476,10 +1482,11 @@ func (kgm *KeyspaceGroupManager) finishSplitKeyspaceGroup(id uint32) error {
 	kgm.Lock()
 	// A watcher update can replace the group while the HTTP request is in flight. Only
 	// complete the split state observed before the request, never a newer transition.
-	if currentGroup := kgm.kgs[id]; currentGroup == splitGroup && currentGroup.IsSplitTarget() {
+	if currentGroup := kgm.kgs[id]; currentGroup == expectedSplitGroup {
 		newSplitGroup := *currentGroup
 		newSplitGroup.SplitState = nil
 		kgm.kgs[id] = &newSplitGroup
+		kgm.completeSplitTargetLocked(id)
 	}
 	kgm.Unlock()
 	kgm.metrics.finishSplitDuration.Observe(time.Since(start).Seconds())
