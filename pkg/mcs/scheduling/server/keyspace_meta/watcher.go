@@ -16,7 +16,6 @@ package keyspace_meta
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -24,15 +23,14 @@ import (
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
-	"go.uber.org/zap"
 
-	"github.com/pingcap/log"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 
 	"github.com/tikv/pd/pkg/keyspace"
+	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/schedule/checker"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
-	"github.com/tikv/pd/pkg/utils/keyutil"
 )
 
 // Watcher is used to watch the PD for any keyspace meta changes.
@@ -51,7 +49,7 @@ type Watcher struct {
 	// checkerController is used to add the suspect key ranges to the checker when the rule changed.
 	checkerController *checker.Controller
 	// keyspaceCache is used to cache keyspace metadata from watch events.
-	keyspaceCache *keyspace.Cache
+	keyspaceCache *keyspace.BoundaryCache
 
 	// watcher is used to watch the keyspace meta changes in etcd.
 	watcher *etcdutil.LoopWatcher
@@ -62,7 +60,7 @@ func NewWatcher(
 	ctx context.Context,
 	etcdClient *clientv3.Client,
 	checkerController *checker.Controller,
-	keyspaceCache *keyspace.Cache) (*Watcher, error) {
+	keyspaceCache *keyspace.BoundaryCache) (*Watcher, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	rw := &Watcher{
 		ctx:                    ctx,
@@ -81,55 +79,72 @@ func NewWatcher(
 }
 
 func (rw *Watcher) initializeKeyspaceMetaWatcher() error {
-	suspectKeyRanges := &keyutil.KeyRanges{}
+	var (
+		staged   []*keyspacepb.KeyspaceMeta
+		batchErr error
+	)
+	readEvent := func(kv *mvccpb.KeyValue, deleted bool) (*keyspacepb.KeyspaceMeta, error) {
+		keyspaceID, err := rw.extractKeyspaceIDFromMetaKey(string(kv.Key))
+		if err != nil {
+			return nil, err
+		}
+		// Out-of-range IDs cannot contribute a boundary. A PD creation
+		// attempt can write one before rolling its metadata back.
+		if keyspaceID > constant.MaxValidKeyspaceID {
+			return nil, nil
+		}
+		if deleted {
+			return &keyspacepb.KeyspaceMeta{
+				Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: keyspaceID},
+				State:    keyspacepb.KeyspaceState_TOMBSTONE,
+			}, nil
+		}
+		meta, err := keyspace.NewKeyspaceMeta(string(kv.Value))
+		if err != nil {
+			return nil, err
+		}
+		// Before the oneof migration, proto3 omitted a zero ID, including
+		// for ordinary keyspaces in NextGen.
+		if meta.GetKeyspace() == nil && keyspaceID == 0 && meta.GetName() != "" {
+			meta.Keyspace = &keyspacepb.KeyspaceMeta_Id{Id: keyspaceID}
+		}
+		if _, hasID := meta.GetKeyspace().(*keyspacepb.KeyspaceMeta_Id); !hasID || meta.GetId() != keyspaceID {
+			return nil, fmt.Errorf("keyspace ID in meta does not match path: meta ID %d, path ID %d", meta.GetId(), keyspaceID)
+		}
+		return meta, nil
+	}
+	stage := func(kv *mvccpb.KeyValue, deleted bool) error {
+		meta, err := readEvent(kv, deleted)
+		if err != nil {
+			batchErr = err
+			return err
+		}
+		if meta != nil {
+			staged = append(staged, meta)
+		}
+		return nil
+	}
+	enqueueSuspectRanges := func(id uint32) {
+		bound := keyspace.MakeRegionBound(id)
+		rw.checkerController.AddSuspectKeyRange(bound.RawLeftBound, bound.RawRightBound)
+		rw.checkerController.AddSuspectKeyRange(bound.TxnLeftBound, bound.TxnRightBound)
+	}
 	preEventsFn := func([]*clientv3.Event) error {
-		suspectKeyRanges.Clean()
-		return nil
-	}
-	putFn := func(kv *mvccpb.KeyValue) error {
-		keyspaceID, err := rw.extractKeyspaceIDFromMetaKey(string(kv.Key))
-		if err != nil {
-			return err
-		}
-		if rw.keyspaceCache != nil {
-			meta, err := keyspace.NewKeyspaceMeta(string(kv.Value))
-			if err != nil {
-				return err
-			}
-			if meta.GetId() != keyspaceID {
-				return fmt.Errorf("keyspace ID in meta does not match the one in key, meta Id: %d, keyspace ID: %d", meta.GetId(), keyspaceID)
-			}
-			log.Debug("update keyspace meta",
-				zap.Uint32("keyspace-id", meta.GetId()),
-				zap.String("name", meta.GetName()),
-				zap.Stringer("state", meta.GetState()))
-			rw.keyspaceCache.Save(meta.GetId(), meta.GetName(), meta.GetState())
-		}
-		bound := keyspace.MakeRegionBound(keyspaceID)
-		suspectKeyRanges.Append(bound.RawLeftBound, bound.RawRightBound)
-		suspectKeyRanges.Append(bound.TxnLeftBound, bound.TxnRightBound)
-		return nil
-	}
-	deleteFn := func(kv *mvccpb.KeyValue) error {
-		log.Debug("delete keyspace meta", zap.String("key", string(kv.Key)))
-		keyspaceID, err := rw.extractKeyspaceIDFromMetaKey(string(kv.Key))
-		if err != nil {
-			return err
-		}
-		if rw.keyspaceCache != nil {
-			rw.keyspaceCache.DeleteKeyspace(keyspaceID)
-		}
-		bound := keyspace.MakeRegionBound(keyspaceID)
-		suspectKeyRanges.Append(bound.RawLeftBound, bound.RawRightBound)
-		suspectKeyRanges.Append(bound.TxnLeftBound, bound.TxnRightBound)
+		staged, batchErr = nil, nil
 		return nil
 	}
 	postEventsFn := func([]*clientv3.Event) error {
-		if rw.checkerController == nil {
-			return errors.New("checkerController is nil, cannot add suspect key ranges")
+		if batchErr != nil {
+			rw.keyspaceCache.Invalidate()
+			// Atomic load callbacks recover failed batches with the same
+			// snapshot retry and backoff used for compaction.
+			return batchErr
 		}
-		for _, kr := range suspectKeyRanges.Ranges() {
-			rw.checkerController.AddSuspectKeyRange(kr.StartKey, kr.EndKey)
+		if len(staged) != 0 {
+			for _, id := range rw.keyspaceCache.Apply(staged) {
+				enqueueSuspectRanges(id)
+			}
+			staged = nil
 		}
 		return nil
 	}
@@ -140,9 +155,22 @@ func (rw *Watcher) initializeKeyspaceMetaWatcher() error {
 		// To keep the consistency with the previous code, we should trim the suffix `/`.
 		rw.keyspaceMetaPathPrefix,
 		preEventsFn,
-		putFn, deleteFn,
+		func(kv *mvccpb.KeyValue) error { return stage(kv, false) },
+		func(kv *mvccpb.KeyValue) error { return stage(kv, true) },
 		postEventsFn,
 		true, /* withPrefix */
+	)
+	rw.watcher.SetSnapshotCallbacks(
+		rw.keyspaceCache.Invalidate,
+		func(complete bool) {
+			if complete {
+				rw.keyspaceCache.Replace(staged)
+				for _, meta := range staged {
+					enqueueSuspectRanges(meta.GetId())
+				}
+			}
+			staged = nil
+		},
 	)
 	rw.watcher.StartWatchLoop()
 	return rw.watcher.WaitLoad()

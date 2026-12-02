@@ -1967,6 +1967,141 @@ func TestRegionSizeChanged(t *testing.T) {
 	re.False(cluster.regionStats.IsRegionStatsType(regionID, statistics.UndersizedRegion))
 }
 
+func TestRegionStatisticsExternalChanges(t *testing.T) {
+	for _, placementRules := range []bool{false, true} {
+		t.Run(fmt.Sprintf("placement-rules=%t", placementRules), func(t *testing.T) {
+			re := require.New(t)
+			_, opt, err := newTestScheduleConfig()
+			re.NoError(err)
+			opt.SetPlacementRuleEnabled(placementRules)
+			cluster := newTestRaftCluster(t.Context(), mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+			cluster.coordinator = schedule.NewCoordinator(t.Context(), cluster, nil)
+			for _, store := range newTestStores(6, "5.0.0") {
+				re.NoError(cluster.PutMetaStore(store.GetMeta()))
+			}
+			peers := []*metapb.Peer{{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}}
+			region := core.NewRegionInfo(&metapb.Region{
+				Id:          1,
+				Peers:       peers,
+				RegionEpoch: &metapb.RegionEpoch{Version: 1, ConfVer: 1},
+			}, peers[0], core.SetSource(core.Heartbeat), core.SetApproximateSize(100), core.SetApproximateKeys(1000))
+			re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region))
+			assertStats := func(t *testing.T, missing, extra, offline bool) {
+				t.Helper()
+				re := require.New(t)
+				// External changes must not turn this into a cache-update heartbeat.
+				saveKV, saveCache, _, _ := regionGuide(core.ContextTODO(), region, cluster.GetRegion(region.GetID()))
+				re.False(saveKV)
+				re.False(saveCache)
+				re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), region.Clone()))
+				re.Equal(missing, cluster.regionStats.IsRegionStatsType(region.GetID(), statistics.MissPeer))
+				re.Equal(extra, cluster.regionStats.IsRegionStatsType(region.GetID(), statistics.ExtraPeer))
+				re.Equal(offline, cluster.regionStats.IsRegionStatsType(region.GetID(), statistics.OfflinePeer))
+			}
+			assertStats(t, false, false, false)
+			setReplicas := func(replicas int) {
+				if placementRules {
+					rule := cluster.ruleManager.GetRule(placement.DefaultGroupID, placement.DefaultRuleID)
+					rule.Count = replicas
+					re.NoError(cluster.ruleManager.SetRule(rule))
+				} else {
+					opt.SetMaxReplicas(replicas)
+				}
+			}
+			t.Run("replicas", func(t *testing.T) {
+				t.Cleanup(func() { setReplicas(3) })
+				for _, replicas := range []int{4, 2, 3} {
+					setReplicas(replicas)
+					assertStats(t, replicas > len(peers), replicas < len(peers), false)
+				}
+			})
+			t.Run("store-state", func(t *testing.T) {
+				re := require.New(t)
+				re.NoError(cluster.RemoveStore(1, false))
+				assertStats(t, false, false, true)
+				re.NoError(cluster.RemoveStore(2, false))
+				assertStats(t, false, false, true)
+				re.NoError(cluster.UpStore(1))
+				assertStats(t, false, false, true)
+				re.NoError(cluster.UpStore(2))
+				assertStats(t, false, false, false)
+			})
+			if placementRules {
+				t.Run("rule-boundary", func(t *testing.T) {
+					re := require.New(t)
+					rule := cluster.ruleManager.GetRule(placement.DefaultGroupID, placement.DefaultRuleID)
+					rule.ID = "left"
+					rule.Index++
+					rule.Override = true
+					rule.EndKeyHex = "6d" // "m"
+					re.NoError(cluster.ruleManager.SetRule(rule))
+					t.Cleanup(func() { re.NoError(cluster.ruleManager.DeleteRule(placement.DefaultGroupID, "left")) })
+					re.Empty(cluster.ruleManager.GetRulesForApplyRegion(region))
+					assertStats(t, false, false, false)
+					re.NoError(cluster.RemoveStore(1, false))
+					assertStats(t, false, false, true)
+					re.NoError(cluster.UpStore(1))
+					assertStats(t, false, false, false)
+				})
+			}
+			if placementRules {
+				t.Run("rule-update", func(t *testing.T) {
+					re := require.New(t)
+					var workers sync.WaitGroup
+					cluster.ruleManager.Lock()
+					t.Cleanup(func() {
+						cluster.ruleManager.Unlock()
+						workers.Wait()
+					})
+					done := make(chan error, 1)
+					workers.Go(func() { done <- cluster.processRegionHeartbeat(core.ContextTODO(), region.Clone()) })
+					select {
+					case err := <-done:
+						re.NoError(err)
+					case <-time.After(5 * time.Second):
+						t.Fatal("unchanged heartbeat waited for the rule update lock")
+					}
+				})
+			}
+			t.Run("queued-store-state", func(t *testing.T) {
+				re := require.New(t)
+				limiter := ratelimit.NewConcurrencyLimiter(1)
+				runner := ratelimit.NewConcurrentRunner("region-statistics-test", limiter, time.Minute)
+				runner.Start(t.Context())
+				release := make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				t.Cleanup(func() {
+					unblock()
+					runner.Stop()
+				})
+				t.Cleanup(func() { setReplicas(3) })
+				re.NoError(runner.RunTask(0, "block", func(context.Context) { <-release }))
+				testutil.Eventually(re, func() bool { return limiter.GetRunningTasksNum() == 1 })
+
+				re.NoError(cluster.RemoveStore(1, false))
+				ctx := core.ContextTODO()
+				ctx.MiscRunner = runner
+				saveKV, saveCache, _, _ := regionGuide(ctx, region, cluster.GetRegion(region.GetID()))
+				re.False(saveKV)
+				re.False(saveCache)
+				re.NoError(cluster.processRegionHeartbeat(ctx, region.Clone()))
+				testutil.Eventually(re, func() bool { return limiter.GetWaitingTasksNum() == 1 })
+				re.False(cluster.regionStats.IsRegionStatsType(region.GetID(), statistics.OfflinePeer))
+
+				// Recover before collection. The replica change also proves that
+				// the queued observation ran.
+				re.NoError(cluster.UpStore(1))
+				setReplicas(4)
+				unblock()
+				testutil.Eventually(re, func() bool {
+					return cluster.regionStats.IsRegionStatsType(region.GetID(), statistics.MissPeer) &&
+						!cluster.regionStats.IsRegionStatsType(region.GetID(), statistics.OfflinePeer)
+				})
+			})
+		})
+	}
+}
+
 func TestConcurrentReportBucket(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
