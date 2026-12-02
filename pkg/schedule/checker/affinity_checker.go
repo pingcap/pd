@@ -15,7 +15,6 @@
 package checker
 
 import (
-	"bytes"
 	"container/list"
 	"context"
 	"math"
@@ -439,35 +438,10 @@ func (c *AffinityChecker) checkAffinityMergeTarget(region, adjacent *core.Region
 	return true
 }
 
-// allowAffinityMerge checks if two regions can be merged according to merge rules.
-// This is based on checker.AllowMerge but adapted for affinity regions.
+// allowAffinityMerge enforces hard split boundaries without applying merge_option=deny.
 func (c *AffinityChecker) allowAffinityMerge(region, adjacent *core.RegionInfo) bool {
-	var start, end []byte
-	if bytes.Equal(region.GetEndKey(), adjacent.GetStartKey()) && len(region.GetEndKey()) != 0 {
-		start, end = region.GetStartKey(), adjacent.GetEndKey()
-	} else if bytes.Equal(adjacent.GetEndKey(), region.GetStartKey()) && len(adjacent.GetEndKey()) != 0 {
-		start, end = adjacent.GetStartKey(), region.GetEndKey()
-	} else {
-		return false
-	}
-
-	// Check placement rules
-	if c.cluster.GetSharedConfig().IsPlacementRulesEnabled() {
-		if len(c.cluster.GetRuleManager().GetSplitKeys(start, end)) > 0 {
-			return false
-		}
-	}
-
-	// Check region labeler
-	l := c.cluster.GetRegionLabeler()
-	if l != nil {
-		if len(l.GetSplitKeys(start, end)) > 0 {
-			return false
-		}
-		// Note: For affinity regions, we allow merge even if merge_option=deny is set
-	}
-
-	return true
+	start, middle, end, ok := mergeKeyRange(region, adjacent)
+	return ok && allowMergeAcrossBoundaries(c.cluster, c.cluster.GetRegionLabeler(), start, middle, end)
 }
 
 // cloneRegionWithReplacePeerStores clones the Region and updates its voters and leader to the target stores.
