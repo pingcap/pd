@@ -89,6 +89,12 @@ type coldPeerKey struct {
 	regionID uint64
 }
 
+// readRegionMeta identifies immutable metadata already matched by cached samples.
+type readRegionMeta struct {
+	meta          *metapb.Region
+	leaderStoreID uint64
+}
+
 func newHotRegionInfo(region *core.RegionInfo) *hotRegionInfo {
 	return &hotRegionInfo{
 		meta:          region.GetMeta(),
@@ -122,7 +128,7 @@ type HotPeerCache struct {
 	kind           utils.RWType
 	cluster        *core.BasicCluster
 	peersOfStore   map[uint64]*utils.TopN         // storeID -> hot peers
-	storesOfRegion map[uint64]map[uint64]struct{} // regionID -> storeIDs
+	peersOfRegion  map[uint64][]*HotPeerStat      // regionID -> cached peers
 	regionsOfStore map[uint64]map[uint64]struct{} // storeID -> regionIDs
 	// coldPeersOfStore indexes cold peers by store and keeps each candidate's
 	// position in coldPeerSweepQueue. This lets gc() visit a bounded batch
@@ -134,8 +140,10 @@ type HotPeerCache struct {
 	thresholdsOfStore  map[uint64]*thresholds                           // storeID -> thresholds
 	metrics            map[uint64][utils.ActionTypeLen]prometheus.Gauge // storeID -> metrics
 	lastGCTime         time.Time
-	// Only HotCache-managed read caches receive accepted metadata notices.
-	readMetadata *readMetadataUpdates
+	// Sample updates invalidate this read-cache-owned metadata index.
+	readRegions map[uint64]readRegionMeta
+	// Only HotCache-managed read caches reconcile accepted routing metadata.
+	managedRead bool
 }
 
 // NewHotPeerCache creates a HotPeerCache
@@ -144,7 +152,7 @@ func NewHotPeerCache(ctx context.Context, cluster *core.BasicCluster, kind utils
 		kind:              kind,
 		cluster:           cluster,
 		peersOfStore:      make(map[uint64]*utils.TopN),
-		storesOfRegion:    make(map[uint64]map[uint64]struct{}),
+		peersOfRegion:     make(map[uint64][]*HotPeerStat),
 		regionsOfStore:    make(map[uint64]map[uint64]struct{}),
 		coldPeersOfStore:  make(map[uint64]map[uint64]*list.Element),
 		taskQueue:         chanx.NewUnboundedChan[func(*HotPeerCache)](ctx, queueCap),
@@ -210,16 +218,11 @@ func (f *HotPeerCache) CollectExpiredItems(region *core.RegionInfo) []*HotPeerSt
 func (f *HotPeerCache) collectExpiredItemsForRegion(region *hotRegionInfo) []*HotPeerStat {
 	regionID := region.id()
 	items := make([]*HotPeerStat, 0)
-	if ids, ok := f.storesOfRegion[regionID]; ok {
-		for storeID := range ids {
-			if !region.containsStore(storeID) {
-				item := f.getOldHotPeerStat(regionID, storeID)
-				if item != nil {
-					removed := *item
-					removed.actionType = utils.Remove
-					items = append(items, &removed)
-				}
-			}
+	for _, item := range f.peersOfRegion[regionID] {
+		if !region.containsStore(item.StoreID) {
+			removed := *item
+			removed.actionType = utils.Remove
+			items = append(items, &removed)
 		}
 	}
 	return items
@@ -237,17 +240,14 @@ func (f *HotPeerCache) CheckPeerFlow(region *core.RegionInfo, peers []*metapb.Pe
 		peerStoreIDs[i] = peer.GetStoreId()
 	}
 	regionInfo := newHotRegionInfo(region)
-	return f.checkPeerFlowForRegion(regionInfo, peerStoreIDs, deltaLoads, interval)
+	metadata := f.refreshReadMetadataForStores(peerStoreIDs, []uint64{region.GetID()})
+	return f.checkPeerFlowForRegion(regionInfo, peerStoreIDs, deltaLoads, interval, metadata)
 }
 
-func (f *HotPeerCache) checkPeerFlowForRegion(region *hotRegionInfo, peerStoreIDs []uint64, deltaLoads []float64, interval uint64) []*HotPeerStat {
+func (f *HotPeerCache) checkPeerFlowForRegion(region *hotRegionInfo, peerStoreIDs []uint64, deltaLoads []float64, interval uint64, metadata map[uint64]*core.RegionInfo) []*HotPeerStat {
 	if isDenoisingEnabled() && interval < HotRegionReportMinInterval { // for test or simulator purpose
 		return nil
 	}
-	if f.readMetadata != nil {
-		f.refreshReadMetadata()
-	}
-
 	regionID := region.id()
 
 	peerCount := len(peerStoreIDs)
@@ -274,7 +274,7 @@ func (f *HotPeerCache) checkPeerFlowForRegion(region *hotRegionInfo, peerStoreID
 		oldItem := f.getOldHotPeerStat(regionID, storeID)
 		directOldItem := oldItem
 		var peerID uint64
-		if f.readMetadata != nil {
+		if f.managedRead {
 			for _, peer := range region.meta.GetPeers() {
 				if peer.GetStoreId() == storeID {
 					peerID = peer.GetId()
@@ -310,14 +310,10 @@ func (f *HotPeerCache) checkPeerFlowForRegion(region *hotRegionInfo, peerStoreID
 		}
 		sampledLeader := region.leaderStoreID == storeID
 		role := readRoleSampled
-		if f.readMetadata != nil {
-			// New peers and samples that disagree with accepted metadata must
-			// validate their physical identity before changing rolling history.
-			if directOldItem == nil || directOldItem.readRole == readRoleInvalid || replaced || sampledLeader != directOldItem.IsLeader() {
-				role = readRoleForRegion(sampledLeader, peerID, storeID, f.cluster.GetRegion(regionID))
-				if role == readRoleInvalid {
-					continue
-				}
+		if f.managedRead {
+			role = readRoleForRegion(sampledLeader, peerID, storeID, metadata[regionID])
+			if role == readRoleInvalid {
+				continue
 			}
 		}
 		if replaced {
@@ -362,13 +358,24 @@ func checkColdPeerForReportedRegions[T any](f *HotPeerCache, storeID uint64, rep
 	if isDenoisingEnabled() && interval < HotRegionReportMinInterval {
 		return
 	}
-	if f.readMetadata != nil {
-		f.refreshReadMetadata()
-	}
 	previousHotStat, ok := f.regionsOfStore[storeID]
 	// There is no need to continue since the store doesn't have any hot regions.
 	if !ok {
 		return
+	}
+	if f.managedRead {
+		var missing []uint64
+		for regionID := range previousHotStat {
+			if _, reported := reportedRegions[regionID]; !reported {
+				missing = append(missing, regionID)
+			}
+		}
+		if len(missing) == 0 {
+			return
+		}
+		// Cold samples must validate every affected peer, including peers
+		// outside the threshold frontier, before renewing sample history.
+		f.refreshReadMetadataForStores([]uint64{storeID}, missing)
 	}
 	// Check if the original hot regions are still reported by the store heartbeat.
 	for regionID := range previousHotStat {
@@ -433,6 +440,9 @@ func (f *HotPeerCache) calcHotThresholds(storeID uint64) []float64 {
 	if ok && time.Since(t.updatedTime) <= ThresholdsUpdateInterval {
 		return t.rates
 	}
+	if f.managedRead {
+		f.refreshReadThresholds(storeID, nil)
+	}
 	// if no exist, or the thresholds is outdated, we need to update it.
 	if !ok {
 		store := storeTag(storeID)
@@ -469,13 +479,12 @@ func (f *HotPeerCache) calcHotThresholds(storeID uint64) []float64 {
 	return t.rates
 }
 
-// findOldHotPeerStatForInheritance preserves getAllStoreIDs' lookup order
-// without allocating its temporary store-ID slice.
+// findOldHotPeerStatForInheritance checks cached peers before incoming peers.
 func (f *HotPeerCache) findOldHotPeerStatForInheritance(region *hotRegionInfo) (*HotPeerStat, utils.SourceKind) {
-	oldStoreIDs := f.storesOfRegion[region.id()]
+	oldPeers := f.peersOfRegion[region.id()]
 	var oldItem *HotPeerStat
-	for storeID := range oldStoreIDs {
-		oldItem = f.getOldHotPeerStat(region.id(), storeID)
+	for _, peer := range oldPeers {
+		oldItem = peer
 		if oldItem != nil && oldItem.readRole != readRoleInvalid && oldItem.allowInherited {
 			return oldItem, utils.Inherit
 		}
@@ -483,7 +492,7 @@ func (f *HotPeerCache) findOldHotPeerStatForInheritance(region *hotRegionInfo) (
 	peers := region.meta.GetPeers()
 	for i, peer := range peers {
 		storeID := peer.GetStoreId()
-		if _, ok := oldStoreIDs[storeID]; ok {
+		if f.getRegionPeer(region.id(), storeID) != nil {
 			continue
 		}
 		seen := false
@@ -512,12 +521,7 @@ func (f *HotPeerCache) isOldColdPeer(oldItem *HotPeerStat, storeID uint64) bool 
 		return slices.Contains(oldItem.stores, storeID)
 	}
 	isInHotCache := func() bool {
-		if ids, ok := f.storesOfRegion[oldItem.RegionID]; ok {
-			if _, ok := ids[storeID]; ok {
-				return true
-			}
-		}
-		return false
+		return f.getRegionPeer(oldItem.RegionID, storeID) != nil
 	}
 	return isOldPeer() && !isInHotCache()
 }
@@ -532,16 +536,9 @@ func (f *HotPeerCache) justTransferLeader(region *hotRegionInfo, oldItem *HotPee
 	if oldItem.sampledLeader { // old item is not nil according to the function
 		return oldItem.StoreID != region.leaderStoreID
 	}
-	ids, ok := f.storesOfRegion[region.id()]
-	if ok {
-		for storeID := range ids {
-			oldItem := f.getOldHotPeerStat(region.id(), storeID)
-			if oldItem == nil || oldItem.readRole == readRoleInvalid {
-				continue
-			}
-			if oldItem.sampledLeader {
-				return oldItem.StoreID != region.leaderStoreID
-			}
+	for _, oldItem := range f.peersOfRegion[region.id()] {
+		if oldItem.readRole != readRoleInvalid && oldItem.sampledLeader {
+			return oldItem.StoreID != region.leaderStoreID
 		}
 	}
 	return false
@@ -562,7 +559,7 @@ func (f *HotPeerCache) isRegionHotWithPeer(region *core.RegionInfo, peer *metapb
 	}
 	if stat := f.getHotPeerStat(region.GetID(), peer.GetStoreId()); stat != nil {
 		return stat.readRole != readRoleInvalid &&
-			(f.readMetadata == nil || stat.peerID == 0 || stat.peerID == peer.GetId()) && stat.HotDegree >= hotDegree
+			(!f.managedRead || stat.peerID == 0 || stat.peerID == peer.GetId()) && stat.HotDegree >= hotDegree
 	}
 	return false
 }
@@ -660,6 +657,53 @@ func (f *HotPeerCache) updateNewHotPeerStat(newItem *HotPeerStat, deltaLoads []f
 	return newItem
 }
 
+func (f *HotPeerCache) getRegionPeer(regionID, storeID uint64) *HotPeerStat {
+	for _, peer := range f.peersOfRegion[regionID] {
+		if peer.StoreID == storeID {
+			return peer
+		}
+	}
+	return nil
+}
+
+func (f *HotPeerCache) invalidateReadRegion(regionID uint64) {
+	if !f.managedRead {
+		return
+	}
+	delete(f.readRegions, regionID)
+}
+
+func (f *HotPeerCache) updateRegionPeer(item *HotPeerStat) {
+	f.invalidateReadRegion(item.RegionID)
+	peers := f.peersOfRegion[item.RegionID]
+	for i, peer := range peers {
+		if peer.StoreID == item.StoreID {
+			peers[i] = item
+			return
+		}
+	}
+	f.peersOfRegion[item.RegionID] = append(peers, item)
+}
+
+func (f *HotPeerCache) removeRegionPeer(regionID, storeID uint64) {
+	f.invalidateReadRegion(regionID)
+	peers := f.peersOfRegion[regionID]
+	for i, peer := range peers {
+		if peer.StoreID != storeID {
+			continue
+		}
+		copy(peers[i:], peers[i+1:])
+		peers[len(peers)-1] = nil
+		peers = peers[:len(peers)-1]
+		if len(peers) == 0 {
+			delete(f.peersOfRegion, regionID)
+		} else {
+			f.peersOfRegion[regionID] = peers
+		}
+		return
+	}
+}
+
 func (f *HotPeerCache) putItem(item *HotPeerStat) {
 	peers, ok := f.peersOfStore[item.StoreID]
 	if !ok {
@@ -667,12 +711,7 @@ func (f *HotPeerCache) putItem(item *HotPeerStat) {
 		f.peersOfStore[item.StoreID] = peers
 	}
 	peers.Put(item)
-	stores, ok := f.storesOfRegion[item.RegionID]
-	if !ok {
-		stores = make(map[uint64]struct{})
-		f.storesOfRegion[item.RegionID] = stores
-	}
-	stores[item.StoreID] = struct{}{}
+	f.updateRegionPeer(item)
 	regions, ok := f.regionsOfStore[item.StoreID]
 	if !ok {
 		regions = make(map[uint64]struct{})
@@ -719,12 +758,7 @@ func (f *HotPeerCache) removeItem(item *HotPeerStat) {
 	if peers, ok := f.peersOfStore[item.StoreID]; ok {
 		peers.Remove(item.RegionID)
 	}
-	if stores, ok := f.storesOfRegion[item.RegionID]; ok {
-		delete(stores, item.StoreID)
-		if len(stores) == 0 {
-			delete(f.storesOfRegion, item.RegionID)
-		}
-	}
+	f.removeRegionPeer(item.RegionID, item.StoreID)
 	if regions, ok := f.regionsOfStore[item.StoreID]; ok {
 		delete(regions, item.RegionID)
 	}
@@ -763,15 +797,10 @@ func (f *HotPeerCache) gc() {
 	}
 	for storeID := range removed {
 		// regionsOfStore[storeID] is the exact set of regions this store is still
-		// referenced from in storesOfRegion; read it before deleting so the reverse
+		// referenced from in peersOfRegion; read it before deleting so the reverse
 		// index doesn't keep a stale storeID around for regions that are still active.
 		for regionID := range f.regionsOfStore[storeID] {
-			if stores, ok := f.storesOfRegion[regionID]; ok {
-				delete(stores, storeID)
-				if len(stores) == 0 {
-					delete(f.storesOfRegion, regionID)
-				}
-			}
+			f.removeRegionPeer(regionID, storeID)
 			f.removeColdPeer(storeID, regionID)
 		}
 		// regionsOfStore can already have been cleared by another store's TTL
@@ -801,12 +830,7 @@ func (f *HotPeerCache) gc() {
 	for storeID, peers := range f.peersOfStore {
 		regions := peers.RemoveExpired()
 		for _, regionID := range regions {
-			if stores, ok := f.storesOfRegion[regionID]; ok {
-				delete(stores, storeID)
-				if len(stores) == 0 {
-					delete(f.storesOfRegion, regionID)
-				}
-			}
+			f.removeRegionPeer(regionID, storeID)
 			delete(f.regionsOfStore[storeID], regionID)
 			// A region reclaimed by the TopN TTL is no longer a cold candidate;
 			// drop it from the cold index for the owning store.
@@ -842,12 +866,7 @@ func (f *HotPeerCache) sweepColdPeers(limit int) {
 		if peers := f.peersOfStore[key.storeID]; peers != nil {
 			_ = peers.Remove(key.regionID)
 		}
-		if stores, ok := f.storesOfRegion[key.regionID]; ok {
-			delete(stores, key.storeID)
-			if len(stores) == 0 {
-				delete(f.storesOfRegion, key.regionID)
-			}
-		}
+		f.removeRegionPeer(key.regionID, key.storeID)
 		if regions, ok := f.regionsOfStore[key.storeID]; ok {
 			delete(regions, key.regionID)
 		}

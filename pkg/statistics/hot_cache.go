@@ -28,36 +28,19 @@ import (
 	"github.com/tikv/pd/pkg/utils/logutil"
 )
 
-const (
-	chanMaxLength         = 6000000
-	readMetadataQueueSize = 4096
-)
+const chanMaxLength = 6000000
 
-type readRegionMetadata struct {
-	id     uint64
-	region *core.RegionInfo
+// ReadPeerSample captures the metadata and loads reported by one store without
+// retaining the RegionInfo and its heartbeat statistics in the task queue.
+type ReadPeerSample struct {
+	region hotRegionInfo
+	loads  []float64
 }
 
-type readMetadataUpdates struct {
-	regions chan readRegionMetadata
-	dirty   atomic.Bool
-}
-
-// notify runs under the root lock, so accepted snapshots enter the mailbox in
-// publication order. Never wait for the owner; overflow requests reconciliation.
-func (u *readMetadataUpdates) notify(regionID uint64, region *core.RegionInfo) {
-	if regionID == 0 {
-		u.dirty.Store(true)
-		return
-	}
-	if u.dirty.Load() {
-		return
-	}
-	select {
-	case u.regions <- readRegionMetadata{id: regionID, region: region}:
-	default:
-		u.dirty.Store(true)
-	}
+// NewReadPeerSample captures a read sample. The caller must not modify loads
+// after submitting the sample to CheckReadPeersAsync.
+func NewReadPeerSample(region *core.RegionInfo, loads []float64) ReadPeerSample {
+	return ReadPeerSample{region: *newHotRegionInfo(region), loads: loads}
 }
 
 // HotCache is a cache hold hot regions.
@@ -65,6 +48,8 @@ type HotCache struct {
 	ctx        context.Context
 	writeCache *HotPeerCache
 	readCache  *HotPeerCache
+	// Count peer samples rather than queue entries when admitting store batches.
+	pendingReadTasks atomic.Int64
 }
 
 // NewHotCache creates a new hot spot cache.
@@ -74,10 +59,7 @@ func NewHotCache(ctx context.Context, cluster *core.BasicCluster) *HotCache {
 		writeCache: NewHotPeerCache(ctx, cluster, utils.Write),
 		readCache:  NewHotPeerCache(ctx, cluster, utils.Read),
 	}
-	updates := &readMetadataUpdates{regions: make(chan readRegionMetadata, readMetadataQueueSize)}
-	w.readCache.readMetadata = updates
-	unregister := cluster.AddRegionChangeListener(updates.notify)
-	context.AfterFunc(ctx, unregister)
+	w.readCache.managedRead = true
 	go w.updateItems(w.readCache.taskQueue, w.runReadTask)
 	go w.updateItems(w.writeCache.taskQueue, w.runWriteTask)
 	return w
@@ -85,7 +67,11 @@ func NewHotCache(ctx context.Context, cluster *core.BasicCluster) *HotCache {
 
 // CheckWriteAsync puts the flowItem into queue, and check it asynchronously
 func (w *HotCache) CheckWriteAsync(task func(cache *HotPeerCache)) bool {
-	if w.writeCache.taskQueue.Len() > chanMaxLength {
+	return w.enqueueWriteTask(task, chanMaxLength)
+}
+
+func (w *HotCache) enqueueWriteTask(task func(cache *HotPeerCache), limit int) bool {
+	if w.writeCache.taskQueue.Len() > limit {
 		return false
 	}
 	select {
@@ -98,19 +84,33 @@ func (w *HotCache) CheckWriteAsync(task func(cache *HotPeerCache)) bool {
 
 // CheckReadAsync puts the flowItem into queue, and check it asynchronously
 func (w *HotCache) CheckReadAsync(task func(cache *HotPeerCache)) bool {
-	if w.readCache.taskQueue.Len() > chanMaxLength {
+	return w.enqueueReadTask(task, 1)
+}
+
+func (w *HotCache) enqueueReadTask(task func(cache *HotPeerCache), cost int64) bool {
+	if w.ctx.Err() != nil {
+		return false
+	}
+	if w.pendingReadTasks.Add(cost) > chanMaxLength {
+		w.pendingReadTasks.Add(-cost)
 		return false
 	}
 	select {
-	case w.readCache.taskQueue.In <- task:
+	case w.readCache.taskQueue.In <- func(cache *HotPeerCache) {
+		defer w.pendingReadTasks.Add(-cost)
+		if task != nil {
+			task(cache)
+		}
+	}:
 		return true
 	default:
+		w.pendingReadTasks.Add(-cost)
 		return false
 	}
 }
 
 // CheckRegionFlowAsync checks expired write items and write flow asynchronously.
-// Read metadata follows successful root publication.
+// Read-cache consumers refresh metadata from the accepted root cache.
 func (w *HotCache) CheckRegionFlowAsync(region *core.RegionInfo) {
 	w.CheckRegionFlowWithOriginAsync(region, w.writeCache.cluster.GetRegion(region.GetID()))
 }
@@ -118,12 +118,12 @@ func (w *HotCache) CheckRegionFlowAsync(region *core.RegionInfo) {
 // CheckRegionFlowWithOriginAsync uses the previous region snapshot from heartbeat
 // validation. The snapshot must precede publication of the new region metadata.
 func (w *HotCache) CheckRegionFlowWithOriginAsync(region, origin *core.RegionInfo) {
-	checkExpiredTask, checkWritePeerTask := newRegionFlowTasks(region, origin)
-	w.CheckWriteAsync(checkExpiredTask)
-	w.CheckWriteAsync(checkWritePeerTask)
+	// One task replaces the two previously queued per heartbeat. Preserve the
+	// pending-heartbeat bound while keeping cleanup and sampling in order.
+	w.enqueueWriteTask(newRegionFlowTask(region, origin), chanMaxLength/2)
 }
 
-func newRegionFlowTasks(region, origin *core.RegionInfo) (checkExpiredTask, checkWritePeerTask func(*HotPeerCache)) {
+func newRegionFlowTask(region, origin *core.RegionInfo) func(*HotPeerCache) {
 	regionInfo := hotRegionInfo{
 		meta:          region.GetMeta(),
 		leaderStoreID: region.GetLeader().GetStoreId(),
@@ -140,34 +140,17 @@ func newRegionFlowTasks(region, origin *core.RegionInfo) (checkExpiredTask, chec
 	writtenBytes := region.GetBytesWritten()
 	writtenKeys := region.GetKeysWritten()
 	writeQueryNum := region.GetWriteQueryNum()
-	return newExpiredRegionTask(regionInfo.meta), newWriteRegionTask(
-		regionInfo,
-		interval,
-		writtenBytes,
-		writtenKeys,
-		writeQueryNum,
-	)
-}
-
-func newExpiredRegionTask(meta *metapb.Region) func(*HotPeerCache) {
-	return func(cache *HotPeerCache) {
-		regionInfo := hotRegionInfo{meta: meta}
-		expiredStats := cache.collectExpiredItemsForRegion(&regionInfo)
-		for _, stat := range expiredStats {
-			cache.UpdateStat(stat)
-		}
-	}
-}
-
-func newWriteRegionTask(regionInfo hotRegionInfo, interval, writtenBytes, writtenKeys, writeQueryNum uint64) func(*HotPeerCache) {
 	return func(cache *HotPeerCache) {
 		// Keep the captured snapshot by value to avoid an allocation per heartbeat.
 		region := regionInfo
+		for _, stat := range cache.collectExpiredItemsForRegion(&region) {
+			cache.UpdateStat(stat)
+		}
 		var loads [utils.RegionStatCount]float64
 		loads[utils.RegionWriteBytes] = float64(writtenBytes)
 		loads[utils.RegionWriteKeys] = float64(writtenKeys)
 		loads[utils.RegionWriteQueryNum] = float64(writeQueryNum)
-		stats := cache.checkPeerFlowForRegion(&region, nil, loads[:], interval)
+		stats := cache.checkPeerFlowForRegion(&region, nil, loads[:], interval, nil)
 		for _, stat := range stats {
 			cache.UpdateStat(stat)
 		}
@@ -177,18 +160,36 @@ func newWriteRegionTask(regionInfo hotRegionInfo, interval, writtenBytes, writte
 // CheckReadPeerAsync checks the read flow for one peer asynchronously without
 // retaining the complete RegionInfo or Peer in the pending task.
 func (w *HotCache) CheckReadPeerAsync(region *core.RegionInfo, peer *metapb.Peer, loads []float64, interval uint64) bool {
-	return w.CheckReadAsync(newReadPeerTask(region, peer, loads, interval))
+	return w.enqueueReadTask(newReadPeerTask(region, peer, loads, interval), 1)
 }
 
 func newReadPeerTask(region *core.RegionInfo, peer *metapb.Peer, loads []float64, interval uint64) func(*HotPeerCache) {
-	meta := region.GetMeta()
-	leaderStoreID := region.GetLeader().GetStoreId()
-	storeID := peer.GetStoreId()
+	return newReadPeersTask(peer.GetStoreId(), []ReadPeerSample{NewReadPeerSample(region, loads)}, interval)
+}
+
+// CheckReadPeersAsync processes one store heartbeat with a shared metadata view.
+// Metadata reconciliation runs on the read-cache owner, after routing updates.
+func (w *HotCache) CheckReadPeersAsync(storeID uint64, samples []ReadPeerSample, interval uint64) bool {
+	if len(samples) == 0 {
+		return true
+	}
+	return w.enqueueReadTask(newReadPeersTask(storeID, samples, interval), int64(len(samples)))
+}
+
+func newReadPeersTask(storeID uint64, samples []ReadPeerSample, interval uint64) func(*HotPeerCache) {
 	return func(cache *HotPeerCache) {
-		regionInfo := hotRegionInfo{meta: meta, leaderStoreID: leaderStoreID}
-		stats := cache.checkPeerFlowForRegion(&regionInfo, []uint64{storeID}, loads, interval)
-		for _, stat := range stats {
-			cache.UpdateStat(stat)
+		regionIDs := make([]uint64, len(samples))
+		for i := range samples {
+			regionIDs[i] = samples[i].region.id()
+		}
+		stores := []uint64{storeID}
+		metadata := cache.refreshReadMetadataForStores(stores, regionIDs)
+		for i := range samples {
+			sample := &samples[i]
+			stats := cache.checkPeerFlowForRegion(&sample.region, stores, sample.loads, interval, metadata)
+			for _, stat := range stats {
+				cache.UpdateStat(stat)
+			}
 		}
 	}
 }
@@ -211,7 +212,8 @@ func (w *HotCache) GetHotPeerStats(kind utils.RWType, minHotDegree int) map[uint
 	ret := make(chan map[uint64][]*HotPeerStat, 1)
 	collectRegionStatsTask := func(cache *HotPeerCache) {
 		if kind == utils.Read {
-			cache.refreshReadMetadata()
+			ret <- cache.getReadHotPeerStats(minHotDegree)
+			return
 		}
 		ret <- cache.GetHotPeerStats(minHotDegree)
 	}
@@ -241,7 +243,7 @@ func (w *HotCache) IsRegionHot(region *core.RegionInfo, minHotDegree int) bool {
 		retWrite <- cache.isRegionHotWithAnyPeers(region, minHotDegree)
 	}
 	checkRegionHotReadTask := func(cache *HotPeerCache) {
-		cache.refreshReadMetadata()
+		cache.refreshReadRegion(region.GetID(), cache.cluster.GetRegion(region.GetID()))
 		retRead <- cache.isRegionHotWithAnyPeers(region, minHotDegree)
 	}
 	succ1 := w.CheckWriteAsync(checkRegionHotWriteTask)
@@ -266,7 +268,7 @@ func (w *HotCache) GetHotPeerStat(kind utils.RWType, regionID, storeID uint64) *
 	ret := make(chan *HotPeerStat, 1)
 	getHotPeerStatTask := func(cache *HotPeerCache) {
 		if kind == utils.Read {
-			cache.refreshReadMetadata()
+			cache.refreshReadRegion(regionID, cache.cluster.GetRegion(regionID))
 		}
 		ret <- cache.getHotPeerStat(regionID, storeID)
 	}
@@ -292,72 +294,164 @@ func (w *HotCache) GetHotPeerStat(kind utils.RWType, regionID, storeID uint64) *
 	}
 }
 
-// refreshReadMetadata runs only on the read-cache owner. Capturing the pending
-// prefix bounds work when publications continue while a query is running.
-func (f *HotPeerCache) refreshReadMetadata() {
-	updates := f.readMetadata
-	if updates == nil || len(updates.regions) == 0 && !updates.dirty.Load() {
-		return
+// getReadHotPeerStats validates the current accepted metadata before collecting
+// results. Samples already matching unchanged immutable metadata need no further
+// role validation. Role projections are local to this query.
+func (f *HotPeerCache) getReadHotPeerStats(minHotDegree int) map[uint64][]*HotPeerStat {
+	regionIDs := make([]uint64, 0, len(f.peersOfRegion))
+	for regionID := range f.peersOfRegion {
+		regionIDs = append(regionIDs, regionID)
 	}
-	// Clear before reading the root so a concurrent overflow stays pending.
-	refreshAll := updates.dirty.Swap(false)
-	count := len(updates.regions)
-	if !refreshAll && count == 0 {
-		return
-	}
-	if !refreshAll {
-		regions := make(map[uint64]*core.RegionInfo, count)
-		for range count {
-			update := <-updates.regions
-			if len(f.storesOfRegion[update.id]) != 0 {
-				regions[update.id] = update.region
-			}
-		}
-		for regionID, region := range regions {
-			f.refreshReadRegion(regionID, region)
-		}
-		return
-	}
-	// Discard the captured prefix before reading current roots. Any newer
-	// snapshot observed by that lookup has already notified under the root lock,
-	// so the next prefix (or a new overflow) cannot restore an older role.
-	for range count {
-		<-updates.regions
-	}
-	regionIDs := make([]uint64, 0, len(f.storesOfRegion))
-	for regionID, stores := range f.storesOfRegion {
-		if len(stores) != 0 {
-			regionIDs = append(regionIDs, regionID)
-		}
-	}
+	var projected map[*HotPeerStat]*HotPeerStat
+	defaultAntiCount := f.kind.DefaultAntiCount()
 	for i, region := range f.cluster.GetRegionsByIDs(regionIDs) {
-		f.refreshReadRegion(regionIDs[i], region)
-	}
-}
-
-func (f *HotPeerCache) refreshReadRegion(regionID uint64, region *core.RegionInfo) {
-	for storeID := range f.storesOfRegion[regionID] {
-		stat := f.getOldHotPeerStat(regionID, storeID)
-		if stat == nil {
+		regionID := regionIDs[i]
+		previous := f.readRegions[regionID]
+		if region != nil && previous.meta != nil && previous.meta == region.GetMeta() && previous.leaderStoreID == region.GetLeader().GetStoreId() {
 			continue
 		}
-		role := readRoleForRegion(stat.sampledLeader, stat.peerID, storeID, region)
-		if stat.readRole != role {
-			// Invalid entries retain physical provenance until replacement or
-			// expiry, but are excluded from queries and cold-sample renewal.
-			updated := *stat
-			updated.readRole = role
-			rankChanged := (stat.readRole == readRoleInvalid) != (role == readRoleInvalid)
-			// A leader change preserves the load and rank. Reheapifying would
-			// needlessly read rolling loads and acquire their locks.
-			f.peersOfStore[storeID].Replace(&updated, rankChanged)
-			if rankChanged {
-				if thresholds := f.thresholdsOfStore[storeID]; thresholds != nil {
-					thresholds.updatedTime = time.Time{}
+		peers := f.peersOfRegion[regionID]
+		matched := true
+		for j, peer := range peers {
+			role := readRoleForRegion(peer.sampledLeader, peer.peerID, peer.StoreID, region)
+			if (peer.readRole == readRoleInvalid) != (role == readRoleInvalid) {
+				peer = f.refreshReadPeer(peer, role)
+				peers[j] = peer
+			}
+			if peer.readRole != role {
+				matched = false
+				if role == readRoleInvalid || peer.HotDegree < minHotDegree || peer.inCold || peer.AntiCount != defaultAntiCount {
+					continue
+				}
+				updated := *peer
+				updated.readRole = role
+				if projected == nil {
+					projected = make(map[*HotPeerStat]*HotPeerStat)
+				}
+				projected[peer] = &updated
+			}
+		}
+		if region == nil || !matched {
+			delete(f.readRegions, regionID)
+		} else {
+			if f.readRegions == nil {
+				f.readRegions = make(map[uint64]readRegionMeta, len(f.peersOfRegion))
+			}
+			f.readRegions[regionID] = readRegionMeta{meta: region.GetMeta(), leaderStoreID: region.GetLeader().GetStoreId()}
+		}
+	}
+	res := f.GetHotPeerStats(minHotDegree)
+	if len(projected) > 0 {
+		for _, peers := range res {
+			for i, peer := range peers {
+				if view := projected[peer]; view != nil {
+					peers[i] = view
 				}
 			}
 		}
 	}
+	return res
+}
+
+// refreshReadMetadataForStores restores invalid descriptors before validating
+// the threshold frontier. Valid peers outside TopN cannot affect the threshold
+// until promoted; calcHotThresholds checks that frontier again before rebuilding.
+func (f *HotPeerCache) refreshReadMetadataForStores(storeIDs, extraIDs []uint64) map[uint64]*core.RegionInfo {
+	if !f.managedRead {
+		return nil
+	}
+	metadata := make(map[uint64]*core.RegionInfo, len(extraIDs))
+	for _, storeID := range storeIDs {
+		if topN := f.peersOfStore[storeID]; topN != nil {
+			topN.Range(func(item utils.TopNItem) bool {
+				peer := item.(*HotPeerStat)
+				if peer.readRole == readRoleInvalid {
+					metadata[peer.RegionID] = nil
+				}
+				return true
+			})
+		}
+	}
+	for _, regionID := range extraIDs {
+		metadata[regionID] = nil
+	}
+	regionIDs := make([]uint64, 0, len(metadata))
+	for regionID := range metadata {
+		regionIDs = append(regionIDs, regionID)
+	}
+	for i, region := range f.cluster.GetRegionsByIDs(regionIDs) {
+		regionID := regionIDs[i]
+		metadata[regionID] = region
+		f.refreshReadRegion(regionID, region)
+	}
+	for _, storeID := range storeIDs {
+		f.refreshReadThresholds(storeID, metadata)
+	}
+	return metadata
+}
+
+// refreshReadThresholds validates the candidates in every load dimension.
+// Invalidating a candidate can promote another unchecked peer, so continue
+// until the frontier contains only peers already checked by this refresh.
+// refreshed contains Regions already reconciled in the current batch only.
+func (f *HotPeerCache) refreshReadThresholds(storeID uint64, refreshed map[uint64]*core.RegionInfo) {
+	topN := f.peersOfStore[storeID]
+	if topN == nil {
+		return
+	}
+	seen := make(map[uint64]struct{}, TopNN*utils.DimLen)
+	for {
+		var regionIDs []uint64
+		for dim := range utils.DimLen {
+			for _, item := range topN.GetAllTopN(dim) {
+				regionID := item.ID()
+				if _, ok := seen[regionID]; !ok {
+					seen[regionID] = struct{}{}
+					if _, ok := refreshed[regionID]; !ok {
+						regionIDs = append(regionIDs, regionID)
+					}
+				}
+			}
+		}
+		if len(regionIDs) == 0 {
+			return
+		}
+		for i, region := range f.cluster.GetRegionsByIDs(regionIDs) {
+			stat := f.getOldHotPeerStat(regionIDs[i], storeID)
+			role := readRoleForRegion(stat.sampledLeader, stat.peerID, storeID, region)
+			if (stat.readRole == readRoleInvalid) != (role == readRoleInvalid) {
+				f.updateRegionPeer(f.refreshReadPeer(stat, role))
+			}
+		}
+	}
+}
+
+func (f *HotPeerCache) refreshReadRegion(regionID uint64, region *core.RegionInfo) {
+	f.invalidateReadRegion(regionID)
+	peers := f.peersOfRegion[regionID]
+	for i, stat := range peers {
+		peers[i] = f.refreshReadPeer(stat, readRoleForRegion(stat.sampledLeader, stat.peerID, stat.StoreID, region))
+	}
+}
+
+func (f *HotPeerCache) refreshReadPeer(stat *HotPeerStat, role readPeerRole) *HotPeerStat {
+	if stat.readRole == role {
+		return stat
+	}
+	// Invalid entries retain physical provenance until replacement or expiry,
+	// but are excluded from queries and cold-sample renewal.
+	updated := *stat
+	updated.readRole = role
+	rankChanged := (stat.readRole == readRoleInvalid) != (role == readRoleInvalid)
+	// A leader change preserves the load and rank. Reheapifying would
+	// needlessly read rolling loads and acquire their locks.
+	f.peersOfStore[stat.StoreID].Replace(&updated, rankChanged)
+	if rankChanged {
+		if thresholds := f.thresholdsOfStore[stat.StoreID]; thresholds != nil {
+			thresholds.updatedTime = time.Time{}
+		}
+	}
+	return &updated
 }
 
 func readRoleForRegion(sampledLeader bool, peerID, storeID uint64, region *core.RegionInfo) readPeerRole {
@@ -472,6 +566,7 @@ func (w *HotCache) GetThresholds(kind utils.RWType, storeID uint64) []float64 {
 	case utils.Write:
 		return w.writeCache.calcHotThresholds(storeID)
 	case utils.Read:
+		w.readCache.refreshReadMetadataForStores([]uint64{storeID}, nil)
 		return w.readCache.calcHotThresholds(storeID)
 	}
 	return nil

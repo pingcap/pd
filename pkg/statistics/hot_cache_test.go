@@ -98,6 +98,38 @@ func TestHotCacheReleasesConsumedTasks(t *testing.T) {
 	}
 }
 
+func TestReadBatchQueueBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		cluster := core.NewBasicCluster()
+		region := newBenchmarkRegion(1, 1)
+		cluster.PutRegion(region)
+		cache := NewHotCache(ctx, cluster)
+		started, resume := make(chan struct{}), make(chan struct{})
+		re.True(cache.enqueueReadTask(func(*HotPeerCache) {
+			close(started)
+			<-resume
+		}, chanMaxLength-1))
+		<-started
+		re.True(cache.CheckReadAsync(func(*HotPeerCache) {}))
+		samples := []ReadPeerSample{
+			NewReadPeerSample(region, make([]float64, utils.RegionStatCount)),
+			NewReadPeerSample(region, make([]float64, utils.RegionStatCount)),
+		}
+		re.False(cache.CheckReadPeersAsync(1, samples, utils.StoreHeartBeatReportInterval),
+			"one queue entry must account for every sample in the batch")
+		close(resume)
+		synctest.Wait()
+		re.True(cache.CheckReadPeersAsync(1, samples, utils.StoreHeartBeatReportInterval),
+			"processed and rejected tasks must release their admission budget")
+		synctest.Wait()
+		cancel()
+		re.False(cache.CheckReadPeersAsync(1, samples, utils.StoreHeartBeatReportInterval))
+	})
+}
+
 func newReadProjectionTestCache(t *testing.T) (*HotCache, *core.BasicCluster, *core.RegionInfo, context.CancelFunc) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -133,11 +165,18 @@ func seedReadProjectionSamples(t *testing.T, cache *HotCache, region *core.Regio
 
 func readProjectionRawPeer(t *testing.T, cache *HotCache, regionID, storeID uint64) *HotPeerStat {
 	t.Helper()
-	result := make(chan *HotPeerStat, 1)
+	type pointers struct{ ranked, indexed *HotPeerStat }
+	result := make(chan pointers, 1)
 	require.True(t, cache.CheckReadAsync(func(cache *HotPeerCache) {
-		result <- cache.getHotPeerStat(regionID, storeID)
+		result <- pointers{cache.getHotPeerStat(regionID, storeID), cache.getRegionPeer(regionID, storeID)}
 	}))
-	return <-result
+	peers := <-result
+	if peers.ranked == nil {
+		require.Nil(t, peers.indexed)
+	} else {
+		require.Same(t, peers.ranked, peers.indexed, "the reverse index must track header replacements")
+	}
+	return peers.ranked
 }
 
 func TestReadHotPeerSnapshotSurvivesRemoval(t *testing.T) {
@@ -192,7 +231,8 @@ func TestReadHotPeerStatsUseCurrentRegionLeader(t *testing.T) {
 	}
 
 	// Only region metadata changes; none of the stores has sent another sample.
-	moved := region.Clone(core.WithLeader(region.GetPeers()[1]))
+	moved := core.NewRegionInfo(region.GetMeta(), region.GetPeers()[1])
+	re.Same(region.GetMeta(), moved.GetMeta(), "leader changes may reuse immutable region metadata")
 	cluster.PutRegion(moved)
 	after := cache.GetHotPeerStats(utils.Read, 3)
 	for _, peer := range region.GetPeers() {
@@ -208,12 +248,12 @@ func TestReadHotPeerStatsUseCurrentRegionLeader(t *testing.T) {
 		raw := readProjectionRawPeer(t, cache, region.GetID(), storeID)
 		re.Equal(old.sampledLeader, raw.sampledLeader, "metadata must preserve the sampled role")
 		re.Same(old.rollingLoads[0], raw.rollingLoads[0], "metadata only replaces the immutable header")
-		re.Equal(current.IsLeader(), raw.IsLeader())
 		re.True(raw.lastTransferLeaderTime.IsZero(), "querying must not change sample-driven cooldown")
 		single := cache.GetHotPeerStat(utils.Read, region.GetID(), storeID)
 		re.NotNil(single)
 		re.Equal(current.IsLeader(), single.IsLeader())
 		re.Equal(current.GetLoads(), single.GetLoads())
+		re.Equal(current.IsLeader(), readProjectionRawPeer(t, cache, region.GetID(), storeID).IsLeader())
 	}
 
 	info := CollectHotPeerInfos(cluster.GetStores(), after)
@@ -223,16 +263,31 @@ func TestReadHotPeerStatsUseCurrentRegionLeader(t *testing.T) {
 	for _, stat := range info.AsPeer {
 		re.Equal(1, stat.Count)
 	}
+
+	// New samples must be visible even when routing metadata stays unchanged.
+	latest := core.NewRegionInfo(region.GetMeta(), region.GetPeers()[2])
+	cluster.PutRegion(latest)
+	previous := cache.GetHotPeerStats(utils.Read, 3)
+	seedReadProjectionSamples(t, cache, latest)
+	fresh := cache.GetHotPeerStats(utils.Read, 3)
+	for _, peer := range latest.GetPeers() {
+		storeID := peer.GetStoreId()
+		re.Len(fresh[storeID], 1)
+		re.Equal(readRoleSampled, fresh[storeID][0].readRole)
+		re.Equal(previous[storeID][0].HotDegree+5, fresh[storeID][0].HotDegree)
+		re.Equal(storeID == latest.GetLeader().GetStoreId(), fresh[storeID][0].IsLeader())
+		re.Equal(before[storeID][0].GetLoads(), fresh[storeID][0].GetLoads())
+	}
 }
 
-func TestReadHotPeerStatsUseLatestAcceptedNotification(t *testing.T) {
+func TestReadHotPeerStatsUseLatestAcceptedMetadata(t *testing.T) {
 	re := require.New(t)
 	cache, cluster, region, cancel := newReadProjectionTestCache(t)
 	defer cancel()
 	seedReadProjectionSamples(t, cache, region)
 	before := cache.GetHotPeerStats(utils.Read, 3)
 
-	// Several accepted publications can accumulate before any cache consumer
+	// Several accepted publications can complete before any cache consumer
 	// runs. The last snapshot must win, including removal and reinsertion.
 	cluster.PutRegion(region.Clone(core.WithLeader(region.GetPeers()[1])))
 	cluster.PutRegion(region)
@@ -245,6 +300,23 @@ func TestReadHotPeerStatsUseLatestAcceptedNotification(t *testing.T) {
 		re.Len(after[storeID], 1)
 		re.Equal(storeID == latest.GetLeader().GetStoreId(), after[storeID][0].IsLeader())
 		re.Equal(before[storeID][0].GetLoads(), after[storeID][0].GetLoads())
+	}
+
+	previous, previousRegion := after, latest
+	for _, current := range []*core.RegionInfo{region, region.Clone(core.WithLeader(region.GetPeers()[1])), latest} {
+		cluster.PutRegion(current)
+		stats := cache.GetHotPeerStats(utils.Read, 3)
+		for _, peer := range region.GetPeers() {
+			storeID := peer.GetStoreId()
+			re.Len(stats[storeID], 1)
+			old, updated := previous[storeID][0], stats[storeID][0]
+			re.Equal(storeID == current.GetLeader().GetStoreId(), updated.IsLeader())
+			re.Equal(storeID == previousRegion.GetLeader().GetStoreId(), old.IsLeader(), "later queries must preserve earlier roles")
+			re.Equal(old.GetLoads(), updated.GetLoads())
+			re.Equal(old.HotDegree, updated.HotDegree, "role queries must not invent or lose samples")
+			re.Equal(old.AntiCount, updated.AntiCount)
+		}
+		previous, previousRegion = stats, current
 	}
 
 	cluster.PutRegion(region)
@@ -387,9 +459,20 @@ func TestReadHotPeerStatsDoNotRenewSampleTTL(t *testing.T) {
 		cache, cluster, region, cancel := newReadProjectionTestCache(t)
 		defer cancel()
 		seedReadProjectionSamples(t, cache, region)
-		re.Len(cache.GetHotPeerStats(utils.Read, 3)[region.GetLeader().GetStoreId()], 1)
+		before := cache.GetHotPeerStats(utils.Read, 3)
+		re.Len(before[region.GetLeader().GetStoreId()], 1)
 		ttl := time.Duration(3*utils.Read.ReportInterval()) * time.Second
 		time.Sleep(ttl - time.Second)
+		for _, peer := range region.GetPeers() {
+			re.True(cache.CheckColdPeerAsync(peer.GetStoreId(), map[uint64]struct{}{region.GetID(): {}}, utils.StoreHeartBeatReportInterval))
+		}
+		after := cache.GetHotPeerStats(utils.Read, 3)
+		for _, peer := range region.GetPeers() {
+			storeID := peer.GetStoreId()
+			re.Len(after[storeID], 1)
+			re.Equal(before[storeID][0].HotDegree, after[storeID][0].HotDegree, "fully reported peers must not receive cold samples")
+			re.Equal(before[storeID][0].GetLoads(), after[storeID][0].GetLoads())
+		}
 		cluster.PutRegion(region.Clone(core.WithLeader(region.GetPeers()[1])))
 		for _, peer := range region.GetPeers() {
 			re.NotNil(cache.GetHotPeerStat(utils.Read, region.GetID(), peer.GetStoreId()))
@@ -405,61 +488,83 @@ func TestReadHotPeerStatsDoNotRenewSampleTTL(t *testing.T) {
 	})
 }
 
-func TestReadHotPeerStatsReconcileDroppedNotifications(t *testing.T) {
-	re := require.New(t)
-	cache, cluster, region, cancel := newReadProjectionTestCache(t)
-	defer cancel()
-	seedReadProjectionSamples(t, cache, region)
-	before := cache.GetHotPeerStats(utils.Read, 3)
-	updates := cache.readCache.readMetadata
-	for i := range cap(updates.regions) {
-		updates.notify(uint64(i+1000), nil)
-	}
-	moved := region.Clone(core.WithLeader(region.GetPeers()[1]))
-	cluster.PutRegion(moved)
-	re.True(updates.dirty.Load(), "a full mailbox must record the dropped publication")
-	after := cache.GetHotPeerStats(utils.Read, 3)
-	for _, peer := range region.GetPeers() {
-		storeID := peer.GetStoreId()
-		re.Len(after[storeID], 1)
-		re.Equal(storeID == moved.GetLeader().GetStoreId(), after[storeID][0].IsLeader())
-		re.Equal(before[storeID][0].GetLoads(), after[storeID][0].GetLoads())
-	}
-	re.False(updates.dirty.Load())
-	re.Empty(updates.regions)
+func TestReadHotPeerStatsReconcileMetadata(t *testing.T) {
+	for _, regionCount := range []int{1, 257} {
+		t.Run(fmt.Sprintf("regions-%d", regionCount), func(t *testing.T) {
+			re := require.New(t)
+			cache, cluster, first, cancel := newReadProjectionTestCache(t)
+			defer cancel()
+			regions := make([]*core.RegionInfo, 0, regionCount)
+			for i := range regionCount {
+				regionID := uint64(i + 1)
+				region := newBenchmarkRegion(regionID, 3).Clone(
+					core.WithStartKey([]byte(fmt.Sprintf("%08d", regionID))),
+					core.WithEndKey([]byte(fmt.Sprintf("%08d", regionID+1))),
+				)
+				cluster.PutRegion(region)
+				seedReadProjectionSamples(t, cache, region)
+				regions = append(regions, region)
+			}
+			before := cache.GetHotPeerStats(utils.Read, 3)
+			for _, peer := range first.GetPeers() {
+				re.Len(before[peer.GetStoreId()], regionCount)
+			}
+			for i, region := range regions {
+				regions[i] = region.Clone(core.WithLeader(region.GetPeers()[1]))
+				cluster.PutRegion(regions[i])
+			}
+			after := cache.GetHotPeerStats(utils.Read, 3)
+			for _, peer := range first.GetPeers() {
+				storeID := peer.GetStoreId()
+				re.Len(after[storeID], regionCount)
+				previous := make(map[uint64]*HotPeerStat, regionCount)
+				for _, stat := range before[storeID] {
+					previous[stat.RegionID] = stat
+				}
+				for i, stat := range after[storeID] {
+					re.Equal(before[storeID][i].RegionID, stat.RegionID, "role changes must preserve hot peer ordering")
+					re.Equal(storeID == regions[0].GetLeader().GetStoreId(), stat.IsLeader())
+					re.Equal(previous[stat.RegionID].GetLoads(), stat.GetLoads())
+				}
+			}
 
-	cluster.ResetRegionCache()
-	for _, peer := range region.GetPeers() {
-		re.Nil(cache.GetHotPeerStat(utils.Read, region.GetID(), peer.GetStoreId()))
+			cluster.ResetRegionCache()
+			for _, peer := range first.GetPeers() {
+				re.Nil(cache.GetHotPeerStat(utils.Read, first.GetID(), peer.GetStoreId()))
+			}
+			for _, stats := range cache.GetHotPeerStats(utils.Read, 0) {
+				re.Empty(stats, "reset must invalidate every cached Region")
+			}
+			// Reinserted metadata must restore the surviving physical samples.
+			moved := regions[0]
+			cluster.PutRegion(moved)
+			re.True(cache.GetHotPeerStat(utils.Read, moved.GetID(), moved.GetLeader().GetStoreId()).IsLeader())
+		})
 	}
-	// Registration survives reset; reinserted metadata must also be observed.
-	cluster.PutRegion(moved)
-	re.True(cache.GetHotPeerStat(utils.Read, region.GetID(), moved.GetLeader().GetStoreId()).IsLeader())
 }
 
-func TestReadMetadataFallbackDoesNotRetainRemovedRegions(t *testing.T) {
+func TestReadMetadataDoesNotRetainRemovedRegions(t *testing.T) {
 	re := require.New(t)
 	cache, cluster, region, cancel := newReadProjectionTestCache(t)
 	defer cancel()
 	seedReadProjectionSamples(t, cache, region)
-	remaining := make(chan int, 1)
+	cache.GetHotPeerStats(utils.Read, 3)
+	remaining := make(chan [3]int, 1)
 	re.True(cache.CheckReadAsync(func(owner *HotPeerCache) {
+		validated := len(owner.readRegions)
 		for _, peer := range region.GetPeers() {
 			removed := *owner.getHotPeerStat(region.GetID(), peer.GetStoreId())
 			removed.actionType = utils.Remove
 			owner.UpdateStat(&removed)
 		}
-		remaining <- len(owner.storesOfRegion)
+		remaining <- [3]int{validated, len(owner.peersOfRegion), len(owner.readRegions)}
 	}))
-	re.Zero(<-remaining, "a fallback scan must not retain historically hot Region IDs")
+	counts := <-remaining
+	re.Equal(1, counts[0], "the samples must match the validated metadata before removal")
+	re.Zero(counts[1], "metadata refresh must not retain historically hot Region IDs")
+	re.Zero(counts[2], "removal must release the validated metadata")
 
-	updates := cache.readCache.readMetadata
-	for i := range cap(updates.regions) + 1 {
-		updates.notify(uint64(i+1000), nil)
-	}
 	cache.GetHotPeerStats(utils.Read, 0)
-	re.False(updates.dirty.Load())
-	re.Empty(updates.regions)
 
 	// A later sample recreates the index and still observes accepted metadata.
 	moved := region.Clone(core.WithLeader(region.GetPeers()[1]))
@@ -529,32 +634,85 @@ func TestReadHotPeerStatsIgnoreUnpublishedRegionMetadata(t *testing.T) {
 }
 
 func TestReadInvalidPeerDoesNotRenewTTLFromColdSamples(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		re := require.New(t)
-		cache, cluster, region, cancel := newReadProjectionTestCache(t)
-		defer cancel()
-		seedReadProjectionSamples(t, cache, region)
-		storeID := region.GetLeader().GetStoreId()
-		before := cache.GetHotPeerStat(utils.Read, region.GetID(), storeID)
-		cluster.PutRegion(region.Clone(core.WithRemoveStorePeer(storeID), core.WithLeader(region.GetPeers()[1])))
-		time.Sleep(time.Duration(3*utils.Read.ReportInterval())*time.Second - time.Second)
-		// No query consumes the notice before this cold sample.
-		re.True(cache.CheckColdPeerAsync(storeID, map[uint64]struct{}{}, utils.StoreHeartBeatReportInterval))
-		invalid := readProjectionRawPeer(t, cache, region.GetID(), storeID)
-		re.Equal(readRoleInvalid, invalid.readRole)
-		re.Equal(before.peerID, invalid.peerID)
-		re.Equal(before.HotDegree, invalid.HotDegree, "an invalid peer must not receive a cold sample")
-		time.Sleep(2 * time.Second)
-		re.True(cache.CheckReadAsync(func(owner *HotPeerCache) { owner.gc() }))
-		re.Nil(readProjectionRawPeer(t, cache, region.GetID(), storeID))
-		re.True(before.IsLeader(), "invalidation must preserve previously returned headers")
-	})
+	for _, extraPeers := range []int{0, TopNN + 7} {
+		t.Run(fmt.Sprintf("other-peers-%d", extraPeers), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				re := require.New(t)
+				cache, cluster, region, cancel := newReadProjectionTestCache(t)
+				defer cancel()
+				seedReadProjectionSamples(t, cache, region)
+				storeID := region.GetLeader().GetStoreId()
+				before := cache.GetHotPeerStat(utils.Read, region.GetID(), storeID)
+				reported := make(map[uint64]struct{}, extraPeers)
+				fillers := make([]*HotPeerStat, 0, extraPeers)
+				for i := range extraPeers {
+					regionID := uint64(i + 2)
+					other := newBenchmarkRegion(regionID, 1).Clone(
+						core.WithStartKey([]byte(fmt.Sprintf("%08d", regionID))),
+						core.WithEndKey([]byte(fmt.Sprintf("%08d", regionID+1))),
+					)
+					cluster.PutRegion(other)
+					reported[regionID] = struct{}{}
+					stat := *before
+					stat.RegionID = regionID
+					stat.peerID = other.GetStorePeer(storeID).GetId()
+					stat.Loads = make([]float64, utils.DimLen)
+					stat.rollingLoads = nil
+					for dim := range utils.DimLen {
+						stat.Loads[dim] = 2*before.GetLoad(dim) + 1<<20
+					}
+					fillers = append(fillers, &stat)
+				}
+				frontiers := make(chan [][]uint64, 1)
+				re.True(cache.CheckReadAsync(func(owner *HotPeerCache) {
+					for _, stat := range fillers {
+						owner.putItem(stat)
+					}
+					ids := make([][]uint64, utils.DimLen)
+					for dim := range utils.DimLen {
+						for _, item := range owner.peersOfStore[storeID].GetAllTopN(dim) {
+							ids[dim] = append(ids[dim], item.ID())
+						}
+					}
+					frontiers <- ids
+				}))
+				for _, ids := range <-frontiers {
+					if extraPeers > 0 {
+						re.NotContains(ids, region.GetID(), "the removed peer must be outside every TopN frontier")
+					} else {
+						re.Contains(ids, region.GetID())
+					}
+				}
+				cluster.PutRegion(region.Clone(core.WithRemoveStorePeer(storeID), core.WithLeader(region.GetPeers()[1])))
+				time.Sleep(time.Duration(3*utils.Read.ReportInterval())*time.Second - time.Second)
+				// No query refreshes metadata before this cold sample.
+				re.True(cache.CheckColdPeerAsync(storeID, reported, utils.StoreHeartBeatReportInterval))
+				invalid := readProjectionRawPeer(t, cache, region.GetID(), storeID)
+				re.Equal(readRoleInvalid, invalid.readRole, "a removed peer must be invalidated before a cold sample")
+				re.Equal(before.peerID, invalid.peerID)
+				re.Equal(before.HotDegree, invalid.HotDegree, "an invalid peer must not receive a cold sample")
+				time.Sleep(2 * time.Second)
+				re.True(cache.CheckReadAsync(func(owner *HotPeerCache) { owner.gc() }))
+				re.Nil(readProjectionRawPeer(t, cache, region.GetID(), storeID))
+				re.True(before.IsLeader(), "invalidation must preserve previously returned headers")
+			})
+		})
+	}
 }
 
 func TestReadInvalidPeerThresholdsMatchRemoval(t *testing.T) {
-	for _, validCount := range []int{TopNN - 1, TopNN, TopNN + 7} {
-		t.Run(fmt.Sprintf("valid-%d", validCount), func(t *testing.T) {
+	for _, testCase := range []struct {
+		validCount int
+		overlap    bool
+	}{
+		{TopNN - 1, false},
+		{TopNN, false},
+		{TopNN + 7, false},
+		{TopNN + 7, true},
+	} {
+		t.Run(fmt.Sprintf("valid-%d/overlap-%t", testCase.validCount, testCase.overlap), func(t *testing.T) {
 			re := require.New(t)
+			validCount := testCase.validCount
 			cluster := core.NewBasicCluster()
 			cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1}))
 			ctx, cancel := context.WithCancel(t.Context())
@@ -562,7 +720,7 @@ func TestReadInvalidPeerThresholdsMatchRemoval(t *testing.T) {
 			cache := NewHotCache(ctx, cluster)
 			reference := NewHotPeerCache(ctx, cluster, utils.Read)
 			var removed []*core.RegionInfo
-			for i := range validCount + 20 {
+			for i := range validCount + 2*TopNN + 5 {
 				regionID := uint64(i + 1)
 				region := newBenchmarkRegion(regionID, 1).Clone(
 					core.WithStartKey([]byte(fmt.Sprintf("%08d", regionID))),
@@ -584,7 +742,7 @@ func TestReadInvalidPeerThresholdsMatchRemoval(t *testing.T) {
 					removed = append(removed, region)
 				}
 			}
-			re.Len(cache.GetHotPeerStats(utils.Read, 3)[1], validCount+20)
+			re.Len(cache.GetHotPeerStats(utils.Read, 3)[1], validCount+len(removed))
 			previous := append([]float64(nil), cache.GetThresholds(utils.Read, 1)...)
 			for _, region := range removed {
 				cluster.RemoveRegion(region)
@@ -596,14 +754,39 @@ func TestReadInvalidPeerThresholdsMatchRemoval(t *testing.T) {
 			probe := newBenchmarkRegion(1000, 1).Clone(core.WithStartKey([]byte("probe")), core.WithEndKey([]byte("probef")))
 			cluster.PutRegion(probe)
 			// Sampling must reconcile removals and expire the old threshold even
-			// when no public query has consumed the notifications.
-			re.True(cache.CheckReadPeerAsync(probe, probe.GetLeader(), make([]float64, utils.RegionStatCount), utils.StoreHeartBeatReportInterval))
+			// before any public query refreshes metadata.
+			other := probe.Clone(core.WithNewRegionID(1001), core.WithStartKey([]byte("other")), core.WithEndKey([]byte("otherf")))
+			cluster.PutRegion(other)
+			samples := []ReadPeerSample{
+				NewReadPeerSample(probe, make([]float64, utils.RegionStatCount)),
+				NewReadPeerSample(other, make([]float64, utils.RegionStatCount)),
+			}
+			if testCase.overlap {
+				// The highest-ranked removed Region is reconciled by this
+				// batch; candidates promoted behind it still need validation.
+				samples = append(samples, NewReadPeerSample(removed[len(removed)-1], make([]float64, utils.RegionStatCount)))
+			}
+			re.True(cache.CheckReadPeersAsync(1, samples, utils.StoreHeartBeatReportInterval))
 			result := make(chan []float64, 1)
 			re.True(cache.CheckReadAsync(func(owner *HotPeerCache) {
 				result <- append([]float64(nil), owner.calcHotThresholds(1)...)
 			}))
 			re.Equal(want, <-result, "retained invalid descriptors must have the same threshold effect as removal")
 			re.Len(cache.GetHotPeerStats(utils.Read, 3)[1], validCount)
+
+			// Restored physical peers must rejoin the ranking even if their
+			// invalid descriptors had fallen outside the current TopN.
+			for _, region := range removed {
+				cluster.PutRegion(region)
+			}
+			re.True(cache.CheckReadPeersAsync(1, []ReadPeerSample{
+				NewReadPeerSample(probe, make([]float64, utils.RegionStatCount)),
+				NewReadPeerSample(other, make([]float64, utils.RegionStatCount)),
+			}, utils.StoreHeartBeatReportInterval))
+			re.True(cache.CheckReadAsync(func(owner *HotPeerCache) {
+				result <- append([]float64(nil), owner.calcHotThresholds(1)...)
+			}))
+			re.Equal(previous, <-result, "restored descriptors must regain their original threshold effect")
 		})
 	}
 }
@@ -674,16 +857,15 @@ func TestRegionFlowTasksMatchOriginalForAnyPeerCount(t *testing.T) {
 			region := newBenchmarkRegion(1, peerCount)
 
 			originalExpired, originalWrite := newOriginalRegionFlowTasks(region)
-			compactExpired, compactWrite := newRegionFlowTasks(region, previousRegion)
+			compactTask := newRegionFlowTask(region, previousRegion)
 			originalExpired(originalCache)
 			originalWrite(originalCache)
-			compactExpired(compactCache)
-			compactWrite(compactCache)
+			compactTask(compactCache)
 
 			originalStats = originalCache.GetHotPeerStats(0)
 			compactStats = compactCache.GetHotPeerStats(0)
 			require.Equal(t, originalStats, compactStats)
-			require.Equal(t, originalCache.storesOfRegion, compactCache.storesOfRegion)
+			require.Equal(t, originalCache.peersOfRegion, compactCache.peersOfRegion)
 			require.Equal(t, originalCache.regionsOfStore, compactCache.regionsOfStore)
 
 			expiredStoreID := uint64(peerCount + 1)
@@ -703,11 +885,14 @@ func BenchmarkPendingRegionHeartbeatTasks(b *testing.B) {
 	for _, peerCount := range []int{1, 3, 5} {
 		b.Run(fmt.Sprintf("%d-peers", peerCount), func(b *testing.B) {
 			b.Run("retain-region-info", func(b *testing.B) {
-				runPendingRegionHeartbeatTaskBenchmark(b, peerCount, newOriginalRegionFlowTasks)
+				runPendingRegionHeartbeatTaskBenchmark(b, peerCount, func(region *core.RegionInfo) [3]func(*HotPeerCache) {
+					expired, write := newOriginalRegionFlowTasks(region)
+					return [3]func(*HotPeerCache){expired, expired, write}
+				})
 			})
 			b.Run("retain-region-meta", func(b *testing.B) {
-				runPendingRegionHeartbeatTaskBenchmark(b, peerCount, func(region *core.RegionInfo) (func(*HotPeerCache), func(*HotPeerCache)) {
-					return newRegionFlowTasks(region, nil)
+				runPendingRegionHeartbeatTaskBenchmark(b, peerCount, func(region *core.RegionInfo) [3]func(*HotPeerCache) {
+					return [3]func(*HotPeerCache){newRegionFlowTask(region, nil)}
 				})
 			})
 		})
@@ -717,7 +902,7 @@ func BenchmarkPendingRegionHeartbeatTasks(b *testing.B) {
 func runPendingRegionHeartbeatTaskBenchmark(
 	b *testing.B,
 	peerCount int,
-	newTasks func(*core.RegionInfo) (func(*HotPeerCache), func(*HotPeerCache)),
+	newTasks func(*core.RegionInfo) [3]func(*HotPeerCache),
 ) {
 	const maxPendingHeartbeats = 16 * 1024
 	pending := make([][3]func(*HotPeerCache), min(b.N, maxPendingHeartbeats))
@@ -729,12 +914,7 @@ func runPendingRegionHeartbeatTaskBenchmark(
 	b.ResetTimer()
 	for i := range b.N {
 		region := newBenchmarkRegion(uint64(i+1), peerCount)
-		checkExpiredTask, checkWritePeerTask := newTasks(region)
-		pending[i%len(pending)] = [3]func(*HotPeerCache){
-			checkExpiredTask,
-			checkExpiredTask,
-			checkWritePeerTask,
-		}
+		pending[i%len(pending)] = newTasks(region)
 	}
 	b.StopTimer()
 
@@ -743,7 +923,15 @@ func runPendingRegionHeartbeatTaskBenchmark(
 	runtime.ReadMemStats(&after)
 	retainedBytes := max(int64(after.HeapAlloc)-int64(before.HeapAlloc), 0)
 	b.ReportMetric(float64(retainedBytes)/float64(len(pending)), "retained-B/heartbeat")
-	b.ReportMetric(float64(retainedBytes)/float64(len(pending)*3), "retained-B/task")
+	taskCount := 0
+	for _, tasks := range pending {
+		for _, task := range tasks {
+			if task != nil {
+				taskCount++
+			}
+		}
+	}
+	b.ReportMetric(float64(retainedBytes)/float64(taskCount), "retained-B/task")
 	runtime.KeepAlive(pending)
 }
 

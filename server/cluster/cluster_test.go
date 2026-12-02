@@ -1389,6 +1389,15 @@ func TestStaleBucketMeta(t *testing.T) {
 	re.Equal(bucket2, region1.GetBuckets())
 }
 
+type hotStatsOrderTracer struct {
+	core.RegionHeartbeatProcessTracer
+	onHotStats func()
+}
+
+func (tracer *hotStatsOrderTracer) OnAsyncHotStatsFinished() {
+	tracer.onHotStats()
+}
+
 func TestRegionHeartbeatRefreshesReadLeaderBeforeStoreHeartbeat(t *testing.T) {
 	re := require.New(t)
 	_, opt, err := newTestScheduleConfig()
@@ -1427,7 +1436,20 @@ func TestRegionHeartbeatRefreshesReadLeaderBeforeStoreHeartbeat(t *testing.T) {
 
 	// A region heartbeat publishes the transfer before another store sample arrives.
 	moved := region.Clone(core.WithLeader(peers[1]))
-	re.NoError(cluster.processRegionHeartbeat(core.ContextTODO(), moved))
+	hotStatsCalls := 0
+	ctx := core.ContextTODO()
+	ctx.Tracer = &hotStatsOrderTracer{
+		RegionHeartbeatProcessTracer: ctx.Tracer,
+		onHotStats: func() {
+			hotStatsCalls++
+			re.Equal(moved.GetLeader(), cluster.GetRegion(region.GetID()).GetLeader(),
+				"routing metadata must be published before hot-statistics work")
+		},
+	}
+	re.NoError(cluster.processRegionHeartbeat(ctx, moved))
+	// Unchanged heartbeats must still submit their samples after the guide.
+	re.NoError(cluster.processRegionHeartbeat(ctx, moved.Clone()))
+	re.Equal(2, hotStatsCalls)
 	re.Equal(peers[1], cluster.GetRegion(region.GetID()).GetLeader())
 	after := cluster.hotStat.GetHotPeerStats(utils.Read, 3)
 	for _, peer := range peers {
