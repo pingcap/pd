@@ -728,7 +728,9 @@ func TestAffinityCheckerWitnessProbeBudget(t *testing.T) {
 			region := tc.AddLeaderRegionWithWitness(1, 1, followers, 19)
 			fit := rules.FitRegionWithoutCache(tc, region)
 			re.True(fit.IsSatisfied())
-			group := &affinity.GroupState{Group: affinity.Group{LeaderStoreID: 1, VoterStoreIDs: voters}}
+			group := &affinity.GroupState{}
+			group.LeaderStoreID = 1
+			group.VoterStoreIDs = voters
 			target := cloneRegionWithReplacePeerStores(region, group.LeaderStoreID, group.VoterStoreIDs...)
 			checker := c.affinityChecker
 			if tt.wantPreserved {
