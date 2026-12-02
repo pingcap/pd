@@ -25,6 +25,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/cache"
@@ -52,6 +53,10 @@ type regionCache struct {
 	isAffinity  bool
 }
 
+type regionGetter interface {
+	GetRegion(id uint64) *core.RegionInfo
+}
+
 // Manager is the manager of all affinity information.
 type Manager struct {
 	// RWMutex protects only in-memory data. (Does not include auxiliary data needed for meta updates, such as keyRanges)
@@ -68,6 +73,7 @@ type Manager struct {
 	ctx              context.Context
 	storage          endpoint.AffinityStorage
 	storeSetInformer core.StoreSetInformer
+	regionInformer   regionGetter
 	conf             config.SharedConfigProvider
 	regionLabeler    *labeler.RegionLabeler // region labeler for syncing key ranges
 	// targetWriter writes the targets this Manager decides when it does not own the storage,
@@ -128,10 +134,12 @@ func NewManager(ctx context.Context, storage endpoint.AffinityStorage, storeSetI
 	if regionLabeler == nil {
 		return nil, errs.ErrAffinityInternal
 	}
+	regionInformer, _ := storeSetInformer.(regionGetter)
 	m := &Manager{
 		ctx:                 ctx,
 		storage:             storage,
 		storeSetInformer:    storeSetInformer,
+		regionInformer:      regionInformer,
 		conf:                conf,
 		regionLabeler:       regionLabeler,
 		affinityRegionCount: 0,
@@ -270,7 +278,8 @@ func (m *Manager) ExpireAffinityGroup(groupID string) {
 
 // ExpireAffinityGroupIf changes the Group availability to groupExpired only when
 // the group still matches the expected runtime instance, version, revision, and target.
-func (m *Manager) ExpireAffinityGroupIf(expected *GroupState) (*GroupState, bool) {
+// If autoOnly is true, the current balance policy must allow automatic relearning.
+func (m *Manager) ExpireAffinityGroupIf(expected *GroupState, autoOnly bool) (*GroupState, bool) {
 	if expected == nil {
 		return nil, false
 	}
@@ -278,6 +287,7 @@ func (m *Manager) ExpireAffinityGroupIf(expected *GroupState) (*GroupState, bool
 	defer m.Unlock()
 	groupInfo, ok := m.groups[expected.ID]
 	if !ok ||
+		(autoOnly && groupInfo.BalancePolicy.IsFixed()) ||
 		(expected.groupInfoPtr != nil && groupInfo != expected.groupInfoPtr) ||
 		groupInfo.CreateTimestamp != expected.CreateTimestamp ||
 		groupInfo.AffinityVer != expected.affinityVer ||
@@ -390,17 +400,68 @@ func (m *Manager) deleteCacheLocked(regionID uint64) {
 	delete(cache.groupInfo.Regions, regionID)
 }
 
-func (m *Manager) saveCache(cache *regionCache, labelRuleVer uint64) {
+func isRegionSnapshotStale(region *core.RegionInfo, cachedEpoch *metapb.RegionEpoch) bool {
+	epoch := region.GetRegionEpoch()
+	if epoch.GetVersion() != cachedEpoch.GetVersion() {
+		return epoch.GetVersion() < cachedEpoch.GetVersion()
+	}
+	return epoch.GetConfVer() < cachedEpoch.GetConfVer()
+}
+
+func (m *Manager) evictRegionCache(region *core.RegionInfo, group *GroupState, labelRuleVer uint64) {
+	regionID := region.GetID()
+	m.Lock()
+	defer m.Unlock()
+	cached, ok := m.regions[regionID]
+	if !ok || m.labelRuleVer.Load() != labelRuleVer {
+		return
+	}
+	if group != nil {
+		// A lookup that observed a conflict must not evict an entry saved after it cleared.
+		if currentGroup := m.groups[group.ID]; currentGroup != nil && !currentGroup.rangeConflict {
+			return
+		}
+	}
+	// BasicCluster may already have a newer snapshot that has yet to be checked for affinity.
+	if (m.regionInformer != nil && m.regionInformer.GetRegion(regionID) == nil) ||
+		!isRegionSnapshotStale(region, cached.region.GetRegionEpoch()) {
+		m.deleteCacheLocked(regionID)
+	}
+}
+
+// saveCache returns whether the lookup still reflects the Region's affinity group.
+func (m *Manager) saveCache(cache *regionCache, labelRuleVer uint64) bool {
 	regionID := cache.region.GetID()
 	m.Lock()
 	defer m.Unlock()
-	// If a label rule has changed since the lookup read the labeler, the result may be outdated.
 	if m.labelRuleVer.Load() != labelRuleVer {
-		return
+		return false
 	}
-	// If the Group has changed, update it but do not save it afterward.
-	groupInfo, ok := m.groups[cache.groupInfo.ID]
-	if ok && groupInfo == cache.groupInfo && groupInfo.AffinityVer == cache.affinityVer {
+	groupInfo := m.groups[cache.groupInfo.ID]
+	if groupInfo != nil && groupInfo.rangeConflict {
+		return false
+	}
+	if m.regionInformer != nil {
+		// Region updates precede checker lookups and overlap cleanup. Reading under
+		// the cache lock makes those paths see any write based on the old snapshot.
+		current := m.regionInformer.GetRegion(regionID)
+		if current == nil {
+			m.deleteCacheLocked(regionID)
+			return false
+		}
+		epoch, currentEpoch := cache.region.GetRegionEpoch(), current.GetRegionEpoch()
+		if isRegionSnapshotStale(cache.region, currentEpoch) {
+			return epoch.GetVersion() == currentEpoch.GetVersion()
+		}
+		if epoch.GetVersion() == currentEpoch.GetVersion() && epoch.GetConfVer() == currentEpoch.GetConfVer() &&
+			cache.region.GetLeader().GetStoreId() != current.GetLeader().GetStoreId() {
+			return true
+		}
+	} else if current, ok := m.regions[regionID]; ok && isRegionSnapshotStale(cache.region, current.region.GetRegionEpoch()) {
+		return true
+	}
+	// Target changes and range conflict transitions invalidate the captured AffinityVer.
+	if groupInfo == cache.groupInfo && groupInfo.AffinityVer == cache.affinityVer {
 		m.deleteCacheLocked(regionID)
 		m.regions[regionID] = *cache
 		groupInfo.Regions[regionID] = *cache
@@ -409,15 +470,16 @@ func (m *Manager) saveCache(cache *regionCache, labelRuleVer uint64) {
 			groupInfo.AffinityRegionCount++
 		}
 	}
+	return true
 }
 
 // InvalidCache invalidates the cache of the corresponding Region in the manager by its Region ID.
-// Since cache misses for Region are more likely when InvalidCache is called, check for existence under a read lock first.
 func (m *Manager) InvalidCache(regionID uint64) {
 	m.RLock()
-	_, ok := m.regions[regionID]
+	_, cached := m.regions[regionID]
+	groupsEmpty := len(m.groups) == 0
 	m.RUnlock()
-	if !ok {
+	if groupsEmpty || !cached {
 		return
 	}
 
@@ -443,36 +505,41 @@ func (m *Manager) calcRegionAffinityGroupState(region *core.RegionInfo, saveCach
 	if region == nil {
 		return nil, false
 	}
+	regionID := region.GetID()
 	m.RLock()
-	if len(m.groups) == 0 {
+	groupsEmpty := len(m.groups) == 0
+	cached, ok := m.regions[regionID]
+	if groupsEmpty {
 		m.RUnlock()
 		return nil, false
 	}
-	var cache *regionCache
-	if cached, ok := m.regions[region.GetID()]; ok {
-		cache, group = &cached, newGroupState(cached.groupInfo)
+	if ok && cached.affinityVer == cached.groupInfo.AffinityVer && region == cached.region {
+		group = newGroupState(cached.groupInfo)
+		m.RUnlock()
+		return group, cached.isAffinity
 	}
 	m.RUnlock()
-	if cache == nil || group == nil || cache.affinityVer != group.affinityVer || region != cache.region {
-		labelRuleVer := m.labelRuleVer.Load()
-		groupID := m.regionLabeler.GetRegionLabel(region, AffinityLabelKey)
-		failpoint.InjectCall("afterRegionLabelLookup")
-		group = m.GetAffinityGroupState(groupID)
-		if group == nil || group.rangeConflict {
-			return nil, false
-		}
-		cache = &regionCache{
-			region:      region,
-			groupInfo:   group.groupInfoPtr,
-			affinityVer: group.affinityVer,
-			isAffinity:  group.isRegionAffinity(region),
-		}
-		if saveCache {
-			m.saveCache(cache, labelRuleVer)
-		}
-	}
 
-	return group, cache.isAffinity
+	labelRuleVer := m.labelRuleVer.Load()
+	groupID := m.regionLabeler.GetRegionLabel(region, AffinityLabelKey)
+	failpoint.InjectCall("afterRegionLabelLookup")
+	group = m.GetAffinityGroupState(groupID)
+	if group == nil || group.rangeConflict {
+		if saveCache && ok {
+			m.evictRegionCache(region, group, labelRuleVer)
+		}
+		return nil, false
+	}
+	isAffinity = group.isRegionAffinity(region)
+	if saveCache && !m.saveCache(&regionCache{
+		region:      region,
+		groupInfo:   group.groupInfoPtr,
+		affinityVer: group.affinityVer,
+		isAffinity:  isAffinity,
+	}, labelRuleVer) {
+		return nil, false
+	}
+	return group, isAffinity
 }
 
 // IsGroupExist checks if a group exists.
