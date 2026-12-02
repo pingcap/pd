@@ -135,6 +135,9 @@ func (manager *RegionRuleFitCacheManager) SetCache(storeSet StoreSet, region *co
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
 	if cache, ok := manager.regionCaches[region.GetID()]; ok {
+		if !cache.IsUnchanged(region, fit.rules, fit.regionStores) {
+			return
+		}
 		cache.hitCount++
 		if cache.hitCount >= minHitCountToCacheHit {
 			if !allStoresLive(storeSet, fit.regionStores) {

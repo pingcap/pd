@@ -666,12 +666,31 @@ func TestRegionFitCacheMissAfterRuleGroupReorder(t *testing.T) {
 	}
 	re.Same(fit, manager.FitRegion(stores, region))
 
+	fitA := manager.FitRegionWithoutCache(stores, region)
 	re.NoError(manager.SetRuleGroup(&RuleGroup{ID: "extra", Index: -1}))
 	re.False(manager.IsRegionFitCached(stores, region))
-	fit = manager.FitRegion(stores, region)
-	re.True(fit.IsSatisfied())
-	re.Equal("extra", fit.RuleFits[0].Rule.GroupID)
-	re.Equal(DefaultGroupID, fit.RuleFits[1].Rule.GroupID)
+	fitB := manager.FitRegion(stores, region)
+	re.True(fitB.IsSatisfied())
+	re.Equal("extra", fitB.RuleFits[0].Rule.GroupID)
+	re.Equal(DefaultGroupID, fitB.RuleFits[1].Rule.GroupID)
+	manager.InvalidCache(region.GetID())
+	manager.SetRegionFitCache(stores, region, fitB)
+	for range minHitCountToCacheHit - 1 {
+		manager.FitRegion(stores, region)
+	}
+
+	manager.SetRegionFitCache(stores, region, fitA)
+	rules := manager.GetRulesForApplyRegion(region)
+	hit, cached := manager.cache.CheckAndGetCache(region, rules, fitB.regionStores)
+	re.True(hit)
+	re.Nil(cached)
+
+	promoted := manager.FitRegion(stores, region)
+	re.Equal(fitB.RuleFits, promoted.RuleFits)
+	hit, cached = manager.cache.CheckAndGetCache(region, rules, fitB.regionStores)
+	re.True(hit)
+	re.Same(promoted, cached)
+	re.Same(promoted, manager.FitRegion(stores, region))
 }
 
 func dhex(hk string) []byte {
