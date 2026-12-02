@@ -25,6 +25,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/errs"
@@ -193,6 +194,7 @@ func (checker *healthChecker) patrol(ctx context.Context) (lastEps, pickedEps []
 	// We wait for every probe before draining the channel, so size it from the
 	// same snapshot used to launch probes.
 	probeCh := make(chan healthProbe, len(entries))
+	failpoint.InjectCall("patrolBeforeLaunchProbes")
 	var wg sync.WaitGroup
 	for _, entry := range entries {
 		wg.Go(func() {
