@@ -585,6 +585,8 @@ func (s *Server) startServer(ctx context.Context, migrationCutoff int64) error {
 		s.keyspaceGroupManager,
 		s.metaServiceGroupManager,
 	)
+	s.keyspaceManager.BindPDMember(s.member)
+	s.cluster.SetKeyspaceManager(s.keyspaceManager)
 	// Only start the metering writer if a valid metering config is provided.
 	if len(s.cfg.Metering.Type) > 0 {
 		s.meteringWriter, err = metering.NewWriter(s.ctx, &s.cfg.Metering, fmt.Sprintf("pd%d", s.GetMember().ID()))
@@ -894,7 +896,10 @@ func (s *Server) bootstrapCluster(req *pdpb.BootstrapRequest) (*pdpb.BootstrapRe
 		return nil, err
 	}
 
-	if err = s.GetKeyspaceManager().Bootstrap(); err != nil {
+	// Cluster bootstrap is already durable. As with Start, initialize its
+	// keyspaces in the current local campaign if leadership changed since
+	// the cluster write. Reserved and preallocated writes retain that term.
+	if err = s.keyspaceManager.Bootstrap(); err != nil {
 		log.Warn("bootstrapping keyspace manager failed", errs.ZapError(err))
 	}
 
@@ -2098,6 +2103,7 @@ func (s *Server) campaignLeader() {
 
 	ctx, cancel := context.WithCancel(s.serverLoopCtx)
 	var resetLeaderOnce sync.Once
+	var boundaryTerm *keyspace.BoundaryCacheTerm
 	// As soon as the leadership keepalive is cancelled, another member has a
 	// chance to become the new leader.
 	//
@@ -2109,12 +2115,20 @@ func (s *Server) campaignLeader() {
 	// not consult IsServing. Resigning first bounds that to the in-memory stores
 	// at the top of Member.Resign.
 	resetLeader := func() {
+		if boundaryTerm != nil {
+			boundaryTerm.Close()
+		}
 		s.tsoMember.endTerm()
 		cancel()
 		s.member.Resign()
 		member.ServiceMemberGauge.WithLabelValues(PD).Set(0)
 	}
-	defer resetLeaderOnce.Do(resetLeader)
+	defer func() {
+		resetLeaderOnce.Do(resetLeader)
+		if boundaryTerm != nil {
+			boundaryTerm.Wait()
+		}
+	}()
 
 	// stepDownAndLog gives the leadership up before it writes down the reason.
 	// Every exit from the loop below goes through it, so that the ordering is a
@@ -2125,6 +2139,15 @@ func (s *Server) campaignLeader() {
 		resetLeaderOnce.Do(resetLeader)
 		log.Info(msg, fields...)
 	}
+	handleInitFailure := func(err error) {
+		resetLeaderOnce.Do(resetLeader)
+		// Let a peer take over if this member won with an expired lease.
+		if goerrors.Is(err, errs.ErrNotLeader) && s.member.GetEtcdLeader() == s.member.ID() {
+			if err := s.member.ResignEtcdLeader(s.serverLoopCtx, s.Name(), ""); err != nil {
+				log.Warn("failed to transfer etcd leadership after losing leadership during initialization", errs.ZapError(err))
+			}
+		}
+	}
 
 	// maintain the PD leadership, after this, TSO can be service.
 	log.Info("start to keep leader lease")
@@ -2132,6 +2155,15 @@ func (s *Server) campaignLeader() {
 	s.member.GetLeadership().Keep(ctx)
 	keepLeaderDuration := time.Since(keepLeaderStart)
 	log.Info("keep leader lease completed", zap.Duration("cost", keepLeaderDuration), zap.String("campaign-leader-name", s.Name()))
+
+	failpoint.InjectCall("beforeBoundaryCacheTerm", s.member.ID())
+	var err error
+	boundaryTerm, err = s.keyspaceManager.BeginBoundaryCacheTerm(ctx)
+	if err != nil {
+		handleInitFailure(err)
+		log.Warn("failed to initialize keyspace boundary term", errs.ZapError(err))
+		return
+	}
 
 	failpoint.InjectCall("beforeLeaderReloadConfig", s.member.ID())
 	reloadConfigStart := time.Now()
@@ -2179,15 +2211,7 @@ func (s *Server) campaignLeader() {
 	// Try to create raft cluster.
 	createRaftClusterStart := time.Now()
 	if err := s.createRaftCluster(); err != nil {
-		resetLeaderOnce.Do(resetLeader)
-		// A slow etcd leader can win the election with an already expired local
-		// lease. Let a peer take over instead of repeating initialization on the
-		// same member while the other PD members wait for etcd leadership.
-		if goerrors.Is(err, errs.ErrNotLeader) && s.member.GetEtcdLeader() == s.member.ID() {
-			if err := s.member.ResignEtcdLeader(s.serverLoopCtx, s.Name(), ""); err != nil {
-				log.Warn("failed to transfer etcd leadership after losing leadership during initialization", errs.ZapError(err))
-			}
-		}
+		handleInitFailure(err)
 		log.Warn("failed to create raft cluster", errs.ZapError(err), zap.Duration("cost", time.Since(createRaftClusterStart)))
 		return
 	}

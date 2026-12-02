@@ -17,8 +17,11 @@ package keyspace
 import (
 	"bytes"
 	"cmp"
+	"fmt"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/google/btree"
 
@@ -33,8 +36,34 @@ import (
 
 const (
 	legacyRegionBound   = txnRegionBound + 1
+	noRegionBound       = legacyRegionBound + 1
 	boundaryLookupLimit = 10
 )
+
+// ParseBoundaryMetaID extracts an ID using the scheduling watcher's path interpretation.
+func ParseBoundaryMetaID(key, prefix string) (uint32, error) {
+	id, err := strconv.ParseUint(strings.TrimPrefix(key, prefix), 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("parse keyspace id from key %q: %w", key, err)
+	}
+	return uint32(id), nil
+}
+
+// DecodeBoundaryMeta validates a scheduling metadata value against its storage ID.
+func DecodeBoundaryMeta(value string, id uint32) (*keyspacepb.KeyspaceMeta, error) {
+	meta, err := NewKeyspaceMeta(value)
+	if err != nil {
+		return nil, err
+	}
+	// Before the oneof migration, proto3 omitted a zero ID.
+	if meta.GetKeyspace() == nil && id == 0 && meta.GetName() != "" {
+		meta.Keyspace = &keyspacepb.KeyspaceMeta_Id{Id: id}
+	}
+	if _, hasID := meta.GetKeyspace().(*keyspacepb.KeyspaceMeta_Id); !hasID || meta.GetId() != id {
+		return nil, fmt.Errorf("keyspace ID in meta does not match path: meta ID %d, path ID %d", meta.GetId(), id)
+	}
+	return meta, nil
+}
 
 // IDRange is an inclusive range of keyspace IDs.
 type IDRange struct{ Start, End uint32 }
@@ -180,20 +209,29 @@ func (c *BoundaryCache) Apply(metas []*keyspacepb.KeyspaceMeta) []uint32 {
 }
 
 func (index *boundaryIndex) apply(meta *keyspacepb.KeyspaceMeta) bool {
-	id := meta.GetId()
+	return index.set(meta.GetId(), boundaryMode(meta))
+}
+
+func boundaryMode(meta *keyspacepb.KeyspaceMeta) regionBoundType {
+	if meta == nil || meta.GetState() == keyspacepb.KeyspaceState_TOMBSTONE {
+		return noRegionBound
+	}
+	if value, ok := meta.GetConfig()[RegionBoundType]; ok {
+		// Preserve the historical interpretation of explicit values.
+		return keyTypeStringToRegionBoundType(value)
+	}
+	return legacyRegionBound
+}
+
+func (index *boundaryIndex) set(id uint32, mode regionBoundType) bool {
 	prev, exists := index.byID[id]
-	if meta.GetState() == keyspacepb.KeyspaceState_TOMBSTONE {
+	if mode == noRegionBound {
 		if !exists {
 			return false
 		}
 		index.modes[prev].Delete(id)
 		delete(index.byID, id)
 		return true
-	}
-	mode := legacyRegionBound
-	if value, ok := meta.GetConfig()[RegionBoundType]; ok {
-		// Preserve the historical interpretation of explicit values.
-		mode = keyTypeStringToRegionBoundType(value)
 	}
 	if exists {
 		if prev == mode {

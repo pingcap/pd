@@ -16,9 +16,6 @@ package keyspace_meta
 
 import (
 	"context"
-	"fmt"
-	"strconv"
-	"strings"
 	"sync"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -84,7 +81,7 @@ func (rw *Watcher) initializeKeyspaceMetaWatcher() error {
 		batchErr error
 	)
 	readEvent := func(kv *mvccpb.KeyValue, deleted bool) (*keyspacepb.KeyspaceMeta, error) {
-		keyspaceID, err := rw.extractKeyspaceIDFromMetaKey(string(kv.Key))
+		keyspaceID, err := keyspace.ParseBoundaryMetaID(string(kv.Key), rw.keyspaceMetaPathPrefix)
 		if err != nil {
 			return nil, err
 		}
@@ -99,19 +96,7 @@ func (rw *Watcher) initializeKeyspaceMetaWatcher() error {
 				State:    keyspacepb.KeyspaceState_TOMBSTONE,
 			}, nil
 		}
-		meta, err := keyspace.NewKeyspaceMeta(string(kv.Value))
-		if err != nil {
-			return nil, err
-		}
-		// Before the oneof migration, proto3 omitted a zero ID, including
-		// for ordinary keyspaces in NextGen.
-		if meta.GetKeyspace() == nil && keyspaceID == 0 && meta.GetName() != "" {
-			meta.Keyspace = &keyspacepb.KeyspaceMeta_Id{Id: keyspaceID}
-		}
-		if _, hasID := meta.GetKeyspace().(*keyspacepb.KeyspaceMeta_Id); !hasID || meta.GetId() != keyspaceID {
-			return nil, fmt.Errorf("keyspace ID in meta does not match path: meta ID %d, path ID %d", meta.GetId(), keyspaceID)
-		}
-		return meta, nil
+		return keyspace.DecodeBoundaryMeta(string(kv.Value), keyspaceID)
 	}
 	stage := func(kv *mvccpb.KeyValue, deleted bool) error {
 		meta, err := readEvent(kv, deleted)
@@ -174,15 +159,6 @@ func (rw *Watcher) initializeKeyspaceMetaWatcher() error {
 	)
 	rw.watcher.StartWatchLoop()
 	return rw.watcher.WaitLoad()
-}
-
-func (rw *Watcher) extractKeyspaceIDFromMetaKey(key string) (uint32, error) {
-	idStr := strings.TrimPrefix(key, rw.keyspaceMetaPathPrefix)
-	id, err := strconv.ParseUint(idStr, 10, 32)
-	if err != nil {
-		return 0, fmt.Errorf("parse keyspace id from key %q: %w", key, err)
-	}
-	return uint32(id), nil
 }
 
 // Close closes the watcher.

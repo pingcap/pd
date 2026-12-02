@@ -19,11 +19,13 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
 
 	"github.com/pingcap/failpoint"
@@ -31,12 +33,16 @@ import (
 	"github.com/pingcap/kvproto/pkg/metapb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/schedule/checker"
 	"github.com/tikv/pd/pkg/schedule/labeler"
+	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/pkg/utils/typeutil"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
 )
@@ -129,32 +135,199 @@ func (suite *keyspaceTestSuite) TestMetadataModeOnCreate() {
 				loaded, err := suite.manager.LoadKeyspaceByID(meta.GetId())
 				re.NoError(err)
 				re.Equal(mode, loaded.GetConfig()[keyspace.RegionBoundType])
-				if byID && mode == "raw" {
-					suite.checkEmbeddedLabelBoundaries(loaded.GetId())
-				}
 			})
 		}
 	}
 }
 
-func (suite *keyspaceTestSuite) checkEmbeddedLabelBoundaries(id uint32) {
+func (suite *keyspaceTestSuite) TestEmbeddedMetadataBoundaries() {
 	re := suite.Require()
+	t := suite.T()
+	opts := suite.server.GetPersistOptions()
+	original := opts.GetPDServerConfig()
+	defer opts.SetPDServerConfig(original)
+	cfg := original.Clone()
+	cfg.KeyType = "raw"
+	opts.SetPDServerConfig(cfg)
+
+	id := uint32(17000)
 	cluster := suite.server.GetRaftCluster()
 	start := keyspace.MakeRegionBound(id - 1).RawLeftBound
-	at := keyspace.MakeRegionBound(id).RawLeftBound
+	bound := keyspace.MakeRegionBound(id)
+	at := bound.RawLeftBound
 	end := keyspace.MakeRegionBound(id + 2).RawLeftBound
 	region := func(id uint64, lo, hi []byte) *core.RegionInfo {
 		return core.NewRegionInfo(&metapb.Region{Id: id, StartKey: lo, EndKey: hi}, nil)
 	}
 	regionLabeler := cluster.GetRegionLabeler()
 	split := checker.NewSplitChecker(cluster, cluster.GetRuleManager(), regionLabeler)
-	re.NotNil(split.Check(region(1, start, end)))
-	re.False(checker.AllowMerge(cluster, region(1, start, at), region(2, at, end)))
-
+	crossing, left, right := region(1, start, end), region(1, start, at), region(2, at, end)
 	labelID := "keyspaces/" + strconv.FormatUint(uint64(id), endpoint.SpaceIDBase)
+	checkMetadata := func() {
+		op := split.Check(crossing)
+		re.NotNil(op)
+		re.Equal("keyspace-split-region", op.Desc())
+		re.Equal([][]byte{bound.RawLeftBound, bound.RawRightBound}, op.Step(0).(operator.SplitRegion).SplitKeys)
+		re.False(checker.AllowMerge(cluster, left, right))
+	}
+	re.Eventually(func() bool {
+		return checker.AllowMerge(cluster, left, right)
+	}, 10*time.Second, 10*time.Millisecond, "warm the cache with an empty target range through the checker")
+	re.Nil(split.Check(crossing))
+
+	commitReady, releaseCommit := make(chan struct{}), make(chan struct{})
+	unblockCommit := sync.OnceFunc(func() { close(releaseCommit) })
+	defer unblockCommit()
+	const commitHook = "github.com/tikv/pd/pkg/storage/kv/afterTxnCommit"
+	var firstCommit sync.Once
+	re.NoError(failpoint.EnableCall(commitHook, func(ops []clientv3.Op, err *error) {
+		if *err != nil {
+			return
+		}
+		for _, op := range ops {
+			if op.IsPut() && string(op.KeyBytes()) == keypath.KeyspaceMetaPath(id) {
+				firstCommit.Do(func() { close(commitReady); <-releaseCommit })
+				break
+			}
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(commitHook)) })
+
+	// The first DISABLED commit must protect the boundary before Create writes its label.
+	labelReady, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	const hook = "github.com/tikv/pd/pkg/keyspace/beforeKeyspaceLabel"
+	re.NoError(failpoint.EnableCall(hook, func(current uint32) {
+		if id == current {
+			close(labelReady)
+			<-release
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
+	defer unblock()
+	created := make(chan error, 1)
+	go func() {
+		_, err := suite.manager.CreateKeyspaceByID(&keyspace.CreateKeyspaceByIDRequest{ID: &id, Name: "embedded-metadata"})
+		created <- err
+	}()
+	select {
+	case <-commitReady:
+	case err := <-created:
+		t.Fatalf("create returned before the metadata commit pause: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("create did not commit metadata")
+	}
+	meta, err := suite.manager.LoadKeyspaceByID(id)
+	re.NoError(err)
+	re.Equal(keyspacepb.KeyspaceState_DISABLED, meta.GetState())
+	re.Nil(split.Check(crossing), "a pending metadata transaction must not supply split keys")
+	re.False(checker.AllowMerge(cluster, left, right), "pending metadata conservatively blocks crossing merges")
+
+	outside := func(offset uint32) []byte { return keyspace.MakeRegionBound(id + offset).RawLeftBound }
+	re.True(checker.AllowMerge(cluster, region(3, outside(10), outside(11)), region(4, outside(11), outside(12))))
+	unblockCommit()
+	select {
+	case <-labelReady:
+	case <-time.After(10 * time.Second):
+		t.Fatal("create did not reach the keyspace label")
+	}
+	re.Nil(regionLabeler.GetLabelRule(labelID))
+	checkMetadata()
+	unblock()
+	select {
+	case err := <-created:
+		re.NoError(err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("create did not finish")
+	}
+	meta, err = suite.manager.LoadKeyspaceByID(id)
+	re.NoError(err)
+	re.Equal(keyspacepb.KeyspaceState_ENABLED, meta.GetState())
+	re.Equal("labeler-split-region", split.Check(crossing).Desc())
 	re.NoError(regionLabeler.DeleteLabelRule(labelID))
-	re.Nil(split.Check(region(1, start, end)))
-	re.True(checker.AllowMerge(cluster, region(1, start, at), region(2, at, end)))
+	checkMetadata()
+	_, err = suite.manager.UpdateKeyspaceStateByID(id, keyspacepb.KeyspaceState_DISABLED, 1)
+	re.NoError(err)
+	_, err = suite.manager.UpdateKeyspaceStateByID(id, keyspacepb.KeyspaceState_ARCHIVED, 2)
+	re.NoError(err)
+	checkMetadata()
+	_, err = suite.manager.UpdateKeyspaceStateByID(id, keyspacepb.KeyspaceState_TOMBSTONE, 3)
+	re.NoError(err)
+	re.Nil(split.Check(crossing))
+	re.True(checker.AllowMerge(cluster, left, right))
+}
+
+func (suite *keyspaceTestSuite) TestEmbeddedMetadataCreationRollback() {
+	re := suite.Require()
+	server := suite.server.GetServer()
+	for _, name := range preAllocKeyspace {
+		re.Eventually(func() bool {
+			meta, err := suite.manager.LoadKeyspace(name)
+			return err == nil && meta.GetState() == keyspacepb.KeyspaceState_ENABLED
+		}, 10*time.Second, 10*time.Millisecond)
+	}
+	old := server.GetPersistOptions().GetKeyspaceConfig()
+	wait := old.Clone()
+	wait.WaitRegionSplit = true
+	wait.WaitRegionSplitTimeout = typeutil.NewDuration(80 * time.Millisecond)
+	wait.CheckRegionSplitInterval = typeutil.NewDuration(10 * time.Millisecond)
+	re.NoError(server.SetKeyspaceConfig(old, wait))
+	defer func() { re.NoError(server.SetKeyspaceConfig(wait, old)) }()
+
+	rc := server.GetRaftCluster()
+	for i, byID := range []bool{false, true} {
+		suite.Run(fmt.Sprintf("by-id=%t", byID), func() {
+			t := suite.T()
+			re := suite.Require()
+			id := uint32(19000 + i)
+			name := fmt.Sprintf("rollback-%d", i)
+			reached, release := make(chan uint32, 1), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			const hook = "github.com/tikv/pd/pkg/keyspace/beforeKeyspaceLabel"
+			re.NoError(failpoint.EnableCall(hook, func(id uint32) {
+				reached <- id
+				<-release
+			}))
+			t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
+			result := make(chan error, 1)
+			go func() {
+				var err error
+				if byID {
+					_, err = suite.manager.CreateKeyspaceByID(&keyspace.CreateKeyspaceByIDRequest{ID: &id, Name: name})
+				} else {
+					_, err = suite.manager.CreateKeyspace(&keyspace.CreateKeyspaceRequest{Name: name})
+				}
+				result <- err
+			}()
+			var allocated uint32
+			select {
+			case allocated = <-reached:
+			case err := <-result:
+				t.Fatalf("create returned before writing the label: %v", err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("create did not reach the label write")
+			}
+			r := &keyspace.IDRange{Start: allocated, End: allocated}
+			re.Eventually(func() bool {
+				raw, txn, ready := rc.GetKeyspaceBoundaryIDs(r, r, 1)
+				return ready && len(raw)+len(txn) == 1
+			}, 10*time.Second, 10*time.Millisecond)
+			unblock()
+			select {
+			case err := <-result:
+				re.ErrorIs(err, errs.ErrRegionSplitTimeout)
+			case <-time.After(10 * time.Second):
+				t.Fatal("create rollback did not finish")
+			}
+			_, err := suite.manager.LoadKeyspace(name)
+			re.ErrorIs(err, errs.ErrKeyspaceNotFound)
+			raw, txn, ready := rc.GetKeyspaceBoundaryIDs(r, r, 1)
+			re.True(ready)
+			re.Empty(raw)
+			re.Empty(txn)
+		})
+	}
 }
 
 func checkLabelRule(re *require.Assertions, id uint32, regionLabeler *labeler.RegionLabeler) {

@@ -66,9 +66,14 @@ const (
 	// status updates and stops earlier when needed.
 	maxKeyspaceRemovalTxnOps    = etcdutil.MaxEtcdTxnOps
 	maxKeyspaceRemovalBatchSize = (maxKeyspaceRemovalTxnOps - 1) / 2
+	// Compare the group plus the leader value, leader lease and cancel marker.
+	keyspaceRemovalFixedComparisons = 1 + keyspaceMetadataTxnComparisons
 	// Even if every keyspace updates a distinct assignment, this many removals
 	// stay within the transaction limit and need no dynamic batch bookkeeping.
-	maxKeyspaceRemovalGuaranteedSingleTxnSize = (maxKeyspaceRemovalTxnOps - 1) / 3
+	maxKeyspaceRemovalGuaranteedSingleTxnSize = min(
+		(maxKeyspaceRemovalTxnOps-1)/3,
+		(maxKeyspaceRemovalTxnOps-keyspaceRemovalFixedComparisons)/2,
+	)
 	// defaultKeyspaceCountSplitThreshold is the keyspace count threshold for auto-splitting
 	// a keyspace group. When a group's keyspace count exceeds this value, a new group will be split automatically.
 	defaultKeyspaceCountSplitThreshold = 40000
@@ -972,7 +977,7 @@ func (m *GroupManager) RemoveKeyspacesFromGroup(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if leadership == nil {
+	if leadership == nil || (km != nil && km.boundaryMember != nil) {
 		return m.removeKeyspacesFromGroupWithConditions(ctx, groupID, km, keyspaceIDs, nil)
 	}
 	term, ok := leadership.CaptureTerm()
@@ -989,6 +994,10 @@ func (m *GroupManager) removeKeyspacesFromGroupWithConditions(
 	keyspaceIDs []uint32,
 	leadershipConditions []clientv3.Cmp,
 ) (*endpoint.KeyspaceGroup, error) {
+	term, err := km.CaptureBoundaryCacheTerm()
+	if err != nil {
+		return nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -996,7 +1005,7 @@ func (m *GroupManager) removeKeyspacesFromGroupWithConditions(
 		m.membershipMutationLock.RLock()
 		defer m.membershipMutationLock.RUnlock()
 		return m.removeKeyspacesFromGroupSingleTxn(
-			ctx, groupID, km, keyspaceIDs, leadershipConditions)
+			ctx, groupID, km, term, keyspaceIDs, leadershipConditions)
 	}
 
 	remainingIDs := make(map[uint32]struct{}, len(keyspaceIDs))
@@ -1025,10 +1034,10 @@ func (m *GroupManager) removeKeyspacesFromGroupWithConditions(
 		)
 		if len(remainingIDs) <= maxKeyspaceRemovalBatchSize {
 			kg, processedIDs, hasMore, err = m.removeKeyspacesFromGroupSmallBatch(
-				ctx, groupID, km, remainingIDs, leadershipConditions)
+				ctx, groupID, km, term, remainingIDs, leadershipConditions)
 		} else {
 			kg, processedIDs, hasMore, err = m.removeKeyspacesFromGroupBatch(
-				ctx, groupID, km, remainingIDs, leadershipConditions)
+				ctx, groupID, km, term, remainingIDs, leadershipConditions)
 		}
 		if err != nil {
 			return nil, err
@@ -1078,6 +1087,18 @@ func (m *GroupManager) runKeyspaceGroupTxn(
 	return conditionalStore.RunInTxnWithConditions(ctx, leadershipConditions, runTxn)
 }
 
+func (m *GroupManager) runKeyspaceRemovalTxn(
+	ctx context.Context, km *Manager, term *BoundaryCacheTerm, conditions []clientv3.Cmp,
+	run func(*keyspaceMetadataTxn) error,
+) error {
+	if term == nil {
+		return m.runKeyspaceGroupTxn(ctx, conditions, func(txn kv.Txn) error {
+			return run(&keyspaceMetadataTxn{Txn: txn})
+		})
+	}
+	return km.runKeyspaceMetadataTxn(ctx, term, run)
+}
+
 // refreshKeyspaceGroupCacheAfterRemovalErrorLocked reloads the authoritative
 // group after a transaction result that may be ambiguous. The caller holds m's
 // write lock. If storage is unavailable, retain the previous cache so routing
@@ -1105,10 +1126,11 @@ func (m *GroupManager) refreshKeyspaceGroupCacheAfterRemovalErrorLocked(groupID 
 // keyspaceRemovalTxnCapacityCheck returns nil while the worst-case next removal
 // fits; otherwise it checks the candidate's actual assignment-update cost.
 func keyspaceRemovalTxnCapacityCheck(
+	inspectedCount int,
 	removedCount int,
 	assignmentCounts map[string]int,
 ) func(metaServiceGroupID string) bool {
-	if keyspaceRemovalTxnFits(removedCount+1, len(assignmentCounts)+1) {
+	if keyspaceRemovalTxnFits(inspectedCount, removedCount+1, len(assignmentCounts)+1) {
 		return nil
 	}
 	return func(metaServiceGroupID string) bool {
@@ -1118,15 +1140,17 @@ func keyspaceRemovalTxnCapacityCheck(
 				assignmentUpdateCount++
 			}
 		}
-		return keyspaceRemovalTxnFits(removedCount+1, assignmentUpdateCount)
+		return keyspaceRemovalTxnFits(inspectedCount, removedCount+1, assignmentUpdateCount)
 	}
 }
 
-func keyspaceRemovalTxnFits(removalCount, assignmentUpdateCount int) bool {
+func keyspaceRemovalTxnFits(inspectedCount, removalCount, assignmentUpdateCount int) bool {
 	// One group save, two metadata deletes per keyspace, and one status save per
 	// distinct meta-service group.
 	operationCount := 1 + 2*removalCount + assignmentUpdateCount
-	return operationCount <= maxKeyspaceRemovalTxnOps
+	// Inspecting metadata compares one revision even when that ID is skipped.
+	comparisonCount := keyspaceRemovalFixedComparisons + inspectedCount + assignmentUpdateCount
+	return operationCount <= maxKeyspaceRemovalTxnOps && comparisonCount <= maxKeyspaceRemovalTxnOps
 }
 
 // removeKeyspacesFromGroupSingleTxn handles requests that are guaranteed to
@@ -1137,6 +1161,7 @@ func (m *GroupManager) removeKeyspacesFromGroupSingleTxn(
 	ctx context.Context,
 	groupID uint32,
 	km *Manager,
+	term *BoundaryCacheTerm,
 	requestedIDs []uint32,
 	leadershipConditions []clientv3.Cmp,
 ) (*endpoint.KeyspaceGroup, error) {
@@ -1149,7 +1174,7 @@ func (m *GroupManager) removeKeyspacesFromGroupSingleTxn(
 		assignmentCounts map[string]int
 		err              error
 	)
-	runTxn := func(txn kv.Txn) error {
+	runTxn := func(txn *keyspaceMetadataTxn) error {
 		kg, err = m.loadKeyspaceGroupForRemoval(txn, groupID)
 		if err != nil {
 			return err
@@ -1199,7 +1224,7 @@ func (m *GroupManager) removeKeyspacesFromGroupSingleTxn(
 		return m.store.SaveKeyspaceGroup(txn, kg)
 	}
 
-	err = m.runKeyspaceGroupTxn(ctx, leadershipConditions, runTxn)
+	err = m.runKeyspaceRemovalTxn(ctx, km, term, leadershipConditions, runTxn)
 	// The commit result can be ambiguous (for example, a client-side timeout
 	// after etcd has committed), so conservatively invalidate every cache entry
 	// whose deletion was staged. If the transaction did not commit, the next
@@ -1230,6 +1255,7 @@ func (m *GroupManager) removeKeyspacesFromGroupSmallBatch(
 	ctx context.Context,
 	groupID uint32,
 	km *Manager,
+	term *BoundaryCacheTerm,
 	requestedIDs map[uint32]struct{},
 	leadershipConditions []clientv3.Cmp,
 ) (*endpoint.KeyspaceGroup, []uint32, bool, error) {
@@ -1244,7 +1270,7 @@ func (m *GroupManager) removeKeyspacesFromGroupSmallBatch(
 		hasMore          bool
 		err              error
 	)
-	runTxn := func(txn kv.Txn) error {
+	runTxn := func(txn *keyspaceMetadataTxn) error {
 		kg, err = m.loadKeyspaceGroupForRemoval(txn, groupID)
 		if err != nil {
 			return err
@@ -1262,7 +1288,7 @@ func (m *GroupManager) removeKeyspacesFromGroupSmallBatch(
 				continue
 			}
 
-			canRemove := keyspaceRemovalTxnCapacityCheck(len(removedIDs), assignmentCounts)
+			canRemove := keyspaceRemovalTxnCapacityCheck(len(processedIDs)+1, len(removedIDs), assignmentCounts)
 			metaServiceGroupID, removed, deferred, err := km.tryRemoveKeyspaceMetadata(txn, keyspaceID, canRemove)
 			if err != nil {
 				return err
@@ -1302,7 +1328,7 @@ func (m *GroupManager) removeKeyspacesFromGroupSmallBatch(
 		return m.store.SaveKeyspaceGroup(txn, kg)
 	}
 
-	err = m.runKeyspaceGroupTxn(ctx, leadershipConditions, runTxn)
+	err = m.runKeyspaceRemovalTxn(ctx, km, term, leadershipConditions, runTxn)
 	// Invalidate staged removals even when the commit result is ambiguous.
 	km.evictKeyspacesFromCache(removedIDs)
 	if err != nil {
@@ -1324,6 +1350,7 @@ func (m *GroupManager) removeKeyspacesFromGroupBatch(
 	ctx context.Context,
 	groupID uint32,
 	km *Manager,
+	term *BoundaryCacheTerm,
 	requestedIDs map[uint32]struct{},
 	leadershipConditions []clientv3.Cmp,
 ) (*endpoint.KeyspaceGroup, []uint32, bool, error) {
@@ -1342,7 +1369,7 @@ func (m *GroupManager) removeKeyspacesFromGroupBatch(
 		err              error
 	)
 
-	runBatch := func(txn kv.Txn) error {
+	runBatch := func(txn *keyspaceMetadataTxn) error {
 		kg, err = m.loadKeyspaceGroupForRemoval(txn, groupID)
 		if err != nil {
 			return err
@@ -1370,7 +1397,7 @@ func (m *GroupManager) removeKeyspacesFromGroupBatch(
 				continue
 			}
 
-			canRemove := keyspaceRemovalTxnCapacityCheck(len(removedIDs), assignmentCounts)
+			canRemove := keyspaceRemovalTxnCapacityCheck(len(processedIDs)+1, len(removedIDs), assignmentCounts)
 			metaServiceGroupID, removed, deferred, err := km.tryRemoveKeyspaceMetadata(txn, ks, canRemove)
 			if err != nil {
 				return err
@@ -1406,7 +1433,7 @@ func (m *GroupManager) removeKeyspacesFromGroupBatch(
 
 		return m.store.SaveKeyspaceGroup(txn, kg)
 	}
-	err = m.runKeyspaceGroupTxn(ctx, leadershipConditions, runBatch)
+	err = m.runKeyspaceRemovalTxn(ctx, km, term, leadershipConditions, runBatch)
 	// Invalidate staged removals even when the commit result is ambiguous.
 	km.evictKeyspacesFromCache(removedIDs)
 	if err != nil {
@@ -1430,6 +1457,10 @@ func (m *GroupManager) removeKeyspacesFromGroupBatch(
 
 // UpdateKeyspaceForGroup updates the keyspace field for the keyspace group.
 func (m *GroupManager) UpdateKeyspaceForGroup(userKind endpoint.UserKind, groupID string, keyspaceID uint32, mutation int) error {
+	return m.updateKeyspaceForGroupInTerm(nil, userKind, groupID, keyspaceID, mutation)
+}
+
+func (m *GroupManager) updateKeyspaceForGroupInTerm(term *BoundaryCacheTerm, userKind endpoint.UserKind, groupID string, keyspaceID uint32, mutation int) error {
 	if m == nil {
 		return nil
 	}
@@ -1448,12 +1479,12 @@ func (m *GroupManager) UpdateKeyspaceForGroup(userKind endpoint.UserKind, groupI
 	})
 	m.Lock()
 	defer m.Unlock()
-	return m.updateKeyspaceForGroupLocked(userKind, id, keyspaceID, mutation)
+	return m.updateKeyspaceForGroupLocked(term, userKind, id, keyspaceID, mutation)
 }
 
-func (m *GroupManager) updateKeyspaceForGroupLocked(userKind endpoint.UserKind, groupID uint64, keyspaceID uint32, mutation int) error {
+func (m *GroupManager) updateKeyspaceForGroupLocked(term *BoundaryCacheTerm, userKind endpoint.UserKind, groupID uint64, keyspaceID uint32, mutation int) error {
 	var kg *endpoint.KeyspaceGroup
-	if err := m.store.RunInTxn(m.ctx, func(txn kv.Txn) error {
+	if err := m.runMembershipTxn(term, func(txn kv.Txn) error {
 		var err error
 		kg, err = m.store.LoadKeyspaceGroup(txn, uint32(groupID))
 		if err != nil {
@@ -1492,6 +1523,16 @@ func (m *GroupManager) updateKeyspaceForGroupLocked(userKind endpoint.UserKind, 
 	return nil
 }
 
+func (m *GroupManager) runMembershipTxn(term *BoundaryCacheTerm, run func(kv.Txn) error) error {
+	if term == nil {
+		return m.store.RunInTxn(m.ctx, run)
+	}
+	if !term.valid() {
+		return errs.ErrNotLeader
+	}
+	return m.runKeyspaceGroupTxn(m.ctx, term.Comparisons(), run)
+}
+
 // UpdateKeyspaceGroup updates the keyspace group.
 func (m *GroupManager) UpdateKeyspaceGroup(oldGroupID, newGroupID string, oldUserKind, newUserKind endpoint.UserKind, keyspaceID uint32) error {
 	if m == nil {
@@ -1499,12 +1540,13 @@ func (m *GroupManager) UpdateKeyspaceGroup(oldGroupID, newGroupID string, oldUse
 	}
 	m.membershipMutationLock.Lock()
 	defer m.membershipMutationLock.Unlock()
-	return m.updateKeyspaceGroupWithMembershipLockHeld(oldGroupID, newGroupID, oldUserKind, newUserKind, keyspaceID)
+	return m.updateKeyspaceGroupWithMembershipLockHeld(nil, oldGroupID, newGroupID, oldUserKind, newUserKind, keyspaceID)
 }
 
 // updateKeyspaceGroupWithMembershipLockHeld updates the keyspace group while
 // the caller holds membershipMutationLock for writing.
 func (m *GroupManager) updateKeyspaceGroupWithMembershipLockHeld(
+	term *BoundaryCacheTerm,
 	oldGroupID, newGroupID string,
 	oldUserKind, newUserKind endpoint.UserKind,
 	keyspaceID uint32,
@@ -1517,14 +1559,10 @@ func (m *GroupManager) updateKeyspaceGroupWithMembershipLockHeld(
 	if err != nil {
 		return err
 	}
-
 	m.Lock()
 	defer m.Unlock()
-	var (
-		oldKG *endpoint.KeyspaceGroup
-		newKG *endpoint.KeyspaceGroup
-	)
-	if err := m.store.RunInTxn(m.ctx, func(txn kv.Txn) error {
+	var oldKG, newKG *endpoint.KeyspaceGroup
+	if err := m.runMembershipTxn(term, func(txn kv.Txn) error {
 		var err error
 		oldKG, err = m.store.LoadKeyspaceGroup(txn, uint32(oldID))
 		if err != nil {
@@ -1553,7 +1591,6 @@ func (m *GroupManager) updateKeyspaceGroupWithMembershipLockHeld(
 		} else if newKG.IsMerging() {
 			return errs.ErrKeyspaceGroupInMerging.FastGenByArgs(uint32(newID))
 		}
-
 		if !slices.Contains(newKG.Keyspaces, keyspaceID) {
 			newKG.Keyspaces = append(newKG.Keyspaces, keyspaceID)
 			slices.Sort(newKG.Keyspaces)
@@ -1569,12 +1606,10 @@ func (m *GroupManager) updateKeyspaceGroupWithMembershipLockHeld(
 	}); err != nil {
 		return err
 	}
-
 	m.putKeyspaceGroupToCacheLocked(oldKG)
 	if oldID != newID {
 		m.putKeyspaceGroupToCacheLocked(newKG)
 	}
-
 	return nil
 }
 

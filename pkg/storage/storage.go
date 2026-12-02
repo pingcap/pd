@@ -122,6 +122,17 @@ func (ps *coreStorage) RunInTxnWithConditions(
 	return runner.RunInTxnWithConditions(ctx, conditions, f)
 }
 
+// RunInTxnWithConditionsAndRevision forwards commit reporting to the default storage.
+func (ps *coreStorage) RunInTxnWithConditionsAndRevision(
+	ctx context.Context, conditions []clientv3.Cmp, f func(kv.Txn) error,
+) (kv.TxnCommit, error) {
+	runner, ok := ps.Storage.(kv.RevisionTxnRunner)
+	if !ok {
+		return kv.TxnCommit{}, errors.New("storage backend does not report commit revisions")
+	}
+	return runner.RunInTxnWithConditionsAndRevision(ctx, conditions, f)
+}
+
 // RetrieveRegionStorage retrieve the region storage from the given storage.
 // If it's a `coreStorage`, it will return the regionStorage inside, otherwise it will return the original storage.
 func RetrieveRegionStorage(s Storage) endpoint.RegionStorage {

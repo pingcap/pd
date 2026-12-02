@@ -229,6 +229,11 @@ func KeyspaceMetaPath(spaceID uint32) string {
 	return fmt.Sprintf(keyspaceMetaPathFormat, ClusterID(), spaceID)
 }
 
+// KeyspaceTxnCancelPath is the lease-scoped cancellation marker for a metadata transaction.
+func KeyspaceTxnCancelPath(leaseID int64, sequence uint64) string {
+	return fmt.Sprintf("/pd/%d/keyspaces/txn-cancel/%x/%d", ClusterID(), leaseID, sequence)
+}
+
 // KeyspaceIDPath returns the path to keyspace id from the given keyspace name.
 func KeyspaceIDPath(name string) string {
 	return fmt.Sprintf(keyspaceIDPathFormat, ClusterID(), name)

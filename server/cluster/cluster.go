@@ -198,6 +198,7 @@ type RaftCluster struct {
 	progressManager          *progress.Manager
 	regionSyncer             *syncer.RegionSyncer
 	changedRegions           chan *core.RegionInfo
+	keyspaceManager          *keyspace.Manager
 	keyspaceGroupManager     *keyspace.GroupManager
 	independentServices      sync.Map
 	hbstreams                *hbstream.HeartbeatStreams
@@ -296,6 +297,20 @@ func (c *RaftCluster) GetSchedulerConfig() sc.SchedulerConfigProvider {
 // GetSharedConfig returns the shared config.
 func (c *RaftCluster) GetSharedConfig() sc.SharedConfigProvider {
 	return c.GetOpts()
+}
+
+// SetKeyspaceManager binds the embedded scheduler to the PD keyspace manager.
+// It is called before RaftCluster starts.
+func (c *RaftCluster) SetKeyspaceManager(manager *keyspace.Manager) {
+	c.keyspaceManager = manager
+}
+
+// GetKeyspaceBoundaryIDs implements keyspace.BoundaryFinder for embedded scheduling.
+func (c *RaftCluster) GetKeyspaceBoundaryIDs(raw, txn *keyspace.IDRange, limit int) (rawIDs, txnIDs []uint32, ready bool) {
+	if c.keyspaceManager == nil {
+		return nil, nil, true
+	}
+	return c.keyspaceManager.LookupBoundaryIDs(raw, txn, limit, c.GetSharedConfig().GetKeyType())
 }
 
 // LoadClusterStatus loads the cluster status.
@@ -491,6 +506,11 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 		resignOnFailure()
 		log.Warn("region labeler creation failed", zap.Error(err), zap.Duration("cost", labelerDuration))
 		return err
+	}
+	if c.keyspaceManager != nil {
+		if err := c.keyspaceManager.BindBoundaryLabeler(lease, c.regionLabeler); err != nil {
+			return err
+		}
 	}
 	log.Info("region labeler created", zap.Duration("cost", labelerDuration))
 

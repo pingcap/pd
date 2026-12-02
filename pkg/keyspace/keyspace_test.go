@@ -798,7 +798,7 @@ func (suite *keyspaceTestSuite) TestPatrolKeyspaceAssignment() {
 	re := suite.Require()
 	// Create a keyspace without any keyspace group.
 	now := time.Now().Unix()
-	err := suite.manager.saveNewKeyspace(&keyspacepb.KeyspaceMeta{
+	_, err := suite.manager.saveNewKeyspace(nil, &keyspacepb.KeyspaceMeta{
 		Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: 111},
 		Name:           "111",
 		State:          keyspacepb.KeyspaceState_ENABLED,
@@ -826,7 +826,7 @@ func (suite *keyspaceTestSuite) TestPatrolKeyspaceAssignmentInBatch() {
 	// Create some keyspaces without any keyspace group.
 	for i := 1; i < etcdutil.MaxEtcdTxnOps*2+1; i++ {
 		now := time.Now().Unix()
-		err := suite.manager.saveNewKeyspace(&keyspacepb.KeyspaceMeta{
+		_, err := suite.manager.saveNewKeyspace(nil, &keyspacepb.KeyspaceMeta{
 			Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: uint32(i)},
 			Name:           strconv.Itoa(i),
 			State:          keyspacepb.KeyspaceState_ENABLED,
@@ -859,7 +859,7 @@ func (suite *keyspaceTestSuite) TestPatrolKeyspaceAssignmentWithRange() {
 	// Create some keyspaces without any keyspace group.
 	for i := 1; i < etcdutil.MaxEtcdTxnOps*2+1; i++ {
 		now := time.Now().Unix()
-		err := suite.manager.saveNewKeyspace(&keyspacepb.KeyspaceMeta{
+		_, err := suite.manager.saveNewKeyspace(nil, &keyspacepb.KeyspaceMeta{
 			Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: uint32(i)},
 			Name:           strconv.Itoa(i),
 			State:          keyspacepb.KeyspaceState_ENABLED,
@@ -1019,7 +1019,7 @@ func benchmarkPatrolKeyspaceAssignmentN(
 	// Create some keyspaces without any keyspace group.
 	for i := 1; i <= n; i++ {
 		now := time.Now().Unix()
-		err := suite.manager.saveNewKeyspace(&keyspacepb.KeyspaceMeta{
+		_, err := suite.manager.saveNewKeyspace(nil, &keyspacepb.KeyspaceMeta{
 			Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: uint32(i)},
 			Name:           strconv.Itoa(i),
 			State:          keyspacepb.KeyspaceState_ENABLED,
@@ -1048,7 +1048,8 @@ func (suite *keyspaceTestSuite) TestChecker() {
 		CreatedAt:      time.Now().Unix(),
 		StateChangedAt: time.Now().Unix(),
 	}
-	re.NoError(suite.manager.saveNewKeyspace(meta))
+	_, err := suite.manager.saveNewKeyspace(nil, meta)
+	re.NoError(err)
 
 	meta = &keyspacepb.KeyspaceMeta{
 		Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: 10001},
@@ -1057,7 +1058,8 @@ func (suite *keyspaceTestSuite) TestChecker() {
 		CreatedAt:      time.Now().Unix(),
 		StateChangedAt: time.Now().Unix(),
 	}
-	re.NoError(suite.manager.saveNewKeyspace(meta))
+	_, err = suite.manager.saveNewKeyspace(nil, meta)
+	re.NoError(err)
 
 	// keyspace exist check.
 	re.True(suite.manager.KeyspaceExist(10000))
@@ -1077,7 +1079,8 @@ func (suite *keyspaceTestSuite) TestGCBarrierRemovalInvalidationAfterCommit() {
 	re := suite.Require()
 	m := suite.manager
 	meta := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 20000}, Name: "barrier-remove", State: keyspacepb.KeyspaceState_TOMBSTONE}
-	re.NoError(m.saveNewKeyspace(meta))
+	_, err := m.saveNewKeyspace(nil, meta)
+	re.NoError(err)
 	re.NoError(m.kgm.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{{ID: 101, UserKind: endpoint.Standard.String(), Keyspaces: []uint32{20000}}}))
 	calls := 0
 	m.SetGCBarrierInvalidator(func(id uint32) {
@@ -1092,7 +1095,7 @@ func (suite *keyspaceTestSuite) TestGCBarrierRemovalInvalidationAfterCommit() {
 	})
 	base := m.kgm.store
 	m.kgm.store = &errorKeyspaceGroupStorage{StorageEndpoint: m.store.(*endpoint.StorageEndpoint), failOnSaveID: 101}
-	_, err := m.kgm.removeKeyspacesFromGroupWithConditions(suite.ctx, 101, m, []uint32{20000}, nil)
+	_, err = m.kgm.removeKeyspacesFromGroupWithConditions(suite.ctx, 101, m, []uint32{20000}, nil)
 	re.Error(err)
 	re.Zero(calls)
 	m.kgm.store = base
@@ -1114,13 +1117,12 @@ func (suite *keyspaceTestSuite) TestRemoveKeyspaceCleansCache() {
 		CreatedAt:      time.Now().Unix(),
 		StateChangedAt: time.Now().Unix(),
 	}
-	re.NoError(suite.manager.saveNewKeyspace(meta))
+	_, err := suite.manager.saveNewKeyspace(nil, meta)
+	re.NoError(err)
 	_, found := suite.manager.cache.getKeyspaceByID(meta.GetId())
 	re.True(found)
 
-	re.NoError(suite.manager.store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
-		return suite.manager.RemoveKeyspace(txn, meta.GetId())
-	}))
+	re.NoError(suite.manager.RemoveKeyspace(meta.GetId()))
 	_, found = suite.manager.cache.getKeyspaceByID(meta.GetId())
 	re.False(found)
 }
@@ -1139,7 +1141,7 @@ func TestAssignGroupAndSaveKeyspace(t *testing.T) {
 	emptyMgm := NewMetaServiceGroupManager(store, map[string]string{}, nil)
 	managerNoGroup := NewKeyspaceManager(ctx, store, nil, mockid.NewIDAllocator(), &mockConfig{}, kgm, emptyMgm)
 	ks := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 100}, Name: "ks-stale-precheck", Config: map[string]string{}}
-	re.NoError(managerNoGroup.assignGroupAndSaveKeyspace(true, ks))
+	re.NoError(managerNoGroup.assignGroupAndSaveKeyspace(nil, true, ks))
 	re.NotContains(ks.GetConfig(), MetaServiceGroupIDKey)
 	loaded, err := managerNoGroup.LoadKeyspace("ks-stale-precheck")
 	re.NoError(err)
@@ -1152,7 +1154,7 @@ func TestAssignGroupAndSaveKeyspace(t *testing.T) {
 	re.NoError(mgm.PatchStatus(ctx, "g1", &MetaServiceGroupStatusPatch{Enabled: &enabled}))
 	managerWithGroup := NewKeyspaceManager(ctx, store, nil, mockid.NewIDAllocator(), &mockConfig{}, kgm, mgm)
 	ks2 := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 101}, Name: "ks-with-group", Config: map[string]string{}}
-	re.NoError(managerWithGroup.assignGroupAndSaveKeyspace(true, ks2))
+	re.NoError(managerWithGroup.assignGroupAndSaveKeyspace(nil, true, ks2))
 	re.Equal("g1", ks2.GetConfig()[MetaServiceGroupIDKey])
 
 	// A group that exists but is disabled must not fail creation: the keyspace is
@@ -1160,7 +1162,7 @@ func TestAssignGroupAndSaveKeyspace(t *testing.T) {
 	disabledMgm := NewMetaServiceGroupManager(store, map[string]string{"g2": "addr2"}, nil)
 	managerDisabled := NewKeyspaceManager(ctx, store, nil, mockid.NewIDAllocator(), &mockConfig{}, kgm, disabledMgm)
 	ks3 := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 102}, Name: "ks-disabled-group", Config: map[string]string{}}
-	re.NoError(managerDisabled.assignGroupAndSaveKeyspace(true, ks3))
+	re.NoError(managerDisabled.assignGroupAndSaveKeyspace(nil, true, ks3))
 	re.NotContains(ks3.GetConfig(), MetaServiceGroupIDKey)
 }
 
@@ -1241,9 +1243,7 @@ func (suite *keyspaceTestSuite) TestTombstoneKeyspaceUnassignsMetaServiceGroup()
 	// Removing the already-tombstoned keyspace must not decrement the counter
 	// again: the group binding was cleared and persisted during the tombstone
 	// transition, so unassignment is a no-op and the count stays at zero.
-	re.NoError(manager.store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
-		return manager.RemoveKeyspace(txn, updated.GetId())
-	}))
+	re.NoError(manager.RemoveKeyspace(updated.GetId()))
 	counts, err = manager.mgm.GetAssignmentCounts(suite.ctx)
 	re.NoError(err)
 	re.Equal(0, counts[groupID])

@@ -16,11 +16,13 @@ package kv
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
 	"slices"
 	"time"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 
@@ -239,16 +241,31 @@ func (kv *etcdKVBase) RunInTxnWithConditions(
 	conditions []clientv3.Cmp,
 	f func(txn Txn) error,
 ) error {
+	_, err := kv.runTxn(ctx, conditions, f, false)
+	return err
+}
+
+// RunInTxnWithConditionsAndRevision returns the commit result of an etcd transaction.
+func (kv *etcdKVBase) RunInTxnWithConditionsAndRevision(
+	ctx context.Context,
+	conditions []clientv3.Cmp,
+	f func(txn Txn) error,
+) (TxnCommit, error) {
+	return kv.runTxn(ctx, conditions, f, true)
+}
+
+func (kv *etcdKVBase) runTxn(
+	ctx context.Context, conditions []clientv3.Cmp, f func(Txn) error, reportWrites bool,
+) (TxnCommit, error) {
 	txn := &etcdTxn{
 		kv:         kv,
 		ctx:        ctx,
 		conditions: slices.Clone(conditions),
 	}
-	err := f(txn)
-	if err != nil {
-		return err
+	if err := f(txn); err != nil {
+		return TxnCommit{}, err
 	}
-	return txn.commit()
+	return txn.commit(reportWrites)
 }
 
 // Save puts a put operation into operations.
@@ -376,24 +393,66 @@ func (txn *etcdTxn) LoadRange(key, endKey string, limit int) (keys []string, val
 	return keys, values, err
 }
 
-// commit perform the operations on etcd, with pre-condition that values observed by user have not been changed.
-func (txn *etcdTxn) commit() error {
+// LoadRangeWithRevision reads the latest values in [key, end) using the transaction context.
+func (txn *etcdTxn) LoadRangeWithRevision(key, end string, limit int) ([]KeyValuePair, error) {
+	resp, err := etcdutil.EtcdKVGetWithContext(txn.ctx, txn.kv.client, key,
+		clientv3.WithRange(end), clientv3.WithLimit(int64(limit)))
+	if err != nil {
+		return nil, err
+	}
+	pairs := make([]KeyValuePair, 0, len(resp.Kvs))
+	for _, item := range resp.Kvs {
+		pairs = append(pairs, KeyValuePair{Key: string(item.Key), Value: string(item.Value), ModRevision: item.ModRevision})
+	}
+	return pairs, nil
+}
+
+// AddComparisons adds comparisons that must hold at commit.
+func (txn *etcdTxn) AddComparisons(conditions ...clientv3.Cmp) {
+	txn.conditions = append(txn.conditions, conditions...)
+}
+
+func (txn *etcdTxn) commit(reportWrites bool) (TxnCommit, error) {
 	failpoint.InjectCall("beforeTxnCommit", txn.operations)
 	failpoint.Inject("slowTxn", func() {
 		time.Sleep(10 * time.Second)
 	})
+	if err := txn.ctx.Err(); err != nil {
+		return TxnCommit{}, err
+	}
 	// Using slowLogTxn to commit transaction.
 	slowLogTxn := NewSlowLogTxnWithContext(txn.ctx, txn.kv.client)
 	slowLogTxn.If(txn.conditions...)
 	slowLogTxn.Then(txn.operations...)
 	resp, err := slowLogTxn.Commit()
+	if reportWrites {
+		failpoint.InjectCall("afterTxnCommit", txn.operations, &err)
+	}
 	if err != nil {
-		return err
+		// These limits are checked before etcd applies a request. Other
+		// RPC errors (including ErrNoSpace) can follow an applied write.
+		rejected := goerrors.Is(err, rpctypes.ErrTooManyOps) || goerrors.Is(err, rpctypes.ErrRequestTooLarge)
+		return TxnCommit{MayHaveCommitted: !rejected}, err
 	}
 	if !resp.Succeeded {
-		return errs.ErrEtcdTxnConflict.FastGenByArgs()
+		return TxnCommit{}, errs.ErrEtcdTxnConflict.FastGenByArgs()
 	}
-	return nil
+	var result TxnCommit
+	if reportWrites {
+		for i, item := range resp.Responses {
+			if item.GetResponsePut() != nil {
+				result.Revision = resp.Header.Revision
+			}
+			if item.GetResponseDeleteRange().GetDeleted() > 0 {
+				result.Revision = resp.Header.Revision
+				if result.DeletedKeys == nil {
+					result.DeletedKeys = make(map[string]struct{})
+				}
+				result.DeletedKeys[string(txn.operations[i].KeyBytes())] = struct{}{}
+			}
+		}
+	}
+	return result, nil
 }
 
 type rawTxnWrapper struct {

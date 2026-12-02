@@ -26,7 +26,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/server/v3/embed"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 
@@ -59,6 +61,85 @@ func TestEtcd(t *testing.T) {
 		_, err := txn.Load("canceled-key")
 		return err
 	}), context.Canceled)
+}
+
+func TestEtcdTxnCommitRevision(t *testing.T) {
+	ctx := t.Context()
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	base := NewEtcdKVBase(client)
+	const key = "commit-revision"
+
+	committed, err := base.RunInTxnWithConditionsAndRevision(ctx, nil, func(txn Txn) error {
+		return txn.Save(key, "value")
+	})
+	require.NoError(t, err)
+	resp, err := client.Get(ctx, key)
+	require.NoError(t, err)
+	require.Len(t, resp.Kvs, 1)
+	require.Equal(t, resp.Kvs[0].ModRevision, committed.Revision)
+
+	rejected, err := base.RunInTxnWithConditionsAndRevision(ctx,
+		[]clientv3.Cmp{clientv3.Compare(clientv3.CreateRevision(key), "=", 0)},
+		func(txn Txn) error { return txn.Remove(key) })
+	require.ErrorIs(t, err, errs.ErrEtcdTxnConflict)
+	require.Zero(t, rejected)
+
+	canceled, cancel := context.WithCancel(ctx)
+	rejected, err = base.RunInTxnWithConditionsAndRevision(canceled, nil, func(txn Txn) error {
+		cancel()
+		return txn.Remove(key)
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, rejected)
+
+	deleted, err := base.RunInTxnWithConditionsAndRevision(ctx,
+		[]clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(key), "=", committed.Revision)},
+		func(txn Txn) error { return txn.Remove(key) })
+	require.NoError(t, err)
+	resp, err = client.Get(ctx, key)
+	require.NoError(t, err)
+	require.Empty(t, resp.Kvs)
+	require.Equal(t, resp.Header.Revision, deleted.Revision)
+	require.Greater(t, deleted.Revision, committed.Revision)
+	require.Contains(t, deleted.DeletedKeys, key)
+
+	mixed, err := base.RunInTxnWithConditionsAndRevision(ctx, nil, func(txn Txn) error {
+		if err := txn.Save("other", "value"); err != nil {
+			return err
+		}
+		return txn.Remove(key)
+	})
+	require.NoError(t, err)
+	require.Greater(t, mixed.Revision, deleted.Revision)
+	require.Empty(t, mixed.DeletedKeys)
+}
+
+func TestEtcdTxnCommitDefiniteRejection(t *testing.T) {
+	ctx := t.Context()
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, &etcdutil.TestEtcdClusterOptions{
+		ServerCfgModifier: func(cfg *embed.Config) {
+			cfg.MaxTxnOps = 1
+			cfg.MaxRequestBytes = 16 * 1024
+		},
+	})
+	defer clean()
+	base := NewEtcdKVBase(client)
+
+	tooMany, err := base.RunInTxnWithConditionsAndRevision(ctx, nil, func(txn Txn) error {
+		if err := txn.Save("first", "value"); err != nil {
+			return err
+		}
+		return txn.Save("second", "value")
+	})
+	require.ErrorIs(t, err, rpctypes.ErrTooManyOps)
+	require.Zero(t, tooMany)
+
+	tooLarge, err := base.RunInTxnWithConditionsAndRevision(ctx, nil, func(txn Txn) error {
+		return txn.Save("first", strings.Repeat("x", 17*1024))
+	})
+	require.ErrorIs(t, err, rpctypes.ErrRequestTooLarge)
+	require.Zero(t, tooLarge)
 }
 
 func TestPrefetch(t *testing.T) {

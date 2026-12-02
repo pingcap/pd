@@ -28,10 +28,12 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/utils/grpcutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
@@ -639,7 +641,11 @@ func TestEarlyTSORegionCleanupAfterLeadershipLoss(t *testing.T) {
 
 func TestEarlyTSOCampaignFailureStopsBootstrapCluster(t *testing.T) {
 	re := require.New(t)
-	cluster, err := tests.NewTestCluster(t.Context(), 1)
+	const prealloc = "early-tso-prealloc"
+	cluster, err := tests.NewTestCluster(t.Context(), 1, func(conf *config.Config, _ string) {
+		conf.Keyspace.PreAlloc = []string{prealloc}
+		conf.Keyspace.WaitRegionSplit = false
+	})
 	re.NoError(err)
 	t.Cleanup(cluster.Destroy)
 	re.NoError(cluster.RunInitialServers())
@@ -653,6 +659,7 @@ func TestEarlyTSOCampaignFailureStopsBootstrapCluster(t *testing.T) {
 	go func() { bootstrapResult <- leader.BootstrapCluster() }()
 	waitBootstrap()
 
+	waitBoundaryTerm, resumeBoundaryTerm := pauseMemberHook(t, leader.GetServerID(), "github.com/tikv/pd/server/beforeBoundaryCacheTerm")
 	const reloadHook = "github.com/tikv/pd/server/beforeLeaderReloadConfig"
 	reached := make(chan int, 2)
 	release := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
@@ -681,7 +688,7 @@ func TestEarlyTSOCampaignFailureStopsBootstrapCluster(t *testing.T) {
 		}
 	}
 	leader.ResetPDLeader()
-	waitReload(0)
+	waitBoundaryTerm()
 	failedLease := svr.GetMember().GetLeadership().GetLease()
 	resumeBootstrap()
 	select {
@@ -691,6 +698,16 @@ func TestEarlyTSOCampaignFailureStopsBootstrapCluster(t *testing.T) {
 		t.Fatal("bootstrap did not finish in the new campaign")
 	}
 	re.True(svr.DirectlyGetRaftCluster().IsRunning())
+	keyspaces := svr.GetKeyspaceManager()
+	reserved, err := keyspaces.LoadKeyspaceByID(keyspace.GetBootstrapKeyspaceID())
+	re.NoError(err)
+	re.Equal(keyspacepb.KeyspaceState_ENABLED, reserved.GetState())
+	testutil.Eventually(re, func() bool {
+		meta, err := keyspaces.LoadKeyspace(prealloc)
+		return err == nil && meta.GetState() == keyspacepb.KeyspaceState_ENABLED
+	})
+	resumeBoundaryTerm()
+	waitReload(0)
 	configKey := keypath.ConfigPath()
 	saved, err := svr.GetClient().Get(t.Context(), configKey)
 	re.NoError(err)
@@ -710,6 +727,9 @@ func TestEarlyTSOCampaignFailureStopsBootstrapCluster(t *testing.T) {
 	resumes[1]()
 	testutil.Eventually(re, svr.IsServing)
 	re.True(svr.DirectlyGetRaftCluster().IsRunning())
+	created, err := keyspaces.CreateKeyspace(&keyspace.CreateKeyspaceRequest{Name: "after-bootstrap"})
+	re.NoError(err)
+	re.Equal(keyspacepb.KeyspaceState_ENABLED, created.GetState())
 	next := requestEarlyTSO(t, earlyTSOStream(t, client, ""), leader.GetClusterID())
 	re.Negative(tsoutil.CompareTimestamp(previous, next))
 }

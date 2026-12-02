@@ -55,10 +55,11 @@ const (
 
 // Member is used for the election related logic. It implements Member interface.
 type Member struct {
-	leadership   *election.Leadership
-	leader       atomic.Value // stored as *pdpb.Member
-	leaderMu     sync.Mutex
-	leaderCancel context.CancelFunc
+	leadership    *election.Leadership
+	leader        atomic.Value // stored as *pdpb.Member
+	leaderMu      sync.Mutex
+	leaderCancel  context.CancelFunc
+	leaderCleanup func()
 	// withdrawnLease fences serving and publication before Reset detaches the lease.
 	withdrawnLease atomic.Pointer[election.Lease]
 	// etcd and cluster information.
@@ -212,6 +213,18 @@ func (m *Member) SetLeadershipCancel(lease *election.Lease, cancel context.Cance
 	return true
 }
 
+// SetLeadershipCleanup installs the cache cleanup for the given leader lease.
+// Resign withdraws the lease before running cleanup outside leaderMu.
+func (m *Member) SetLeadershipCleanup(lease *election.Lease, cleanup func()) bool {
+	m.leaderMu.Lock()
+	defer m.leaderMu.Unlock()
+	if !m.IsLeaseValid(lease) {
+		return false
+	}
+	m.leaderCleanup = cleanup
+	return true
+}
+
 // GetElectionPath returns the path of the PD leader.
 func (*Member) GetElectionPath() string {
 	return keypath.ElectionPath(nil)
@@ -344,7 +357,12 @@ func (m *Member) Resign() {
 		m.leaderCancel()
 		m.leaderCancel = nil
 	}
+	cleanup := m.leaderCleanup
+	m.leaderCleanup = nil
 	m.leaderMu.Unlock()
+	if cleanup != nil {
+		cleanup()
+	}
 	// Reset can block on etcd or logging. Promotions already reject this lease
 	// without waiting for its revocation or holding leaderMu across that work.
 	failpoint.InjectCall("afterMemberLeaderWithdrawn", m.ID())

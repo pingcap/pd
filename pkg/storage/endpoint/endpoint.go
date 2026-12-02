@@ -108,6 +108,17 @@ func (se *StorageEndpoint) RunInTxnWithConditions(
 	return runner.RunInTxnWithConditions(ctx, conditions, f)
 }
 
+// RunInTxnWithConditionsAndRevision forwards a conditional transaction with commit reporting.
+func (se *StorageEndpoint) RunInTxnWithConditionsAndRevision(
+	ctx context.Context, conditions []clientv3.Cmp, f func(kv.Txn) error,
+) (kv.TxnCommit, error) {
+	runner, ok := se.Base.(kv.RevisionTxnRunner)
+	if !ok {
+		return kv.TxnCommit{}, errors.New("storage backend does not report commit revisions")
+	}
+	return runner.RunInTxnWithConditionsAndRevision(ctx, conditions, f)
+}
+
 // loadJSON loads a specific key from the StorageEndpoint, and parses it as JSON into type T.
 func loadJSON[T any](se *StorageEndpoint, key string) (T, error) {
 	value, err := se.Load(key)

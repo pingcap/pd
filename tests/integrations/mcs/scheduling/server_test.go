@@ -21,6 +21,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,15 +34,19 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
+	"github.com/tikv/pd/pkg/core"
 	coreconstant "github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/core/storelimit"
+	"github.com/tikv/pd/pkg/keyspace"
 	scheduling "github.com/tikv/pd/pkg/mcs/scheduling/server"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/schedule/affinity"
+	"github.com/tikv/pd/pkg/schedule/checker"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/schedulers"
 	"github.com/tikv/pd/pkg/schedule/types"
@@ -245,7 +250,15 @@ func (suite *serverTestSuite) TestForwardStoreHeartbeat() {
 
 func (suite *serverTestSuite) TestSchedulingServiceFallback() {
 	re := suite.Require()
+	t := suite.T()
 	leaderServer := suite.pdLeader.GetServer()
+	rc := leaderServer.GetRaftCluster()
+	opts := leaderServer.GetPersistOptions()
+	original := opts.GetPDServerConfig()
+	defer opts.SetPDServerConfig(original)
+	serverConfig := original.Clone()
+	serverConfig.KeyType = "raw"
+	opts.SetPDServerConfig(serverConfig)
 	conf := leaderServer.GetMicroserviceConfig().Clone()
 	// Change back to the default value.
 	conf.EnableSchedulingFallback = true
@@ -276,11 +289,51 @@ func (suite *serverTestSuite) TestSchedulingServiceFallback() {
 		}
 		return cluster.IsBackgroundJobsRunning()
 	})
+	var pageReads atomic.Int32
+	const pageHook = "github.com/tikv/pd/pkg/keyspace/beforeBoundaryPageRead"
+	re.NoError(failpoint.EnableCall(pageHook, func(string) { pageReads.Add(1) }))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(pageHook)) })
+	id := uint32(710001)
+	const skipLabel = "github.com/tikv/pd/pkg/keyspace/skipSplitRegion"
+	re.NoError(failpoint.Enable(skipLabel, "return(true)"))
+	_, err = leaderServer.GetKeyspaceManager().CreateKeyspaceByID(&keyspace.CreateKeyspaceByIDRequest{ID: &id, Name: "fallback-metadata"})
+	re.NoError(failpoint.Disable(skipLabel))
+	re.NoError(err)
+	re.Nil(rc.GetRegionLabeler().GetLabelRule("keyspaces/710001"))
+	bound := keyspace.MakeRegionBound(id)
+	start := keyspace.MakeRegionBound(id - 1).RawLeftBound
+	end := keyspace.MakeRegionBound(id + 2).RawLeftBound
+	crossing := core.NewRegionInfo(&metapb.Region{Id: 1, StartKey: start, EndKey: end}, nil)
+	left := core.NewRegionInfo(&metapb.Region{Id: 2, StartKey: start, EndKey: bound.RawLeftBound}, nil)
+	right := core.NewRegionInfo(&metapb.Region{Id: 3, StartKey: bound.RawLeftBound, EndKey: end}, nil)
+	standalone := tc.GetPrimaryServer().GetCluster()
+	testutil.Eventually(re, func() bool {
+		keys, ready := keyspace.MetadataSplitKeys(start, end, standalone)
+		return ready && len(keys) == 2
+	})
+	re.Zero(pageReads.Load(), "standalone scheduling should not trigger PD's loader")
 	tc.GetPrimaryServer().Close()
 	// Stop scheduling server. PD will execute scheduling jobs again.
 	testutil.Eventually(re, func() bool {
 		return suite.pdLeader.GetServer().GetRaftCluster().IsSchedulingControllerRunning()
 	})
+	checkSplit := func() *operator.Operator {
+		for _, op := range rc.GetCoordinator().GetCheckerController().CheckRegion(crossing) {
+			if op.Kind()&operator.OpSplit != 0 {
+				return op
+			}
+		}
+		return nil
+	}
+	var op *operator.Operator
+	testutil.Eventually(re, func() bool {
+		op = checkSplit()
+		return op != nil
+	})
+	re.Equal("keyspace-split-region", op.Desc())
+	re.Equal([][]byte{bound.RawLeftBound, bound.RawRightBound}, op.Step(0).(operator.SplitRegion).SplitKeys)
+	re.False(checker.AllowMerge(rc, left, right))
+	readsAfterFallback := pageReads.Load()
 	tc1, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
 	re.NoError(err)
 	defer tc1.Destroy()
@@ -301,6 +354,18 @@ func (suite *serverTestSuite) TestSchedulingServiceFallback() {
 		}
 		return cluster.IsBackgroundJobsRunning()
 	})
+	manager := leaderServer.GetKeyspaceManager()
+	for i, state := range []keyspacepb.KeyspaceState{
+		keyspacepb.KeyspaceState_DISABLED, keyspacepb.KeyspaceState_ARCHIVED, keyspacepb.KeyspaceState_TOMBSTONE,
+	} {
+		_, err := manager.UpdateKeyspaceStateByID(id, state, int64(i))
+		re.NoError(err)
+	}
+	tc1.GetPrimaryServer().Close()
+	testutil.Eventually(re, rc.IsSchedulingControllerRunning)
+	re.Nil(checkSplit())
+	re.True(checker.AllowMerge(rc, left, right))
+	re.Equal(readsAfterFallback, pageReads.Load(), "fallback reuses the same PD leader cache")
 }
 
 func (suite *serverTestSuite) TestDisableSchedulingServiceFallback() {
