@@ -299,6 +299,35 @@ func TestExistingRequiredIsolationViolationAfterLeaderTransfer(t *testing.T) {
 	}
 }
 
+func TestRequiredIsolationRejectsLossOfKnownRack(t *testing.T) {
+	re := require.New(t)
+	stores := []*core.StoreInfo{
+		core.NewStoreInfoWithLabel(1, map[string]string{"zone": "A", "rack": "1"}),
+		core.NewStoreInfoWithLabel(2, map[string]string{"zone": "A", "rack": "2"}),
+		core.NewStoreInfoWithLabel(3, map[string]string{"zone": "B", "rack": "1"}),
+		core.NewStoreInfoWithLabel(4, map[string]string{"zone": "A"}),
+		core.NewStoreInfoWithLabel(5, map[string]string{"zone": "B"}),
+	}
+	region, err := makeRegion("5_leader,1,2,3,4")
+	re.NoError(err)
+	rules := []*Rule{
+		{Role: Leader, Count: 1},
+		{Role: Follower, Count: 4, LocationLabels: []string{"zone", "rack"}, IsolationLevel: "rack"},
+	}
+	before := fitRegion(stores, region, rules, false)
+	target := region.GetStorePeer(1)
+	after := fitRegion(stores, region.Clone(core.WithLeader(target)), rules, false)
+
+	re.True(before.IsSatisfied())
+	re.True(after.IsSatisfied())
+	re.Greater(after.RuleFits[1].IsolationScore, before.RuleFits[1].IsolationScore)
+	re.Equal(before.RuleFits[1].isolation.collidingPairs, after.RuleFits[1].isolation.collidingPairs)
+	re.False(before.Replace(1, stores[4]))
+	re.False(after.PreservesRuleFits(before, region, target))
+	re.Equal(3, before.RuleFits[1].isolation.distinctGroups)
+	re.Equal(2, after.RuleFits[1].isolation.distinctGroups)
+}
+
 func TestImprovesRulesBeforeUsesRuleOrder(t *testing.T) {
 	re := require.New(t)
 	stores := makeStores().GetStores()
@@ -420,6 +449,36 @@ func TestIsolationScore(t *testing.T) {
 	_, after := scoreIsolation(getStores([]uint64{1111, 1121, 1131, 2111, 2121, 2131}), labels, 2)
 	require.Equal(t, before.collidingPairs, after.collidingPairs)
 	require.False(t, after.preserves(before))
+}
+
+func TestRequiredIsolationGroupsWithMissingLabels(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		locations []string
+		groups    int
+	}{
+		{"unlabeled rack in another zone", []string{"A/1", "A/2", "B/"}, 3},
+		{"unlabeled racks across zones", []string{"A/", "B/"}, 2},
+		{"unlabeled zone", []string{"A/1", "A/2", "/"}, 2},
+		{"racks without zones", []string{"/1", "/2"}, 1},
+		{"case-insensitive prefixes", []string{"A/Σ", "a/ς", "A/", "B/Σ"}, 2},
+		{"no stores", nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stores := make([]*core.StoreInfo, 0, len(tc.locations))
+			for i, location := range tc.locations {
+				zone, rack, _ := strings.Cut(location, "/")
+				stores = append(stores, core.NewStoreInfoWithLabel(uint64(i+1), map[string]string{"zone": zone, "rack": rack}))
+			}
+
+			labels := []string{"zone", "rack"}
+			_, isolation := scoreIsolation(stores, labels, len(labels))
+			require.Equal(t, tc.groups, isolation.distinctGroups)
+			slices.Reverse(stores)
+			_, reversed := scoreIsolation(stores, labels, len(labels))
+			require.Equal(t, isolation, reversed)
+		})
+	}
 }
 
 func TestFitRegionLargePeerSets(t *testing.T) {

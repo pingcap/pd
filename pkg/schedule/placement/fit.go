@@ -754,7 +754,6 @@ func isolationStoreScore(srcStoreID uint64, dstStore *core.StoreInfo, stores []*
 	}
 	for i, store := range stores {
 		store = storeAfterReplacement(store)
-		newGroup := prefixLen > 0
 		for _, other := range stores[i+1:] {
 			other = storeAfterReplacement(other)
 			index := store.CompareLocation(other, labels)
@@ -763,27 +762,46 @@ func isolationStoreScore(srcStoreID uint64, dstStore *core.StoreInfo, stores []*
 			}
 			if prefixLen > 0 && (index < 0 || index >= prefixLen) {
 				isolation.collidingPairs++
-				// Missing labels can overlap several groups. Count equal prefixes
-				// so that group counts do not depend on peer order.
-				if newGroup && sameLocationPrefix(store, other, labels[:prefixLen]) {
-					newGroup = false
-				}
 			}
 		}
-		if newGroup {
-			isolation.distinctGroups++
+	}
+	if prefixLen > 0 {
+		// Partition a copy to preserve the alignment between stores and peers.
+		var storeBuffer [8]*core.StoreInfo
+		isolationStores := slices.Grow(storeBuffer[:0], len(stores))
+		for _, store := range stores {
+			isolationStores = append(isolationStores, storeAfterReplacement(store))
 		}
+		isolation.distinctGroups = countIsolationGroups(isolationStores, labels[:prefixLen])
 	}
 	return score, isolation
 }
 
-func sameLocationPrefix(a, b *core.StoreInfo, labels []string) bool {
-	for _, label := range labels {
-		if !strings.EqualFold(a.GetLabelValue(label), b.GetLabelValue(label)) {
-			return false
-		}
+// countIsolationGroups partitions stores in place by the known values at each
+// level. Stores missing a label can share any known group at that level. If
+// every store in the current group is missing the label, they establish one group.
+func countIsolationGroups(stores []*core.StoreInfo, labels []string) int {
+	if len(stores) <= 1 || len(labels) == 0 {
+		return min(len(stores), 1)
 	}
-	return true
+	groups := 0
+	for len(stores) > 0 {
+		value := stores[0].GetLabelValue(labels[0])
+		if value == "" {
+			stores = stores[1:]
+			continue
+		}
+		end := 1
+		for i := 1; i < len(stores); i++ {
+			if strings.EqualFold(value, stores[i].GetLabelValue(labels[0])) {
+				stores[end], stores[i] = stores[i], stores[end]
+				end++
+			}
+		}
+		groups += countIsolationGroups(stores[:end], labels[1:])
+		stores = stores[end:]
+	}
+	return max(1, groups)
 }
 
 func needIsolation(rules []*Rule) bool {
