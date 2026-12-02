@@ -39,7 +39,7 @@ const (
 	// columnarSyncReportRetention is how long a seen (store, report) stays
 	// accepted after the last time this process saw it. Aggregate does not
 	// clear it. A replay after this quiet period is added again.
-	columnarSyncReportRetention = 15 * time.Minute
+	columnarSyncReportRetention = time.Minute
 	columnarSyncReportIDLen     = 16
 )
 

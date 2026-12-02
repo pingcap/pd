@@ -87,19 +87,19 @@ func TestColumnarSyncRetentionRefreshesFromLastSight(t *testing.T) {
 	writer.RegisterCollector(collector)
 
 	HandleColumnarSyncReport(writer, 1, columnarReport(1, columnarStat(7, 100)))
-	now = start.Add(14 * time.Minute)
+	now = start.Add(columnarSyncReportRetention / 2)
 	HandleColumnarSyncReport(writer, 1, columnarReport(1, columnarStat(7, 100)))
 	expireAt, ok := collector.acceptedUntil(1, reportID(1))
 	re.True(ok)
 	re.Equal(now.Add(columnarSyncReportRetention), expireAt)
 
 	// Still inside the refreshed window, so this is not a second add.
-	now = start.Add(28 * time.Minute)
+	now = now.Add(columnarSyncReportRetention / 2)
 	HandleColumnarSyncReport(writer, 1, columnarReport(1, columnarStat(7, 100)))
 	re.Equal(uint64(100), recordBytes(t, collector.Aggregate(), "ks"))
 
 	// Quiet for the full retention after the last sight. The same id is new again.
-	now = start.Add(28*time.Minute + columnarSyncReportRetention)
+	now = now.Add(columnarSyncReportRetention)
 	HandleColumnarSyncReport(writer, 1, columnarReport(1, columnarStat(7, 100)))
 	re.Equal(uint64(100), recordBytes(t, collector.Aggregate(), "ks"))
 }
