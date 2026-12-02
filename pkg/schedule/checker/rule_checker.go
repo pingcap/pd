@@ -378,11 +378,15 @@ func (c *RuleChecker) fixLooseMatchPeer(region *core.RegionInfo, fit *placement.
 				newFit := fitWithLeader(withoutOrphan, candidate)
 				return newFit.IsSatisfied() && newFit.PreservesRuleFits(getBaselineFit(), region, candidate)
 			}
-			if c.findLeader(withoutOrphan, rf.Rule, peer, canTransferAfterRemoval) != nil {
+			if target := c.findLeader(withoutOrphan, rf.Rule, peer, canTransferAfterRemoval); target != nil {
+				leaderStoreID := region.GetLeader().GetStoreId()
+				if orphan.GetId() == region.GetLeader().GetId() {
+					leaderStoreID = target.GetStoreId()
+				}
 				ruleCheckerRemoveOrphanPeerCounter.Inc()
 				return operator.NewBuilder("remove-orphan-peer", c.cluster, region).
 					RemovePeer(orphan.GetStoreId()).
-					SetLeader(region.GetLeader().GetStoreId()).
+					SetLeader(leaderStoreID).
 					Build(0)
 			}
 		}
@@ -465,7 +469,7 @@ func (c *RuleChecker) fixLooseMatchPeer(region *core.RegionInfo, fit *placement.
 }
 
 func (c *RuleChecker) canRemoveOrphanBeforeLeaderTransfer(region *core.RegionInfo, orphan *metapb.Peer) bool {
-	if c.cluster.GetStore(orphan.GetStoreId()) == nil || orphan.GetId() == region.GetLeader().GetId() || core.IsInJointState(region.GetPeers()...) {
+	if c.cluster.GetStore(orphan.GetStoreId()) == nil || core.IsInJointState(region.GetPeers()...) {
 		return false
 	}
 

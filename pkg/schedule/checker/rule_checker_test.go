@@ -965,6 +965,48 @@ func (suite *ruleCheckerTestSuite) checkOrphanLeaderRepair(region *core.RegionIn
 	suite.checkRuleRepairComplete(after)
 }
 
+func (suite *ruleCheckerTestSuite) TestFixLeaderRoleWhenLeaderIsOrphan() {
+	for i, zone := range []string{"a", "a", "c", "b"} {
+		suite.cluster.AddLabelsStore(uint64(i+1), 1, map[string]string{"zone": zone})
+	}
+	suite.setOrderedRules("1/leader/zone=c/", "1/follower/zone=a/", "1/follower/zone=b/")
+	for _, useJointConsensus := range []bool{false, true} {
+		suite.Run(fmt.Sprintf("joint-consensus=%t", useJointConsensus), func() {
+			re := suite.Require()
+			suite.cluster.SetEnableUseJointConsensus(useJointConsensus)
+			region := suite.cluster.AddLeaderRegion(1, 1, 2, 4)
+			oldLeader := region.GetLeader()
+			re.Less(oldLeader.GetId(), region.GetStorePeer(2).GetId())
+
+			add := suite.ruleOperator(region, "add-rule-peer")
+			operatorutil.CheckAddPeer(re, add, 0, 3)
+			operator.ApplyOperator(suite.cluster, add)
+			region = suite.cluster.GetRegion(1)
+			re.Len(region.GetVoters(), 4)
+			target := region.GetStoreVoter(3)
+			re.NotNil(target)
+			before := suite.fit(region)
+			suite.checkFitPeers(region, before.OrphanPeers, 1)
+			suite.checkFitPeers(region, before.RuleFits[0].PeersWithDifferentRole, 3)
+			suite.checkFitPeers(region, before.RuleFits[1].Peers, 2)
+			suite.checkFitPeers(region, before.RuleFits[2].Peers, 4)
+			transferOnly := suite.fit(region.Clone(core.WithLeader(target)))
+			suite.checkFitPeers(region, transferOnly.OrphanPeers, 2)
+			re.False(transferOnly.KeepsHealthyPeersMatched(before, region, target))
+
+			repair := suite.ruleOperator(region, "remove-orphan-peer")
+			re.Equal(2, repair.Len())
+			re.Equal(operator.TransferLeader{FromStore: 1, ToStore: 3}, repair.Step(0))
+			re.Equal(operator.RemovePeer{FromStore: 1, PeerID: oldLeader.GetId()}, repair.Step(1))
+			operator.ApplyOperator(suite.cluster, repair)
+			after := suite.cluster.GetRegion(1)
+			re.Equal(target, after.GetLeader())
+			re.ElementsMatch([]*metapb.Peer{region.GetStorePeer(2), target, region.GetStorePeer(4)}, after.GetVoters())
+			suite.checkRuleRepairComplete(after)
+		})
+	}
+}
+
 func (suite *ruleCheckerTestSuite) TestFixLeaderRuleFittedToLearner() {
 	suite.addRuleStores(1, 2, 3, 4)
 	base := suite.cluster.MockRegionInfo(1, 0, []uint64{1, 2, 3, 4}, nil, nil)
