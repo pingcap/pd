@@ -299,7 +299,7 @@ func (suite *balanceLeaderSchedulerTestSuite) TestTransferLeaderOut() {
 	}
 }
 
-func TestBalanceLeaderWithUnhealthyPeers(t *testing.T) {
+func TestBalanceLeaderWithDisconnectedPeers(t *testing.T) {
 	for _, unhealthy := range []struct {
 		name   string
 		option func(...*metapb.Peer) core.RegionCreateOption
@@ -347,15 +347,29 @@ func TestBalanceLeaderWithUnhealthyPeers(t *testing.T) {
 						return lb.transferLeaderIn(solver, nil)
 					}
 
+					// Keep filtering unhealthy peers on stores that still send heartbeats.
+					tc.PutRegion(region.Clone(unhealthy.option(peer3)))
+					re.Nil(transfer())
+					ops, _ := lb.Schedule(tc, false)
+					re.Empty(ops)
+					tc.SetStoreLastHeartbeatInterval(3, time.Minute)
+
 					// Store 3 has the lowest leader score, but its peer cannot receive a leader.
 					// Both directions must still allow a transfer between healthy peers 1 and 2.
 					tc.PutRegion(region.Clone(unhealthy.option(peer3)))
 					op := transfer()
 					re.NotNil(op)
 					operatorutil.CheckTransferLeader(re, op, operator.OpLeader, 1, 2)
-					ops, _ := lb.Schedule(tc, false)
+					ops, _ = lb.Schedule(tc, false)
 					re.Len(ops, 1)
 					operatorutil.CheckTransferLeader(re, ops[0], operator.OpLeader, 1, 2)
+
+					// Resume the conservative policy when the store's heartbeat recovers.
+					tc.SetStoreLastHeartbeatInterval(3, 0)
+					re.Nil(transfer())
+					ops, _ = lb.Schedule(tc, false)
+					re.Empty(ops)
+					tc.SetStoreLastHeartbeatInterval(3, time.Minute)
 
 					// No transfer is possible when both followers are unhealthy.
 					tc.PutRegion(region.Clone(unhealthy.option(peer2, peer3)))

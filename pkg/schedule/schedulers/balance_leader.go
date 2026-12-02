@@ -441,7 +441,7 @@ func (s *balanceLeaderScheduler) transferLeaderOut(solver *solver, collector *pl
 		}
 	}
 	solver.Region = filter.SelectOneRegion(solver.RandLeaderRegions(solver.sourceStoreID(), rs),
-		collector, filter.NewAffinityFilter(solver.SchedulerCluster))
+		collector, filter.NewRegionLeaderBalanceFilter(solver.SchedulerCluster), filter.NewAffinityFilter(solver.SchedulerCluster))
 	if solver.Region == nil {
 		log.Debug("store has no leader", zap.String("scheduler", s.GetName()), zap.Uint64("store-id", solver.sourceStoreID()))
 		balanceLeaderNoLeaderRegionCounter.Inc()
@@ -492,7 +492,7 @@ func (s *balanceLeaderScheduler) transferLeaderIn(solver *solver, collector *pla
 		}
 	}
 	solver.Region = filter.SelectOneRegion(solver.RandFollowerRegions(solver.targetStoreID(), rs),
-		nil, filter.NewAffinityFilter(solver.SchedulerCluster))
+		nil, filter.NewRegionLeaderBalanceFilter(solver.SchedulerCluster), filter.NewAffinityFilter(solver.SchedulerCluster))
 	if solver.Region == nil {
 		log.Debug("store has no follower", zap.String("scheduler", s.GetName()), zap.Uint64("store-id", solver.targetStoreID()))
 		balanceLeaderNoFollowerRegionCounter.Inc()
@@ -556,8 +556,8 @@ func (s *balanceLeaderScheduler) createOperator(solver *solver, collector *plan.
 	}
 	solver.Step++
 	defer func() { solver.Step-- }()
-	// The builder rejects unhealthy target peers. Pending or down peers on other
-	// stores do not prevent a leader transfer between healthy peers.
+	// Region selection allows unhealthy peers on disconnected stores, but the
+	// builder still rejects unhealthy target peers.
 	op, err := operator.CreateTransferLeaderOperator(s.GetName(), solver, solver.Region, solver.targetStoreID(), []uint64{}, operator.OpLeader)
 	if err != nil {
 		log.Debug("fail to create balance leader operator", errs.ZapError(err))
