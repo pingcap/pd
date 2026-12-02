@@ -204,26 +204,29 @@ func (suite *balanceLeaderSchedulerTestSuite) TestBalanceLeaderPlacementRules() 
 	orphanRules := []placement.Rule{rule(placement.Leader, 1, "1", "3"), rule(placement.Follower, 1, "2", "3"), rule(placement.Voter, 1, "1", "2", "4")}
 
 	for _, test := range []struct {
-		name                            string
-		source, target, removing, evict uint64
-		checkerFirst                    bool
-		counts                          []int
-		rules                           []placement.Rule
-		followersBefore, followersAfter []uint64
+		name                    string
+		source, target, offline uint64
+		rules                   []placement.Rule
 	}{
-		{"keep the rule checker's leader", 3, 2, 0, 1, true, []int{0, 16, 0}, checkerRules, nil, nil},
-		{"removing leader to store 2", 1, 2, 1, 3, false, []int{16, 0, 0}, followerRules, nil, nil},
-		{"removing leader to store 3", 1, 3, 1, 2, false, []int{16, 0, 0}, followerRules, nil, nil},
-		{"overlapping follower rules", 1, 3, 1, 2, false, []int{16, 0, 0}, overlapRules, []uint64{2, 3}, []uint64{1, 2}},
-		{"healthy orphan", 2, 3, 0, 0, false, []int{0, 16, 4, 8}, orphanRules, nil, nil},
-		{"removing orphan", 2, 3, 4, 0, false, []int{0, 16, 4, 8}, orphanRules, nil, nil},
+		{"keep the rule checker's leader", 3, 2, 0, checkerRules},
+		{"remove leader", 1, 2, 1, followerRules},
+		{"overlapping follower rules", 1, 3, 1, overlapRules},
+		{"healthy orphan", 2, 3, 0, orphanRules},
+		{"removing orphan", 2, 3, 4, orphanRules},
 	} {
 		suite.Run(test.name, func() {
 			re := suite.Require()
-			for i, count := range test.counts {
+			counts := []int{0, 16, 0}
+			if test.source == 1 {
+				counts = []int{16, 0, 0}
+			}
+			if test.source == 2 {
+				counts = []int{0, 16, 4, 8}
+			}
+			for i, count := range counts {
 				store := uint64(i + 1)
 				tc.AddLeaderStore(store, count)
-				tc.SetStoreLabel(store, map[string]string{"store": strconv.FormatUint(store, 10)})
+				tc.SetStoreLabel(store, map[string]string{"store": strconv.Itoa(i + 1)})
 			}
 			rules := make([]*placement.Rule, len(test.rules))
 			for i, rule := range test.rules {
@@ -231,67 +234,48 @@ func (suite *balanceLeaderSchedulerTestSuite) TestBalanceLeaderPlacementRules() 
 				rules[i] = &rule
 			}
 			re.NoError(manager.SetGroupBundle(placement.GroupBundle{ID: placement.DefaultGroupID, Rules: rules}))
-			// Allocate peer IDs in store order to preserve placement fit tie-breaking.
-			region := tc.MockRegionInfo(1, 1, []uint64{2, 3, 4}[:len(test.counts)-1], nil, nil)
+			region := tc.MockRegionInfo(1, 1, []uint64{2, 3, 4}[:len(counts)-1], nil, nil)
 			region = region.Clone(core.WithLeader(region.GetStorePeer(test.source)))
 			tc.PutRegion(region)
-			if test.removing != 0 {
-				tc.SetStoreOffline(test.removing)
-				re.True(tc.GetStore(test.removing).IsRemoving())
-				re.False(tc.GetStore(test.removing).IsDisconnected())
+			if test.offline != 0 {
+				tc.SetStoreOffline(test.offline)
+				re.True(tc.GetStore(test.offline).IsRemoving())
+				re.False(tc.GetStore(test.offline).IsDisconnected())
 			}
-			if test.evict != 0 {
-				tc.SetStoreEvictLeader(test.evict, true)
-			}
-			peer := func(store uint64) []*metapb.Peer { return []*metapb.Peer{region.GetStorePeer(store)} }
-			checkFit := func(candidate *core.RegionInfo, followers []uint64) {
-				fit := manager.FitRegionWithoutCache(tc, candidate)
-				re.True(fit.IsSatisfied())
-				for i, store := range followers {
-					re.Equal(peer(store), fit.RuleFits[i+1].Peers)
-				}
-			}
-			switch {
-			case test.checkerFirst:
-				re.Equal(peer(1), manager.FitRegion(tc, region).RuleFits[1].PeersWithDifferentRole)
+			switch test.source {
+			case 3:
+				tc.SetStoreEvictLeader(1, true)
 				op := ruleChecker.Check(region)
-				operatorutil.CheckTransferLeader(re, op, 0, test.source, test.target)
+				operatorutil.CheckTransferLeader(re, op, 0, 3, 2)
 				after := operator.ApplyOperatorStep(region, op)
 				tc.PutRegion(after)
-				re.True(manager.FitRegion(tc, after).IsSatisfied())
 				re.Empty(suite.schedule())
 				re.Nil(ruleChecker.Check(after))
 				return
-			case test.source == test.removing:
-				checkFit(region, test.followersBefore)
-				if len(test.followersBefore) > 0 {
-					tc.SetStoreOffline(2)
+			case 1:
+				blocked := uint64(3)
+				if test.target == 3 {
+					blocked = 2
+					tc.SetStoreOffline(blocked)
 					re.Empty(suite.schedule())
-					tc.SetStoreUp(2)
+					tc.SetStoreUp(blocked)
 				}
-			default:
-				fit := manager.FitRegionWithoutCache(tc, region)
-				re.Equal(peer(1), fit.RuleFits[0].PeersWithDifferentRole)
-				re.Equal(peer(3), fit.RuleFits[1].Peers)
-				re.Equal(peer(4), fit.OrphanPeers)
-				unsafe := manager.FitRegionWithoutCache(tc, region.Clone(core.WithLeader(region.GetStorePeer(1))))
-				for _, ruleFit := range unsafe.RuleFits {
-					re.True(ruleFit.IsSatisfied())
-				}
-				re.Equal(peer(3), unsafe.OrphanPeers)
+				tc.SetStoreEvictLeader(blocked, true)
 			}
 			ops := suite.schedule()
 			re.Len(ops, 1)
 			operatorutil.CheckTransferLeader(re, ops[0], operator.OpLeader, test.source, test.target)
-			if test.source == test.removing {
-				checkFit(operator.ApplyOperatorStep(region, ops[0]), test.followersAfter)
+			after := operator.ApplyOperatorStep(region, ops[0])
+			if test.source == 1 {
+				re.True(manager.FitRegionWithoutCache(tc, after).IsSatisfied())
 			} else {
 				op := ruleChecker.Check(region)
 				operatorutil.CheckTransferLeader(re, op, 0, test.source, test.target)
 				re.Equal("fix-leader-role", op.Desc())
-				remove := ruleChecker.Check(operator.ApplyOperatorStep(region, op))
+				remove := ruleChecker.Check(after)
 				operatorutil.CheckRemovePeer(re, remove, 4)
 				re.Equal("remove-orphan-peer", remove.Desc())
+				re.NotNil(operator.ApplyOperatorStep(after, remove).GetStorePeer(3))
 			}
 		})
 	}

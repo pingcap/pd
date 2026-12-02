@@ -357,19 +357,14 @@ func (c *RuleChecker) fixLooseMatchPeer(region *core.RegionInfo, fit *placement.
 		var useFallback bool
 		leader := c.findLeader(region, rf.Rule, peer, func(candidate *metapb.Peer) bool {
 			newFit := fitWithLeader(region, candidate)
+			if candidate == peer {
+				var direct bool
+				direct, useFallback = newFit.AllowsLeaderRuleRepair(getBaselineFit(), region, rf.Rule, peer)
+				return direct
+			}
 			leaderFit := newFit.GetRuleFit(candidate.GetId())
-			fixesLeader := leaderFit != nil && leaderFit.Rule == rf.Rule && leaderFit.IsSatisfied()
-			if candidate != peer {
-				return fixesLeader && newFit.PreservesRuleFits(getBaselineFit(), region, candidate)
-			}
-			if !newFit.KeepsHealthyPeersMatched(getBaselineFit(), region, peer) {
-				return false
-			}
-			if fixesLeader && leaderFit.IsIsolationSatisfied() && newFit.PreservesIsolation(getBaselineFit()) {
-				return true
-			}
-			useFallback = newFit.ImprovesRulesBefore(getBaselineFit(), rf.Rule)
-			return false
+			return leaderFit != nil && leaderFit.Rule == rf.Rule && leaderFit.IsSatisfied() &&
+				newFit.PreservesRuleFits(getBaselineFit(), region, candidate)
 		})
 		if leader == nil && len(fit.OrphanPeers) == 1 && c.canRemoveOrphanBeforeLeaderTransfer(region, fit.OrphanPeers[0]) {
 			orphan := fit.OrphanPeers[0]
@@ -397,10 +392,9 @@ func (c *RuleChecker) fixLooseMatchPeer(region *core.RegionInfo, fit *placement.
 			return operator.CreateTransferLeaderOperator("fix-leader-role", c.cluster, region, leader.GetStoreId(), []uint64{}, 0)
 		}
 		store := c.cluster.GetStore(peer.GetStoreId())
-		canPrepareLeader := core.IsLearner(peer) && store != nil && store.IsUp() && !store.IsDisconnected()
-		if !core.IsLearner(peer) && core.IsWitness(peer) {
-			canPrepareLeader = c.allowLeaderStore(store)
-		}
+		learner := core.IsLearner(peer)
+		canPrepareLeader := (learner && store != nil && store.IsUp() && !store.IsDisconnected()) ||
+			(!learner && core.IsWitness(peer) && c.allowLeaderStore(store))
 		if !canPrepareLeader || (rf.Rule.IsWitness && isWitnessEnabled(c.cluster)) {
 			ruleCheckerNotAllowLeaderCounter.Inc()
 			return nil, errs.ErrPeerCannotBeLeader
@@ -487,14 +481,9 @@ func (c *RuleChecker) canRemoveOrphanBeforeLeaderTransfer(region *core.RegionInf
 			surviving++
 		}
 	}
-	oldQuorum := len(voters)/2 + 1
-	newQuorum := oldQuorum
-	if core.IsVoter(orphan) {
-		newQuorum = (len(voters)-1)/2 + 1
-	}
 	// Commit the removal with the old quorum and preserve spare votes while a voter is unavailable.
-	return surviving >= oldQuorum &&
-		(available == len(voters) || surviving-newQuorum >= available-oldQuorum)
+	return surviving >= len(voters)/2+1 &&
+		(surviving == available || len(voters)%2 == 0 || available == len(voters))
 }
 
 func (c *RuleChecker) findLeader(region *core.RegionInfo, rule *placement.Rule, peer *metapb.Peer, acceptsFit func(*metapb.Peer) bool) *metapb.Peer {
