@@ -57,7 +57,7 @@ type tsoServiceProvider interface {
 	getOption() *opt.Option
 	getServiceDiscovery() sd.ServiceDiscovery
 	getConnectionCtxMgr() *cctx.Manager[*tsoStream]
-	scheduleUpdateTSOConnectionCtxs() <-chan struct{}
+	scheduleUpdateTSOConnectionCtxs() *recoveryResult
 }
 
 const dispatcherCheckRPCConcurrencyInterval = time.Second * 5
@@ -263,15 +263,15 @@ tsoBatchLoop:
 				log.Info("[tso] tso stream is not ready")
 				// Match synchronous recovery's timeout ordering without blocking
 				// cancellation or an already-published stream.
-				recoveryDone := provider.scheduleUpdateTSOConnectionCtxs()
+				recovery := provider.scheduleUpdateTSOConnectionCtxs()
 				select {
 				case <-ctx.Done():
 					td.cancelCollectedRequests(tsoBatchController, invalidStreamID, errors.WithStack(ctx.Err()))
 					return
 				case <-updated:
 					continue streamChoosingLoop
-				case <-recoveryDone:
-					if conCtxMgr.Size() > 0 {
+				case <-recovery.done:
+					if recovery.err == nil || conCtxMgr.Size() > 0 {
 						continue streamChoosingLoop
 					}
 				}

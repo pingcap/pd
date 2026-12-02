@@ -109,7 +109,7 @@ func (k *keyspaceGroupSvcDiscovery) update(
 		k.primaryURL = newPrimaryURL
 	}
 	metaChanged = true
-	membersChanged = primarySwitched || !EqualWithoutOrder(k.secondaryURLs, secondaryURLs)
+	membersChanged = primarySwitched || !EqualWithoutOrder(k.urls, urls)
 	if !reflect.DeepEqual(k.secondaryURLs, secondaryURLs) {
 		k.secondaryURLs = secondaryURLs
 	}

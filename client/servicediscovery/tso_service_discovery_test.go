@@ -112,26 +112,32 @@ func TestTSOServiceDiscoveryMemberNotifications(t *testing.T) {
 		observed = discovery.GetBackupURLs()
 	})
 	for _, tc := range []struct {
-		name        string
-		secondaries []string
-		revision    uint64
-		wantCalls   int
-		wantErr     bool
+		name          string
+		secondaries   []string
+		revision      uint64
+		wantCalls     int
+		wantErr       bool
+		noPrimary     bool
+		switchPrimary bool
 	}{
 		{name: "replace-secondary", secondaries: []string{newSecondary}, revision: 2, wantCalls: 1},
 		{name: "unchanged", secondaries: []string{newSecondary}, revision: 3, wantCalls: 1},
 		{name: "add-secondary", secondaries: []string{newSecondary, oldSecondary}, revision: 4, wantCalls: 2},
 		{name: "reordered", secondaries: []string{oldSecondary, newSecondary}, revision: 5, wantCalls: 2},
-		{name: "stale", secondaries: []string{oldSecondary}, revision: 4, wantCalls: 2, wantErr: true},
+		{name: "outside-group", secondaries: []string{oldSecondary, newSecondary}, revision: 6, wantCalls: 2, wantErr: true, noPrimary: true},
+		{name: "group-member", secondaries: []string{oldSecondary, newSecondary}, revision: 6, wantCalls: 2},
+		{name: "primary-switched", secondaries: []string{oldSecondary, newSecondary}, revision: 7, wantCalls: 3, switchPrimary: true},
+		{name: "stale", secondaries: []string{oldSecondary}, revision: 4, wantCalls: 3, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			response = tsopb.FindGroupByKeyspaceIDResponse{
 				Header: &tsopb.ResponseHeader{}, ModRevision: tc.revision,
-				KeyspaceGroup: &tsopb.KeyspaceGroup{Members: []*tsopb.KeyspaceGroupMember{{Address: primary, IsPrimary: true}}},
+				KeyspaceGroup: &tsopb.KeyspaceGroup{Members: []*tsopb.KeyspaceGroupMember{{Address: primary, IsPrimary: !tc.noPrimary && !tc.switchPrimary}}},
 			}
 			for _, url := range tc.secondaries {
-				response.KeyspaceGroup.Members = append(response.KeyspaceGroup.Members, &tsopb.KeyspaceGroupMember{Address: url})
+				response.KeyspaceGroup.Members = append(response.KeyspaceGroup.Members, &tsopb.KeyspaceGroupMember{Address: url, IsPrimary: tc.switchPrimary && url == oldSecondary})
 			}
+			beforeCalls := called
 			err := discovery.updateMemberInner(primary)
 			if tc.wantErr {
 				require.Error(t, err)
@@ -139,7 +145,12 @@ func TestTSOServiceDiscoveryMemberNotifications(t *testing.T) {
 				require.NoError(t, err)
 			}
 			require.Equal(t, tc.wantCalls, called)
-			require.ElementsMatch(t, observed, discovery.GetBackupURLs(), "notify after publishing the secondary snapshot")
+			if called > beforeCalls {
+				require.ElementsMatch(t, observed, discovery.GetBackupURLs(), "notify after publishing the secondary snapshot")
+			}
+			if tc.noPrimary {
+				require.Equal(t, primary, discovery.GetServingURL(), "an outside-group response must preserve the known primary")
+			}
 		})
 	}
 }
