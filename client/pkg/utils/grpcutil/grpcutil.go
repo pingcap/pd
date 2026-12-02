@@ -46,17 +46,7 @@ const (
 	ForwardMetadataKey = "pd-forwarded-host"
 	// FollowerHandleMetadataKey is used to mark the permit of follower handle.
 	FollowerHandleMetadataKey = "pd-allow-follower-handle"
-	// WatchCompactionRecoveryMetadataKey marks consumers that reload a snapshot
-	// after DATA_COMPACTED. Other consumers keep their continuous subscription.
-	WatchCompactionRecoveryMetadataKey = "pd-watch-compaction-recovery"
 )
-
-// WithWatchCompactionRecovery allows PD to pause a slow watch and replay it.
-// The caller must reload its snapshot after compaction and resume after that
-// snapshot's revision. Updating the revision alone can permanently miss changes.
-func WithWatchCompactionRecovery(ctx context.Context) context.Context {
-	return metadata.AppendToOutgoingContext(ctx, WatchCompactionRecoveryMetadataKey, "true")
-}
 
 // UnaryBackofferInterceptor is a gRPC interceptor that adds a backoffer to the call.
 func UnaryBackofferInterceptor() grpc.UnaryClientInterceptor {

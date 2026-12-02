@@ -107,6 +107,8 @@ type RPCClient interface {
 	// StoreGlobalConfig set the config from etcd
 	StoreGlobalConfig(ctx context.Context, configPath string, items []GlobalConfigItem) error
 	// WatchGlobalConfig returns a stream with all global config and updates
+	// The channel closes if its buffer fills. Reload with LoadGlobalConfig before
+	// restarting a closed watch to reconcile missed updates and deletions.
 	WatchGlobalConfig(ctx context.Context, configPath string, revision int64) (chan []GlobalConfigItem, error)
 
 	// GetExternalTimestamp returns external timestamp
@@ -1437,10 +1439,10 @@ func (c *client) WatchGlobalConfig(ctx context.Context, configPath string, revis
 	// TODO: Add retry mechanism
 	// register watch components there
 	globalConfigWatcherCh := make(chan []GlobalConfigItem, 16)
-	ctx, cancel := context.WithTimeout(ctx, c.inner.option.Timeout)
-	defer cancel()
+	ctx, cancel := context.WithCancel(ctx)
 	protoClient, ctx := c.getClientAndContext(ctx)
 	if protoClient == nil {
+		cancel()
 		return nil, errs.ErrClientGetProtoClient
 	}
 	res, err := protoClient.WatchGlobalConfig(ctx, &pdpb.WatchGlobalConfigRequest{
@@ -1448,11 +1450,13 @@ func (c *client) WatchGlobalConfig(ctx context.Context, configPath string, revis
 		Revision:   revision,
 	})
 	if err != nil {
+		cancel()
 		close(globalConfigWatcherCh)
 		return nil, err
 	}
 	go func() {
 		defer func() {
+			cancel()
 			close(globalConfigWatcherCh)
 			if r := recover(); r != nil {
 				log.Error("[pd] panic in client `WatchGlobalConfig`", zap.Any("error", r))
@@ -1478,6 +1482,9 @@ func (c *client) WatchGlobalConfig(ctx context.Context, configPath string, revis
 			case <-ctx.Done():
 				return
 			case globalConfigWatcherCh <- arr:
+			default:
+				log.Warn("global config watch consumer is too slow, closing stream")
+				return
 			}
 		}
 	}()

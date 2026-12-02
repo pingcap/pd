@@ -33,14 +33,12 @@ import (
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/kvproto/pkg/meta_storagepb"
 
 	bs "github.com/tikv/pd/pkg/basicserver"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
-	"github.com/tikv/pd/pkg/utils/grpcutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 )
@@ -71,7 +69,6 @@ func newWatchTestService(t *testing.T, timeout time.Duration) (*Service, context
 	t.Cleanup(cleanup)
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	t.Cleanup(cancel)
-	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs(grpcutil.WatchCompactionRecoveryMetadataKey, "true"))
 	return &Service{ctx: ctx, manager: &Manager{srv: &watchServingServer{}, client: client}}, ctx
 }
 
@@ -114,21 +111,14 @@ func TestWatchResumesAfterConnectionLoss(t *testing.T) {
 		name      string
 		history   bool
 		compacted bool
-		legacy    bool
 	}{
 		{name: "before first event"},
 		{name: "between historical batches", history: true},
 		{name: "compacted while disconnected", compacted: true},
-		{name: "legacy before first event", legacy: true},
-		{name: "legacy between historical batches", history: true, legacy: true},
-		{name: "legacy compacted while disconnected", compacted: true, legacy: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			re := require.New(t)
 			service, ctx := newWatchTestService(t, 30*time.Second)
-			if tc.legacy {
-				ctx = metadata.NewIncomingContext(ctx, nil)
-			}
 			client := service.manager.client
 			var revisions []int64
 			write := func() {
@@ -145,9 +135,11 @@ func TestWatchResumesAfterConnectionLoss(t *testing.T) {
 				}
 				startRevision = revisions[0]
 			}
+			var seedRevision int64
 			if startRevision == 0 {
-				_, err := client.Put(ctx, "/ms/watch/reconnect/a", "existing")
+				seed, err := client.Put(ctx, "/ms/watch/reconnect/a", "existing")
 				re.NoError(err)
+				seedRevision = seed.Header.Revision
 			}
 			resume := make(chan struct{})
 			observed := make(chan *etcdserverpb.WatchResponse, 1)
@@ -195,7 +187,12 @@ func TestWatchResumesAfterConnectionLoss(t *testing.T) {
 					if response.Header.GetError() != nil {
 						compacted = response
 					}
-					events = append(events, response.Events...)
+					for _, event := range response.Events {
+						// A native watch starting at zero may replay the seed on reconnect.
+						if event.Kv.ModRevision > seedRevision {
+							events = append(events, event)
+						}
+					}
 					if len(events) == expectedEvents {
 						return completed
 					}
@@ -286,21 +283,17 @@ func TestWatchPreservesRevisionAndPreviousValue(t *testing.T) {
 }
 
 func TestWatchSlowConsumerPreservesEvents(t *testing.T) {
-	for _, mode := range []string{"replay", "replay compacted", "legacy compacted"} {
+	for _, mode := range []string{"normal", "compacted"} {
 		t.Run(mode, func(t *testing.T) {
 			re := require.New(t)
 			service, ctx := newWatchTestService(t, 30*time.Second)
-			legacy := mode == "legacy compacted"
-			compacted := mode != "replay"
-			if legacy {
-				ctx = metadata.NewIncomingContext(ctx, nil)
-			}
+			compacted := mode == "compacted"
 			client := service.manager.client
 			var streams atomic.Int64
-			paused := make(chan struct{})
+			canceled := make(chan struct{})
 			const watchers, slowWatchers, updates = 32, 16, 256
 			upstreamCaughtUp := make(chan struct{}, watchers)
-			var pauseOnce sync.Once
+			var cancelOnce sync.Once
 			watchClient, err := clientv3.New(clientv3.Config{
 				Endpoints: client.Endpoints(), DialTimeout: 5 * time.Second,
 				DialOptions: []grpc.DialOption{grpc.WithChainStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, conn *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
@@ -310,14 +303,12 @@ func TestWatchSlowConsumerPreservesEvents(t *testing.T) {
 					}
 					streams.Add(1)
 					return &observedWatchStream{ClientStream: stream, observe: func(response *etcdserverpb.WatchResponse) {
-						if response.Canceled && response.WatchId < 16 {
-							pauseOnce.Do(func() { close(paused) })
+						if response.Canceled && response.WatchId < slowWatchers {
+							cancelOnce.Do(func() { close(canceled) })
 						}
-						if legacy {
-							for _, event := range response.Events {
-								if string(event.Kv.Value) == strconv.Itoa(updates-1) {
-									upstreamCaughtUp <- struct{}{}
-								}
+						for _, event := range response.Events {
+							if string(event.Kv.Value) == strconv.Itoa(updates-1) {
+								upstreamCaughtUp <- struct{}{}
 							}
 						}
 					}}, nil
@@ -333,15 +324,11 @@ func TestWatchSlowConsumerPreservesEvents(t *testing.T) {
 			var release sync.Once
 			defer release.Do(func() { close(released) })
 			completed := errors.New("received all updates")
-			compactedResponses := make([]*meta_storagepb.WatchResponse, slowWatchers)
 			events := make([][]*meta_storagepb.Event, watchers)
 			results := make(chan error, watchers)
 			start := func(index int) {
 				go func() {
 					results <- service.Watch(&meta_storagepb.WatchRequest{Key: []byte("/ms/watch/slow"), StartRevision: put.Header.Revision, PrevKv: true}, &metaWatchStream{ctx: ctx, send: func(response *meta_storagepb.WatchResponse) error {
-						if index < slowWatchers && response.Header.GetError() != nil {
-							compactedResponses[index] = response
-						}
 						if len(events[index]) == 0 {
 							started <- struct{}{}
 							if index < slowWatchers {
@@ -375,25 +362,20 @@ func TestWatchSlowConsumerPreservesEvents(t *testing.T) {
 				_, err := client.Put(ctx, "/ms/watch/slow", strconv.Itoa(i))
 				re.NoError(err)
 			}
-			if legacy {
-				// Compaction cannot invalidate events already buffered by the native client.
-				for range watchers {
-					receiveWatch(t, ctx, upstreamCaughtUp)
-				}
-				select {
-				case <-paused:
-					t.Fatal("legacy subscription was canceled under backpressure")
-				default:
-				}
-			} else {
-				receiveWatch(t, ctx, paused)
+			// Compaction cannot invalidate events already buffered by the native client.
+			for range watchers {
+				receiveWatch(t, ctx, upstreamCaughtUp)
+			}
+			select {
+			case <-canceled:
+				t.Fatal("native subscription was canceled under backpressure")
+			default:
 			}
 			for range watchers - slowWatchers {
 				index := receiveWatch(t, ctx, caughtUp)
 				re.GreaterOrEqual(index, slowWatchers, "healthy senders must catch up while slow senders are blocked")
 			}
-			re.Equal(int64(1), streams.Load(), "pausing one watch must not close the shared RPC")
-			remaining := watchers
+			re.Equal(int64(1), streams.Load(), "slow watches must not interrupt the shared RPC")
 			if compacted {
 				current, err := client.Get(ctx, "/ms/watch/slow")
 				re.NoError(err)
@@ -401,34 +383,18 @@ func TestWatchSlowConsumerPreservesEvents(t *testing.T) {
 				re.NoError(err)
 			}
 			release.Do(func() { close(released) })
-			if compacted && !legacy {
-				for range slowWatchers {
-					err := receiveWatch(t, ctx, results)
-					re.ErrorIs(err, rpctypes.ErrCompacted)
-				}
-				remaining -= slowWatchers
-			} else {
-				for range slowWatchers {
-					index := receiveWatch(t, ctx, caughtUp)
-					re.Less(index, slowWatchers)
-				}
+			for range slowWatchers {
+				index := receiveWatch(t, ctx, caughtUp)
+				re.Less(index, slowWatchers)
 			}
 			_, err = client.Put(ctx, "/ms/watch/slow", strconv.Itoa(updates))
 			re.NoError(err)
-			for range remaining {
+			for range watchers {
 				err := receiveWatch(t, ctx, results)
 				re.ErrorIs(err, completed)
 			}
-			for index, received := range events {
-				if compacted && !legacy && index < slowWatchers {
-					response := compactedResponses[index]
-					re.NotNil(response)
-					re.Equal(meta_storagepb.ErrorType_DATA_COMPACTED, response.Header.GetError().GetType())
-					re.NotEmpty(received)
-					re.Less(len(received), updates+1)
-				} else {
-					re.Len(received, updates+1)
-				}
+			for _, received := range events {
+				re.Len(received, updates+1)
 				for i, event := range received {
 					re.Equal(strconv.Itoa(i), string(event.Kv.Value))
 					if i > 0 {

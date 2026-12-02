@@ -27,6 +27,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/meta_storagepb"
 	"github.com/pingcap/log"
@@ -35,7 +36,6 @@ import (
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mcs/registry"
 	"github.com/tikv/pd/pkg/utils/apiutil"
-	"github.com/tikv/pd/pkg/utils/grpcutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 )
 
@@ -149,12 +149,15 @@ func (s *Service) Watch(req *meta_storagepb.WatchRequest, server meta_storagepb.
 	}
 	ctx, cancel := context.WithCancel(server.Context())
 	defer cancel()
-	stop := context.AfterFunc(s.ctx, cancel)
-	defer stop()
+	var options []clientv3.OpOption
 	key := string(req.GetKey())
-	startRevision := req.GetStartRevision()
+	var startRevision int64
+	if endKey := req.GetRangeEnd(); endKey != nil {
+		options = append(options, clientv3.WithRange(string(endKey)))
+	}
 	log.Info("watch request", zap.String("key", key), zap.String("range-end", string(req.GetRangeEnd())), zap.Int64("start-revision", req.GetStartRevision()))
-	if startRevision != 0 {
+	if startRevision = req.GetStartRevision(); startRevision != 0 {
+		options = append(options, clientv3.WithRev(startRevision))
 		failpoint.Inject("watchChannelError", func(val failpoint.Value) {
 			if rev, ok := val.(int); ok && startRevision <= int64(rev) {
 				if _, err := s.manager.client.Compact(s.ctx, int64(rev)); err != nil {
@@ -163,55 +166,65 @@ func (s *Service) Watch(req *meta_storagepb.WatchRequest, server meta_storagepb.
 			}
 		})
 	}
-	cli := s.manager.GetClient()
-	opts := []clientv3.OpOption{clientv3.WithRange(string(req.GetRangeEnd()))}
-	if req.GetPrevKv() {
-		opts = append(opts, clientv3.WithPrevKV())
+	if prevKv := req.GetPrevKv(); prevKv {
+		options = append(options, clientv3.WithPrevKV())
 	}
-	return grpcutil.ForwardEtcdWatch(ctx, cli, key, startRevision, func(res clientv3.WatchResponse, err error) error {
-		if err != nil {
-			log.Warn("watch channel failed", zap.Error(err))
-			var resp meta_storagepb.WatchResponse
-			if startRevision < res.CompactRevision {
-				resp.Header = wrapErrorAndRevision(res.Header.GetRevision(), meta_storagepb.ErrorType_DATA_COMPACTED,
-					fmt.Sprintf("required watch revision: %d is smaller than current compact/min revision %d.", startRevision, res.CompactRevision))
-				resp.CompactRevision = res.CompactRevision
-			} else {
-				resp.Header = wrapErrorAndRevision(res.Header.GetRevision(), meta_storagepb.ErrorType_UNKNOWN,
-					fmt.Sprintf("watch channel meet other error %s.", err.Error()))
+	cli := s.manager.GetClient()
+	watchChan := cli.Watch(ctx, key, options...)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-s.ctx.Done():
+			return nil
+		case res, ok := <-watchChan:
+			if !ok {
+				return errors.New("watch channel closed unexpectedly")
 			}
-			if err := server.Send(&resp); err != nil {
-				log.Warn("failed to send watch error response", zap.Error(err))
+			if err := res.Err(); err != nil {
+				log.Warn("watch channel failed", zap.Error(err))
+				var resp meta_storagepb.WatchResponse
+				if startRevision < res.CompactRevision {
+					resp.Header = wrapErrorAndRevision(res.Header.GetRevision(), meta_storagepb.ErrorType_DATA_COMPACTED,
+						fmt.Sprintf("required watch revision: %d is smaller than current compact/min revision %d.", startRevision, res.CompactRevision))
+					resp.CompactRevision = res.CompactRevision
+				} else {
+					resp.Header = wrapErrorAndRevision(res.Header.GetRevision(), meta_storagepb.ErrorType_UNKNOWN,
+						fmt.Sprintf("watch channel meet other error %s.", err.Error()))
+				}
+				if err := server.Send(&resp); err != nil {
+					log.Warn("failed to send watch error response", zap.Error(err))
+					return err
+				}
+				// Err() indicates that this WatchResponse holds a channel-closing error.
 				return err
 			}
-			return err
-		}
 
-		events := make([]*meta_storagepb.Event, len(res.Events))
-		for i, e := range res.Events {
-			event := &meta_storagepb.Event{Kv: &meta_storagepb.KeyValue{
-				Key:            e.Kv.Key,
-				Value:          e.Kv.Value,
-				ModRevision:    e.Kv.ModRevision,
-				CreateRevision: e.Kv.CreateRevision,
-				Version:        e.Kv.Version,
-				Lease:          e.Kv.Lease,
-			}, Type: meta_storagepb.Event_EventType(e.Type)}
-			if e.PrevKv != nil {
-				event.PrevKv = &meta_storagepb.KeyValue{Key: e.PrevKv.Key, Value: e.PrevKv.Value}
+			events := make([]*meta_storagepb.Event, len(res.Events))
+			for i, e := range res.Events {
+				event := &meta_storagepb.Event{Kv: &meta_storagepb.KeyValue{
+					Key:            e.Kv.Key,
+					Value:          e.Kv.Value,
+					ModRevision:    e.Kv.ModRevision,
+					CreateRevision: e.Kv.CreateRevision,
+					Version:        e.Kv.Version,
+					Lease:          e.Kv.Lease,
+				}, Type: meta_storagepb.Event_EventType(e.Type)}
+				if e.PrevKv != nil {
+					event.PrevKv = &meta_storagepb.KeyValue{Key: e.PrevKv.Key, Value: e.PrevKv.Value}
+				}
+				events[i] = event
 			}
-			events[i] = event
-		}
-		if len(events) > 0 {
-			if err := server.Send(&meta_storagepb.WatchResponse{
-				Header: &meta_storagepb.ResponseHeader{ClusterId: keypath.ClusterID(), Revision: res.Header.GetRevision()},
-				Events: events, CompactRevision: res.CompactRevision}); err != nil {
-				log.Warn("failed to send watch response", zap.Error(err))
-				return err
+			if len(events) > 0 {
+				if err := server.Send(&meta_storagepb.WatchResponse{
+					Header: &meta_storagepb.ResponseHeader{ClusterId: keypath.ClusterID(), Revision: res.Header.GetRevision()},
+					Events: events, CompactRevision: res.CompactRevision}); err != nil {
+					log.Warn("failed to send watch response", zap.Error(err))
+					return err
+				}
 			}
 		}
-		return nil
-	}, opts...)
+	}
 }
 
 // Get gets the key-value pair with a given key.

@@ -145,6 +145,7 @@ func (c *innerClient) Watch(ctx context.Context, key []byte, opts ...opt.MetaSto
 	if cli == nil {
 		return nil, errs.ErrClientGetMetaStorageClient
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	res, err := cli.Watch(ctx, &meta_storagepb.WatchRequest{
 		Key:           key,
 		RangeEnd:      options.RangeEnd,
@@ -152,11 +153,13 @@ func (c *innerClient) Watch(ctx context.Context, key []byte, opts ...opt.MetaSto
 		PrevKv:        options.PrevKv,
 	})
 	if err != nil {
+		cancel()
 		close(eventCh)
 		return nil, err
 	}
 	go func() {
 		defer func() {
+			cancel()
 			close(eventCh)
 		}()
 		for {
@@ -182,6 +185,9 @@ func (c *innerClient) Watch(ctx context.Context, key []byte, opts ...opt.MetaSto
 			case <-ctx.Done():
 				return
 			case eventCh <- metaStorageResp:
+			default:
+				log.Warn("watch consumer is too slow, closing stream")
+				return
 			}
 		}
 	}()

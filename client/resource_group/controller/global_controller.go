@@ -39,7 +39,6 @@ import (
 	"github.com/tikv/pd/client/clients/metastorage"
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/opt"
-	"github.com/tikv/pd/client/pkg/utils/grpcutil"
 	"github.com/tikv/pd/client/resource_group/controller/metrics"
 )
 
@@ -176,7 +175,8 @@ type ResourceGroupsController struct {
 		currentRequests []*rmpb.TokenBucketRequest
 	}
 
-	opts []ResourceControlCreateOption
+	opts              []ResourceControlCreateOption
+	requestUnitConfig *RequestUnitConfig
 
 	// a cache for ru config and make concurrency safe.
 	safeRuConfig atomic.Pointer[RUConfig]
@@ -217,6 +217,10 @@ func NewResourceGroupController(
 		tokenResponseChan:     make(chan []*rmpb.TokenBucketResponse, 1),
 		tokenBucketUpdateChan: make(chan *groupCostController, maxNotificationChanLen),
 		opts:                  opts,
+	}
+	if requestUnitConfig != nil {
+		override := *requestUnitConfig
+		controller.requestUnitConfig = &override
 	}
 	for _, opt := range opts {
 		opt(controller)
@@ -334,17 +338,16 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 			}
 		})
 		var watchMetaChannel, watchConfigChannel chan *metastorage.WatchResponse
-		watchCtx := grpcutil.WithWatchCompactionRecovery(c.loopCtx)
 		if !c.ruConfig.isSingleGroupByKeyspace {
 			// Use WithPrevKV() to get the previous key-value pair when get Delete Event.
 			prefix := pd.GroupSettingsPathPrefixBytes(c.keyspaceID)
-			watchMetaChannel, err = c.provider.Watch(watchCtx, prefix, opt.WithPrefix(), opt.WithPrevKV())
+			watchMetaChannel, err = c.provider.Watch(c.loopCtx, prefix, opt.WithPrefix(), opt.WithPrevKV())
 			if err != nil {
 				log.Warn("watch resource group meta failed", zap.Error(err))
 			}
 		}
 
-		watchConfigChannel, err = c.provider.Watch(watchCtx, pd.ControllerConfigPathPrefixBytes, opt.WithRev(cfgRevision))
+		watchConfigChannel, err = c.provider.Watch(c.loopCtx, pd.ControllerConfigPathPrefixBytes, opt.WithRev(cfgRevision))
 		if err != nil {
 			log.Warn("watch resource group config failed", zap.Error(err))
 		}
@@ -368,7 +371,7 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 					revision, err = c.reloadResourceGroupMeta(c.loopCtx)
 					if err == nil {
 						prefix := pd.GroupSettingsPathPrefixBytes(c.keyspaceID)
-						watchMetaChannel, err = c.provider.Watch(watchCtx, prefix, opt.WithPrefix(), opt.WithPrevKV(), opt.WithRev(revision+1))
+						watchMetaChannel, err = c.provider.Watch(c.loopCtx, prefix, opt.WithPrefix(), opt.WithPrevKV(), opt.WithRev(revision+1))
 					}
 					if err != nil {
 						log.Warn("watch resource group meta failed", zap.Error(err))
@@ -384,7 +387,7 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 					config, revision, err = loadServerConfig(c.loopCtx, c.provider)
 					if err == nil {
 						c.applyConfig(config)
-						watchConfigChannel, err = c.provider.Watch(watchCtx, pd.ControllerConfigPathPrefixBytes, opt.WithRev(revision+1))
+						watchConfigChannel, err = c.provider.Watch(c.loopCtx, pd.ControllerConfigPathPrefixBytes, opt.WithRev(revision+1))
 					}
 					if err != nil {
 						log.Warn("watch resource group config failed", zap.Error(err))
@@ -518,6 +521,9 @@ func (c *ResourceGroupsController) reloadResourceGroupMeta(ctx context.Context) 
 }
 
 func (c *ResourceGroupsController) applyConfig(config *Config) {
+	if c.requestUnitConfig != nil {
+		config.RequestUnit = *c.requestUnitConfig
+	}
 	config.Adjust()
 	c.ruConfig = GenerateRUConfig(config)
 	// Preserve deployment-specific options when the server config is reloaded.

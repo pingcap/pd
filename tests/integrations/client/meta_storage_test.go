@@ -16,17 +16,22 @@ package client_test
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/kvproto/pkg/meta_storagepb"
 
+	pd "github.com/tikv/pd/client"
+	"github.com/tikv/pd/client/opt"
+	"github.com/tikv/pd/client/pkg/caller"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/utils/grpcutil"
@@ -34,6 +39,80 @@ import (
 	"github.com/tikv/pd/pkg/utils/typeutil"
 	"github.com/tikv/pd/tests"
 )
+
+func newWatchTestSDK(t *testing.T, endpoints []string) (pd.Client, <-chan context.Context) {
+	t.Helper()
+	rpcContexts := make(chan context.Context, 2)
+	cli, err := pd.NewClientWithContext(t.Context(), caller.TestComponent, endpoints, pd.SecurityOption{},
+		opt.WithGRPCDialOptions(grpc.WithChainStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, conn *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+			stream, err := streamer(ctx, desc, conn, method, opts...)
+			if err == nil && (method == "/meta_storagepb.MetaStorage/Watch" || method == "/pdpb.PD/WatchGlobalConfig") {
+				rpcContexts <- ctx
+			}
+			return stream, err
+		})))
+	require.NoError(t, err)
+	t.Cleanup(cli.Close)
+	return cli, rpcContexts
+}
+
+func TestMetaStorageClientSlowConsumer(t *testing.T) {
+	re := require.New(t)
+	_, etcd := newMetaStorageTestClient(t)
+	cli, rpcContexts := newWatchTestSDK(t, etcd.Endpoints())
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	key := []byte("/tidb/br-stream/sdk-slow")
+	seed, err := cli.Put(ctx, key, []byte("0"))
+	re.NoError(err)
+	events, err := cli.Watch(ctx, key, opt.WithRev(seed.Header.Revision))
+	re.NoError(err)
+	var rpcCtx context.Context
+	select {
+	case rpcCtx = <-rpcContexts:
+	case <-ctx.Done():
+		t.Fatal("watch RPC did not start")
+	}
+	// Wait after each write so each update occupies one response in the buffer.
+	for i := range cap(events) {
+		if i > 0 {
+			_, err = cli.Put(ctx, key, []byte(strconv.Itoa(i)))
+			re.NoError(err)
+		}
+		re.Eventually(func() bool { return len(events) == i+1 }, 5*time.Second, time.Millisecond)
+	}
+	_, err = cli.Put(ctx, key, []byte("overflow"))
+	re.NoError(err)
+	select {
+	case <-rpcCtx.Done():
+	case <-ctx.Done():
+		t.Fatal("full receive buffer did not cancel the watch RPC")
+	}
+	count := 0
+	for response := range events {
+		re.Len(response.Events, 1)
+		re.Equal(strconv.Itoa(count), string(response.Events[0].Kv.Value))
+		count++
+	}
+	re.Equal(cap(events), count)
+
+	snapshot, err := cli.Get(ctx, key)
+	re.NoError(err)
+	re.Len(snapshot.Kvs, 1)
+	re.Equal("overflow", string(snapshot.Kvs[0].Value))
+	events, err = cli.Watch(ctx, key, opt.WithRev(snapshot.Header.Revision+1))
+	re.NoError(err)
+	_, err = cli.Put(ctx, key, []byte("resumed"))
+	re.NoError(err)
+	select {
+	case response, ok := <-events:
+		re.True(ok)
+		re.Len(response.Events, 1)
+		re.Equal("resumed", string(response.Events[0].Kv.Value))
+	case <-ctx.Done():
+		t.Fatal("watch did not resume after reloading the snapshot")
+	}
+}
 
 func newMetaStorageTestClient(t *testing.T) (meta_storagepb.MetaStorageClient, *clientv3.Client) {
 	t.Helper()

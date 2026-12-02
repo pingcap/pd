@@ -32,7 +32,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
@@ -128,8 +127,19 @@ func (m *MockResourceGroupProvider) Put(ctx context.Context, key []byte, value [
 }
 
 func TestWatchCompactionReloadsControllerState(t *testing.T) {
-	for _, failReload := range []bool{false, true} {
-		t.Run(fmt.Sprintf("reload failure=%t", failReload), func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		failReload  bool
+		overrideRU  bool
+		emptyConfig bool
+	}{
+		{name: "reload"},
+		{name: "reload retry", failReload: true},
+		{name: "custom RU", overrideRU: true},
+		{name: "custom RU without server config", overrideRU: true, emptyConfig: true},
+		{name: "without server config", emptyConfig: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				re := require.New(t)
 				ctx := t.Context()
@@ -141,22 +151,45 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 					Header: &meta_storagepb.ResponseHeader{Revision: 10},
 					Kvs:    []*meta_storagepb.KeyValue{{Value: initialData}},
 				}
+				if tc.emptyConfig {
+					initialResponse.Kvs = nil
+				}
 				provider.On("Get", mock.Anything, []byte(controllerConfigPath), mock.Anything).Return(initialResponse, nil).Twice()
 				updated := DefaultConfig()
 				updated.RUVersionPolicy = &RUVersionPolicy{Default: 2}
+				updated.RequestUnit.ReadBaseCost = 1.5
 				updatedData, err := json.Marshal(updated)
 				re.NoError(err)
-				provider.On("Get", mock.Anything, []byte(controllerConfigPath), mock.Anything).Return(&meta_storagepb.GetResponse{
+				reloadResponse := &meta_storagepb.GetResponse{
 					Header: &meta_storagepb.ResponseHeader{Revision: 20},
 					Kvs:    []*meta_storagepb.KeyValue{{Value: updatedData}},
-				}, nil).Once()
+				}
+				expectedCost := RequestUnit(updated.RequestUnit.ReadBaseCost)
+				expectedVersion := RUVersion(2)
+				if tc.emptyConfig {
+					reloadResponse.Kvs = nil
+					expectedCost = RequestUnit(initial.RequestUnit.ReadBaseCost)
+					expectedVersion = DefaultRUVersion
+				}
+				provider.On("Get", mock.Anything, []byte(controllerConfigPath), mock.Anything).Return(reloadResponse, nil).Once()
 				provider.On("AcquireTokenBuckets", mock.Anything, mock.Anything).Return([]*rmpb.TokenBucketResponse(nil), nil)
 				group := func(name string, priority uint32) *rmpb.ResourceGroup {
 					return &rmpb.ResourceGroup{Name: name, Mode: rmpb.GroupMode_RUMode, Priority: priority,
 						RUSettings: &rmpb.GroupRequestUnitSettings{RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 1000000}}}}
 				}
-				controller, err := NewResourceGroupController(ctx, 1, provider, nil, constants.NullKeyspaceID)
+				var requestUnitConfig *RequestUnitConfig
+				if tc.overrideRU {
+					customRU := DefaultRequestUnitConfig()
+					customRU.ReadBaseCost = 42.5
+					requestUnitConfig = &customRU
+					expectedCost = 42.5
+				}
+				controller, err := NewResourceGroupController(ctx, 1, provider, requestUnitConfig, constants.NullKeyspaceID)
 				re.NoError(err)
+				if requestUnitConfig != nil {
+					re.Equal(expectedCost, controller.GetConfig().ReadBaseCost)
+					requestUnitConfig.ReadBaseCost = 99
+				}
 				for _, name := range []string{defaultResourceGroupName, "changed", "deleted", "revived"} {
 					provider.On("GetResourceGroup", mock.Anything, name, mock.Anything).Return(group(name, 1), nil)
 					cached, err := controller.tryGetResourceGroupController(ctx, name, false)
@@ -165,7 +198,7 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 						cached.tombstone.Store(true)
 					}
 				}
-				if failReload {
+				if tc.failReload {
 					provider.On("LoadResourceGroups", mock.Anything).Return([]*rmpb.ResourceGroup(nil), int64(0), errors.New("snapshot unavailable")).Once()
 				}
 				provider.On("LoadResourceGroups", mock.Anything).Return([]*rmpb.ResourceGroup{
@@ -184,7 +217,6 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 					})
 				}
 				var metaRevision, configRevision int64
-				var resumedContexts []context.Context
 				captureWatch := func(revision *int64) func(mock.Arguments) {
 					return func(args mock.Arguments) {
 						op := &opt.MetaStorageOp{}
@@ -192,7 +224,6 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 							option(op)
 						}
 						*revision = op.Revision
-						resumedContexts = append(resumedContexts, args.Get(0).(context.Context))
 					}
 				}
 				provider.On("Watch", mock.Anything, prefix, watchOptions(0)).Return(meta, nil).Once()
@@ -209,7 +240,7 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 				synctest.Wait()
 				time.Sleep(watchRetryInterval)
 				synctest.Wait()
-				if failReload {
+				if tc.failReload {
 					cached, ok := controller.loadGroupController("changed")
 					re.True(ok)
 					re.Equal(uint32(1), cached.getMeta().Priority, "failed snapshots must preserve cached state")
@@ -227,13 +258,10 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 				re.True(deleted.tombstone.Load())
 				_, ok = controller.loadGroupController("uncached")
 				re.False(ok, "snapshot reload must preserve lazy cache population")
-				re.Equal(RUVersion(2), controller.GetRUVersion())
+				re.Equal(expectedVersion, controller.GetRUVersion())
+				re.Equal(expectedCost, controller.GetConfig().ReadBaseCost)
 				re.Equal(int64(21), metaRevision)
 				re.Equal(int64(21), configRevision)
-				for _, watchCtx := range resumedContexts {
-					md, _ := metadata.FromOutgoingContext(watchCtx)
-					re.Equal([]string{"true"}, md.Get("pd-watch-compaction-recovery"))
-				}
 				data, err := proto.Marshal(group("changed", 16))
 				re.NoError(err)
 				nextMeta <- &metastorage.WatchResponse{Events: []*meta_storagepb.Event{{
@@ -243,6 +271,15 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 				cached, ok := controller.loadGroupController("changed")
 				re.True(ok)
 				re.Equal(uint32(16), cached.getMeta().Priority, "updates after the snapshot must still apply")
+				nextConfigs <- &metastorage.WatchResponse{Events: []*meta_storagepb.Event{{
+					Type: meta_storagepb.Event_PUT, Kv: &meta_storagepb.KeyValue{Value: updatedData, ModRevision: 21},
+				}}}
+				synctest.Wait()
+				if !tc.overrideRU {
+					expectedCost = RequestUnit(updated.RequestUnit.ReadBaseCost)
+				}
+				re.Equal(expectedCost, controller.GetConfig().ReadBaseCost)
+				re.Equal(RUVersion(2), controller.GetRUVersion())
 				provider.AssertExpectations(t)
 			})
 		})
