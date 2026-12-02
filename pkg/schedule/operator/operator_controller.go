@@ -666,9 +666,22 @@ func (oc *Controller) takeStoreLimit(op *Operator) {
 	}
 }
 
-func (*Controller) ack(op *Operator) {
+func (oc *Controller) ack(op *Operator) {
 	for _, taken := range op.releaseTakenLimits() {
 		taken.limiter.Ack(taken.cost, taken.typ)
+	}
+	if oc.cluster == nil || oc.config == nil {
+		return
+	}
+	// Keep v1 StoreRateLimit buckets synced with config updates on completion
+	// without acking a replaced v2 limiter.
+	opInfluence := NewTotalOpInfluence([]*Operator{op}, oc.cluster)
+	for storeID := range opInfluence.StoresInfluence {
+		for _, v := range storelimit.TypeNameValue {
+			if oc.getOrCreateStoreLimit(storeID, v) == nil {
+				break
+			}
+		}
 	}
 }
 
