@@ -190,12 +190,16 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 					re.Equal(expectedCost, controller.GetConfig().ReadBaseCost)
 					requestUnitConfig.ReadBaseCost = 99
 				}
-				for _, name := range []string{defaultResourceGroupName, "changed", "deleted", "revived"} {
+				for _, name := range []string{defaultResourceGroupName, "changed", "deleted", "revived", "already-deleted"} {
 					provider.On("GetResourceGroup", mock.Anything, name, mock.Anything).Return(group(name, 1), nil)
 					cached, err := controller.tryGetResourceGroupController(ctx, name, false)
 					re.NoError(err)
 					if name == "revived" {
 						cached.tombstone.Store(true)
+					}
+					if name == "already-deleted" {
+						cached.tombstone.Store(true)
+						cached.addRUConsumption(&rmpb.Consumption{RRU: 17})
 					}
 				}
 				if tc.failReload {
@@ -256,6 +260,13 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 				deleted, ok := controller.loadGroupController("deleted")
 				re.True(ok)
 				re.True(deleted.tombstone.Load())
+				alreadyDeleted, ok := controller.loadGroupController("already-deleted")
+				re.True(ok)
+				re.True(alreadyDeleted.tombstone.Load())
+				alreadyDeleted.mu.Lock()
+				pendingRRU := alreadyDeleted.mu.consumption.RRU
+				alreadyDeleted.mu.Unlock()
+				re.Equal(float64(17), pendingRRU, "snapshot reload must preserve unreported tombstone consumption")
 				_, ok = controller.loadGroupController("uncached")
 				re.False(ok, "snapshot reload must preserve lazy cache population")
 				re.Equal(expectedVersion, controller.GetRUVersion())
@@ -503,7 +514,7 @@ func TestTryGetControllerConcurrentCreation(t *testing.T) {
 	ctx := t.Context()
 
 	mockProvider := newMockResourceGroupProvider()
-	controller, err := NewResourceGroupController(ctx, 1, mockProvider, nil, constants.NullKeyspaceID)
+	controller, err := NewResourceGroupController(ctx, 1, mockProvider, nil, constants.NullKeyspaceID, WithMaxWaitDuration(5*time.Second))
 	re.NoError(err)
 	const callers = 32
 	var fetched sync.WaitGroup
@@ -517,6 +528,12 @@ func TestTryGetControllerConcurrentCreation(t *testing.T) {
 		}).
 		Return(group, nil)
 
+	configUpdated := make(chan struct{})
+	go func() {
+		fetched.Wait()
+		controller.applyConfig(DefaultConfig())
+		close(configUpdated)
+	}()
 	results := make(chan *groupCostController, callers)
 	for range callers {
 		go func() {
@@ -528,12 +545,14 @@ func TestTryGetControllerConcurrentCreation(t *testing.T) {
 	for range callers {
 		gcs = append(gcs, <-results)
 	}
+	<-configUpdated
 	// A caller that loses the race must use the registered controller, or
 	// what it records is never reported.
 	registered, ok := controller.loadGroupController("test-group")
 	re.True(ok)
 	for _, gc := range gcs {
 		re.Same(registered, gc)
+		re.Equal(5*time.Second, gc.mainCfg.LTBMaxWaitDuration)
 	}
 }
 

@@ -510,9 +510,9 @@ func (c *ResourceGroupsController) reloadResourceGroupMeta(ctx context.Context) 
 		present[group.GetName()] = struct{}{}
 		c.updateResourceGroupMeta(group)
 	}
-	c.groupsController.Range(func(key, _ any) bool {
+	c.groupsController.Range(func(key, value any) bool {
 		name := key.(string)
-		if _, ok := present[name]; !ok {
+		if _, ok := present[name]; !ok && !value.(*groupCostController).tombstone.Load() {
 			c.tombstoneGroupCostController(name)
 		}
 		return true
@@ -683,7 +683,7 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 	// Initialize the resource group controller.
 	gc, err = newGroupCostController(
 		group,
-		c.ruConfig,
+		c.GetConfig(),
 		c.lowTokenNotifyChan,
 		c.tokenBucketUpdateChan,
 		c.getOrCreateRequestSourceMetricsState(name),
