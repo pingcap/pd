@@ -104,12 +104,9 @@ func (m *mockConfig) GetMetaServiceGroups() map[string]string {
 }
 
 func (suite *keyspaceTestSuite) SetupTest() {
-	suite.ctx, suite.cancel = context.WithCancel(context.Background())
-	suite.bootstrapManager(endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil))
-}
-
-func (suite *keyspaceTestSuite) bootstrapManager(store *endpoint.StorageEndpoint) {
 	re := suite.Require()
+	suite.ctx, suite.cancel = context.WithCancel(context.Background())
+	store := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
 	allocator := mockid.NewIDAllocator()
 	kgm := NewKeyspaceGroupManager(suite.ctx, store, nil)
 	suite.manager = NewKeyspaceManager(suite.ctx, store, nil, allocator, &mockConfig{}, kgm, nil)
@@ -351,12 +348,6 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceWithTransitioningGroup() {
 		re.False(found)
 		checkAssignments(assignments)
 	}
-	checkGroup := func(id uint32, meta *keyspacepb.KeyspaceMeta) {
-		re.Equal(strconv.Itoa(int(id)), meta.GetConfig()[TSOKeyspaceGroupIDKey])
-		actual, err := kgm.GetGroupByKeyspaceID(meta.GetId())
-		re.NoError(err)
-		re.Equal(id, actual)
-	}
 	checkMembers := func(id uint32, members ...uint32) {
 		group, err := kgm.GetKeyspaceGroupByID(id)
 		re.NoError(err)
@@ -400,7 +391,7 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceWithTransitioningGroup() {
 		healthy, err := manager.CreateKeyspace(healthyRequest)
 		re.NoError(err)
 		checkCreateRequest(re, healthyRequest, healthy)
-		checkGroup(healthyID, healthy)
+		re.Equal(strconv.Itoa(int(healthyID)), healthy.GetConfig()[TSOKeyspaceGroupIDKey])
 		checkMembers(healthyID, append([]uint32{healthy.GetId()}, members...)...)
 		checkAssignments(before + 1)
 
@@ -413,7 +404,7 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceWithTransitioningGroup() {
 		re.NoError(err)
 		checkCreateByIDRequest(re, byID, createdByID)
 		for _, meta := range []*keyspacepb.KeyspaceMeta{created, createdByID} {
-			checkGroup(id, meta)
+			re.Equal(strconv.Itoa(int(id)), meta.GetConfig()[TSOKeyspaceGroupIDKey])
 			re.NotNil(regionLabeler.GetLabelRule(getRegionLabelID(meta.GetId())))
 			re.Equal(address, meta.GetConfig()[MetaServiceGroupAddressesKey])
 			loaded, err := manager.LoadKeyspace(meta.GetName())
@@ -425,55 +416,6 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceWithTransitioningGroup() {
 	}
 }
 
-func (suite *keyspaceTestSuite) TestCreateKeyspaceCommitResponseError() {
-	re, manager := suite.Require(), suite.manager
-	storage := manager.store.(*endpoint.StorageEndpoint)
-	store := &keyspaceStorageWithCommitHook{KeyspaceStorage: storage}
-	manager.store = store
-	regionLabeler, err := labeler.NewRegionLabeler(suite.ctx, storage, time.Hour)
-	re.NoError(err)
-	const groupID = constant.DefaultKeyspaceGroupID
-	for i, name := range []string{"enable", "rollback"} {
-		id := uint32(i + 1)
-		meta := &keyspacepb.KeyspaceMeta{
-			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id},
-			Name:     name,
-			State:    keyspacepb.KeyspaceState_DISABLED,
-			Config:   map[string]string{TSOKeyspaceGroupIDKey: "0"},
-		}
-		re.NoError(manager.saveNewKeyspace(meta))
-		state, err := manager.GetKeyspaceStateByID(id)
-		re.NoError(err)
-		re.Equal(keyspacepb.KeyspaceState_DISABLED, state)
-		re.NoError(regionLabeler.SetLabelRule(buildLabelRule(id, txnRegionBound)))
-		store.afterCommit = func() error { return context.DeadlineExceeded }
-		if name == "enable" {
-			enabled, err := manager.enableKeyspaceAndAssignGroup(meta)
-			re.ErrorIs(err, context.DeadlineExceeded)
-			re.Nil(enabled)
-			state, err := manager.GetKeyspaceStateByID(id)
-			re.NoError(err)
-			re.Equal(keyspacepb.KeyspaceState_ENABLED, state)
-			cachedGroupID, err := manager.kgm.GetGroupByKeyspaceID(id)
-			re.NoError(err)
-			re.Equal(groupID, cachedGroupID)
-			group, err := manager.kgm.GetKeyspaceGroupByID(groupID)
-			re.NoError(err)
-			re.Contains(group.Keyspaces, id)
-			manager.rollbackKeyspaceCreation(meta, regionLabeler)
-			re.NotNil(regionLabeler.GetLabelRule(getRegionLabelID(id)))
-		} else {
-			manager.rollbackKeyspaceCreation(meta, regionLabeler)
-			_, err := manager.LoadKeyspaceByID(id)
-			re.ErrorIs(err, errs.ErrKeyspaceNotFound)
-			re.Nil(regionLabeler.GetLabelRule(getRegionLabelID(id)))
-			rule, err := storage.Load(keypath.RegionLabelKeyPath(getRegionLabelID(id)))
-			re.NoError(err)
-			re.Empty(rule)
-		}
-	}
-}
-
 func (suite *keyspaceTestSuite) TestCreateKeyspaceConcurrentWithGroupConfigUpdates() {
 	re := suite.Require()
 	manager := suite.manager
@@ -482,25 +424,20 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceConcurrentWithGroupConfigUpdat
 	initialGroup := moving.GetConfig()[TSOKeyspaceGroupIDKey]
 	re.NoError(manager.kgm.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{{ID: 10, UserKind: endpoint.Basic.String()}}))
 
-	start := make(chan struct{})
 	check := suite.Assert()
 	var workers sync.WaitGroup
+	defer workers.Wait()
 	workers.Go(func() {
-		<-start
-		for _, req := range makeCreateKeyspaceRequests(100) {
-			_, err := manager.CreateKeyspace(req)
-			check.NoError(err)
-		}
-	})
-	workers.Go(func() {
-		<-start
 		for range 100 {
 			for _, groupID := range []string{"10", initialGroup} {
 				check.NoError(suite.updateTSOGroup(moving.GetName(), groupID))
 			}
 		}
 	})
-	close(start)
+	for _, req := range makeCreateKeyspaceRequests(100) {
+		_, err := manager.CreateKeyspace(req)
+		re.NoError(err)
+	}
 	workers.Wait()
 	groupID, err := manager.kgm.GetGroupByKeyspaceID(moving.GetId())
 	re.NoError(err)
@@ -627,16 +564,7 @@ func (suite *keyspaceTestSuite) TestUpdateKeyspaceConfig() {
 	delete(updated.Config, GCManagementType)
 	delete(updated.Config, RegionBoundType)
 	checkMutations(re, nil, updated.Config, mutations)
-}
-
-func (suite *keyspaceTestSuite) updateTSOGroup(name, groupID string) error {
-	_, err := suite.manager.UpdateKeyspaceConfig(name, []*Mutation{{Op: OpPut, Key: TSOKeyspaceGroupIDKey, Value: groupID}})
-	return err
-}
-
-func (suite *keyspaceTestSuite) TestCanonicalizeTSOGroupID() {
-	re := suite.Require()
-	manager := suite.manager
+	// Normalizing a decimal group ID preserves membership, even after a split.
 	kgm := manager.kgm
 	kind := endpoint.Standard.String()
 	re.NoError(kgm.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{{
@@ -647,26 +575,29 @@ func (suite *keyspaceTestSuite) TestCanonicalizeTSOGroupID() {
 	re.NoError(err)
 	re.Equal("8", meta.GetConfig()[TSOKeyspaceGroupIDKey])
 	id := meta.GetId()
-	for _, membership := range []map[uint32][]uint32{{8: {id}}, {8: nil, 9: {id}}} {
+	for _, memberships := range []map[uint32][]uint32{{8: {id}}, {8: nil, 9: {id}}} {
 		meta.Config[TSOKeyspaceGroupIDKey] = "0008"
-		re.NoError(manager.store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
-			return manager.store.SaveKeyspaceMeta(txn, meta)
-		}))
-		if len(membership) == 2 {
+		re.NoError(manager.store.RunInTxn(suite.ctx, func(txn kv.Txn) error { return manager.store.SaveKeyspaceMeta(txn, meta) }))
+		if len(memberships) > 1 {
 			re.NoError(kgm.SplitKeyspaceGroupByID(8, 9, []uint32{id}))
 			re.NoError(kgm.FinishSplitKeyspaceByID(9))
 		}
-		re.NoError(suite.updateTSOGroup(meta.Name, "8"))
-		loaded, err := manager.LoadKeyspace(meta.Name)
+		re.NoError(suite.updateTSOGroup(meta.GetName(), "0008"))
+		loaded, err := manager.LoadKeyspace(meta.GetName())
 		re.NoError(err)
 		meta.Config[TSOKeyspaceGroupIDKey] = "8"
 		re.Equal(meta, loaded)
-		for groupID, keyspaces := range membership {
+		for groupID, keyspaces := range memberships {
 			group, err := kgm.GetKeyspaceGroupByID(groupID)
 			re.NoError(err)
 			re.ElementsMatch(keyspaces, group.Keyspaces)
 		}
 	}
+}
+
+func (suite *keyspaceTestSuite) updateTSOGroup(name, groupID string) error {
+	_, err := suite.manager.UpdateKeyspaceConfig(name, []*Mutation{{Op: OpPut, Key: TSOKeyspaceGroupIDKey, Value: groupID}})
+	return err
 }
 
 func (suite *keyspaceTestSuite) TestUpdateKeyspaceConfigWithPreconditions() {
@@ -750,12 +681,8 @@ func (suite *keyspaceTestSuite) TestUpdateKeyspaceConfigWithPreconditions() {
 
 func (suite *keyspaceTestSuite) TestUpdateKeyspaceState() {
 	re := suite.Require()
-	_, client, cleanup := etcdutil.NewTestEtcdCluster(suite.T(), 1, nil)
-	defer cleanup()
-	storage := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
-	suite.bootstrapManager(storage)
 	manager := suite.manager
-	store := &keyspaceStorageWithCommitHook{KeyspaceStorage: storage}
+	store := &keyspaceStorageWithCommitHook{KeyspaceStorage: manager.store}
 	manager.store = store
 	requests := makeCreateKeyspaceRequests(5)
 	for i, createRequest := range requests {
@@ -801,28 +728,6 @@ func (suite *keyspaceTestSuite) TestUpdateKeyspaceState() {
 		name, err = manager.GetEnabledKeyspaceNameByID(id)
 		re.Error(err)
 		re.Empty(name)
-		if i == 0 {
-			enabled, disabled := keyspacepb.KeyspaceState_ENABLED, keyspacepb.KeyspaceState_DISABLED
-			store.afterCommit = func() error { return context.DeadlineExceeded }
-			failed, err := manager.UpdateKeyspaceStateByID(id, enabled, oldTime+1)
-			re.ErrorIs(err, context.DeadlineExceeded)
-			re.Nil(failed)
-			updated.State, updated.StateChangedAt = enabled, oldTime+1
-			loaded, err := manager.LoadKeyspaceByID(id)
-			re.NoError(err)
-			re.Equal(updated, loaded)
-			state, err := manager.GetKeyspaceStateByID(id)
-			re.NoError(err)
-			re.Equal(enabled, state)
-			retried, err := manager.UpdateKeyspaceStateByID(id, enabled, oldTime+2)
-			re.NoError(err)
-			re.Equal(updated, retried)
-			name, err := manager.GetEnabledKeyspaceNameByID(id)
-			re.NoError(err)
-			re.Equal(createRequest.Name, name)
-			_, err = manager.UpdateKeyspaceStateByID(id, disabled, oldTime)
-			re.NoError(err)
-		}
 		// Archiving a DISABLED keyspace is allowed. Should update StateChangeAt.
 		updated, err = manager.UpdateKeyspaceState(createRequest.Name, keyspacepb.KeyspaceState_ARCHIVED, newTime)
 		re.NoError(err)

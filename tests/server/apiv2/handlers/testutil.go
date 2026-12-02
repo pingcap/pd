@@ -29,6 +29,7 @@ import (
 
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server/apiv2/handlers"
 	"github.com/tikv/pd/tests"
@@ -82,20 +83,20 @@ func sendUpdateStateRequest(re *require.Assertions, server *tests.TestServer, na
 
 // MustCreateKeyspace creates a keyspace with HTTP API.
 func MustCreateKeyspace(re *require.Assertions, server *tests.TestServer, request *handlers.CreateKeyspaceParams) *keyspacepb.KeyspaceMeta {
-	meta := mustPostKeyspace(context.Background(), re, server, &handlers.CreateKeyspaceByIDParams{Name: request.Name, Config: request.Config})
+	meta := mustPostKeyspace(re, server, &handlers.CreateKeyspaceByIDParams{Name: request.Name, Config: request.Config})
 	checkCreateRequest(re, request, meta)
 	return meta
 }
 
 // MustCreateKeyspaceByID creates a keyspace with HTTP API.
 func MustCreateKeyspaceByID(re *require.Assertions, server *tests.TestServer, request *handlers.CreateKeyspaceByIDParams) *keyspacepb.KeyspaceMeta {
-	meta := mustPostKeyspace(context.Background(), re, server, request)
+	meta := mustPostKeyspace(re, server, request)
 	checkCreateByIDRequest(re, request, meta)
 	return meta
 }
 
-func mustPostKeyspace(ctx context.Context, re *require.Assertions, server *tests.TestServer, request *handlers.CreateKeyspaceByIDParams) *keyspacepb.KeyspaceMeta {
-	data, code, err := PostKeyspace(ctx, server, request)
+func mustPostKeyspace(re *require.Assertions, server *tests.TestServer, request *handlers.CreateKeyspaceByIDParams) *keyspacepb.KeyspaceMeta {
+	data, code, err := PostKeyspace(context.Background(), server, request)
 	re.NoError(err)
 	re.Equal(http.StatusOK, code, string(data))
 	var meta handlers.KeyspaceMeta
@@ -115,12 +116,7 @@ func PostKeyspace(ctx context.Context, server *tests.TestServer, request *handle
 	if err != nil {
 		return nil, 0, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
-	if err != nil {
-		return nil, 0, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := tests.TestDialClient.Do(httpReq)
+	resp, err := apiutil.PostJSONWithContext(ctx, tests.TestDialClient, url, data)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -404,21 +400,20 @@ func mustPatchMetaServiceGroupsRawFail(re *require.Assertions, server *tests.Tes
 
 func mustEnableMetaServiceGroup(re *require.Assertions, server *tests.TestServer, groupID string) {
 	enabled := true
-	mustPatchMetaServiceGroupStatus(context.Background(), re, server, groupID, &keyspace.MetaServiceGroupStatusPatch{
+	mustPatchMetaServiceGroupStatus(re, server, groupID, &keyspace.MetaServiceGroupStatusPatch{
 		Enabled: &enabled,
 	})
 }
 
 func mustPatchMetaServiceGroupStatus(
-	ctx context.Context,
 	re *require.Assertions,
 	server *tests.TestServer,
 	groupID string,
 	request *keyspace.MetaServiceGroupStatusPatch,
-) {
+) []*handlers.MetaServiceGroupStatus {
 	data, err := json.Marshal(request)
 	re.NoError(err)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPatch, server.GetAddr()+metaServiceGroupsPrefix+"/"+groupID+"/status", bytes.NewBuffer(data))
+	httpReq, err := http.NewRequest(http.MethodPatch, server.GetAddr()+metaServiceGroupsPrefix+"/"+groupID+"/status", bytes.NewBuffer(data))
 	re.NoError(err)
 	resp, err := tests.TestDialClient.Do(httpReq)
 	re.NoError(err)
@@ -428,6 +423,7 @@ func mustPatchMetaServiceGroupStatus(
 	re.Equal(http.StatusOK, resp.StatusCode, string(data))
 	var groups []*handlers.MetaServiceGroupStatus
 	re.NoError(json.Unmarshal(data, &groups))
+	return groups
 }
 
 // MustRemoveKeyspacesFromGroup removes keyspaces from a keyspace group with HTTP API.

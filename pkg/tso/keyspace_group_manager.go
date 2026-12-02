@@ -1119,12 +1119,7 @@ func (kgm *KeyspaceGroupManager) FindGroupByKeyspaceID(
 	ctx context.Context,
 	keyspaceID uint32,
 ) (*Allocator, *endpoint.KeyspaceGroup, uint32, uint64, error) {
-	curAllocator, curKeyspaceGroup, curKeyspaceGroupID, modRevision, err :=
-		kgm.getKeyspaceGroupMetaWithCheck(ctx, keyspaceID, constant.DefaultKeyspaceGroupID, false)
-	if err != nil {
-		return nil, curKeyspaceGroup, curKeyspaceGroupID, modRevision, err
-	}
-	return curAllocator, curKeyspaceGroup, curKeyspaceGroupID, modRevision, nil
+	return kgm.getKeyspaceGroupMetaWithCheck(ctx, keyspaceID, constant.DefaultKeyspaceGroupID, false)
 }
 
 // GetMember returns the member of the keyspace group serving the given keyspace.

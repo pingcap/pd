@@ -760,7 +760,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestHandleTSORequestWithWrongMembers
 	re, ctx := suite.Require(), suite.ctx
 	mgr := suite.newUniqueKeyspaceGroupManager(1)
 	re.NotNil(mgr)
-	const assigned, invalid, watchID, outOfRange, group uint32 = 101, 102, 103, 108, 7
+	const assigned, watchID, group uint32 = 101, 103, 7
 	const defaultID, configKey = constant.DefaultKeyspaceGroupID, constant.TSOKeyspaceGroupIDKey
 	var reads atomic.Int64
 	var failRead func(context.Context) error
@@ -793,37 +793,33 @@ func (suite *keyspaceGroupManagerTestSuite) TestHandleTSORequestWithWrongMembers
 	}
 	re.Zero(reads.Load())
 
-	// Create keyspace group 0 which contains keyspace 0, 1, 2.
-	err = addKeyspaceGroupAssignment(
-		suite.ctx, suite.etcdClient, uint32(0),
-		[]string{mgr.tsoServiceID.ServiceAddr}, []int{0}, []uint32{0, 1, 2})
-	re.NoError(err)
-
-	err = mgr.Initialize()
-	re.NoError(err)
+	putGroup := func(id uint32, keyspaces ...uint32) {
+		re.NoError(addKeyspaceGroupAssignment(ctx, suite.etcdClient, id,
+			[]string{mgr.tsoServiceID.ServiceAddr}, []int{0}, keyspaces))
+	}
+	putGroup(defaultID, 0, 1, 2)
+	re.NoError(mgr.Initialize())
 
 	// Wait until the keyspace group 0 is ready for serving tso requests.
 	testutil.Eventually(re, func() bool {
-		member, err := mgr.GetMember(0, 0)
-		if err != nil {
-			return false
-		}
-		return member.IsServing()
+		member, err := mgr.GetMember(0, defaultID)
+		return err == nil && member.IsServing()
 	}, testutil.WithWaitFor(5*time.Second), testutil.WithTickInterval(50*time.Millisecond))
 
-	_, keyspaceGroupBelongTo, err := mgr.HandleTSORequest(suite.ctx, 0, 1, 1)
+	_, keyspaceGroupBelongTo, err := mgr.HandleTSORequest(ctx, 0, 1, 1)
 	re.NoError(err)
 	re.Equal(uint32(0), keyspaceGroupBelongTo)
-	_, keyspaceGroupBelongTo, err = mgr.HandleTSORequest(suite.ctx, 100, 1, 1)
+	_, keyspaceGroupBelongTo, err = mgr.HandleTSORequest(ctx, 100, 1, 1)
 	re.Error(err)
 	re.Equal(uint32(1), keyspaceGroupBelongTo)
 
+	configs := map[uint32]map[string]string{
+		assigned: {configKey: "7"}, 102: {configKey: "invalid"},
+		104: nil, 105: {configKey: ""}, 106: {configKey: "0"}, 107: {configKey: "00"},
+		108: {configKey: strconv.FormatUint(uint64(mcs.MaxKeyspaceGroupCountInUse), 10)},
+	}
 	re.NoError(mgr.storage.RunInTxn(ctx, func(txn kv.Txn) error {
-		for id, config := range map[uint32]map[string]string{
-			assigned: {configKey: "7"}, invalid: {configKey: "invalid"},
-			104: nil, 105: {configKey: ""}, 106: {configKey: "0"}, 107: {configKey: "00"},
-			outOfRange: {configKey: strconv.FormatUint(uint64(mcs.MaxKeyspaceGroupCountInUse), 10)},
-		} {
+		for id, config := range configs {
 			meta := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id}, Config: config}
 			if err := mgr.storage.SaveKeyspaceMeta(txn, meta); err != nil {
 				return err
@@ -834,19 +830,14 @@ func (suite *keyspaceGroupManagerTestSuite) TestHandleTSORequestWithWrongMembers
 	_, metaRev, err := mgr.storage.LoadKeyspaceMetaWithRevision(ctx, assigned)
 	re.NoError(err)
 	re.Positive(metaRev)
-	for _, tc := range []struct {
-		id        uint32
-		retryable bool
-	}{
-		{assigned, true}, {invalid, false}, {106, true}, {107, true}, {outOfRange, false},
-	} {
-		_, _, _, revision, findErr := mgr.FindGroupByKeyspaceID(ctx, tc.id)
-		_, _, tsoErr := mgr.HandleTSORequest(ctx, tc.id, defaultID, 1)
+	for id, retryable := range map[uint32]bool{assigned: true, 102: false, 106: true, 107: true, 108: false} {
+		_, _, _, revision, findErr := mgr.FindGroupByKeyspaceID(ctx, id)
+		_, _, tsoErr := mgr.HandleTSORequest(ctx, id, defaultID, 1)
 		re.Less(revision, uint64(metaRev))
 		re.ErrorIs(findErr, errs.ErrKeyspaceNotAssigned)
 		re.NotContains(findErr.Error(), errs.NotServedErr)
 		re.ErrorIs(tsoErr, errs.ErrKeyspaceNotAssigned)
-		re.Equal(tc.retryable, strings.Contains(tsoErr.Error(), errs.NotServedErr), "keyspace %d", tc.id)
+		re.Equal(retryable, strings.Contains(tsoErr.Error(), errs.NotServedErr), "keyspace %d", id)
 	}
 
 	canceled, cancel := context.WithCancel(ctx)
@@ -885,26 +876,19 @@ func (suite *keyspaceGroupManagerTestSuite) TestHandleTSORequestWithWrongMembers
 	checkTSOError(requestCtx, context.DeadlineExceeded, false)
 	re.ErrorIs(requestCtx.Err(), context.DeadlineExceeded)
 
-	putGroup := func(ctx context.Context, ids ...uint32) {
-		re.NoError(addKeyspaceGroupAssignment(ctx, suite.etcdClient, group,
-			[]string{mgr.tsoServiceID.ServiceAddr}, []int{0}, ids))
-	}
-	putGroup(ctx, assigned)
+	putGroup(group, assigned)
 	failRead = nil
 	testutil.Eventually(re, func() bool {
 		mgr.RLock()
 		defer mgr.RUnlock()
-		return mgr.modRevision >= uint64(metaRev)
+		allocator := mgr.allocators[group]
+		return mgr.modRevision >= uint64(metaRev) && allocator != nil && allocator.GetMember().IsServing()
 	})
 	for _, id := range []uint32{106, 107} {
 		_, _, tsoErr := mgr.HandleTSORequest(ctx, id, defaultID, 1)
 		re.ErrorIs(tsoErr, errs.ErrKeyspaceNotAssigned)
 		re.NotContains(tsoErr.Error(), errs.NotServedErr)
 	}
-	testutil.Eventually(re, func() bool {
-		allocator, err := mgr.GetAllocator(group)
-		return err == nil && allocator.GetMember().IsServing()
-	})
 	reads.Store(0)
 	for _, tc := range []struct {
 		id, group uint32
@@ -914,8 +898,8 @@ func (suite *keyspaceGroupManagerTestSuite) TestHandleTSORequestWithWrongMembers
 		{104, defaultID, 2}, {105, defaultID, 2},
 	} {
 		if tc.id == watchID {
-			failRead = func(ctx context.Context) error {
-				putGroup(ctx, assigned, watchID)
+			failRead = func(context.Context) error {
+				putGroup(group, assigned, watchID)
 				testutil.Eventually(re, func() bool {
 					mgr.RLock()
 					defer mgr.RUnlock()

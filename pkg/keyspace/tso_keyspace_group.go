@@ -972,34 +972,6 @@ func (m *GroupManager) GetGroupByKeyspaceID(id uint32) (uint32, error) {
 	return 0, errs.ErrKeyspaceNotInAnyKeyspaceGroup
 }
 
-// removeKeyspaceCreationMembershipTxn stages removal of a failed creation's
-// memberships. Group creation can supply a keyspace list, and a group split
-// or merge can move those keyspaces without changing their config.
-// The caller holds the group write lock until commit and cache publication.
-func (m *GroupManager) removeKeyspaceCreationMembershipTxn(txn kv.Txn, id uint32) ([]*endpoint.KeyspaceGroup, error) {
-	var updated []*endpoint.KeyspaceGroup
-	for _, groups := range m.groups {
-		for _, cached := range groups.GetAll() {
-			if !slices.Contains(cached.Keyspaces, id) {
-				continue
-			}
-			group, err := m.store.LoadKeyspaceGroup(txn, cached.ID)
-			if err != nil {
-				return nil, err
-			}
-			if group == nil || !slices.Contains(group.Keyspaces, id) {
-				continue
-			}
-			group.Keyspaces = slice.Remove(group.Keyspaces, id)
-			if err := m.store.SaveKeyspaceGroup(txn, group); err != nil {
-				return nil, err
-			}
-			updated = append(updated, group)
-		}
-	}
-	return updated, nil
-}
-
 // RemoveKeyspacesFromGroup removes the specified keyspaces from the given keyspace group.
 // If a keyspace is not in the group, it will be skipped (no error). Large removals
 // are split into bounded transactions. Each batch is atomic. Operations that

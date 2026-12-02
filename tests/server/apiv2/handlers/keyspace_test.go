@@ -202,8 +202,12 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceRejectsStateAndConfigUpdatesDu
 	cfg.WaitRegionSplit = false
 	srv.UpdateKeyspaceConfig(cfg)
 
+	re := suite.Require()
 	const skipSplit = "github.com/tikv/pd/pkg/keyspace/skipSplitRegion"
 	const beforeCommit = "github.com/tikv/pd/pkg/storage/kv/beforeTxnCommit"
+	re.NoError(failpoint.Disable(skipSplit))
+	defer func() { re.NoError(failpoint.Enable(skipSplit, "return(true)")) }()
+	labelPrefix := keypath.RegionLabelKeyPath(constant.RegionLabelIDPrefix)
 	for _, params := range []*handlers.CreateKeyspaceByIDParams{
 		{Name: "allocated-id", Config: map[string]string{"test": "value"}},
 		{Name: "explicit-id", ID: new(uint32(100)), Config: map[string]string{"test": "value"}},
@@ -212,16 +216,12 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceRejectsStateAndConfigUpdatesDu
 			re := suite.Require()
 			ctx, cancel := context.WithTimeout(suite.T().Context(), 10*time.Second)
 			defer cancel()
-			re.NoError(failpoint.Disable(skipSplit))
-			defer func() { re.NoError(failpoint.Enable(skipSplit, "return(true)")) }()
-			labelPrefix := keypath.RegionLabelKeyPath(constant.RegionLabelIDPrefix)
-			ready, reached := context.WithCancel(ctx)
-			defer reached()
+			ready := make(chan struct{})
 			resume, release := context.WithCancel(ctx)
 			re.NoError(failpoint.EnableCall(beforeCommit, func(ops []clientv3.Op) {
 				for _, op := range ops {
 					if op.IsPut() && strings.HasPrefix(string(op.KeyBytes()), labelPrefix) {
-						reached()
+						close(ready)
 						<-resume.Done()
 						return
 					}
@@ -238,28 +238,20 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceRejectsStateAndConfigUpdatesDu
 				done <- err
 			}()
 			select {
-			case <-ready.Done():
-				re.NoError(ctx.Err(), "create never reached the region label write")
+			case <-ready:
 			case err := <-done:
 				suite.T().Fatalf("create returned HTTP %d before the region label write: %s (%v)", code, body, err)
+			case <-ctx.Done():
+				suite.T().Fatal("create never reached the region label write")
 			}
 			meta := mustLoadKeyspaces(re, suite.server, params.Name)
 			re.Equal(keyspacepb.KeyspaceState_DISABLED, meta.GetState())
 			re.Equal("value", meta.GetConfig()["test"])
 
-			req, err := http.NewRequestWithContext(ctx, http.MethodPut,
-				suite.server.GetAddr()+keyspacesPrefix+"/"+params.Name+"/state",
-				strings.NewReader(`{"state":"enabled"}`))
-			re.NoError(err)
-			req.Header.Set("Content-Type", "application/json")
-			resp, err := tests.TestDialClient.Do(req)
-			re.NoError(err)
-			defer resp.Body.Close()
-			re.Equal(http.StatusBadRequest, resp.StatusCode)
-			var message string
-			re.NoError(json.NewDecoder(resp.Body).Decode(&message))
-			re.Contains(message, "keyspace creation is in progress")
-			_, err = manager.UpdateKeyspaceStateByID(meta.GetId(), keyspacepb.KeyspaceState_ARCHIVED, 0)
+			url := suite.server.GetAddr() + keyspacesPrefix + "/" + params.Name + "/state"
+			re.NoError(testutil.CheckPutJSON(tests.TestDialClient, url, []byte(`{"state":"enabled"}`),
+				testutil.Status(re, http.StatusBadRequest), testutil.StringContain(re, "keyspace creation is in progress")))
+			_, err := manager.UpdateKeyspaceStateByID(meta.GetId(), keyspacepb.KeyspaceState_ARCHIVED, 0)
 			re.ErrorIs(err, errs.ErrIllegalOperation)
 
 			patch := map[string]*string{"test": new("updated")}
@@ -440,6 +432,11 @@ func (suite *keyspaceTestSuite) TestCreateLoadKeyspaceByID() {
 func (suite *keyspaceTestSuite) TestUpdateKeyspaceConfig() {
 	re := suite.Require()
 	keyspaces := mustMakeTestKeyspaces(re, suite.server, 10)
+	status, body, _ := tryUpdateKeyspaceConfig(re, suite.server, keyspaces[0].Name, &handlers.UpdateConfigParams{
+		Config: map[string]*string{keyspace.TSOKeyspaceGroupIDKey: new("4294967296")},
+	})
+	re.Equal(http.StatusBadRequest, status, body)
+	re.Contains(body, "the keyspace group id is invalid")
 	for _, created := range keyspaces {
 		config1val := "300"
 		updateRequest := &handlers.UpdateConfigParams{

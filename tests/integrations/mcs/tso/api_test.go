@@ -23,7 +23,6 @@ import (
 	"net/http"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -42,10 +41,8 @@ import (
 	"github.com/tikv/pd/pkg/utils/grpcutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/versioninfo"
-	"github.com/tikv/pd/server/apiv2/handlers"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
-	handlersutil "github.com/tikv/pd/tests/server/apiv2/handlers"
 )
 
 const (
@@ -111,15 +108,13 @@ func (suite *tsoAPITestSuite) TestGetKeyspaceGroupMembers() {
 	re.NoError(failpoint.Enable(watch, fmt.Sprintf("return(%q)", primary.GetAddr())))
 	defer func() { re.NoError(failpoint.Disable(watch)) }()
 	pdServer := suite.pdCluster.GetLeaderServer()
-	standard := endpoint.Standard.String()
-	handlersutil.MustCreateKeyspaceGroup(re, pdServer, &handlers.CreateKeyspaceGroupParams{
-		KeyspaceGroups: []*endpoint.KeyspaceGroup{{ID: 7, UserKind: standard}},
+	srv, ctx := pdServer.GetServer(), suite.T().Context()
+	kind := endpoint.Standard.String()
+	re.NoError(srv.GetKeyspaceGroupManager().CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{{ID: 7, UserKind: kind}}))
+	meta, err := srv.GetKeyspaceManager().CreateKeyspace(&keyspace.CreateKeyspaceRequest{
+		Name: "custom-group", Config: map[string]string{keyspace.UserKindKey: kind},
 	})
-	meta := handlersutil.MustCreateKeyspaceByID(re, pdServer, &handlers.CreateKeyspaceByIDParams{
-		ID: new(uint32(100)), Name: "custom-group", Config: map[string]string{keyspace.UserKindKey: standard},
-	})
-	ctx, cancel := context.WithTimeout(suite.T().Context(), time.Minute)
-	defer cancel()
+	re.NoError(err)
 	conn, err := grpcutil.GetClientConn(ctx, primary.GetAddr(), nil)
 	re.NoError(err)
 	defer func() { re.NoError(conn.Close()) }()
