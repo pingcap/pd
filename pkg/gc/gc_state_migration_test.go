@@ -41,6 +41,7 @@ import (
 
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
+	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/server/config"
@@ -260,6 +261,85 @@ func TestGCMigrationConcurrentTakeover(t *testing.T) {
 	txn, rev := readLocalTxnSafePoint(t, manager, 1)
 	require.EqualValues(t, 350, txn)
 	require.Equal(t, advancedRevision, rev)
+}
+
+func TestGCMigrationBarrierReadCancellation(t *testing.T) {
+	const id = uint32(1)
+	for _, tc := range []struct {
+		name    string
+		matches func(any) bool
+	}{
+		{"revision read", func(req any) bool {
+			key := keypath.GCStateRevisionPath()
+			switch r := req.(type) {
+			case *etcdserverpb.RangeRequest:
+				return string(r.Key) == key
+			case *etcdserverpb.TxnRequest:
+				return len(r.Compare) == 0 && txnReadsKey(r, key)
+			}
+			return false
+		}},
+		{"migration commit", func(req any) bool {
+			txn, ok := req.(*etcdserverpb.TxnRequest)
+			return ok && len(txn.Compare) > 0 && slices.ContainsFunc(txn.Success, func(op *etcdserverpb.RequestOp) bool {
+				return string(op.GetRequestPut().GetKey()) == keypath.TxnSafePointPath(id)
+			})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var armed atomic.Bool
+			var storageCtx context.Context
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			defer close(release)
+			m, _, _, _ := newGCMigrationFixture(t, 1, nil, func(cfg *clientv3.Config) {
+				cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+					if tc.matches(req) && armed.CompareAndSwap(true, false) {
+						storageCtx = ctx
+						close(entered)
+						select {
+						case <-ctx.Done():
+							return ctx.Err()
+						case <-release:
+							return errors.New("test finished")
+						}
+					}
+					return invoke(ctx, method, req, reply, cc, opts...)
+				}))
+			})
+			armed.Store(true)
+			read := func(ctx context.Context, scope uint32) <-chan error {
+				done := make(chan error, 1)
+				go func() {
+					_, _, err := m.GetGCStateWithGlobalGCBarriers(ctx, scope, false)
+					done <- err
+				}()
+				return done
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			caller := read(ctx, id)
+			gcWarmupWait(t, entered)
+			// The migration holds the manager write lock. Cancellation must also let
+			// a barrier read on an independent scope acquire its read lock.
+			other := read(t.Context(), constant.NullKeyspaceID)
+			cancel()
+			gcWarmupWait(t, storageCtx.Done())
+			require.ErrorIs(t, storageCtx.Err(), context.Canceled)
+			select {
+			case err := <-caller:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-time.After(5 * time.Second):
+				t.Fatal("canceled migration did not return")
+			}
+			select {
+			case err := <-other:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("canceled migration did not release the manager lock")
+			}
+		})
+	}
 }
 
 func TestGCMigrationFullBatchAmbiguousFinalCommit(t *testing.T) {
