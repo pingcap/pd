@@ -401,6 +401,97 @@ func TestAffinityCheckerLearnerSwapAndAdd(t *testing.T) {
 	re.True(c.affinityChecker.isRegionPlacementRuleSatisfiedWithBestLocation(moved, false))
 }
 
+func newLearnerBudgetRegion(t *testing.T, rule *placement.Rule) (*Controller, *mockcluster.Cluster, *core.RegionInfo, []uint64) {
+	t.Helper()
+	c, tc, _ := newLearnerConflictController(t)
+	voters := []uint64{6, 7, 8, 9, 10}
+	for storeID := uint64(6); storeID <= 11; storeID++ {
+		tc.AddRegionStore(storeID, 10)
+	}
+	rules := tc.GetRuleManager()
+	voterRule := rules.GetRule(placement.DefaultGroupID, placement.DefaultRuleID)
+	voterRule.Count = len(voters)
+	require.NoError(t, rules.SetRule(voterRule))
+	rule.Count = len(voters)
+	require.NoError(t, rules.SetRule(rule))
+	region := tc.MockRegionInfo(1, 1, []uint64{2, 3, 4, 5}, voters, nil).
+		Clone(withAffinityTestRange("a", "b"), core.SetApproximateSize(1))
+	tc.PutRegion(region)
+	return c, tc, region, voters
+}
+
+func TestAffinityCheckerLearnerIncompleteSearchBudget(t *testing.T) {
+	re := require.New(t)
+	// Five learners compete for three swaps and one addition. There are
+	// 1 + 4 + 12 + 24 + 24 = 65 partial states and no complete layout.
+	c, tc, region, voters := newLearnerBudgetRegion(t, newLearnerRule("1", "2", "3", "6", "7", "8", "9", "10", "11"))
+	group := &affinity.GroupState{Group: affinity.Group{LeaderStoreID: voters[0], VoterStoreIDs: voters}}
+	fit := tc.GetRuleManager().FitRegionWithoutCache(tc, region)
+	re.True(fit.IsSatisfied())
+
+	remaining, complete := 64, 0
+	target, temporary := c.affinityChecker.placeLearners(region, fit, affinityRoles(region, group),
+		map[*placement.Rule][]*core.StoreInfo{}, region.GetLearners(), &remaining,
+		func(map[uint64]placement.PeerRoleType) affinityPlacementStatus {
+			complete++
+			return affinityPlacementReady
+		})
+	re.Nil(target)
+	re.False(temporary)
+	re.Zero(complete)
+	re.Zero(remaining, "intermediate states must consume the search budget")
+}
+
+func TestAffinityCheckerLearnerExhaustedTemporaryBudget(t *testing.T) {
+	re := require.New(t)
+	rule := newLearnerRule()
+	rule.LocationLabels = []string{"zone"}
+	c, tc, region, voters := newLearnerBudgetRegion(t, rule)
+	for storeID := uint64(1); storeID <= 11; storeID++ {
+		zone := "old"
+		if storeID > 5 {
+			zone = strconv.FormatUint(storeID, 10)
+		}
+		tc.SetStoreLabel(storeID, map[string]string{"zone": zone})
+	}
+	// The swap layouts all put the learners in one zone. The only addition
+	// that improves their isolation is temporarily blocked.
+	const busyStore = 11
+	tc.SetStoreBusy(busyStore, true)
+	manager := tc.GetAffinityManager()
+	const id = "learner-exhausted-temporary"
+	re.NoError(createAffinityGroupForTest(manager, &affinity.Group{
+		ID: id, LeaderStoreID: voters[0], VoterStoreIDs: voters,
+	}, affinityTestRange("a", "b")))
+	group := manager.GetAffinityGroupState(id)
+	checker := c.affinityChecker
+	fit := tc.GetRuleManager().FitRegionWithoutCache(tc, region)
+	re.Equal(affinityPlacementReady, checker.checkRegionPlacement(region, fit))
+
+	remaining := 64
+	target, temporary := checker.placeLearners(region, fit, affinityRoles(region, group),
+		map[*placement.Rule][]*core.StoreInfo{}, region.GetLearners(), &remaining,
+		func(roles map[uint64]placement.PeerRoleType) affinityPlacementStatus {
+			layout := regionWithRoles(region, group.LeaderStoreID, roles)
+			return checker.checkRegionPlacement(layout, tc.GetRuleManager().FitRegionWithoutCache(tc, layout))
+		})
+	re.Zero(remaining)
+	re.Nil(target)
+	re.True(temporary)
+
+	re.Empty(c.CheckRegion(region))
+	state := manager.GetAffinityGroupState(id)
+	re.True(state.AffinitySchedulingAllowed)
+	re.Equal(voters, state.VoterStoreIDs)
+
+	tc.SetStoreBusy(busyStore, false)
+	ops := c.CheckRegion(region)
+	re.Len(ops, 1)
+	moved := applyLearnerOperator(t, tc, ops[0])
+	re.NotNil(moved.GetStoreLearner(busyStore))
+	re.True(checker.isRegionPlacementRuleSatisfiedWithBestLocation(moved, false))
+}
+
 func TestAffinityCheckerLearnerBlockedOrRejected(t *testing.T) {
 	for _, kind := range []string{"busy", "store limit", "busy before permanent rejection"} {
 		t.Run(kind, func(t *testing.T) {
