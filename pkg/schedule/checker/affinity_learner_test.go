@@ -425,7 +425,9 @@ func TestAffinityCheckerLearnerIncompleteSearchBudget(t *testing.T) {
 	// Five learners compete for three swaps and one addition. There are
 	// 1 + 4 + 12 + 24 + 24 = 65 partial states and no complete layout.
 	c, tc, region, voters := newLearnerBudgetRegion(t, newLearnerRule("1", "2", "3", "6", "7", "8", "9", "10", "11"))
-	group := &affinity.GroupState{Group: affinity.Group{LeaderStoreID: voters[0], VoterStoreIDs: voters}}
+	group := &affinity.GroupState{}
+	group.LeaderStoreID = voters[0]
+	group.VoterStoreIDs = voters
 	fit := tc.GetRuleManager().FitRegionWithoutCache(tc, region)
 	re.True(fit.IsSatisfied())
 
