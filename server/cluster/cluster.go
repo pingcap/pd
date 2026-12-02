@@ -2564,6 +2564,11 @@ func (c *RaftCluster) getRegionStats(startKey, endKey []byte, useHot bool, opts 
 		}
 
 		startKey = regions[len(regions)-1].GetEndKey()
+		// An empty end key means the last region reaches the end of the key space.
+		// Scanning again from an empty start key would restart from the beginning.
+		if len(startKey) == 0 {
+			break
+		}
 	}
 	return stats
 }

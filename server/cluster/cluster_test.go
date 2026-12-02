@@ -2943,6 +2943,50 @@ func TestStatsRegions(t *testing.T) {
 	re.Equal(count/2, stats.Count)
 }
 
+func TestStatsRegionsEndOfKeySpace(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	tc := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	// A multiple of core.ScanRegionLimit, with the last region reaching the
+	// end of the key space, as the last region of a real cluster does.
+	count := 2 * core.ScanRegionLimit
+	regions := newTestRegions(uint64(count), 3, 3)
+	last := regions[count-1]
+	regions[count-1] = last.Clone(core.WithEndKey([]byte("")))
+	for _, region := range regions {
+		re.NoError(tc.putRegion(region))
+	}
+
+	withTimeout := func(f func() *statistics.RegionStats) *statistics.RegionStats {
+		ch := make(chan *statistics.RegionStats, 1)
+		go func() { ch <- f() }()
+		select {
+		case stats := <-ch:
+			return stats
+		case <-time.After(10 * time.Second):
+			re.FailNow("region stats scan did not finish")
+			return nil
+		}
+	}
+
+	stats := withTimeout(func() *statistics.RegionStats {
+		return tc.GetRegionStatsByRange([]byte(""), []byte(""))
+	})
+	re.Equal(count, stats.Count)
+	stats = withTimeout(func() *statistics.RegionStats {
+		return tc.GetHotRegionStatusByRange([]byte(""), []byte(""), "tikv")
+	})
+	re.Equal(count, stats.Count)
+
+	midKey := regions[count/2].GetStartKey()
+	stats = withTimeout(func() *statistics.RegionStats {
+		return tc.GetRegionStatsByRange(midKey, []byte(""))
+	})
+	re.Equal(count/2, stats.Count)
+}
+
 func TestCalculateStoreSize2(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
