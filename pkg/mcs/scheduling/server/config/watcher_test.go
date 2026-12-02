@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
 
 	"github.com/tikv/pd/pkg/core"
@@ -402,9 +403,10 @@ func TestSyncStoreLimitDoesNotOverwriteNewerRates(t *testing.T) {
 	watcher := &Watcher{basicCluster: basicCluster, PersistConfig: persistConfig}
 
 	const newerRate = 0.00006
-	// Publish a newer v1 configuration and refresh the limiter after reconcileStoreLimit
+	// Publish a newer v1 configuration and refresh the limiter after SyncStoreLimit
 	// has observed the previous version/config, before it applies the v1 reset.
-	persistConfig.reconcileStoreLimit(basicCluster, 1, func() {
+	fp := "github.com/tikv/pd/pkg/mcs/scheduling/server/config/syncStoreLimitBeforeApply"
+	re.NoError(failpoint.EnableCall(fp, func() {
 		updated := persistConfig.GetScheduleConfig().Clone()
 		updated.StoreLimit[1] = sc.StoreLimitConfig{
 			AddPeer:          newerRate,
@@ -413,7 +415,11 @@ func TestSyncStoreLimitDoesNotOverwriteNewerRates(t *testing.T) {
 		}
 		persistConfig.SetScheduleConfig(updated)
 		watcher.refreshStoreRateLimits(updated)
-	})
+	}))
+	defer func() {
+		re.NoError(failpoint.Disable(fp))
+	}()
+	persistConfig.SyncStoreLimit(basicCluster, 1)
 
 	rateLimit, ok := basicCluster.GetStore(1).GetStoreLimit().(*storelimit.StoreRateLimit)
 	re.True(ok)

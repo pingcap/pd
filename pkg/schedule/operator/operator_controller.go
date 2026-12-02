@@ -622,12 +622,18 @@ func (oc *Controller) addOperatorInner(op *Operator) bool {
 }
 
 func (oc *Controller) takeStoreLimit(op *Operator) {
-	if op.isLimitAcked() {
+	isActive := func() bool {
+		current, ok := oc.operators.Load(op.RegionID())
+		return ok && current == op
+	}
+	if op.isLimitAcked() || !isActive() {
+		oc.ack(op)
 		return
 	}
 	opInfluence := NewTotalOpInfluence([]*Operator{op}, oc.cluster)
 	for storeID := range opInfluence.StoresInfluence {
-		if op.isLimitAcked() {
+		if op.isLimitAcked() || !isActive() {
+			oc.ack(op)
 			return
 		}
 		store := oc.cluster.GetStore(storeID)
@@ -641,16 +647,19 @@ func (oc *Controller) takeStoreLimit(op *Operator) {
 			if stepCost == 0 {
 				continue
 			}
-			if op.isLimitAcked() {
+			if op.isLimitAcked() || !isActive() {
+				oc.ack(op)
 				return
 			}
 			if !limit.Take(stepCost, v, op.GetPriorityLevel()) {
 				continue
 			}
-			if !op.recordTakenLimit(limit, v, stepCost) {
-				// The operator was canceled or replaced while Take was in flight;
-				// return the reservation immediately to the same limiter.
+			if !op.recordTakenLimit(limit, v, stepCost, isActive) {
+				// The operator was canceled, replaced, or deleted by a stale
+				// bulk removal while Take was in flight; return this token and
+				// any previously recorded tokens immediately.
 				limit.Ack(stepCost, v)
+				oc.ack(op)
 				return
 			}
 		}
@@ -683,16 +692,11 @@ func (oc *Controller) RemoveOperators(reasons ...CancelReasonType) {
 
 func (oc *Controller) removeOperatorsWithoutBury() []*Operator {
 	var removed []*Operator
-	oc.operators.Range(func(regionID, value any) bool {
+	oc.operators.Range(func(_, value any) bool {
 		op := value.(*Operator)
-		oc.operators.Delete(regionID)
-		oc.counts.dec(op.SchedulerKind())
-		operatorCounter.WithLabelValues(op.Desc(), "remove").Inc()
-		oc.ack(op)
-		if op.HasRelatedMergeRegion() {
-			oc.removeRelatedMergeOperator(op)
+		if oc.removeOperatorWithoutBury(op) {
+			removed = append(removed, op)
 		}
-		removed = append(removed, op)
 		return true
 	})
 	return removed

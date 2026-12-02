@@ -119,10 +119,10 @@ func (o *Operator) isLimitAcked() bool {
 	return acked
 }
 
-func (o *Operator) recordTakenLimit(limiter storelimit.StoreLimit, typ storelimit.Type, cost int64) bool {
+func (o *Operator) recordTakenLimit(limiter storelimit.StoreLimit, typ storelimit.Type, cost int64, isActive func() bool) bool {
 	o.limitMu.Lock()
 	defer o.limitMu.Unlock()
-	if o.limitAcked {
+	if o.limitAcked || (isActive != nil && !isActive()) {
 		return false
 	}
 	o.takenLimits = append(o.takenLimits, takenStoreLimit{

@@ -1594,3 +1594,40 @@ func TestStoreLimitAckMatchesAdmittingLimiterOnV1ToV2Switch(t *testing.T) {
 	re.True(oc.RemoveOperator(op2))
 	re.Equal([]int64{0, 0, 0, 0}, window.GetUsed())
 }
+
+func TestV2StoreLimitStaleBulkDeleteRemovesReplacement(t *testing.T) {
+	re := require.New(t)
+	bc, window, oc, regions, cleanup := newV2SnapshotTestEnv(t, 3)
+	defer cleanup()
+
+	for i, level := range []constant.PriorityLevel{constant.Low, constant.Medium} {
+		old := newSendSnapshotOperator(regions[i], level)
+		re.True(oc.AddOperator(old))
+		gate := &blockingSlidingWindow{
+			SlidingWindows: window,
+			entered:        make(chan struct{}),
+			release:        make(chan struct{}),
+		}
+		bc.PutStore(bc.GetStore(1), core.SetStoreLimit(gate))
+
+		// Simulate RemoveOperators.Range observing old before replacement is published.
+		observed := old
+		replacement := newSendSnapshotOperator(regions[i], constant.High)
+		done := make(chan bool, 1)
+		go func() { done <- oc.AddOperator(replacement) }()
+		<-gate.entered
+
+		// Resume the stale bulk-removal callback: deletes the region entry (replacement)
+		// and only acks the old operator.
+		oc.operators.Delete(old.RegionID())
+		oc.ack(observed)
+		gate.release <- struct{}{}
+		re.True(<-done)
+		close(gate.release)
+		bc.PutStore(bc.GetStore(1), core.SetStoreLimit(window))
+	}
+
+	re.Equal([]int64{0, 0, 0, 0}, window.GetUsed())
+	next := newSendSnapshotOperator(regions[2], constant.Medium)
+	re.False(oc.ExceedStoreLimit(next))
+}

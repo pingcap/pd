@@ -28,6 +28,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/core"
@@ -255,18 +256,12 @@ func (o *PersistConfig) SyncStoreLimitOption() core.StoreCreateOption {
 // SyncStoreLimit reconciles a store's limiter in basicCluster with the latest
 // schedule configuration.
 func (o *PersistConfig) SyncStoreLimit(basicCluster *core.BasicCluster, storeID uint64) {
-	o.reconcileStoreLimit(basicCluster, storeID, nil)
-}
-
-func (o *PersistConfig) reconcileStoreLimit(basicCluster *core.BasicCluster, storeID uint64, beforeApply func()) {
 	store := basicCluster.GetStore(storeID)
 	if store == nil {
 		return
 	}
 	targetVersion := normalizeStoreLimitVersion(o.GetStoreLimitVersion())
-	if beforeApply != nil {
-		beforeApply()
-	}
+	failpoint.InjectCall("syncStoreLimitBeforeApply")
 	if targetVersion == storelimit.VersionV2 {
 		if limit := store.GetStoreLimit(); limit != nil && limit.Version() == storelimit.VersionV2 {
 			return
