@@ -54,6 +54,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/hbstream"
 	"github.com/tikv/pd/pkg/schedule/keyrange"
 	"github.com/tikv/pd/pkg/schedule/labeler"
+	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/schedule/scatter"
 	"github.com/tikv/pd/pkg/schedule/schedulers"
@@ -917,7 +918,7 @@ func (c *Cluster) HandleRegionHeartbeat(region *core.RegionInfo) error {
 		// Unlike GetHeartbeatStreams, the coordinator's streams stay set after the cluster stops.
 		affinityManager.MaybeEnableSplit(region, c.coordinator.GetHeartbeatStreams())
 	}
-	c.coordinator.DispatchRegion(region)
+	c.coordinator.GetOperatorController().Dispatch(region, operator.DispatchFromHeartBeat, c.coordinator.RecordOpStepWithTTL)
 	return nil
 }
 

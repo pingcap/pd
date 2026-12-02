@@ -1601,6 +1601,32 @@ func TestRegionCount(t *testing.T) {
 	}
 }
 
+func TestHasRangeHoles(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		ranges [][2]string
+		want   bool
+	}{
+		{name: "empty", want: true},
+		{name: "whole range", ranges: [][2]string{{"", ""}}},
+		{name: "leading hole", ranges: [][2]string{{"a", ""}}, want: true},
+		{name: "trailing hole", ranges: [][2]string{{"", "a"}}, want: true},
+		{name: "interior hole", ranges: [][2]string{{"", "a"}, {"b", ""}}, want: true},
+		{name: "multiple holes", ranges: [][2]string{{"a", "b"}, {"d", "e"}}, want: true},
+		{name: "adjacent ranges", ranges: [][2]string{{"", "a"}, {"a", "b"}, {"b", ""}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			regions := NewRegionsInfo()
+			for i, bounds := range test.ranges {
+				regions.SetRegion(NewTestRegionInfo(uint64(i+1), 1, []byte(bounds[0]), []byte(bounds[1])))
+			}
+			require.Equal(t, test.want, regions.HasRangeHoles())
+			regions.ResetRegionCache()
+			require.True(t, regions.HasRangeHoles())
+		})
+	}
+}
+
 func TestResetRegionCache(t *testing.T) {
 	re := require.New(t)
 	regions := NewRegionsInfo()

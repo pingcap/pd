@@ -124,7 +124,7 @@ func (checker *Checker) Check(c *core.BasicCluster) bool {
 		return false
 	}
 	// Establish full key coverage before checking its leaders and store counts.
-	if checker.requireFullRange && (notLoadedFromRegionsCnt == 0 || len(c.GetRangeHoles()) > 0) {
+	if checker.requireFullRange && (notLoadedFromRegionsCnt == 0 || c.HasRangeHoles()) {
 		return false
 	}
 	// Synced metadata can be complete while some leaders are still unknown.

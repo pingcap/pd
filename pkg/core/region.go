@@ -2401,6 +2401,26 @@ func (r *RegionsInfo) GetAdjacentRegions(region *RegionInfo) (prev, next *Region
 	return prev, next
 }
 
+// HasRangeHoles reports whether the cached Regions leave any key range uncovered.
+func (r *RegionsInfo) HasRangeHoles() bool {
+	r.t.RLock()
+	defer r.t.RUnlock()
+	if r.tree.length() == 0 {
+		return true
+	}
+	var lastEndKey []byte
+	hasHole := false
+	r.tree.scanRange(nil, func(region *RegionInfo) bool {
+		if !bytes.Equal(lastEndKey, region.GetStartKey()) {
+			hasHole = true
+			return false
+		}
+		lastEndKey = region.GetEndKey()
+		return true
+	})
+	return hasHole || len(lastEndKey) > 0
+}
+
 // GetRangeHoles returns all range holes, i.e the key ranges without any region info.
 func (r *RegionsInfo) GetRangeHoles() [][]string {
 	r.t.RLock()

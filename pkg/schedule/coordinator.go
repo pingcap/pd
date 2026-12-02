@@ -165,16 +165,6 @@ func (c *Coordinator) GetPatrolRegionsDuration() time.Duration {
 	return c.checkers.GetPatrolRegionsDuration()
 }
 
-// DispatchRegion advances an existing operator under its preparation policy.
-func (c *Coordinator) DispatchRegion(region *core.RegionInfo) {
-	c.opController.Dispatch(region, operator.DispatchFromHeartBeat, c.RecordOpStepWithTTL)
-}
-
-// PushOperators retries unfinished operators under their preparation policy.
-func (c *Coordinator) PushOperators() {
-	c.opController.PushOperators(c.RecordOpStepWithTTL)
-}
-
 // drivePushOperator is used to push the unfinished operator to the executor.
 func (c *Coordinator) drivePushOperator() {
 	defer logutil.LogPanic()
@@ -189,7 +179,7 @@ func (c *Coordinator) drivePushOperator() {
 			log.Info("drive push operator has been stopped")
 			return
 		case <-ticker.C:
-			c.PushOperators()
+			c.opController.PushOperators(c.RecordOpStepWithTTL)
 		}
 	}
 }

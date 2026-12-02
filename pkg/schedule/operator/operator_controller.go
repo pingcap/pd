@@ -322,10 +322,10 @@ func getNextPushOperatorTime(step OpStep, now time.Time) time.Time {
 // "next" is true to indicate that it may exist in next attempt,
 // and false is the end for the poll.
 func (oc *Controller) pollNeedDispatchRegion(prepared bool) (r *core.RegionInfo, next bool, paused *operatorWithTime) {
-	if oc.opNotifierQueue.len() == 0 {
+	item, ok := oc.opNotifierQueue.pop(prepared)
+	if !ok {
 		return nil, false, nil
 	}
-	item, _ := oc.opNotifierQueue.pop()
 	regionID := item.op.RegionID()
 	opi, ok := oc.operators.Load(regionID)
 	if !ok || opi.(*Operator) == nil {
@@ -369,9 +369,6 @@ func (oc *Controller) pollNeedDispatchRegion(prepared bool) (r *core.RegionInfo,
 // PushOperators periodically pushes the unfinished operator to the executor(TiKV).
 func (oc *Controller) PushOperators(recordOpStepWithTTL func(regionID uint64)) {
 	oc.runWithPreparation(func(prepared bool) {
-		if !prepared && oc.OperatorCount(OpAdmin) == 0 {
-			return
-		}
 		var paused []*operatorWithTime
 		defer func() {
 			for _, item := range paused {

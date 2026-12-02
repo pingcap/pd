@@ -78,7 +78,7 @@ func TestAdminOperatorProgressDuringCacheRecollection(t *testing.T) {
 		re.True(ok)
 		re.NotNil(streams.PopMsg())
 		time.Sleep(6 * time.Second)
-		co.PushOperators()
+		co.GetOperatorController().PushOperators(co.RecordOpStepWithTTL)
 		re.NotNil(streams.PopMsg(), "manual notifier retries must pass a paused automatic operator")
 		re.Same(automatic, co.GetOperatorController().GetOperator(other.GetID()),
 			"an unrecollected automatic Region must not cancel its operator")
@@ -137,9 +137,9 @@ func TestBulkSplitProgressDuringCacheRecollection(t *testing.T) {
 				re.Equal(pdpb.CheckPolicy_USEKEY, message.GetSplitRegion().GetPolicy())
 				re.Equal([][]byte{[]byte("g")}, message.GetSplitRegion().GetKeys())
 				time.Sleep(6 * time.Second)
-				co.PushOperators()
+				co.GetOperatorController().PushOperators(co.RecordOpStepWithTTL)
 				re.NotNil(streams.PopMsg(), "a lost bulk split command must be retried")
-				co.DispatchRegion(region)
+				co.GetOperatorController().Dispatch(region, operator.DispatchFromHeartBeat, co.RecordOpStepWithTTL)
 				re.NotNil(streams.PopMsg(), "a heartbeat must also retry the manual split")
 				re.NoError(cluster.HandleRegionHeartbeat(region.Clone(core.WithEndKey([]byte("g")), core.WithIncVersion())))
 				re.NoError(cluster.HandleRegionHeartbeat(newSplitScatterRegion(102, []byte("g"), []byte("m"), 0)))
@@ -406,7 +406,7 @@ func TestResetPreparedRevalidatesRetainedOperators(t *testing.T) {
 
 				cluster.ResetRegionCache()
 				synctest.Sleep(6 * time.Second)
-				coordinator.PushOperators()
+				coordinator.GetOperatorController().PushOperators(coordinator.RecordOpStepWithTTL)
 				re.Same(op, cluster.GetOperatorController().GetOperator(region.GetID()))
 				re.Nil(streams.PopMsg())
 
@@ -419,7 +419,7 @@ func TestResetPreparedRevalidatesRetainedOperators(t *testing.T) {
 				re.Nil(streams.PopMsg())
 				cluster.UpdateAllStoreStatus()
 				re.True(coordinator.ShouldRun())
-				coordinator.PushOperators()
+				coordinator.GetOperatorController().PushOperators(coordinator.RecordOpStepWithTTL)
 				if changed {
 					re.Nil(streams.PopMsg(), "an unrelated confver change must cancel the retained command")
 					re.Nil(cluster.GetOperatorController().GetOperator(region.GetID()))
