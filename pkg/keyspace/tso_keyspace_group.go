@@ -973,8 +973,8 @@ func (m *GroupManager) GetGroupByKeyspaceID(id uint32) (uint32, error) {
 }
 
 // removeKeyspaceCreationMembershipTxn stages removal of a failed creation's
-// memberships. Config PATCH can add membership before creation finishes, and
-// group split or merge can move that membership without changing the config.
+// memberships. Group creation can supply a keyspace list, and a group split
+// or merge can move those keyspaces without changing their config.
 // The caller holds the group write lock until commit and cache publication.
 func (m *GroupManager) removeKeyspaceCreationMembershipTxn(txn kv.Txn, id uint32) ([]*endpoint.KeyspaceGroup, error) {
 	var updated []*endpoint.KeyspaceGroup

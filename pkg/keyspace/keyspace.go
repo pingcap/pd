@@ -505,7 +505,6 @@ func (manager *Manager) enableKeyspaceAndAssignGroup(keyspace *keyspacepb.Keyspa
 		if err = manager.saveKeyspaceState(txn, meta, keyspacepb.KeyspaceState_ENABLED, keyspace.GetCreatedAt()); err != nil {
 			return err
 		}
-		// A config update may have reassigned the keyspace during the region split.
 		config := meta.GetConfig()
 		groupID := config[TSOKeyspaceGroupIDKey]
 		if manager.kgm != nil && groupID != "" {
@@ -540,18 +539,44 @@ func (manager *Manager) enableKeyspaceAndAssignGroup(keyspace *keyspacepb.Keyspa
 
 func (manager *Manager) rollbackKeyspaceCreation(keyspace *keyspacepb.KeyspaceMeta, regionLabeler *labeler.RegionLabeler) {
 	id := keyspace.GetId()
+	deleteLabelRule, err := manager.rollbackKeyspaceCreationLocked(keyspace, regionLabeler != nil)
+	// Storage size collection can read keyspace metadata while holding the labeler lock.
+	// The creation caller reserves this ID until label cleanup finishes.
+	if deleteLabelRule {
+		if err := regionLabeler.DeleteLabelRule(getRegionLabelID(id)); err != nil {
+			log.Warn("[keyspace] failed to delete region label for keyspace",
+				zap.Uint32("keyspace-id", id),
+				zap.Error(err),
+			)
+		}
+	}
+	if err != nil {
+		log.Warn("[keyspace] failed to roll back keyspace creation",
+			zap.Uint32("keyspace-id", id),
+			zap.String("keyspace-name", keyspace.GetName()),
+			zap.Error(err),
+		)
+	}
+}
+
+func (manager *Manager) rollbackKeyspaceCreationLocked(keyspace *keyspacepb.KeyspaceMeta, needDeleteLabelCheck bool) (bool, error) {
+	id := keyspace.GetId()
 	// Serialize with config moves before acquiring either group manager lock.
 	if manager.kgm != nil {
 		manager.kgm.membershipMutationLock.RLock()
+		defer manager.kgm.membershipMutationLock.RUnlock()
 	}
 	if manager.mgm != nil {
 		// Keep status and assignment writers out until the rollback commits.
 		manager.mgm.Lock()
+		defer manager.mgm.Unlock()
 	}
 	if manager.kgm != nil {
 		manager.kgm.Lock()
+		defer manager.kgm.Unlock()
 	}
 	manager.metaLock.Lock(id)
+	defer manager.metaLock.Unlock(id)
 
 	var groups []*endpoint.KeyspaceGroup
 	var removed bool
@@ -586,7 +611,7 @@ func (manager *Manager) rollbackKeyspaceCreation(keyspace *keyspacepb.KeyspaceMe
 				manager.kgm.refreshKeyspaceGroupCacheAfterRemovalErrorLocked(group.ID)
 			}
 		}
-		if regionLabeler != nil {
+		if needDeleteLabelCheck {
 			deleteLabelRule = err == nil
 			if err != nil {
 				var meta *keyspacepb.KeyspaceMeta
@@ -598,34 +623,7 @@ func (manager *Manager) rollbackKeyspaceCreation(keyspace *keyspacepb.KeyspaceMe
 			}
 		}
 	}
-	manager.metaLock.Unlock(id)
-	if manager.kgm != nil {
-		manager.kgm.Unlock()
-	}
-	if manager.mgm != nil {
-		manager.mgm.Unlock()
-	}
-	if manager.kgm != nil {
-		manager.kgm.membershipMutationLock.RUnlock()
-	}
-
-	// Storage size collection can read keyspace metadata while holding the labeler lock.
-	// The creation caller reserves this ID until label cleanup finishes.
-	if deleteLabelRule {
-		if err := regionLabeler.DeleteLabelRule(getRegionLabelID(id)); err != nil {
-			log.Warn("[keyspace] failed to delete region label for keyspace",
-				zap.Uint32("keyspace-id", id),
-				zap.Error(err),
-			)
-		}
-	}
-	if err != nil {
-		log.Warn("[keyspace] failed to roll back keyspace creation",
-			zap.Uint32("keyspace-id", id),
-			zap.String("keyspace-name", keyspace.GetName()),
-			zap.Error(err),
-		)
-	}
+	return deleteLabelRule, err
 }
 
 func (manager *Manager) saveNewKeyspace(keyspace *keyspacepb.KeyspaceMeta) error {
@@ -1027,6 +1025,9 @@ func (manager *Manager) updateKeyspaceConfigTxn(
 		}
 		manager.metaLock.Lock(id)
 		defer manager.metaLock.Unlock(id)
+		if _, creating := manager.creatingKeyspaces.Load(id); creating {
+			return errors.Annotate(errs.ErrIllegalOperation, "keyspace creation is in progress")
+		}
 		// Load keyspace by id.
 		meta, err = manager.store.LoadKeyspaceMeta(txn, id)
 		if err != nil {
@@ -1636,6 +1637,10 @@ func (manager *Manager) PatrolKeyspaceAssignment(startKeyspaceID, endKeyspaceID 
 				}
 				patrolledKeyspaceCount++
 				manager.metaLock.Lock(ks.GetId())
+				if _, creating := manager.creatingKeyspaces.Load(ks.GetId()); creating {
+					manager.metaLock.Unlock(ks.GetId())
+					continue
+				}
 				if ks.Config == nil {
 					ks.Config = make(map[string]string, 1)
 				} else if _, ok := ks.Config[TSOKeyspaceGroupIDKey]; ok {

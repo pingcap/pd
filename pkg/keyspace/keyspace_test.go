@@ -1096,9 +1096,10 @@ func updateKeyspaceConfig(re *require.Assertions, manager *Manager, name string,
 
 func (suite *keyspaceTestSuite) TestPatrolKeyspaceAssignment() {
 	re := suite.Require()
+	manager := suite.manager
 	// Create a keyspace without any keyspace group.
 	now := time.Now().Unix()
-	err := suite.manager.saveNewKeyspace(&keyspacepb.KeyspaceMeta{
+	err := manager.saveNewKeyspace(&keyspacepb.KeyspaceMeta{
 		Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: 111},
 		Name:           "111",
 		State:          keyspacepb.KeyspaceState_ENABLED,
@@ -1106,19 +1107,35 @@ func (suite *keyspaceTestSuite) TestPatrolKeyspaceAssignment() {
 		StateChangedAt: now,
 	})
 	re.NoError(err)
+	const creatingID uint32 = 110
+	manager.creatingKeyspaces.Store(creatingID, struct{}{})
+	defer manager.creatingKeyspaces.Delete(creatingID)
+	re.NoError(manager.saveNewKeyspace(&keyspacepb.KeyspaceMeta{
+		Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: creatingID},
+		Name:           "creating",
+		State:          keyspacepb.KeyspaceState_DISABLED,
+		CreatedAt:      now,
+		StateChangedAt: now,
+	}))
 	// Check if the keyspace is not attached to the default group.
-	defaultKeyspaceGroup, err := suite.manager.kgm.GetKeyspaceGroupByID(constant.DefaultKeyspaceGroupID)
+	defaultKeyspaceGroup, err := manager.kgm.GetKeyspaceGroupByID(constant.DefaultKeyspaceGroupID)
 	re.NoError(err)
 	re.NotNil(defaultKeyspaceGroup)
 	re.NotContains(defaultKeyspaceGroup.Keyspaces, uint32(111))
 	// Patrol the keyspace assignment.
-	err = suite.manager.PatrolKeyspaceAssignment(0, 0)
+	err = manager.PatrolKeyspaceAssignment(0, 0)
 	re.NoError(err)
 	// Check if the keyspace is attached to the default group.
-	defaultKeyspaceGroup, err = suite.manager.kgm.GetKeyspaceGroupByID(constant.DefaultKeyspaceGroupID)
+	defaultKeyspaceGroup, err = manager.kgm.GetKeyspaceGroupByID(constant.DefaultKeyspaceGroupID)
 	re.NoError(err)
 	re.NotNil(defaultKeyspaceGroup)
 	re.Contains(defaultKeyspaceGroup.Keyspaces, uint32(111))
+	re.NotContains(defaultKeyspaceGroup.Keyspaces, creatingID)
+	creating, err := manager.LoadKeyspaceByID(creatingID)
+	re.NoError(err)
+	re.NotContains(creating.GetConfig(), TSOKeyspaceGroupIDKey)
+	_, err = manager.UpdateKeyspaceConfig(creating.GetName(), []*Mutation{{Op: OpPut, Key: "test", Value: "new"}})
+	re.ErrorIs(err, errs.ErrIllegalOperation)
 }
 
 func (suite *keyspaceTestSuite) TestPatrolKeyspaceAssignmentInBatch() {
@@ -1974,6 +1991,7 @@ func (suite *keyspaceTestSuite) TestGCConfigPolicyBeforeGroupChanges() {
 	m := suite.manager
 	created, err := m.CreateKeyspace(&CreateKeyspaceRequest{Name: "gc_group_policy"})
 	re.NoError(err)
+	re.NoError(m.kgm.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{{ID: 123, UserKind: endpoint.Basic.String()}}))
 	oldGroups, err := m.kgm.GetKeyspaceGroups(0, 0)
 	re.NoError(err)
 	opposite := KeyspaceLevelGC
@@ -1981,7 +1999,7 @@ func (suite *keyspaceTestSuite) TestGCConfigPolicyBeforeGroupChanges() {
 		opposite = UnifiedGC
 	}
 	_, err = m.UpdateKeyspaceConfig(created.Name, []*Mutation{
-		{Op: OpPut, Key: TSOKeyspaceGroupIDKey, Value: "999"},
+		{Op: OpPut, Key: TSOKeyspaceGroupIDKey, Value: "123"},
 		{Op: OpPut, Key: MetaServiceGroupIDKey, Value: "missing"},
 		{Op: OpPut, Key: GCManagementType, Value: opposite},
 	})

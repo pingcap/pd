@@ -328,7 +328,8 @@ type UpdateConfigParams struct {
 //	@Param		body	body	UpdateConfigParams	true	"Update keyspace parameters"
 //	@Produce	json
 //	@Success	200	{object}	KeyspaceMeta
-//	@Failure	400	{string}	string	"The input is invalid or violates the keyspace GC policy."
+//	@Failure	400	{string}	string	"The keyspace is being created or the input violates the config policy."
+//	@Failure	404	{string}	string	"The keyspace does not exist."
 //	@Failure	409	{string}	string	"The update conflicts or preconditions are not met."
 //	@Failure	500	{string}	string	"PD server failed to proceed the request."
 //
@@ -365,11 +366,13 @@ func UpdateKeyspaceConfig(c *gin.Context) {
 // keyspaceConfigErrorStatus keeps creation and config-update policy responses consistent.
 func keyspaceConfigErrorStatus(err error) int {
 	switch {
+	case goerrors.Is(err, errs.ErrKeyspaceNotFound):
+		return http.StatusNotFound
 	case goerrors.Is(err, errs.ErrKeyspaceConfigPreconditionFailed), goerrors.Is(err, errs.ErrEtcdTxnConflict):
 		return http.StatusConflict
 	case goerrors.Is(err, errs.ErrKeyspaceGCConfigInvalid), goerrors.Is(err, errs.ErrKeyspaceGCModeMismatch),
 		goerrors.Is(err, errs.ErrKeyspaceGCModeImmutable), goerrors.Is(err, errs.ErrKeyspaceLegacyGCConfigUnsupported),
-		goerrors.Is(err, errs.ErrKeyspaceGroupIDInvalid),
+		goerrors.Is(err, errs.ErrKeyspaceGroupIDInvalid), goerrors.Is(err, errs.ErrIllegalOperation),
 		goerrors.Is(err, errs.ErrUnknownMetaServiceGroup), goerrors.Is(err, errs.ErrMetaServiceGroupDisabled):
 		return http.StatusBadRequest
 	default:

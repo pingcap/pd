@@ -195,7 +195,7 @@ func (suite *keyspaceTestSuite) TestCreateLoadKeyspace() {
 	re.Equal(keyspacepb.KeyspaceState_ENABLED, bootstrapKeyspace.State)
 }
 
-func (suite *keyspaceTestSuite) TestCreateKeyspaceRejectsStateUpdateDuringSplit() {
+func (suite *keyspaceTestSuite) TestCreateKeyspaceRejectsStateAndConfigUpdatesDuringSplit() {
 	srv := suite.server.GetServer()
 	manager := srv.GetKeyspaceManager()
 	cfg := srv.GetPersistOptions().GetKeyspaceConfig().Clone()
@@ -262,6 +262,16 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceRejectsStateUpdateDuringSplit(
 			_, err = manager.UpdateKeyspaceStateByID(meta.GetId(), keyspacepb.KeyspaceState_ARCHIVED, 0)
 			re.ErrorIs(err, errs.ErrIllegalOperation)
 
+			patch := map[string]*string{"test": new("updated")}
+			for _, preconditions := range []map[string]*string{nil, {"test": new("value")}, {"test": nil}} {
+				status, body, _ := tryUpdateKeyspaceConfig(re, suite.server, params.Name, &handlers.UpdateConfigParams{
+					Config: patch, Preconditions: preconditions,
+				})
+				re.Equal(http.StatusBadRequest, status, body)
+				re.Contains(body, "keyspace creation is in progress")
+			}
+			re.Equal(meta, mustLoadKeyspaces(re, suite.server, params.Name))
+
 			release()
 			select {
 			case err := <-done:
@@ -273,6 +283,11 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceRejectsStateUpdateDuringSplit(
 			var created handlers.KeyspaceMeta
 			re.NoError(json.Unmarshal(body, &created))
 			re.Equal(keyspacepb.KeyspaceState_ENABLED, created.GetState())
+			re.Equal("value", created.GetConfig()["test"])
+			status, response, _ := tryUpdateKeyspaceConfig(re, suite.server, params.Name, &handlers.UpdateConfigParams{
+				Config: patch, Preconditions: map[string]*string{"test": nil},
+			})
+			re.Equal(http.StatusConflict, status, response)
 			labelID := keyspace.MakeTxnLabelRule(meta.GetId()).ID
 			re.NotNil(srv.GetRaftCluster().GetRegionLabeler().GetLabelRule(labelID))
 			success, _ := sendUpdateStateRequest(re, suite.server, params.Name, &handlers.UpdateStateParam{State: "disabled"})
@@ -440,6 +455,8 @@ func (suite *keyspaceTestSuite) TestUpdateKeyspaceConfig() {
 
 func (suite *keyspaceTestSuite) TestUpdateKeyspaceConfigPreconditions() {
 	re := suite.Require()
+	missingStatus, missingBody, _ := tryUpdateKeyspaceConfig(re, suite.server, "missing_keyspace", &handlers.UpdateConfigParams{})
+	re.Equal(http.StatusNotFound, missingStatus, missingBody)
 	created := MustCreateKeyspace(re, suite.server, &handlers.CreateKeyspaceParams{
 		Name:   "test_keyspace_cas",
 		Config: map[string]string{},
