@@ -34,6 +34,7 @@ import (
 	"math/rand/v2"
 	"reflect"
 	"sort"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -96,6 +97,47 @@ func assertEq(t *testing.T, desc string, got, need any) {
 }
 
 var btreeDegree = flag.Int("degree", 32, "B-Tree degree")
+
+func TestGetFloorWithNeighbors(t *testing.T) {
+	for _, degree := range []int{2, 8, 64} {
+		t.Run(strconv.Itoa(degree), func(t *testing.T) {
+			tr := NewG[Int](degree)
+			checkNeighbors := func(tree *BTreeG[Int]) {
+				values := all(tree)
+				for key := Int(-1); key <= 2001; key++ {
+					i := sort.Search(len(values), func(i int) bool { return values[i] > key })
+					var item, prev, next Int
+					found := i > 0
+					if found {
+						item = values[i-1]
+						if i > 1 {
+							prev = values[i-2]
+						}
+					}
+					if i < len(values) {
+						next = values[i]
+					}
+					x, p, n, ok := tree.GetFloorWithNeighbors(key)
+					assertEq(t, "floor item", x, item)
+					assertEq(t, "previous item", p, prev)
+					assertEq(t, "next item", n, next)
+					assertEq(t, "found", ok, found)
+				}
+			}
+			checkNeighbors(tr)
+			for _, item := range rand.New(rand.NewPCG(7, 11)).Perm(1000) {
+				tr.ReplaceOrInsert(Int(item * 2))
+			}
+			checkNeighbors(tr)
+			clone := tr.Clone()
+			for item := Int(0); item < 2000; item += 6 {
+				clone.Delete(item)
+			}
+			checkNeighbors(clone)
+			checkNeighbors(tr)
+		})
+	}
+}
 
 func TestBTreeSizeInfo(t *testing.T) {
 	tr := NewG[Int](*btreeDegree)

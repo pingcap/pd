@@ -250,18 +250,22 @@ func (t *regionTree) remove(region *RegionInfo) {
 	if result == nil || result.GetID() != region.GetID() {
 		return
 	}
+	t.removeItem(result, item)
+}
 
-	t.totalSize -= result.GetApproximateSize()
-	regionWriteBytesRate, regionWriteKeysRate := result.GetWriteRate()
+// removeItem removes an already located item without repeating the lookup.
+func (t *regionTree) removeItem(item, key *regionItem) {
+	t.totalSize -= item.GetApproximateSize()
+	regionWriteBytesRate, regionWriteKeysRate := item.GetWriteRate()
 	t.totalWriteBytesRate -= regionWriteBytesRate
 	t.totalWriteKeysRate -= regionWriteKeysRate
 	if t.countRef {
-		result.DecRef()
+		item.DecRef()
 	}
-	if !region.LoadedFromStorage() {
+	if !key.LoadedFromStorage() {
 		t.notFromStorageRegionsCnt--
 	}
-	t.tree.Delete(item)
+	t.tree.Delete(key)
 }
 
 // search returns a region that contains the key.
@@ -364,20 +368,10 @@ func (t *regionTree) getAdjacentRegions(region *RegionInfo) (prev, next *regionI
 
 // GetAdjacentItem returns the adjacent range item.
 func (t *regionTree) getAdjacentItem(item *regionItem) (prev *regionItem, next *regionItem) {
-	t.tree.AscendGreaterOrEqual(item, func(i *regionItem) bool {
-		if bytes.Equal(item.GetStartKey(), i.GetStartKey()) {
-			return true
-		}
-		next = i
-		return false
-	})
-	t.tree.DescendLessOrEqual(item, func(i *regionItem) bool {
-		if bytes.Equal(item.GetStartKey(), i.GetStartKey()) {
-			return true
-		}
-		prev = i
-		return false
-	})
+	floor, prev, next, found := t.tree.GetFloorWithNeighbors(item)
+	if found && !bytes.Equal(floor.GetStartKey(), item.GetStartKey()) {
+		prev = floor
+	}
 	return prev, next
 }
 
