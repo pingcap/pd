@@ -296,9 +296,10 @@ func (s *GrpcServer) GetMinTS(
 	if s.IsServiceIndependent(constant.TSOServiceName) {
 		minTS, err = s.GetMinTSFromTSOService()
 	} else {
+		var ts pdpb.Timestamp
 		start := time.Now()
-		ts, internalErr := s.tsoAllocator.GenerateTSO(ctx, 1)
-		if internalErr == nil {
+		ts, err = s.tsoAllocator.GenerateTSO(ctx, 1)
+		if err == nil {
 			tsoHandleDuration.Observe(time.Since(start).Seconds())
 		}
 		minTS = &ts
