@@ -195,9 +195,7 @@ func (checker *healthChecker) patrol(ctx context.Context) (lastEps, pickedEps []
 	probeCh := make(chan healthProbe, len(entries))
 	var wg sync.WaitGroup
 	for _, entry := range entries {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			defer logutil.LogPanic()
 			var (
 				ep          = entry.ep
@@ -224,7 +222,7 @@ func (checker *healthChecker) patrol(ctx context.Context) (lastEps, pickedEps []
 			checker.storeClient(ep, client, start)
 			// Send the healthy probe result to the channel.
 			probeCh <- healthProbe{ep, took}
-		}()
+		})
 	}
 	wg.Wait()
 	close(probeCh)
