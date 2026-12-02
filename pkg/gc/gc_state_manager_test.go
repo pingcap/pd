@@ -2766,6 +2766,76 @@ func (s *gcStateManagerTestSuite) TestGetAllKeyspacesGCStatesExcludingGCBarriers
 	re.False(ok)
 }
 
+func (s *gcStateManagerTestSuite) TestGetAllKeyspacesGCStatesEvictsAfterSnapshotPublication() {
+	re := s.Require()
+	ctx, cancel := context.WithTimeout(s.T().Context(), 10*time.Second)
+	defer cancel()
+	const id uint32 = 2
+	_, err := s.manager.keyspaceManager.UpdateKeyspaceStateByID(id, keyspacepb.KeyspaceState_DISABLED, time.Now().Unix())
+	re.NoError(err)
+	// Model a writer on another PD, which updates storage without filling this manager's cache.
+	write := func(ts uint64) {
+		re.NoError(s.provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+			return wb.SetTxnSafePoint(id, ts)
+		}))
+	}
+	write(100)
+
+	const hook = "github.com/tikv/pd/pkg/gc/getGCStateWithGlobalGCBarriersAfterRead"
+	read, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	re.NoError(failpoint.EnableCall(hook, func() { close(read); <-resume }))
+	defer func() {
+		release()
+		re.NoError(failpoint.Disable(hook))
+	}()
+	var old GCState
+	var readErr error
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		old, _, readErr = s.manager.GetGCStateWithGlobalGCBarriers(ctx, id, true)
+	}()
+	gcWarmupWait(s.T(), read)
+	write(200)
+	state, err := s.manager.GetGCState(ctx, id, true)
+	re.NoError(err)
+	re.Equal(uint64(200), state.TxnSafePoint)
+
+	var states map[uint32]GCState
+	var scanErr error
+	scanDone := make(chan struct{})
+	go func() {
+		defer close(scanDone)
+		states, scanErr = s.manager.GetAllKeyspacesGCStates(ctx, true)
+	}()
+	// Wait until eviction either queues for the write lock or removes the
+	// entry too early. In both cases the old snapshot publishes next.
+	re.Eventually(func() bool {
+		if _, cached := s.manager.gcStateCache.load(id); !cached {
+			return true
+		}
+		if !s.manager.mu.TryRLock() {
+			return true
+		}
+		s.manager.mu.RUnlock()
+		return false
+	}, 5*time.Second, time.Millisecond)
+	release()
+	gcWarmupWait(s.T(), readDone)
+	gcWarmupWait(s.T(), scanDone)
+	re.NoError(readErr)
+	re.Equal(uint64(100), old.TxnSafePoint)
+	re.NoError(scanErr)
+	re.NotContains(states, id)
+	state, err = s.manager.GetGCState(ctx, id, true)
+	re.NoError(err)
+	re.Equal(uint64(200), state.TxnSafePoint)
+	persisted, err := s.provider.LoadTxnSafePoint(id)
+	re.NoError(err)
+	re.Equal(uint64(200), persisted)
+}
+
 func (s *gcStateManagerTestSuite) TestGetGCStateCacheMissConcurrent() {
 	re := s.Require()
 	s.ensureMarkedLeader()

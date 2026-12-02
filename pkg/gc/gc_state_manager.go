@@ -1184,6 +1184,7 @@ func (m *GCStateManager) GetAllKeyspacesGCStates(ctx context.Context, excludeGCB
 				actualKeyspaces[keyspaceID] = struct{}{}
 			})
 
+		var evict []uint32
 		for keyspaceID := range gcStates {
 			if _, ok := actualKeyspaces[keyspaceID]; ok {
 				continue
@@ -1191,8 +1192,16 @@ func (m *GCStateManager) GetAllKeyspacesGCStates(ctx context.Context, excludeGCB
 			delete(gcStates, keyspaceID)
 			// An incomplete scan may not have reached an active keyspace yet.
 			if err == nil {
+				evict = append(evict, keyspaceID)
+			}
+		}
+		if len(evict) > 0 {
+			// Let readers finish publishing before removing their cached safe points.
+			m.mu.Lock()
+			for _, keyspaceID := range evict {
 				m.gcStateCache.remove(keyspaceID)
 			}
+			m.mu.Unlock()
 		}
 
 		failpoint.Inject("onGetAllKeyspacesGCStatesFinish", func() {})
