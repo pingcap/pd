@@ -73,6 +73,10 @@ func (checker *Checker) Check(c *core.BasicCluster) bool {
 	if !areStoreRegionsCollected(c, 1, true) {
 		return false
 	}
+	// Establish full key coverage before checking its leaders and store counts.
+	if checker.requireFullRange && (notLoadedFromRegionsCnt == 0 || len(c.GetRangeHoles()) > 0) {
+		return false
+	}
 	// Synced metadata can be complete while some leaders are still unknown.
 	if !c.IsRegionLeaderPrepared() {
 		return false
@@ -87,10 +91,6 @@ func (checker *Checker) Check(c *core.BasicCluster) bool {
 		if store.GetLeaderCount() != leaders || store.GetRegionCount() != regions {
 			return false
 		}
-	}
-	// Cache-derived counts can match before all key ranges have reported.
-	if checker.requireFullRange && (notLoadedFromRegionsCnt == 0 || len(c.GetRangeHoles()) > 0) {
-		return false
 	}
 	log.Info("not loaded from storage region number is satisfied, finish prepare checker", zap.Int("not-from-storage-region", notLoadedFromRegionsCnt), zap.Int("total-region", totalRegionCount))
 	checker.prepared = true

@@ -227,6 +227,21 @@ func (oc *Controller) checkStaleOperator(op *Operator, step OpStep, region *core
 	_, isTransferLeader := step.(TransferLeader)
 	needStoreHealthCheck := op.NeedStoreHealthCheck() && isTransferLeader
 	err := step.CheckInProgress(oc.cluster, oc.config, region, needStoreHealthCheck)
+	origin := op.RegionEpoch()
+	latest := region.GetRegionEpoch()
+	changes := latest.GetConfVer() - origin.GetConfVer()
+	if err == nil && changes <= op.ConfVerChanged(region) {
+		return false
+	}
+	// A concurrent heartbeat may have advanced the operator beyond this
+	// snapshot. Check freshness after validation, before canceling it.
+	if current := oc.cluster.GetRegion(region.GetID()); current != nil {
+		epoch := current.GetRegionEpoch()
+		if latest.GetConfVer() < epoch.GetConfVer() || latest.GetVersion() < epoch.GetVersion() ||
+			(region.GetTerm() > 0 && region.GetTerm() < current.GetTerm()) {
+			return true
+		}
+	}
 	if err != nil {
 		log.Info("operator is stale", zap.Uint64("region-id", op.RegionID()), errs.ZapError(err))
 		if oc.RemoveOperator(op, StaleStatus) {
@@ -235,11 +250,6 @@ func (oc *Controller) checkStaleOperator(op *Operator, step OpStep, region *core
 			return true
 		}
 	}
-	// Heartbeats can update the cached Region while dispatch is paused.
-	// Validate its confver before either heartbeat or notifier dispatch.
-	origin := op.RegionEpoch()
-	latest := region.GetRegionEpoch()
-	changes := latest.GetConfVer() - origin.GetConfVer()
 	if changes > op.ConfVerChanged(region) {
 		log.Info("operator is stale",
 			zap.Uint64("region-id", op.RegionID()),

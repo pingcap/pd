@@ -282,3 +282,39 @@ func TestResetPreparedWithStaleRemovingStoreReport(t *testing.T) {
 		}
 	}
 }
+
+func TestResetPreparedWaitsForRegionIndexes(t *testing.T) {
+	re := require.New(t)
+	cluster := core.NewBasicCluster()
+	for i, state := range []metapb.NodeState{metapb.NodeState_Serving, metapb.NodeState_Removing} {
+		cluster.PutStore(core.NewStoreInfo(
+			&metapb.Store{Id: uint64(i + 1), NodeState: state},
+			core.SetStoreStats(&pdpb.StoreStats{RegionCount: 1}),
+		))
+	}
+	checker := NewChecker(func() (int, error) { return cluster.GetTotalRegionCount(), nil })
+	checker.ResetPreparedAndRun(cluster.ResetRegionCache)
+	leader := &metapb.Peer{Id: 11, StoreId: 1}
+	cluster.PutRegion(core.NewRegionInfo(&metapb.Region{
+		Id: 1, EndKey: []byte("m"), Peers: []*metapb.Peer{leader},
+	}, leader, core.SetSource(core.Heartbeat)))
+	cluster.UpdateAllStoreStatus()
+	re.False(checker.Check(cluster), "a missing range must keep scheduling paused")
+
+	leader = &metapb.Peer{Id: 21, StoreId: 2}
+	region := core.NewRegionInfo(&metapb.Region{
+		Id: 2, StartKey: []byte("m"), Peers: []*metapb.Peer{leader},
+	}, leader, core.SetSource(core.Heartbeat))
+	ctx := &core.MetaProcessContext{Tracer: core.NewNoopHeartbeatProcessTracer()}
+	_, err := cluster.CheckAndPutRootTree(ctx, region)
+	re.NoError(err)
+	re.Empty(cluster.GetRangeHoles())
+	re.False(checker.Check(cluster), "full ranges without the leader index are insufficient")
+
+	cluster.CheckAndPutSubTree(region)
+	re.True(cluster.IsRegionLeaderPrepared())
+	re.Zero(cluster.GetStore(2).GetRegionCount())
+	re.False(checker.Check(cluster), "collected indexes without published store counts are insufficient")
+	cluster.UpdateAllStoreStatus()
+	re.True(checker.Check(cluster))
+}
