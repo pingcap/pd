@@ -35,6 +35,8 @@ import (
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/mock/mockid"
+	sche "github.com/tikv/pd/pkg/schedule/core"
+	"github.com/tikv/pd/pkg/schedule/handler"
 	"github.com/tikv/pd/pkg/schedule/hbstream"
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/schedule/operator"
@@ -42,6 +44,55 @@ import (
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/utils/testutil"
 )
+
+type adminOperatorTestServer struct{ *RaftCluster }
+
+func (s adminOperatorTestServer) GetCluster() sche.SchedulerCluster { return s.RaftCluster }
+
+func TestAdminOperatorProgressDuringCacheRecollection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		cluster, _ := newSplitScatterTestCluster(t)
+		co := cluster.GetCoordinator()
+		region := cluster.GetRegion(100)
+		other := newSplitScatterRegion(101, []byte("m"), nil, 0)
+		re.NoError(cluster.putRegion(other))
+		automatic := operator.NewTestOperator(other.GetID(), other.GetRegionEpoch(), operator.OpLeader,
+			operator.TransferLeader{FromStore: 1, ToStore: 2})
+		re.True(co.GetOperatorController().AddOperator(automatic))
+		streams := co.GetHeartbeatStreams()
+		re.NotNil(streams.PopMsg())
+		cluster.ResetRegionCache()
+		re.NoError(cluster.HandleRegionHeartbeat(region))
+		cluster.UpdateAllStoreStatus()
+		re.False(co.ShouldRun())
+		h := handler.NewHandler(adminOperatorTestServer{cluster})
+		status, _, err := h.HandleOperatorCreation(map[string]any{"name": "transfer-peer",
+			"region_id": float64(region.GetID()), "from_store_id": float64(2), "to_store_id": float64(4)})
+		re.NoError(err)
+		re.Equal(200, status)
+		op := co.GetOperatorController().GetOperator(region.GetID())
+		re.NotNil(op)
+		add, ok := op.Step(0).(operator.AddLearner)
+		re.True(ok)
+		re.NotNil(streams.PopMsg())
+		time.Sleep(6 * time.Second)
+		co.PushOperators()
+		re.NotNil(streams.PopMsg(), "manual notifier retries must pass a paused automatic operator")
+		re.Same(automatic, co.GetOperatorController().GetOperator(other.GetID()),
+			"an unrecollected automatic Region must not cancel its operator")
+		re.Nil(streams.PopMsg())
+		updated := region.Clone(core.WithAddPeer(&metapb.Peer{Id: add.PeerID, StoreId: add.ToStore,
+			Role: metapb.PeerRole_Learner}), core.WithIncConfVer(), core.SetSource(core.Heartbeat))
+		re.NoError(cluster.HandleRegionHeartbeat(updated))
+		message, ok := streams.PopMsg().(*pdpb.RegionHeartbeatResponse)
+		re.True(ok)
+		re.NotNil(message.GetChangePeer(), "the admitted manual operation must advance immediately")
+		re.Equal(add.PeerID, message.GetChangePeer().GetPeer().GetId())
+		re.Equal(metapb.PeerRole_Voter, message.GetChangePeer().GetPeer().GetRole())
+		re.False(co.GetPrepareChecker().IsPrepared())
+	})
+}
 
 type rejectedSplitIDAllocator struct {
 	*mockid.IDAllocator

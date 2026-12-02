@@ -35,6 +35,8 @@ type OpStatusTracker struct {
 	rw         syncutil.RWMutex
 	current    OpStatus    // Current status
 	reachTimes statusTimes // Time when reach the current status
+	clock      func() time.Duration
+	startedAt  time.Duration
 }
 
 // NewOpStatusTracker creates an OpStatus.
@@ -85,11 +87,40 @@ func (trk *OpStatusTracker) To(dst OpStatus) bool {
 
 func (trk *OpStatusTracker) toLocked(dst OpStatus) bool {
 	if dst < statusCount && validTrans[trk.current][dst] {
+		if dst == STARTED && trk.clock != nil {
+			trk.startedAt = trk.clock()
+		}
 		trk.current = dst
 		trk.setTime(trk.current, time.Now())
 		return true
 	}
 	return false
+}
+
+// setClock binds execution time before admission without changing status timestamps.
+func (trk *OpStatusTracker) setClock(clock func() time.Duration) {
+	trk.rw.Lock()
+	defer trk.rw.Unlock()
+	if trk.current == CREATED {
+		trk.clock = clock
+	}
+}
+
+func (trk *OpStatusTracker) runningTime() time.Duration {
+	trk.rw.RLock()
+	defer trk.rw.RUnlock()
+	return trk.runningTimeLocked()
+}
+
+func (trk *OpStatusTracker) runningTimeLocked() time.Duration {
+	start := trk.getTime(STARTED)
+	if start.IsZero() {
+		return 0
+	}
+	if trk.clock != nil {
+		return trk.clock() - trk.startedAt
+	}
+	return time.Since(start)
 }
 
 func (trk *OpStatusTracker) setTime(st OpStatus, t time.Time) {
@@ -126,8 +157,7 @@ func (trk *OpStatusTracker) CheckTimeout(duration time.Duration) bool {
 	trk.rw.Lock()
 	defer trk.rw.Unlock()
 	if trk.current == STARTED {
-		start := trk.getTime(STARTED)
-		if time.Since(start) < duration {
+		if trk.runningTimeLocked() < duration {
 			return false
 		}
 		_ = trk.toLocked(TIMEOUT)

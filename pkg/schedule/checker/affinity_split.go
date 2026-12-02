@@ -66,6 +66,8 @@ type affinitySplitAttempt struct {
 	// startedAt is the start of the passive wait or the first admitted SCAN,
 	// as indicated by waitKind. It is zero when there is no active clock.
 	startedAt time.Time
+	// firstSplit supplies the execution clock across retries of the same SCAN attempt.
+	firstSplit *operator.Operator
 	// split is the last split operator of the attempt. The operator controller
 	// starts an operator when it admits it, and then sends the split request.
 	split            *operator.Operator
@@ -315,6 +317,7 @@ func (c *AffinityChecker) prepareAffinityPeerMove(region *core.RegionInfo, group
 				if startedAt := split.GetStartTime(); !startedAt.IsZero() {
 					attempt.waitKind = affinitySplitWaitScan
 					attempt.startedAt = startedAt
+					attempt.firstSplit = split
 				} else if !splitRunning {
 					// No request was sent. Release the slot before retrying through the FIFO queue.
 					delete(c.splitAttempts, regionID)
@@ -341,6 +344,9 @@ func (c *AffinityChecker) prepareAffinityPeerMove(region *core.RegionInfo, group
 		}
 		if attempt.waitKind != affinitySplitWaitNone {
 			splitWait = time.Since(attempt.startedAt)
+			if attempt.waitKind == affinitySplitWaitScan {
+				splitWait = attempt.firstSplit.ExecutionTime()
+			}
 		}
 		waitTimeout := affinitySplitTimeout
 		if sizeUnknown {
@@ -351,7 +357,7 @@ func (c *AffinityChecker) prepareAffinityPeerMove(region *core.RegionInfo, group
 		attempt.expiresAt = now.Add(affinitySplitAttemptTTL)
 		if timedOut {
 			// Rejected fallback moves must not extend the attempt's lifetime.
-			attempt.expiresAt = attempt.startedAt.Add(waitTimeout + affinitySplitAttemptTTL)
+			attempt.expiresAt = now.Add(waitTimeout + affinitySplitAttemptTTL - splitWait)
 		}
 		if splitRunning {
 			c.splitAttempts[regionID] = attempt

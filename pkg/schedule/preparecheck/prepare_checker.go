@@ -15,6 +15,7 @@
 package preparecheck
 
 import (
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -31,11 +32,60 @@ const CollectTimeout = 5 * time.Minute
 // Checker is used to check if the coordinator has finished cluster information preparation.
 type Checker struct {
 	syncutil.RWMutex
+	// executionMu fences operator side effects against cache reset. It is
+	// separate from the metadata lock held while producing automatic decisions.
+	executionMu        syncutil.RWMutex
 	start              time.Time
 	totalRegionCountFn func() (int, error)
-	prepared           bool
+	state              atomic.Pointer[preparationState]
 	storesPrepared     bool
 	requireFullRange   bool
+}
+
+type preparationState struct {
+	prepared bool
+	since    time.Time
+	elapsed  time.Duration
+}
+
+func (checker *Checker) readPrepared() bool {
+	state := checker.state.Load()
+	return state != nil && state.prepared
+}
+
+// updatePreparedState updates readiness and its execution clock together under the write lock.
+func (checker *Checker) updatePreparedState(prepared bool) {
+	previous := checker.state.Load()
+	if previous == nil && !prepared || previous != nil && previous.prepared == prepared {
+		return
+	}
+	now := time.Now()
+	state := &preparationState{prepared: prepared, since: now}
+	if previous != nil {
+		state.elapsed = previous.elapsed
+		if previous.prepared {
+			state.elapsed += now.Sub(previous.since)
+		}
+	}
+	checker.state.Store(state)
+}
+
+// ActiveTime returns elapsed scheduling time, excluding preparation intervals.
+// It does not take the readiness lock and can be read from guarded callbacks.
+func (checker *Checker) ActiveTime() time.Duration {
+	for {
+		state := checker.state.Load()
+		if state == nil {
+			return 0
+		}
+		if !state.prepared {
+			return state.elapsed
+		}
+		now := time.Now()
+		if checker.state.Load() == state {
+			return state.elapsed + now.Sub(state.since)
+		}
+	}
 }
 
 // NewChecker creates a new Checker.
@@ -50,11 +100,11 @@ func NewChecker(totalRegionCountFn func() (int, error)) *Checker {
 func (checker *Checker) Check(c *core.BasicCluster) bool {
 	checker.Lock()
 	defer checker.Unlock()
-	if checker.prepared {
+	if checker.readPrepared() {
 		return true
 	}
 	if time.Since(checker.start) > CollectTimeout {
-		checker.prepared = true
+		checker.updatePreparedState(true)
 		return true
 	}
 	notLoadedFromRegionsCnt := c.GetNotFromStorageRegionsCnt()
@@ -93,7 +143,7 @@ func (checker *Checker) Check(c *core.BasicCluster) bool {
 		}
 	}
 	log.Info("not loaded from storage region number is satisfied, finish prepare checker", zap.Int("not-from-storage-region", notLoadedFromRegionsCnt), zap.Int("total-region", totalRegionCount))
-	checker.prepared = true
+	checker.updatePreparedState(true)
 	return true
 }
 
@@ -121,7 +171,7 @@ func (checker *Checker) AreStoresPrepared() bool {
 	}
 	checker.RLock()
 	defer checker.RUnlock()
-	return checker.prepared || checker.storesPrepared
+	return checker.readPrepared() || checker.storesPrepared
 }
 
 // IsPrepared returns whether the coordinator is prepared.
@@ -131,24 +181,33 @@ func (checker *Checker) IsPrepared() bool {
 	}
 	checker.RLock()
 	defer checker.RUnlock()
-	return checker.prepared
+	return checker.readPrepared()
 }
 
 // RunIfPrepared runs fn while the checker remains prepared, skipping work if a
 // preparation check or reset holds the write lock.
 // fn runs under the read lock and must not re-enter locking methods on this checker.
 func (checker *Checker) RunIfPrepared(fn func()) bool {
-	if checker == nil {
-		return false
-	}
-	if !checker.TryRLock() {
+	if checker == nil || !checker.TryRLock() {
 		return false
 	}
 	defer checker.RUnlock()
-	if !checker.prepared {
+	if !checker.readPrepared() {
 		return false
 	}
 	fn()
+	return true
+}
+
+// RunWithPreparedState runs fn with a readiness snapshot while excluding cache reset.
+// It skips work if a reset holds or is waiting for the execution write lock.
+// fn must not acquire the checker's metadata lock.
+func (checker *Checker) RunWithPreparedState(fn func(prepared bool)) bool {
+	if checker == nil || !checker.executionMu.TryRLock() {
+		return false
+	}
+	defer checker.executionMu.RUnlock()
+	fn(checker.readPrepared())
 	return true
 }
 
@@ -156,7 +215,7 @@ func (checker *Checker) RunIfPrepared(fn func()) bool {
 func (checker *Checker) SetPrepared() {
 	checker.Lock()
 	defer checker.Unlock()
-	checker.prepared = true
+	checker.updatePreparedState(true)
 }
 
 // ResetPrepared resets the checker so scheduling pauses until cluster
@@ -172,7 +231,9 @@ func (checker *Checker) ResetPrepared() {
 func (checker *Checker) ResetPreparedAndRun(fn func()) {
 	checker.Lock()
 	defer checker.Unlock()
-	checker.prepared = false
+	checker.executionMu.Lock()
+	defer checker.executionMu.Unlock()
+	checker.updatePreparedState(false)
 	checker.storesPrepared = false
 	checker.requireFullRange = true
 	checker.start = time.Now()

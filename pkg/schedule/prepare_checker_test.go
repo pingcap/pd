@@ -31,6 +31,7 @@ import (
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
+	"github.com/tikv/pd/pkg/schedule/affinity"
 	"github.com/tikv/pd/pkg/schedule/checker"
 	"github.com/tikv/pd/pkg/schedule/config"
 	sche "github.com/tikv/pd/pkg/schedule/core"
@@ -40,6 +41,8 @@ import (
 	"github.com/tikv/pd/pkg/schedule/schedulers"
 	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/utils/keyutil"
+	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 )
 
 // Preserve the public constructors, including assignments to function values.
@@ -78,6 +81,170 @@ func TestPushOperatorsWaitsForPreparation(t *testing.T) {
 		coordinator.GetPrepareChecker().SetPrepared()
 		coordinator.PushOperators()
 		re.NotNil(streams.PopMsg(), "a due operator must resume after preparation")
+	})
+}
+
+func TestOperatorAdmissionDuringPreparation(t *testing.T) {
+	for _, waiting := range []bool{false, true} {
+		t.Run(fmt.Sprintf("waiting_%t", waiting), func(t *testing.T) {
+			re := require.New(t)
+			cluster := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
+			cluster.AddLeaderStore(1, 0)
+			cluster.AddLeaderStore(2, 0)
+			region := cluster.AddLeaderRegion(1, 1, 2)
+			streams := hbstream.NewTestHeartbeatStreams(t.Context(), cluster, false)
+			defer streams.Close()
+			co := NewCoordinator(t.Context(), cluster, streams)
+			defer co.Stop()
+			oc := co.GetOperatorController()
+			add := func(op *operator.Operator) bool {
+				if waiting {
+					return oc.AddWaitingOperator(op) == 1
+				}
+				return oc.AddOperator(op)
+			}
+			for _, kind := range []operator.OpKind{operator.OpLeader, operator.OpAdmin} {
+				op := operator.NewTestOperator(region.GetID(), region.GetRegionEpoch(), kind,
+					operator.TransferLeader{FromStore: 1, ToStore: 2})
+				re.Equal(kind == operator.OpAdmin, add(op))
+				if kind == operator.OpAdmin {
+					re.NotNil(streams.PopMsg())
+					re.Same(op, oc.GetOperator(region.GetID()))
+				} else {
+					re.Nil(streams.PopMsg())
+					re.Nil(oc.GetOperator(region.GetID()))
+					re.False(op.HasStarted())
+				}
+			}
+		})
+	}
+}
+
+func TestOperatorTimeoutExcludesPreparation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		cluster := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
+		cluster.AddLeaderStore(1, 0)
+		cluster.AddLeaderStore(2, 0)
+		region := cluster.AddLeaderRegion(1, 1, 2)
+		streams := hbstream.NewTestHeartbeatStreams(t.Context(), cluster, false)
+		defer streams.Close()
+		co := NewCoordinator(t.Context(), cluster, streams)
+		defer co.Stop()
+		prepared := co.GetPrepareChecker()
+		prepared.SetPrepared()
+		op := operator.NewTestOperator(region.GetID(), region.GetRegionEpoch(), operator.OpLeader,
+			operator.TransferLeader{FromStore: 1, ToStore: 2})
+		op.LimitTimeout(3 * time.Second)
+		re.True(co.GetOperatorController().AddOperator(op))
+		started := op.GetStartTime()
+		re.NotNil(streams.PopMsg())
+		for range 2 {
+			time.Sleep(time.Second)
+			elapsed := op.RunningTime()
+			prepared.ResetPrepared()
+			time.Sleep(time.Minute)
+			re.Equal(elapsed+time.Minute, op.RunningTime(), "wall-time diagnostics still include the pause")
+			re.False(op.CheckTimeout())
+			re.Equal(started, op.GetStartTime(), "status timestamps retain their wall time")
+			prepared.SetPrepared()
+			prepared.SetPrepared()
+			co.PushOperators()
+			re.NotNil(streams.PopMsg(), "a due operator can retry immediately after preparation")
+		}
+		time.Sleep(time.Second)
+		re.Equal(2*time.Minute+3*time.Second, op.RunningTime())
+		re.True(op.CheckTimeout(), "the active execution timeout remains bounded")
+	})
+}
+
+func TestAffinitySplitResumesAfterCacheRecollection(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip("affinity pre-splitting is only used in Classic")
+	}
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		cluster := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
+		cluster.SetAffinityScheduleLimit(4)
+		cluster.SetEnableUseJointConsensus(false)
+		cluster.SetMaxMergeRegionSize(0)
+		cluster.SetMaxAffinityMergeRegionSize(0)
+		for id := uint64(1); id <= 5; id++ {
+			cluster.AddRegionStore(id, 10)
+			cluster.SetStoreUp(id)
+		}
+		storeConfig := &config.StoreConfig{RegionMaxSize: "24MiB", RegionSplitSize: "16MiB", RegionSplitKeys: 160000}
+		storeConfig.Adjust()
+		cluster.SetStoreConfig(storeConfig)
+		region := cluster.AddLeaderRegion(1, 1, 2, 3).Clone(
+			core.WithStartKey([]byte("a")), core.WithEndKey([]byte("z")),
+			core.WithReplacePeerStore(3, 4), core.SetApproximateSize(64), core.SetSource(core.Heartbeat))
+		cluster.PutRegion(region)
+		manager := cluster.GetAffinityManager()
+		re.NoError(manager.CreateAffinityGroups([]affinity.GroupKeyRanges{{GroupID: "split",
+			KeyRanges: []keyutil.KeyRange{{StartKey: []byte("a"), EndKey: []byte("z")}},
+		}}))
+		_, err := manager.UpdateAffinityGroupPeers("split", 1, []uint64{1, 2, 3})
+		re.NoError(err)
+		streams := hbstream.NewTestHeartbeatStreams(t.Context(), cluster, false)
+		defer streams.Close()
+		co := NewCoordinator(t.Context(), cluster, streams)
+		defer co.Stop()
+		co.GetPrepareChecker().SetPrepared()
+		advance := func(duration time.Duration) {
+			for duration > 0 {
+				interval := min(duration, 5*time.Second)
+				time.Sleep(interval)
+				for _, store := range cluster.GetStores() {
+					cluster.SetStoreLastHeartbeatInterval(store.GetID(), 0)
+				}
+				duration -= interval
+			}
+		}
+		advance(2 * time.Minute)
+		ops := co.GetCheckerController().CheckRegion(region)
+		re.Len(ops, 1)
+		split := ops[0]
+		re.Equal("affinity-split-region", split.Desc())
+		re.Equal(1, co.GetOperatorController().AddWaitingOperator(split))
+		re.NotNil(streams.PopMsg(), "simulate the first SCAN being lost")
+		co.GetPrepareChecker().ResetPreparedAndRun(cluster.ResetRegionCache)
+		cluster.PutRegion(region)
+		cluster.UpdateAllStoreStatus()
+		advance(35 * time.Second)
+		re.False(co.ShouldRun(), "the remaining key ranges have not reported")
+		co.DispatchRegion(region)
+		co.PushOperators()
+		re.Nil(streams.PopMsg())
+		re.False(split.CheckTimeout())
+		for _, bounds := range []struct {
+			id         uint64
+			start, end []byte
+		}{
+			{2, nil, []byte("a")}, {3, []byte("z"), nil},
+		} {
+			peers := []*metapb.Peer{{Id: bounds.id*10 + 1, StoreId: 1},
+				{Id: bounds.id*10 + 2, StoreId: 2}, {Id: bounds.id*10 + 4, StoreId: 4}}
+			cluster.PutRegion(core.NewRegionInfo(&metapb.Region{Id: bounds.id, StartKey: bounds.start,
+				EndKey: bounds.end, Peers: peers}, peers[0], core.SetSource(core.Heartbeat)))
+		}
+		cluster.UpdateAllStoreStatus()
+		re.True(co.ShouldRun())
+		co.PushOperators()
+		re.NotNil(streams.PopMsg(), "retry the SCAN after recollection instead of timing it out")
+		re.Equal(operator.STARTED, split.Status())
+		re.Empty(co.GetCheckerController().CheckRegion(region))
+		advance(29 * time.Second)
+		co.PushOperators()
+		re.Equal(operator.STARTED, split.Status())
+		re.NotNil(streams.PopMsg())
+		advance(time.Second)
+		co.PushOperators()
+		re.Equal(operator.TIMEOUT, split.Status())
+		re.Nil(streams.PopMsg())
+		ops = co.GetCheckerController().CheckRegion(region)
+		re.Len(ops, 1)
+		re.Equal("affinity-move-region", ops[0].Desc(), "fallback remains available after 30 active seconds")
 	})
 }
 

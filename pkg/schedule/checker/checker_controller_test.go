@@ -43,6 +43,7 @@ func TestTryAddOperatorsRespectsPrepareChecker(t *testing.T) {
 	defer stream.Close()
 	opController := operator.NewController(ctx, cluster.GetBasicCluster(), cluster.GetSharedConfig(), stream)
 	prepareChecker := preparecheck.NewChecker(cluster.GetPrepareRegionCount)
+	opController.SetPrepareChecker(prepareChecker)
 	controller := NewControllerWithPrepareChecker(ctx, cluster, cluster.GetCheckerConfig(), opController, prepareChecker)
 
 	controller.tryAddOperators(region)
