@@ -33,6 +33,7 @@ import (
 
 	"github.com/tikv/pd/pkg/codec"
 	"github.com/tikv/pd/pkg/core"
+	coreconstant "github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/mock/mockid"
 	sche "github.com/tikv/pd/pkg/schedule/core"
@@ -92,6 +93,64 @@ func TestAdminOperatorProgressDuringCacheRecollection(t *testing.T) {
 		re.Equal(metapb.PeerRole_Voter, message.GetChangePeer().GetPeer().GetRole())
 		re.False(co.GetPrepareChecker().IsPrepared())
 	})
+}
+
+func TestBulkSplitProgressDuringCacheRecollection(t *testing.T) {
+	for _, prepared := range []bool{true, false} {
+		t.Run(fmt.Sprintf("prepared_%t", prepared), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				re := require.New(t)
+				cluster, _ := newSplitScatterTestCluster(t)
+				co := cluster.GetCoordinator()
+				region := cluster.GetRegion(100)
+				if !prepared {
+					cluster.ResetRegionCache()
+					re.NoError(cluster.HandleRegionHeartbeat(region))
+					cluster.UpdateAllStoreStatus()
+					re.False(co.ShouldRun())
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan struct{})
+				type splitResult struct {
+					response *handler.SplitRegionsResponse
+					err      error
+				}
+				results := make(chan splitResult, 1)
+				defer func() {
+					cancel()
+					<-done
+				}()
+				go func() {
+					defer close(done)
+					h := handler.NewHandler(adminOperatorTestServer{cluster})
+					response, err := h.SplitRegions(ctx, []string{"67"}, 0)
+					results <- splitResult{response, err}
+				}()
+				synctest.Wait()
+				op := co.GetOperatorController().GetOperator(region.GetID())
+				re.NotNil(op, "the bulk split API must admit a recollected target Region")
+				re.Equal(coreconstant.Medium, op.GetPriorityLevel(), "bulk splitting must retain its original priority")
+				re.NotZero(op.Kind() & operator.OpSplit)
+				streams := co.GetHeartbeatStreams()
+				message, ok := streams.PopMsg().(*pdpb.RegionHeartbeatResponse)
+				re.True(ok)
+				re.Equal(pdpb.CheckPolicy_USEKEY, message.GetSplitRegion().GetPolicy())
+				re.Equal([][]byte{[]byte("g")}, message.GetSplitRegion().GetKeys())
+				time.Sleep(6 * time.Second)
+				co.PushOperators()
+				re.NotNil(streams.PopMsg(), "a lost bulk split command must be retried")
+				co.DispatchRegion(region)
+				re.NotNil(streams.PopMsg(), "a heartbeat must also retry the manual split")
+				re.NoError(cluster.HandleRegionHeartbeat(region.Clone(core.WithEndKey([]byte("g")), core.WithIncVersion())))
+				re.NoError(cluster.HandleRegionHeartbeat(newSplitScatterRegion(102, []byte("g"), []byte("m"), 0)))
+				result := <-results
+				re.NoError(result.err)
+				re.Equal(100, result.response.ProcessedPercentage)
+				re.Contains(result.response.NewRegionsID, uint64(102))
+				re.Equal(prepared, co.GetPrepareChecker().IsPrepared())
+			})
+		})
+	}
 }
 
 type rejectedSplitIDAllocator struct {

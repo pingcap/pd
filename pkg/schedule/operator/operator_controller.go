@@ -127,7 +127,7 @@ func NewController(ctx context.Context, cluster *core.BasicCluster, config confi
 	}
 }
 
-// SetPrepareChecker binds automatic operator admission, dispatchOperator, and execution time
+// SetPrepareChecker binds automatic operator admission, dispatch, and execution time
 // to the coordinator's readiness. Must be called before the controller starts running.
 func (oc *Controller) SetPrepareChecker(checker *preparecheck.Checker) {
 	oc.prepareChecker = checker
@@ -182,7 +182,7 @@ func (oc *Controller) GetHBStreams() *hbstream.HeartbeatStreams {
 	return oc.hbStreams
 }
 
-// Dispatch is used to dispatchOperator the operator of a region.
+// Dispatch is used to dispatch the operator of a region.
 func (oc *Controller) Dispatch(region *core.RegionInfo, source string, recordOpStepWithTTL func(regionID uint64)) {
 	oc.runWithPreparation(func(prepared bool) {
 		oc.dispatchOperator(region, source, recordOpStepWithTTL, prepared)
@@ -318,7 +318,7 @@ func getNextPushOperatorTime(step OpStep, now time.Time) time.Time {
 	return now.Add(nextTime)
 }
 
-// pollNeedDispatchRegion returns the region need to dispatchOperator,
+// pollNeedDispatchRegion returns the region need to dispatch,
 // "next" is true to indicate that it may exist in next attempt,
 // and false is the end for the poll.
 func (oc *Controller) pollNeedDispatchRegion(prepared bool) (r *core.RegionInfo, next bool, paused *operatorWithTime) {
@@ -336,7 +336,7 @@ func (oc *Controller) pollNeedDispatchRegion(prepared bool) (r *core.RegionInfo,
 		// Keep missing Regions until recollection can establish their existence.
 		return nil, true, item
 	}
-	// Check the operator lightly. It cant't dispatchOperator the op for some scenario.
+	// Check the operator lightly. It cant't dispatch the op for some scenario.
 	var reason CancelReasonType
 	r, reason = oc.checkOperatorLightly(op)
 	if len(reason) != 0 {

@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/core/constant"
 	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/filter"
 	"github.com/tikv/pd/pkg/schedule/operator"
@@ -247,10 +248,12 @@ type splitRegionsHandler struct {
 
 // SplitRegionByKeys split region by keys.
 func (h *splitRegionsHandler) SplitRegionByKeys(region *core.RegionInfo, splitKeys [][]byte) error {
-	op, err := operator.CreateSplitRegionOperator("region-splitter", region, operator.OpSplit, pdpb.CheckPolicy_USEKEY, splitKeys)
+	op, err := operator.CreateSplitRegionOperator("region-splitter", region, operator.OpAdmin|operator.OpSplit, pdpb.CheckPolicy_USEKEY, splitKeys)
 	if err != nil {
 		return err
 	}
+	// Bulk manual splits retain their historical priority.
+	op.SetPriorityLevel(constant.Medium)
 
 	if ok := h.oc.AddOperator(op); !ok {
 		log.Warn("add region split operator failed", zap.Uint64("region-id", region.GetID()))
