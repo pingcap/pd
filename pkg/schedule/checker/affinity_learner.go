@@ -234,13 +234,6 @@ func (c *AffinityChecker) learnerSwapStores(region *core.RegionInfo, fit *placem
 	return stores
 }
 
-func sameStoreEngine(a, b *core.StoreInfo) bool {
-	if a.IsTiKV() || b.IsTiKV() {
-		return a.IsTiKV() && b.IsTiKV()
-	}
-	return a.GetLabelValue(core.EngineKey) == b.GetLabelValue(core.EngineKey)
-}
-
 // regionWithRoles returns region with the peers of roles and the leader on
 // leaderStoreID. Existing peers keep their IDs and witness flags.
 func regionWithRoles(region *core.RegionInfo, leaderStoreID uint64, roles map[uint64]placement.PeerRoleType) *core.RegionInfo {

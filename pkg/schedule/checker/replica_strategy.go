@@ -217,6 +217,13 @@ func (s *ReplicaStrategy) getBetterLocation(cluster sche.SharedCluster, region *
 	return
 }
 
+func sameStoreEngine(a, b *core.StoreInfo) bool {
+	if a.IsTiKV() || b.IsTiKV() {
+		return a.IsTiKV() && b.IsTiKV()
+	}
+	return a.GetLabelValue(core.EngineKey) == b.GetLabelValue(core.EngineKey)
+}
+
 func isWitnessEnabled(cluster sche.CheckerCluster) bool {
 	config := cluster.GetCheckerConfig()
 	return versioninfo.IsFeatureSupported(config.GetClusterVersion(), versioninfo.SwitchWitness) && config.IsWitnessAllowed()
