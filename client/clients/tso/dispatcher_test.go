@@ -1339,30 +1339,18 @@ func TestDispatcherStreamRecoveryTimeout(t *testing.T) {
 		require.True(t, errs.ErrClientCreateTSOStream.Equal(err), "%v", err)
 		require.Greater(t, builds.Load(), int32(1), "exercise retries across leader changes")
 	})
-	for _, tc := range []struct {
-		name       string
-		forwarding bool
-		proxy      bool
-	}{
-		{name: "unavailable"},
-		{name: "forwarding-unavailable", forwarding: true},
-		{name: "proxy-unavailable", proxy: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			option := opt.NewOption()
-			option.Timeout = 50 * time.Millisecond
-			option.EnableForwarding = tc.forwarding
-			option.SetEnableTSOFollowerProxy(tc.proxy)
-			provider := newMockTSOServiceProvider(option, func(context.Context) *tsoStream { return nil })
-			start := time.Now()
-			td, req := startRecoveryDispatcher(t, provider)
-			_, _, err := req.waitTimeout(time.Second)
-			require.Error(t, err)
-			require.True(t, errs.ErrClientCreateTSOStream.Equal(err), "%v", err)
-			require.GreaterOrEqual(t, time.Since(start), option.Timeout)
-			require.NoError(t, td.ctx.Err())
-		})
-	}
+	t.Run("unavailable", func(t *testing.T) {
+		option := opt.NewOption()
+		option.Timeout = 50 * time.Millisecond
+		provider := newMockTSOServiceProvider(option, func(context.Context) *tsoStream { return nil })
+		start := time.Now()
+		td, req := startRecoveryDispatcher(t, provider)
+		_, _, err := req.waitTimeout(time.Second)
+		require.Error(t, err)
+		require.True(t, errs.ErrClientCreateTSOStream.Equal(err), "%v", err)
+		require.GreaterOrEqual(t, time.Since(start), option.Timeout)
+		require.NoError(t, td.ctx.Err())
+	})
 	for _, tc := range []struct {
 		name          string
 		proxy         bool
@@ -1634,12 +1622,13 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 		newLeaderRetryStage
 	)
 	for _, tc := range []struct {
-		name      string
-		proxy     bool
-		change    changeKind
-		stage     recoveryStage
-		wrapped   bool
-		published bool
+		name       string
+		proxy      bool
+		change     changeKind
+		stage      recoveryStage
+		wrapped    bool
+		published  bool
+		forwarding bool
 	}{
 		{name: "enable-proxy-during-retry", change: proxyChange, stage: retryStage},
 		{name: "enable-proxy-during-build", change: proxyChange, stage: buildStage},
@@ -1660,7 +1649,12 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 		{name: "removed-follower-during-proxy-health", proxy: true, stage: healthStage, change: membershipChange},
 		{name: "membership-change-preserves-published-stream", proxy: true, stage: healthStage, change: membershipChange, published: true},
 		{name: "membership-change-during-proxy-build", proxy: true, stage: buildStage, change: membershipChange},
-		{name: "removed-follower-during-forwarding-health", stage: healthStage, change: membershipChange},
+		{name: "removed-follower-during-forwarding-dial", stage: dialStage, change: membershipChange, forwarding: true},
+		{name: "removed-follower-during-forwarding-health", stage: healthStage, change: membershipChange, forwarding: true},
+		{name: "removed-follower-during-forwarding-build", stage: forwardStage, change: membershipChange, forwarding: true},
+		{name: "added-follower-during-forwarding-dial", stage: dialStage, change: memberAddition, forwarding: true},
+		{name: "added-follower-during-forwarding-health", stage: healthStage, change: memberAddition, forwarding: true},
+		{name: "added-follower-during-forwarding-build", stage: forwardStage, change: memberAddition, forwarding: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const oldLeader, newLeader, follower = "old-leader", "new-leader", "follower"
@@ -1694,7 +1688,9 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 						_ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption,
 					) error {
 						if url == follower && (tc.stage == fallbackStage || tc.stage == newLeaderRetryStage || tc.stage == healthStage && !changed.Load()) {
-							return block(ctx)
+							if err := block(ctx); err != nil {
+								return err
+							}
 						}
 						resp := reply.(*healthpb.HealthCheckResponse)
 						resp.Status = healthpb.HealthCheckResponse_SERVING
@@ -1716,7 +1712,7 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 			}}
 			svc.serving.Store(oldLeader)
 			blockedURL := oldLeader
-			if tc.change == membershipChange {
+			if tc.change == membershipChange || tc.forwarding {
 				blockedURL = follower
 			}
 			svc.getConn = func(ctx context.Context, url string) (*grpc.ClientConn, error) {
@@ -1738,6 +1734,7 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 			var client *Cli
 			var logical atomic.Int64
 			var newAttempts atomic.Int32
+			var forwardedHost atomic.Value
 			newStream := func(ctx context.Context, url string) *tsoStream {
 				// Proxy streams share one timestamp allocator, as real servers do.
 				return newTSOStream(ctx, url, &recoveryTestStream{
@@ -1746,6 +1743,12 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 			}
 			builder := reconnectTestBuilder(func(ctx context.Context, _ context.CancelFunc, _ time.Duration) (*tsoStream, error) {
 				forwarded := grpcutil.GetForwardedHost(ctx, metadata.FromOutgoingContext) != ""
+				if tc.forwarding {
+					if !forwarded {
+						return nil, status.Error(codes.Unavailable, "leader remains unreachable")
+					}
+					forwardedHost.Store(grpcutil.GetForwardedHost(ctx, metadata.FromOutgoingContext))
+				}
 				if !changed.Load() {
 					if tc.stage == buildStage || tc.stage == forwardStage && forwarded {
 						if err := block(ctx); err != nil {
@@ -1768,6 +1771,9 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 				option.EnableForwarding = true
 			}
 			option.SetEnableTSOFollowerProxy(tc.proxy)
+			if tc.forwarding {
+				option.EnableForwarding = true
+			}
 			var discovery sd.ServiceDiscovery = svc
 			if tc.wrapped {
 				// An opaque wrapper must preserve context-aware connection acquisition.
@@ -1781,13 +1787,22 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 				stream := newStream(ctx, oldLeader)
 				require.True(t, client.conCtxMgr.Store(ctx, cancel, oldLeader, stream))
 			}
-			client.Setup()
-			t.Cleanup(client.Close)
+			var req *Request
+			if tc.forwarding {
+				// The waiting batch must belong to the recovery that membership interrupts.
+				_, req = startRecoveryDispatcher(t, client)
+			} else {
+				client.Setup()
+				t.Cleanup(client.Close)
+			}
 			waitForRecovery(t, started, 5*time.Second, "recovery did not reach the blocked operation")
 			changed.Store(true)
 			switch tc.change {
 			case memberAddition:
 				svc.members.Store([]string{oldLeader, newLeader, follower, "added-follower"})
+				if tc.forwarding {
+					svc.backups.Store([]string{follower, newLeader})
+				}
 				svc.onMembers()
 			case membershipChange:
 				svc.members.Store([]string{oldLeader, newLeader})
@@ -1804,9 +1819,11 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 				}
 			}
 			releaseWait()
-			req := client.GetTSORequest(t.Context())
-			_, err := client.DispatchRequest(req)
-			require.NoError(t, err)
+			if req == nil {
+				req = client.GetTSORequest(t.Context())
+				_, err := client.DispatchRequest(req)
+				require.NoError(t, err)
+			}
 			timeout := constants.RetryInterval / 2
 			if tc.stage == newLeaderRetryStage {
 				// Allow the configured retry interval after one real new-leader failure.
@@ -1818,6 +1835,16 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 				require.Equal(t, int32(2), newAttempts.Load())
 			}
 			require.Positive(t, physical)
+			if tc.forwarding {
+				require.Equal(t, oldLeader, forwardedHost.Load())
+				backup := follower
+				if tc.change == membershipChange {
+					backup = newLeader
+					require.Nil(t, client.conCtxMgr.GetConnectionCtx(follower))
+				}
+				require.NotNil(t, client.conCtxMgr.GetConnectionCtx(backup), "the in-flight batch must recover through the expected backup")
+				require.Nil(t, client.conCtxMgr.GetConnectionCtx(oldLeader), "the leader must remain unavailable directly")
+			}
 			if tc.change == memberAddition {
 				require.False(t, directCanceled.Load(), "adding a follower must preserve direct recovery to the unchanged leader")
 			}
@@ -1841,6 +1868,50 @@ func TestTSOConnectionUpdaterInterruptsObsoleteRecovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTSOForwardingRecoveryMembershipChurnTimeout(t *testing.T) {
+	const leader, first, second = "leader", "first-backup", "second-backup"
+	option := opt.NewOption()
+	option.Timeout = 50 * time.Millisecond
+	option.EnableForwarding = true
+	svc := &recoveryTestDiscovery{countingServiceDiscovery: &countingServiceDiscovery{
+		conns: make(map[string]*grpc.ClientConn),
+	}}
+	svc.serving.Store(leader)
+	svc.backups.Store([]string{first})
+	var probes atomic.Int32
+	for _, url := range []string{leader, first, second} {
+		conn, err := grpc.NewClient(url, grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithUnaryInterceptor(func(ctx context.Context, _ string, _, _ any,
+				_ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption,
+			) error {
+				probes.Add(1)
+				next := first
+				if url == first {
+					next = second
+				}
+				svc.backups.Store([]string{next})
+				svc.onMembers()
+				return ctx.Err()
+			}))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, conn.Close()) })
+		svc.conns[url] = conn
+	}
+	svc.getConn = func(_ context.Context, url string) (*grpc.ClientConn, error) {
+		return svc.conns[url], nil
+	}
+	builder := reconnectTestBuilder(func(context.Context, context.CancelFunc, time.Duration) (*tsoStream, error) {
+		return nil, status.Error(codes.Unavailable, "leader remains unreachable")
+	})
+	client := newRecoveryTestClient(t, option, svc, builder)
+	client.leaderURL.Store(leader)
+	_, req := startRecoveryDispatcher(t, client)
+	_, _, err := req.waitTimeout(5 * time.Second)
+	require.True(t, errs.ErrClientCreateTSOStream.Equal(err), "membership churn must not renew the fallback deadline: %v", err)
+	require.Greater(t, probes.Load(), int32(1), "retry forwarding after the selected backup is removed")
+	require.NoError(t, client.ctx.Err())
 }
 
 func TestTSOConnectionUpdaterSwitchesProxyDuringLeaderChanges(t *testing.T) {

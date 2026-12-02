@@ -18,6 +18,7 @@ import (
 	"context"
 	"math/rand/v2"
 	"runtime/trace"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -80,10 +81,12 @@ const (
 )
 
 type pendingRecovery struct {
-	url        string
-	kind       recoveryKind
-	cancel     context.CancelFunc
-	superseded bool
+	url           string
+	backupURL     string
+	kind          recoveryKind
+	cancel        context.CancelFunc
+	superseded    bool
+	backupRemoved bool
 }
 
 type recoveryResult struct {
@@ -260,8 +263,13 @@ func (c *Cli) updateTSOLeaderURL(url string) error {
 // updateTSOMembers interrupts recovery that depends on the previous membership snapshot.
 func (c *Cli) updateTSOMembers() {
 	c.recoveryMu.Lock()
-	if recovery := c.pendingRecovery; recovery != nil && recovery.kind != directRecovery {
-		recovery.superseded = true
+	if recovery := c.pendingRecovery; recovery != nil && (recovery.kind == proxyRecovery ||
+		recovery.kind == forwardingRecovery && recovery.backupURL != "" && !slices.Contains(c.svcDiscovery.GetBackupURLs(), recovery.backupURL)) {
+		if recovery.kind == forwardingRecovery {
+			recovery.backupRemoved = true
+		} else {
+			recovery.superseded = true
+		}
 		recovery.cancel()
 	}
 	close(c.recoveryChangedCh)
@@ -303,7 +311,10 @@ func (c *Cli) finishRecovery(ctx context.Context, recovery *pendingRecovery) (va
 		c.pendingRecovery = nil
 	}
 	superseded = recovery.superseded || c.getLeaderURL() != recovery.url || c.option.GetEnableTSOFollowerProxy() != (recovery.kind == proxyRecovery)
-	return ctx.Err() == nil && !superseded, superseded
+	if recovery.kind == forwardingRecovery && recovery.backupURL != "" && !slices.Contains(c.svcDiscovery.GetBackupURLs(), recovery.backupURL) {
+		recovery.backupRemoved = true
+	}
+	return ctx.Err() == nil && !superseded && !recovery.backupRemoved, superseded
 }
 
 // recoveryChanged returns a channel closed by the next leader, membership or proxy mode change.
@@ -317,7 +328,7 @@ func (c *Cli) recoveryChanged() <-chan struct{} {
 // backupClientConn gets a grpc client connection of the current reachable and healthy
 // backup service endpoints randomly. Backup service endpoints are followers in a
 // quorum-based cluster or secondaries in a primary/secondary configured cluster.
-func (c *Cli) backupClientConn(ctx context.Context) (*grpc.ClientConn, string) {
+func (c *Cli) backupClientConn(ctx context.Context, recovery *pendingRecovery) (*grpc.ClientConn, string) {
 	urls := c.svcDiscovery.GetBackupURLs()
 	if len(urls) < 1 {
 		return nil, ""
@@ -328,6 +339,18 @@ func (c *Cli) backupClientConn(ctx context.Context) (*grpc.ClientConn, string) {
 	)
 	for range urls {
 		url := urls[rand.IntN(len(urls))]
+		c.recoveryMu.Lock()
+		recovery.backupURL = url
+		// Recheck after registering the target so a removal before registration
+		// cannot leave an obsolete dial or health check running.
+		if !slices.Contains(c.svcDiscovery.GetBackupURLs(), url) {
+			recovery.backupRemoved = true
+			recovery.cancel()
+		}
+		c.recoveryMu.Unlock()
+		if ctx.Err() != nil {
+			return nil, ""
+		}
 		if cc, err = c.svcDiscovery.GetOrCreateGRPCConnWithContext(ctx, url); err != nil {
 			continue
 		}
@@ -567,7 +590,14 @@ func (c *Cli) tryConnectToTSO(ctx context.Context, retryDeadline time.Time) erro
 		}
 	}
 
-	if networkErrNum == constants.MaxRetryTimes {
+	if networkErrNum != constants.MaxRetryTimes {
+		return err
+	}
+	// Membership changes can replace a backup after direct retries have already
+	// exhausted retryDeadline. Bound those replacements independently, without
+	// restarting direct recovery or interrupting a stable backup's slow attempt.
+	fallbackDeadline := time.Now().Add(c.option.Timeout)
+	for {
 		cctx, cancel := context.WithCancel(ctx)
 		// Only forward for the leader whose direct attempts exhausted the retry budget.
 		recovery := c.trackRecovery(cancel, url, forwardingRecovery)
@@ -576,44 +606,43 @@ func (c *Cli) tryConnectToTSO(ctx context.Context, retryDeadline time.Time) erro
 			return context.Canceled
 		}
 		// encounter the network error
-		backupClientConn, backupURL := c.backupClientConn(cctx)
+		backupClientConn, backupURL := c.backupClientConn(cctx, recovery)
 		if backupClientConn != nil {
 			log.Info("[tso] fall back to use follower to forward tso stream", zap.String("follower-url", backupURL))
 			// create the follower stream
 			forwardCtx := grpcutil.BuildForwardContext(cctx, url)
 			stream, err = c.tsoStreamBuilderFactory.makeBuilder(backupClientConn).build(forwardCtx, cancel, c.option.Timeout)
-			valid, superseded := c.finishRecovery(cctx, recovery)
-			if !valid {
-				cancel()
-				if superseded {
-					return context.Canceled
-				}
-				return err
-			}
-			if err == nil {
-				forwardedHostTrim := tlsutil.TrimHTTPPrefix(url)
-				addr := tlsutil.TrimHTTPPrefix(backupURL)
-				if !c.conCtxMgr.CleanAllAndStore(cctx, cancel, backupURL, stream) {
-					cancel()
-					return nil
-				}
-				// the goroutine is used to check the network and change back to the original stream
-				c.wg.Add(1)
-				go c.checkLeader(ctx, cancel, forwardedHostTrim, addr, url)
-				metrics.RequestForwarded.WithLabelValues(forwardedHostTrim, addr).Set(1)
-				return nil
-			}
-		} else {
-			_, superseded := c.finishRecovery(cctx, recovery)
+		}
+		valid, superseded := c.finishRecovery(cctx, recovery)
+		if !valid {
 			cancel()
 			if superseded {
 				return context.Canceled
 			}
+			if recovery.backupRemoved && ctx.Err() == nil {
+				if time.Now().Before(fallbackDeadline) {
+					continue
+				}
+				return context.DeadlineExceeded
+			}
 			return err
 		}
+		if backupClientConn != nil && err == nil {
+			forwardedHostTrim := tlsutil.TrimHTTPPrefix(url)
+			addr := tlsutil.TrimHTTPPrefix(backupURL)
+			if !c.conCtxMgr.CleanAllAndStore(cctx, cancel, backupURL, stream) {
+				cancel()
+				return nil
+			}
+			// the goroutine is used to check the network and change back to the original stream
+			c.wg.Add(1)
+			go c.checkLeader(ctx, cancel, forwardedHostTrim, addr, url)
+			metrics.RequestForwarded.WithLabelValues(forwardedHostTrim, addr).Set(1)
+			return nil
+		}
 		cancel()
+		return err
 	}
-	return err
 }
 
 func (c *Cli) checkLeader(
