@@ -88,10 +88,12 @@ func TestRegionStatistics(t *testing.T) {
 		{Id: 7, Address: "mock://tikv-7:7"},
 	}
 
+	basicCluster := core.NewBasicCluster()
 	stores := make([]*core.StoreInfo, 0, len(metaStores))
 	for _, m := range metaStores {
 		s := core.NewStoreInfo(m)
 		stores = append(stores, s)
+		basicCluster.PutStore(s)
 	}
 
 	downPeers := []*pdpb.PeerStats{
@@ -101,12 +103,14 @@ func TestRegionStatistics(t *testing.T) {
 
 	store3 := stores[3].Clone(core.SetStoreState(metapb.StoreState_Offline, false))
 	stores[3] = store3
+	basicCluster.PutStore(store3)
 	r1 := &metapb.Region{Id: 1, Peers: peers, StartKey: []byte("aa"), EndKey: []byte("bb")}
 	r2 := &metapb.Region{Id: 2, Peers: peers[0:2], StartKey: []byte("cc"), EndKey: []byte("dd")}
 	region1 := core.NewRegionInfo(r1, peers[0])
 	region2 := core.NewRegionInfo(r2, peers[0])
-	regionStats := NewRegionStatistics(nil, opt, manager)
+	regionStats := NewRegionStatistics(basicCluster, opt, manager)
 	regionStats.Observe(region1, stores)
+	re.False(regionStats.RegionStatsNeedUpdate(region1))
 	re.Len(regionStats.stats[ExtraPeer], 1)
 	re.Len(regionStats.stats[LearnerPeer], 1)
 	re.Len(regionStats.stats[EmptyRegion], 1)
@@ -156,6 +160,7 @@ func TestRegionStatistics(t *testing.T) {
 
 	store3 = stores[3].Clone(core.SetStoreState(metapb.StoreState_Up))
 	stores[3] = store3
+	basicCluster.PutStore(store3)
 	regionStats.Observe(region1, stores)
 	re.Empty(regionStats.stats[OfflinePeer])
 }
@@ -182,10 +187,12 @@ func TestRegionStatisticsWithPlacementRule(t *testing.T) {
 		{Id: 7, Address: "mock://tikv-7:7"},
 	}
 
+	basicCluster := core.NewBasicCluster()
 	stores := make([]*core.StoreInfo, 0, len(metaStores))
 	for _, m := range metaStores {
 		s := core.NewStoreInfo(m)
 		stores = append(stores, s)
+		basicCluster.PutStore(s)
 	}
 	r2 := &metapb.Region{Id: 0, Peers: peers[0:1], StartKey: []byte("aa"), EndKey: []byte("bb")}
 	r3 := &metapb.Region{Id: 1, Peers: peers, StartKey: []byte("ee"), EndKey: []byte("ff")}
@@ -195,7 +202,7 @@ func TestRegionStatisticsWithPlacementRule(t *testing.T) {
 	region3 := core.NewRegionInfo(r3, peers[0])
 	region4 := core.NewRegionInfo(r4, peers[0])
 	region5 := core.NewRegionInfo(r5, peers[4])
-	regionStats := NewRegionStatistics(nil, opt, manager)
+	regionStats := NewRegionStatistics(basicCluster, opt, manager)
 	// r2 didn't match the rules
 	regionStats.Observe(region2, stores)
 	re.Len(regionStats.stats[MissPeer], 1)
@@ -404,10 +411,12 @@ func BenchmarkObserve(b *testing.B) {
 		{Id: 3, Address: "mock://tikv-3:3"},
 	}
 
+	basicCluster := core.NewBasicCluster()
 	stores := make([]*core.StoreInfo, 0, len(metaStores))
 	for _, m := range metaStores {
 		s := core.NewStoreInfo(m)
 		stores = append(stores, s)
+		basicCluster.PutStore(s)
 	}
 
 	regionNum := uint64(1000000)
@@ -417,7 +426,7 @@ func BenchmarkObserve(b *testing.B) {
 		r := &metapb.Region{Id: i, Peers: peers, StartKey: []byte{byte(i)}, EndKey: []byte{byte(i + 1)}}
 		regions = append(regions, core.NewRegionInfo(r, leader))
 	}
-	regionStats := NewRegionStatistics(nil, opt, manager)
+	regionStats := NewRegionStatistics(basicCluster, opt, manager)
 
 	b.ResetTimer()
 	// Run the Observe function b.N times
