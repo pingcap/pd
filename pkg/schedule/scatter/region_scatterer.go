@@ -116,6 +116,7 @@ const (
 	AdminScatterOperatorDesc = "scatter-region"
 	// InternalScatterOperatorDesc is used by PD-internal split-scatter dispatch.
 	InternalScatterOperatorDesc = "split-scatter-region"
+	internalScatterReadCPUKey   = "read-cpu"
 )
 
 type selectedStoreCounter interface {
@@ -494,11 +495,16 @@ func (r *RegionScatterer) applyRunningScatterReadCPUDelta(readCPUByStore map[uin
 		if targetLeader == region.GetLeader().GetStoreId() {
 			continue
 		}
+		readCPU := region.GetReadCPUUsage()
+		initialReadCPU, _ := op.GetAdditionalInfo(internalScatterReadCPUKey)
+		if reservedReadCPU, err := strconv.ParseUint(initialReadCPU, 10, 64); err == nil {
+			readCPU = max(readCPU, reservedReadCPU)
+		}
 		// Keep outgoing CPU charged to its source until store feedback changes;
 		// only reserve the additional load on the incoming leader's store.
 		// Store heartbeats do not identify the peer's leader, so keep this
 		// reservation even if store CPU updates before the region leader does.
-		readCPUByStore[targetLeader] += float64(region.GetReadCPUUsage())
+		readCPUByStore[targetLeader] += float64(readCPU)
 	}
 }
 
@@ -897,7 +903,11 @@ func (r *RegionScatterer) scatterRegionWithType(region *core.RegionInfo, group s
 			r.Put(targetPeers, targetLeader, group)
 		}
 		op.SetAdditionalInfo("group", group)
-		if !internalScatter {
+		if internalScatter {
+			// Configuration-change heartbeats can report zero CPU before the
+			// leader moves. Keep the initial estimate for the operator's lifetime.
+			op.SetAdditionalInfo(internalScatterReadCPUKey, strconv.FormatUint(region.GetReadCPUUsage(), 10))
+		} else {
 			op.SetAdditionalInfo("leader-picked-count", strconv.FormatUint(leaderStorePickedCount, 10))
 		}
 		op.SetPriorityLevel(operatorPriorityLevel)

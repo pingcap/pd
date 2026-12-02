@@ -66,6 +66,60 @@ func TestInternalScatterPendingReadCPUBalance(t *testing.T) {
 	re.Nil(op)
 }
 
+func TestInternalScatterKeepsPendingReadCPUEstimate(t *testing.T) {
+	for _, test := range []struct {
+		name                           string
+		firstCPU, secondCPU, latestCPU uint64
+		sourceCPU                      uint64
+		balanced                       bool
+	}{
+		{name: "pressure-zero-cpu", firstCPU: 300, secondCPU: 300, sourceCPU: 1200},
+		{name: "balance-zero-cpu", firstCPU: 200, secondCPU: 150, sourceCPU: 900, balanced: true},
+		{name: "higher-latest-cpu", firstCPU: 50, secondCPU: 200, latestCPU: 200, sourceCPU: 1200},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			re := require.New(t)
+			scatterer, cluster, first := newPendingReadCPUFixture(t, test.firstCPU, test.secondCPU)
+			setStoreReadCPU(cluster, 1, test.sourceCPU)
+			region := cluster.GetRegion(first.RegionID())
+			_, targetLeader := finalPlacementAfterOperator(region, first)
+			var targetPeer *metapb.Peer
+			for i := range first.Len() {
+				if step, ok := first.Step(i).(operator.AddLearner); ok && step.ToStore == targetLeader {
+					targetPeer = &metapb.Peer{Id: step.PeerID, StoreId: targetLeader, Role: metapb.PeerRole_Learner}
+					break
+				}
+			}
+			re.NotNil(targetPeer)
+			intermediate := region.Clone(
+				core.WithAddPeer(targetPeer),
+				core.SetRegionConfVer(region.GetRegionEpoch().GetConfVer()+1),
+			)
+			// TiKV can report a configuration change in the same second as its
+			// preceding heartbeat, with zero CPU while the leader is still busy.
+			heartbeat := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+				Region:       intermediate.GetMeta(),
+				Leader:       intermediate.GetLeader(),
+				PendingPeers: []*metapb.Peer{targetPeer},
+				CpuStats:     &pdpb.CPUStats{UnifiedRead: test.latestCPU},
+			}, 0)
+			cluster.PutRegion(heartbeat)
+			re.Equal(test.latestCPU, cluster.GetRegion(first.RegionID()).GetReadCPUUsage())
+			re.Equal(region.GetLeader().GetStoreId(), heartbeat.GetLeader().GetStoreId())
+			re.IsType(operator.AddLearner{}, first.Check(heartbeat))
+			re.False(first.IsEnd())
+
+			second, err := scatterer.ScatterInternal(cluster.GetRegion(2), "another-group", []byte("a"), []byte("z"))
+			if test.balanced {
+				re.ErrorIs(err, ErrInternalScatterBalancedReadCPU)
+			} else {
+				re.Error(err)
+			}
+			re.Nil(second)
+		})
+	}
+}
+
 func TestInternalScatterCanceledReadCPUReservation(t *testing.T) {
 	re := require.New(t)
 	scatterer, cluster, first := newPendingReadCPUFixture(t, 300, 300)
