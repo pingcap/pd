@@ -328,6 +328,42 @@ func TestRequiredIsolationRejectsLossOfKnownRack(t *testing.T) {
 	re.Equal(2, after.RuleFits[1].isolation.distinctGroups)
 }
 
+func TestRequiredIsolationRejectsLossOfRackWithoutZone(t *testing.T) {
+	re := require.New(t)
+	stores := []*core.StoreInfo{
+		core.NewStoreInfoWithLabel(1, map[string]string{"zone": "A", "rack": "1"}),
+		core.NewStoreInfoWithLabel(2, map[string]string{"zone": "A"}),
+		core.NewStoreInfoWithLabel(3, map[string]string{"zone": "B", "rack": "1"}),
+		core.NewStoreInfoWithLabel(4, map[string]string{"rack": "2"}),
+		core.NewStoreInfoWithLabel(5, map[string]string{"zone": "B", "rack": "1"}),
+	}
+	voters, err := makeRule("4/voter//zone,rack/rack")
+	re.NoError(err)
+	region, err := makeRegion("1_leader,2,3,4")
+	re.NoError(err)
+	before := fitRegion(stores, region, []*Rule{voters}, false)
+	regionAfterMove, err := makeRegion("1_leader,2,3,5")
+	re.NoError(err)
+	after := fitRegion(stores, regionAfterMove, []*Rule{voters}, false)
+	re.Equal(requiredIsolation{distinctGroups: 3, collidingPairs: 2}, before.RuleFits[0].isolation)
+	re.Equal(requiredIsolation{distinctGroups: 2, collidingPairs: 2}, after.RuleFits[0].isolation)
+	re.Greater(after.RuleFits[0].IsolationScore, before.RuleFits[0].IsolationScore)
+	re.False(before.Replace(4, stores[4]))
+
+	// Transferring leadership swaps the same two stores in the follower rule.
+	followers := voters.Clone()
+	followers.Role = Follower
+	rules := []*Rule{{Role: Leader, Count: 1}, followers}
+	region, err = makeRegion("5_leader,1,2,3,4")
+	re.NoError(err)
+	target := region.GetStorePeer(4)
+	before = fitRegion(stores, region, rules, false)
+	after = fitRegion(stores, region.Clone(core.WithLeader(target)), rules, false)
+	re.True(before.IsSatisfied())
+	re.True(after.IsSatisfied())
+	re.False(after.PreservesRuleFits(before, region, target))
+}
+
 func TestImprovesRulesBeforeUsesRuleOrder(t *testing.T) {
 	re := require.New(t)
 	stores := makeStores().GetStores()
@@ -452,32 +488,103 @@ func TestIsolationScore(t *testing.T) {
 }
 
 func TestRequiredIsolationGroupsWithMissingLabels(t *testing.T) {
+	labels := []string{"zone", "rack", "host"}
 	for _, tc := range []struct {
 		name      string
 		locations []string
+		prefixLen int
 		groups    int
 	}{
-		{"unlabeled rack in another zone", []string{"A/1", "A/2", "B/"}, 3},
-		{"unlabeled racks across zones", []string{"A/", "B/"}, 2},
-		{"unlabeled zone", []string{"A/1", "A/2", "/"}, 2},
-		{"racks without zones", []string{"/1", "/2"}, 1},
-		{"case-insensitive prefixes", []string{"A/Σ", "a/ς", "A/", "B/Σ"}, 2},
-		{"no stores", nil, 0},
+		{"unlabeled rack in another zone", []string{"A/1", "A/2", "B/"}, 2, 3},
+		{"unlabeled racks across zones", []string{"A/", "B/"}, 2, 2},
+		{"unlabeled zone", []string{"A/1", "A/2", "/"}, 2, 2},
+		{"racks without zones", []string{"/1", "/2"}, 2, 2},
+		{"rack without zone cannot share a rack", []string{"A/1", "A/", "B/1", "/2"}, 2, 3},
+		{"zone without rack can share a rack", []string{"A/1", "A/2", "B/1", "A/"}, 2, 3},
+		{"case-insensitive prefixes", []string{"A/Σ", "a/ς", "A/", "B/Σ"}, 2, 2},
+		{"case-insensitive partial profiles", []string{"/Σ", "/ς", "A/1", "/"}, 2, 2},
+		{"all labels missing", []string{"/", "//", "//h1"}, 2, 1},
+		{"known host below missing zone and rack", []string{"A/1/x", "B//x", "//y"}, 3, 3},
+		{"compatible profiles can combine labels", []string{"A//", "/1/", "//x"}, 3, 1},
+		{"first fit uses one extra group", []string{"A//", "//y", "B/1/", "/2/x"}, 3, 2},
+		{"odd conflict cycle", []string{"A//", "B/1/", "/2/", "/1/x", "B//y"}, 3, 3},
+		{"no stores", nil, 2, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stores := make([]*core.StoreInfo, 0, len(tc.locations))
 			for i, location := range tc.locations {
-				zone, rack, _ := strings.Cut(location, "/")
-				stores = append(stores, core.NewStoreInfoWithLabel(uint64(i+1), map[string]string{"zone": zone, "rack": rack}))
+				values := make(map[string]string, len(labels))
+				for j, value := range strings.Split(location, "/") {
+					values[labels[j]] = value
+				}
+				stores = append(stores, core.NewStoreInfoWithLabel(uint64(i+1), values))
 			}
 
-			labels := []string{"zone", "rack"}
-			_, isolation := scoreIsolation(stores, labels, len(labels))
+			_, isolation := scoreIsolation(stores, labels, tc.prefixLen)
 			require.Equal(t, tc.groups, isolation.distinctGroups)
 			slices.Reverse(stores)
-			_, reversed := scoreIsolation(stores, labels, len(labels))
+			_, reversed := scoreIsolation(stores, labels, tc.prefixLen)
 			require.Equal(t, isolation, reversed)
+
+			repeated := slices.Repeat(stores, 32)
+			_, withDuplicates := scoreIsolation(repeated, labels, tc.prefixLen)
+			require.Equal(t, tc.groups, withDuplicates.distinctGroups)
 		})
+	}
+}
+
+func TestRequiredIsolationWithCompleteLabelsDoesNotAllocate(t *testing.T) {
+	labels := []string{"zone", "rack", "host"}
+	first := core.NewStoreInfoWithLabel(1, map[string]string{"zone": "A", "rack": "1"})
+	last := core.NewStoreInfoWithLabel(2, map[string]string{"zone": "B", "rack": "1"})
+	stores := append(slices.Repeat([]*core.StoreInfo{first}, 16), last)
+	_, isolation := scoreIsolation(stores, labels, 2)
+	require.Equal(t, requiredIsolation{distinctGroups: 2, collidingPairs: 120}, isolation)
+	require.Zero(t, testing.AllocsPerRun(10, func() {
+		scoreIsolation(stores, labels, 2)
+	}))
+}
+
+func TestFitRegionWithManyCompatiblePartialProfiles(t *testing.T) {
+	stores := make([]*core.StoreInfo, 0, 17)
+	addStore := func(labels map[string]string) {
+		stores = append(stores, core.NewStoreInfoWithLabel(uint64(len(stores)+1), labels))
+	}
+	for _, zone := range []string{"A", "B", "C", "D"} {
+		addStore(map[string]string{"zone": zone})
+	}
+	addStore(map[string]string{"zone": "E", "host": "1"})
+	// All ten two-label profiles can join any group without a conflict.
+	keys := []string{"host", "p", "q", "r", "s"}
+	for i, key := range keys {
+		for _, other := range keys[i+1:] {
+			addStore(map[string]string{key: "1", other: "1"})
+		}
+	}
+	addStore(map[string]string{"zone": "E", "rack": "1"})
+	addStore(map[string]string{"zone": "E", "rack": "2"})
+
+	rule, err := makeRule("15/voter//zone,rack,host,p,q,r,s/s")
+	require.NoError(t, err)
+	_, isolation := scoreIsolation(stores, rule.LocationLabels, len(rule.LocationLabels))
+	require.Equal(t, 6, isolation.distinctGroups)
+
+	fit := fitRegion(stores, mockRegion(len(stores), 0), []*Rule{rule}, false)
+	require.Len(t, fit.RuleFits, 1)
+	require.True(t, fit.RuleFits[0].IsSatisfied())
+	require.Len(t, fit.OrphanPeers, 2)
+	require.Equal(t, 6, fit.RuleFits[0].isolation.distinctGroups)
+}
+
+func TestRequiredIsolationGroupsAtBitmaskLimit(t *testing.T) {
+	labels := []string{"zone", "rack"}
+	stores := make([]*core.StoreInfo, 65)
+	for i := range stores {
+		stores[i] = core.NewStoreInfoWithLabel(uint64(i+1), map[string]string{"zone": strconv.Itoa(i)})
+	}
+	for _, count := range []int{64, 65} {
+		_, isolation := scoreIsolation(stores[:count], labels, len(labels))
+		require.Equal(t, requiredIsolation{distinctGroups: count}, isolation)
 	}
 }
 

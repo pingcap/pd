@@ -16,6 +16,7 @@ package placement
 
 import (
 	"math"
+	"math/bits"
 	"slices"
 	"sort"
 	"strings"
@@ -752,8 +753,16 @@ func isolationStoreScore(srcStoreID uint64, dstStore *core.StoreInfo, stores []*
 		}
 		return store
 	}
+	prefix := labels[:prefixLen]
+	hasMissingLabel := false
 	for i, store := range stores {
 		store = storeAfterReplacement(store)
+		if !hasMissingLabel {
+			hasMissingLabel = slices.ContainsFunc(prefix, func(label string) bool {
+				return store.GetLabelValue(label) == ""
+			})
+		}
+		hasLaterMatch := false
 		for _, other := range stores[i+1:] {
 			other = storeAfterReplacement(other)
 			index := store.CompareLocation(other, labels)
@@ -762,46 +771,186 @@ func isolationStoreScore(srcStoreID uint64, dstStore *core.StoreInfo, stores []*
 			}
 			if prefixLen > 0 && (index < 0 || index >= prefixLen) {
 				isolation.collidingPairs++
+				hasLaterMatch = true
 			}
 		}
+		// With complete labels, count each group at its last store.
+		if prefixLen > 0 && !hasMissingLabel && !hasLaterMatch {
+			isolation.distinctGroups++
+		}
 	}
-	if prefixLen > 0 {
-		// Partition a copy to preserve the alignment between stores and peers.
+	if hasMissingLabel {
+		// Compact a copy to preserve the alignment between stores and peers.
 		var storeBuffer [8]*core.StoreInfo
 		isolationStores := slices.Grow(storeBuffer[:0], len(stores))
 		for _, store := range stores {
 			isolationStores = append(isolationStores, storeAfterReplacement(store))
 		}
-		isolation.distinctGroups = countIsolationGroups(isolationStores, labels[:prefixLen])
+		isolation.distinctGroups = countIsolationGroups(isolationStores, prefix)
 	}
 	return score, isolation
 }
 
-// countIsolationGroups partitions stores in place by the known values at each
-// level. Stores missing a label can share any known group at that level. If
-// every store in the current group is missing the label, they establish one group.
+// countIsolationGroups compacts stores in place and colors the conflict graph of
+// the remaining partial profiles. The search returns the best coloring found
+// within its budget.
 func countIsolationGroups(stores []*core.StoreInfo, labels []string) int {
-	if len(stores) <= 1 || len(labels) == 0 {
-		return min(len(stores), 1)
-	}
-	groups := 0
-	for len(stores) > 0 {
-		value := stores[0].GetLabelValue(labels[0])
-		if value == "" {
-			stores = stores[1:]
-			continue
-		}
-		end := 1
-		for i := 1; i < len(stores); i++ {
-			if strings.EqualFold(value, stores[i].GetLabelValue(labels[0])) {
-				stores[end], stores[i] = stores[i], stores[end]
-				end++
+	includes := func(store, other *core.StoreInfo) bool {
+		for _, label := range labels {
+			if value := other.GetLabelValue(label); value != "" && !strings.EqualFold(value, store.GetLabelValue(label)) {
+				return false
 			}
 		}
-		groups += countIsolationGroups(stores[:end], labels[1:])
-		stores = stores[end:]
+		return true
 	}
-	return max(1, groups)
+	// A completion of a more specific profile also covers its subsets.
+	profiles := stores[:0]
+	for _, store := range stores {
+		if !slices.ContainsFunc(labels, func(label string) bool { return store.GetLabelValue(label) != "" }) ||
+			slices.ContainsFunc(profiles, func(other *core.StoreInfo) bool { return includes(other, store) }) {
+			continue
+		}
+		profiles = slices.DeleteFunc(profiles, func(other *core.StoreInfo) bool { return includes(store, other) })
+		profiles = append(profiles, store)
+	}
+
+	// The remaining complete profiles each require a separate group, and any
+	// partial profile compatible with one has already been removed.
+	complete := 0
+	partial := slices.DeleteFunc(profiles, func(store *core.StoreInfo) bool {
+		if slices.ContainsFunc(labels, func(label string) bool { return store.GetLabelValue(label) == "" }) {
+			return false
+		}
+		complete++
+		return true
+	})
+	if len(partial) == 0 {
+		return max(min(len(stores), 1), complete)
+	}
+
+	var conflict [64]uint64
+	if len(partial) > len(conflict) {
+		return complete + greedyIsolationGroups(partial, labels)
+	}
+	for i, store := range partial {
+		for j, other := range partial[:i] {
+			if store.CompareLocation(other, labels) >= 0 {
+				conflict[i] |= uint64(1) << j
+				conflict[j] |= uint64(1) << i
+			}
+		}
+	}
+	// Isolated profiles can share any group formed by the other partial profiles.
+	var uncolored uint64
+	for i, neighbors := range conflict[:len(partial)] {
+		if neighbors != 0 {
+			uncolored |= uint64(1) << i
+		}
+	}
+	return complete + max(1, colorIsolationConflicts(&conflict, uncolored))
+}
+
+// greedyIsolationGroups uses first-fit coloring for graphs larger than a bitmask.
+func greedyIsolationGroups(partial []*core.StoreInfo, labels []string) int {
+	groups := make([]int, len(partial))
+	forbiddenAt := make([]int, len(partial))
+	groupCount := 0
+	for i, store := range partial {
+		for j, other := range partial[:i] {
+			if store.CompareLocation(other, labels) >= 0 {
+				forbiddenAt[groups[j]] = i + 1
+			}
+		}
+		group := 0
+		for forbiddenAt[group] == i+1 {
+			group++
+		}
+		groups[i] = group
+		groupCount = max(groupCount, group+1)
+	}
+	return groupCount
+}
+
+func colorIsolationConflicts(conflict *[64]uint64, uncolored uint64) int {
+	var forbidden [64]uint64
+	pickVertex := func(remaining uint64) int {
+		vertex, maxSaturation, maxDegree := 0, -1, 0
+		for candidates := remaining; candidates != 0; candidates &= candidates - 1 {
+			v := bits.TrailingZeros64(candidates)
+			saturation := bits.OnesCount64(forbidden[v])
+			degree := bits.OnesCount64(conflict[v])
+			if saturation > maxSaturation || (saturation == maxSaturation && degree > maxDegree) {
+				vertex, maxSaturation, maxDegree = v, saturation, degree
+			}
+		}
+		return vertex
+	}
+	// Record only newly forbidden colors so backtracking preserves earlier bans.
+	forbid := func(neighbors, color uint64) uint64 {
+		var changed uint64
+		for neighbors != 0 {
+			v := bits.TrailingZeros64(neighbors)
+			if forbidden[v]&color == 0 {
+				forbidden[v] |= color
+				changed |= uint64(1) << v
+			}
+			neighbors &= neighbors - 1
+		}
+		return changed
+	}
+
+	// Greedy DSATUR gives a feasible upper bound. Its initial vertices form a
+	// clique for as long as each is forced to open a new group.
+	best, lowerBound := 0, 0
+	remaining := uncolored
+	for colored := 0; remaining != 0; colored++ {
+		v := pickVertex(remaining)
+		remaining &^= uint64(1) << v
+		group := bits.TrailingZeros64(^forbidden[v])
+		best = max(best, group+1)
+		if group == colored {
+			lowerBound = colored + 1
+		}
+		forbid(conflict[v]&remaining, uint64(1)<<group)
+	}
+	if best == lowerBound {
+		return best
+	}
+	clear(forbidden[:])
+
+	// Try existing groups and at most one new group, since new group names are
+	// interchangeable. Keep the best feasible coloring even if the budget ends.
+	const maxSearchSteps = 4096
+	steps := 0
+	var search func(uint64, int)
+	search = func(remaining uint64, used int) {
+		steps++
+		if used >= best {
+			return
+		}
+		if remaining == 0 {
+			best = used
+			return
+		}
+		v := pickVertex(remaining)
+		remaining &^= uint64(1) << v
+		neighbors := conflict[v] & remaining
+		groupCount := min(used+1, best-1)
+		choices := ((uint64(1) << groupCount) - 1) &^ forbidden[v]
+		for choices != 0 && steps < maxSearchSteps && best > lowerBound && used < best {
+			group := bits.TrailingZeros64(choices)
+			color := uint64(1) << group
+			changed := forbid(neighbors, color)
+			search(remaining, max(used, group+1))
+			for changed != 0 {
+				forbidden[bits.TrailingZeros64(changed)] &^= color
+				changed &= changed - 1
+			}
+			choices &= choices - 1
+		}
+	}
+	search(uncolored, 0)
+	return best
 }
 
 func needIsolation(rules []*Rule) bool {
