@@ -17,12 +17,16 @@ package etcdutil
 import (
 	"context"
 	"fmt"
+	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
+
+	"github.com/pingcap/failpoint"
 )
 
 func TestHealthCheckerInspectorWaitsForSyncerOnClose(t *testing.T) {
@@ -56,13 +60,9 @@ func TestHealthCheckerInspectorWaitsForSyncerOnClose(t *testing.T) {
 
 type healthyKV struct {
 	clientv3.KV
-	onGet func()
 }
 
-func (kv healthyKV) Get(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
-	if kv.onGet != nil {
-		kv.onGet()
-	}
+func (healthyKV) Get(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
 	return &clientv3.GetResponse{}, nil
 }
 
@@ -72,76 +72,63 @@ func TestHealthCheckerPatrolConcurrentAdditions(t *testing.T) {
 		newEps[i] = fmt.Sprintf("added-%d", i)
 	}
 	for _, test := range []struct {
-		name      string
-		initialEP string
+		name       string
+		initialEps []string
 	}{
 		{name: "empty"},
-		{name: "existing", initialEP: "existing"},
+		{name: "existing", initialEps: []string{"existing"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
 				checker := &healthChecker{
 					source: "test-health-patrol",
-					client: clientv3.NewCtxClient(t.Context()),
+					client: clientv3.NewCtxClient(ctx),
 				}
-				storeHealthyClient := func(ep string, kv healthyKV) {
-					client := clientv3.NewCtxClient(t.Context())
-					client.KV = kv
+				storeHealthyClient := func(ep string) {
+					client := clientv3.NewCtxClient(ctx)
+					client.KV = healthyKV{}
 					checker.storeClient(ep, client, time.Now())
 				}
-				storeNewClients := func() {
-					for _, ep := range newEps {
-						storeHealthyClient(ep, healthyKV{})
-					}
+				for _, ep := range test.initialEps {
+					storeHealthyClient(ep)
 				}
-				allEps := newEps
-				if test.initialEP == "" {
-					_, pickedEps, _ := checker.patrol(t.Context())
-					require.Empty(t, pickedEps)
 
-					start := make(chan struct{})
-					clientsAdded := make(chan struct{})
-					go func() {
-						<-start
-						storeNewClients()
-						close(clientsAdded)
-					}()
-					close(start)
-					for range newEps {
-						checker.patrol(t.Context())
-					}
+				const beforeLaunch = "github.com/tikv/pd/pkg/utils/etcdutil/patrolBeforeLaunchProbes"
+				channelSized := make(chan struct{})
+				clientsAdded := make(chan struct{})
+				require.NoError(t, failpoint.EnableCall(beforeLaunch, sync.OnceFunc(func() {
+					close(channelSized)
 					<-clientsAdded
-					_, pickedEps, _ = checker.patrol(t.Context())
-					require.ElementsMatch(t, newEps, pickedEps)
-				} else {
-					probeRunning := make(chan struct{})
-					clientsAdded := make(chan struct{})
-					storeHealthyClient(test.initialEP, healthyKV{onGet: func() {
-						close(probeRunning)
-						<-clientsAdded
-					}})
-					var pickedEps []string
-					done := make(chan struct{})
-					go func() {
-						_, pickedEps, _ = checker.patrol(t.Context())
-						close(done)
-					}()
-					select {
-					case <-probeRunning:
-					case <-done:
-						t.Fatal("patrol completed before probing the existing endpoint")
-					}
-					storeNewClients()
-					close(clientsAdded)
-					synctest.Wait()
-					select {
-					case <-done:
-					default:
-						t.Fatal("patrol did not finish after adding endpoints")
-					}
-					require.Equal(t, []string{test.initialEP}, pickedEps)
-					allEps = append(allEps, test.initialEP)
+				})))
+				defer func() { require.NoError(t, failpoint.Disable(beforeLaunch)) }()
+
+				var pickedEps []string
+				done := make(chan struct{})
+				go func() {
+					_, pickedEps, _ = checker.patrol(ctx)
+					close(done)
+				}()
+				select {
+				case <-channelSized:
+				case <-done:
+					t.Fatal("patrol completed before reaching the probe launch failpoint")
 				}
+				for _, ep := range newEps {
+					storeHealthyClient(ep)
+				}
+				close(clientsAdded)
+				synctest.Wait()
+				select {
+				case <-done:
+				default:
+					t.Fatal("patrol did not finish after adding endpoints")
+				}
+				require.ElementsMatch(t, test.initialEps, pickedEps)
+
+				allEps := slices.Concat(test.initialEps, newEps)
+				_, pickedEps, _ = checker.patrol(ctx)
+				require.ElementsMatch(t, allEps, pickedEps)
 
 				checker.close()
 				for _, ep := range allEps {
