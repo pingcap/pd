@@ -169,6 +169,25 @@ func TestAffinityCheckerLearnerSwap(t *testing.T) {
 	}
 }
 
+func TestAffinityCheckerLearnerSwapRejectsRemovingStore(t *testing.T) {
+	re := require.New(t)
+	c, tc, _ := newLearnerConflictController(t)
+	c.ruleChecker.PauseOrResume(60)
+	re.NoError(tc.GetRuleManager().SetRule(newLearnerRule("3", "4")))
+	region := putLearners(tc, 1, 4)
+	manager := tc.GetAffinityManager()
+	const id = "learner-swap-removing"
+	re.NoError(createAffinityGroupForTest(manager, &affinity.Group{
+		ID: id, LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 4},
+	}, affinityTestRange("a", "b")))
+	re.Len(c.CheckRegion(region), 1)
+
+	tc.SetStoreOffline(4)
+	re.True(tc.GetStore(4).IsRemoving())
+	re.Empty(c.CheckRegion(region))
+	re.Equal([]uint64{1, 2, 4}, manager.GetAffinityGroupState(id).VoterStoreIDs)
+}
+
 func TestAffinityCheckerLearnerSwapIsolation(t *testing.T) {
 	for _, test := range []struct {
 		name      string
@@ -673,4 +692,50 @@ func TestAffinityCheckerWitnessRuleChange(t *testing.T) {
 	re.True(state.AffinitySchedulingAllowed)
 	re.Equal(uint64(1), state.LeaderStoreID)
 	re.Equal([]uint64{1, 3, 4}, state.VoterStoreIDs)
+}
+
+func TestAffinityCheckerWitnessProbeBudget(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		voters        int
+		wantPreserved bool
+	}{
+		{"viable-on-probe-17", 18, true},
+		{"invalid-after-16-probes", 17, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			re := require.New(t)
+			c, tc, _ := newLearnerConflictController(t)
+			tc.SetEnableWitness(true)
+			for id := uint64(6); id <= 19; id++ {
+				tc.AddRegionStore(id, 10)
+			}
+			rules := tc.GetRuleManager()
+			voter := rules.GetRule(placement.DefaultGroupID, placement.DefaultRuleID)
+			voter.Count = tt.voters - 1
+			re.NoError(rules.SetRule(voter))
+			// Store 19 hosts the source witness. Store 18 is the only target
+			// candidate that can host a witness and is visited on probe 17.
+			re.NoError(rules.SetRule(&placement.Rule{
+				GroupID: placement.DefaultGroupID, ID: "witness", Role: placement.Voter, Count: 1, IsWitness: true,
+				LabelConstraints: []placement.LabelConstraint{{Key: "ID", Op: placement.In, Values: []string{"18", "19"}}},
+			}))
+			voters := make([]uint64, tt.voters)
+			for i := range voters {
+				voters[i] = uint64(i + 1)
+			}
+			followers := append(slices.Clone(voters[1:len(voters)-1]), 19)
+			region := tc.AddLeaderRegionWithWitness(1, 1, followers, 19)
+			fit := rules.FitRegionWithoutCache(tc, region)
+			re.True(fit.IsSatisfied())
+			group := &affinity.GroupState{Group: affinity.Group{LeaderStoreID: 1, VoterStoreIDs: voters}}
+			target := cloneRegionWithReplacePeerStores(region, group.LeaderStoreID, group.VoterStoreIDs...)
+			checker := c.affinityChecker
+			if tt.wantPreserved {
+				viable := target.Clone(core.WithWitness(target.GetStoreVoter(18).GetId()))
+				re.True(checker.isRegionPlacementRuleSatisfiedWithBestLocation(viable, false))
+			}
+			re.Equal(tt.wantPreserved, checker.witnessTargetMayBeValid(region, group, fit, target))
+		})
+	}
 }

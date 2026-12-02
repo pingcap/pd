@@ -405,7 +405,7 @@ func (c *AffinityChecker) affinityTargetStoreStatus(region *core.RegionInfo, gro
 			check(id, false, false)
 		} else if core.IsLearner(peer) {
 			store := c.cluster.GetStore(id)
-			if store == nil {
+			if store == nil || !store.IsUp() || !store.IsTiKV() {
 				return balanceRejected, false
 			}
 			rejectedSpecialUse = rejectedSpecialUse || !filter.NewSpecialUseFilter(c.Name()).Target(c.conf, store).IsOK()
