@@ -248,6 +248,9 @@ func initMetrics(constLabels prometheus.Labels) {
 // using the constant labels from the first call.
 func InitAndRegisterMetrics(constLabels prometheus.Labels) {
 	registerOnce.Do(func() {
+		if _, ok := constLabels["le"]; ok {
+			panic(`"le" is not allowed as label name in histograms`)
+		}
 		reg := prometheus.DefaultRegisterer
 		if len(constLabels) > 0 {
 			reg = prometheus.WrapRegistererWith(maps.Clone(constLabels), reg)

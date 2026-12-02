@@ -138,7 +138,7 @@ func TestClientMetricsRegistration(t *testing.T) {
 		// regardless of which other client tests have already run.
 		executable, err := os.Executable()
 		require.NoError(t, err)
-		for _, mode := range []string{"default", "labeled"} {
+		for _, mode := range []string{"default", "labeled", "reserved_le_label_client", "reserved_le_label_resource_group"} {
 			t.Run(mode, func(t *testing.T) {
 				t.Setenv(env, mode)
 				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -148,6 +148,17 @@ func TestClientMetricsRegistration(t *testing.T) {
 				require.NoError(t, err, "%s", output)
 			})
 		}
+		return
+	}
+	if strings.HasPrefix(mode, "reserved_le_label_") {
+		const want = `"le" is not allowed as label name in histograms`
+		register := metrics.InitAndRegisterMetrics
+		if mode == "reserved_le_label_resource_group" {
+			register = resourcegroupmetrics.InitAndRegisterMetrics
+		}
+		require.PanicsWithValue(t, want, func() {
+			register(prometheus.Labels{"le": "1"})
+		})
 		return
 	}
 

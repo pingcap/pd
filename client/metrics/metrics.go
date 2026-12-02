@@ -411,6 +411,9 @@ func initLabelValues() {
 // call it once at startup before creating any PD client.
 func InitAndRegisterMetrics(constLabels prometheus.Labels) {
 	registerOnce.Do(func() {
+		if _, ok := constLabels["le"]; ok {
+			panic(`"le" is not allowed as label name in histograms`)
+		}
 		reg := prometheus.DefaultRegisterer
 		if len(constLabels) > 0 {
 			reg = prometheus.WrapRegistererWith(maps.Clone(constLabels), reg)
