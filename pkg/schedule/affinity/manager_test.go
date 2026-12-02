@@ -438,30 +438,29 @@ func (s *lostReplyStorage) RunInTxn(ctx context.Context, f func(kv.Txn) error) e
 	return errors.New("reply lost")
 }
 
-// TestRegionCountStaleCache documents that RegionCount counts stale cache entries when group changes.
-func TestRegionCountStaleCache(t *testing.T) {
+// TestAffinityRegionCountStaleCache covers how cached Regions are counted and evicted.
+func TestAffinityRegionCountStaleCache(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
 
 	store := storage.NewStorageWithMemoryBackend()
-	storeInfos := core.NewStoresInfo()
+	cluster := core.NewBasicCluster()
 	for i := 1; i < 7; i++ {
-		storeInfos.PutStore(core.NewStoreInfo(&metapb.Store{Id: uint64(i), Address: fmt.Sprintf("s%d", i)}, core.SetLastHeartbeatTS(time.Now())))
+		cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: uint64(i), Address: fmt.Sprintf("s%d", i)}, core.SetLastHeartbeatTS(time.Now())))
 	}
 
 	conf := mockconfig.NewTestOptions()
 	regionLabeler, err := labeler.NewRegionLabeler(ctx, store, time.Second*5)
 	re.NoError(err)
-	manager, err := NewManager(ctx, store, storeInfos, conf, regionLabeler)
+	manager, err := NewManager(ctx, store, cluster, conf, regionLabeler)
 	re.NoError(err)
-
-	manager.InvalidCache(99) // No affinity groups yet.
-	re.Zero(manager.evictedRegions.Len())
 
 	ranges := createGroupForTest(re, manager, "g", 2)
 	_, err = manager.UpdateAffinityGroupPeers("g", 1, []uint64{1, 2, 3})
 	re.NoError(err)
-	region := generateRegionForTest(100, []uint64{1, 2, 3}, ranges[0])
+	mid := keyForTest([]byte("test-g-0000-mid"))
+	region := generateRegionForTest(100, []uint64{1, 2, 3}, ranges[0]).Clone(core.WithEndKey(mid))
+	cluster.PutRegion(region)
 
 	// test GetRegionAffinityGroupState (read-only, no cache)
 	_, isAffinity := manager.GetRegionAffinityGroupState(region)
@@ -478,19 +477,10 @@ func TestRegionCountStaleCache(t *testing.T) {
 	re.Len(groupInfo.Regions, 1)
 
 	const lookupHook = "github.com/tikv/pd/pkg/schedule/affinity/afterRegionLabelLookup"
-	t.Run("groupless and uncached regions leave no eviction records", func(t *testing.T) {
-		re := require.New(t)
-		outside := generateRegionForTest(99, []uint64{1, 2, 3}, nonOverlappingRange)
-		group, aligned := manager.GetAndCacheRegionAffinityGroupState(outside)
-		re.Nil(group)
-		re.False(aligned)
-		manager.InvalidCache(outside.GetID())
-		re.Zero(manager.evictedRegions.Len())
-	})
-
 	t.Run("cached region leaves group", func(t *testing.T) {
 		re := require.New(t)
 		other := generateRegionForTest(101, []uint64{1, 2, 3}, ranges[1]).Clone(core.WithIncVersion())
+		cluster.PutRegion(other)
 		group, isAffinity := manager.GetAndCacheRegionAffinityGroupState(other)
 		re.NotNil(group)
 		re.True(isAffinity)
@@ -505,18 +495,20 @@ func TestRegionCountStaleCache(t *testing.T) {
 		re.False(isAffinity)
 		re.Equal(2, manager.GetAffinityGroupState("g").RegionCount)
 
-		newer := other.Clone(core.WithIncConfVer())
+		newer := other.Clone(core.WithIncVersion(), core.WithIncConfVer())
+		outside = outside.Clone(core.WithIncVersion())
 		t.Run("cache refreshed during lookup", func(t *testing.T) {
 			re := require.New(t)
 			refreshed := false
 			re.NoError(failpoint.EnableCall(lookupHook, func() {
 				if !refreshed {
 					refreshed = true
+					cluster.PutRegion(newer)
 					manager.GetAndCacheRegionAffinityGroupState(newer)
 				}
 			}))
 			defer func() { re.NoError(failpoint.Disable(lookupHook)) }()
-			group, _ := manager.GetAndCacheRegionAffinityGroupState(outside.Clone(core.WithDecVersion()))
+			group, _ := manager.GetAndCacheRegionAffinityGroupState(outside.Clone(core.WithDecVersion(), core.WithDecVersion()))
 			re.Nil(group)
 			re.Same(newer, getGroupForTest(re, manager, "g").Regions[other.GetID()].region)
 		})
@@ -527,9 +519,12 @@ func TestRegionCountStaleCache(t *testing.T) {
 		group, _ = manager.GetAndCacheRegionAffinityGroupState(stale)
 		re.Nil(group)
 		re.Same(newer, getGroupForTest(re, manager, "g").Regions[other.GetID()].region)
-		manager.GetAndCacheRegionAffinityGroupState(other) // Same Version, older ConfVer.
+		group, isAffinity = manager.GetAndCacheRegionAffinityGroupState(other.Clone(core.WithIncVersion()))
+		re.NotNil(group) // Same Version, older ConfVer still has the same group.
+		re.True(isAffinity)
 		re.Same(newer, getGroupForTest(re, manager, "g").Regions[other.GetID()].region)
 
+		cluster.PutRegion(outside)
 		group, isAffinity = manager.GetAndCacheRegionAffinityGroupState(outside)
 		re.Nil(group)
 		re.False(isAffinity)
@@ -542,6 +537,45 @@ func TestRegionCountStaleCache(t *testing.T) {
 		re.Equal(1, state.RegionCount)
 		re.Equal(1, state.AffinityRegionCount)
 		re.Equal(PhaseStable, state.Phase)
+	})
+
+	t.Run("cached region leaves group while cluster advances", func(t *testing.T) {
+		re := require.New(t)
+		inside := generateRegionForTest(106, []uint64{1, 2, 3}, ranges[1]).Clone(core.WithIncVersion())
+		regionID := inside.GetID()
+		cluster.PutRegion(inside)
+		defer func() {
+			cluster.RemoveRegionIfExist(regionID)
+			manager.InvalidCache(regionID)
+		}()
+		state, aligned := manager.GetAndCacheRegionAffinityGroupState(inside)
+		re.NotNil(state)
+		re.True(aligned)
+		re.Same(inside, getGroupForTest(re, manager, "g").Regions[regionID].region)
+
+		outside := inside.Clone(core.WithIncVersion(), core.WithStartKey(keyForTest([]byte("test-g-0003"))),
+			core.WithEndKey(keyForTest([]byte("test-g-0004"))))
+		newer := outside.Clone(core.WithIncVersion(), core.WithEndKey(keyForTest([]byte("test-g-0003-mid"))))
+		cluster.PutRegion(outside)
+		// Advance BasicCluster during the range-exit lookup, before it can evict the cached Region.
+		re.NoError(failpoint.EnableCall(lookupHook, func() {
+			re.Same(outside, cluster.GetRegion(regionID))
+			cluster.PutRegion(newer)
+		}))
+		defer func() { re.NoError(failpoint.Disable(lookupHook)) }()
+
+		state, aligned = manager.GetAndCacheRegionAffinityGroupState(outside)
+		re.Nil(state)
+		re.False(aligned)
+		re.Same(newer, cluster.GetRegion(regionID))
+		manager.RLock()
+		_, cached := manager.regions[regionID]
+		manager.RUnlock()
+		re.False(cached)
+		re.NotContains(getGroupForTest(re, manager, "g").Regions, regionID)
+		state = manager.GetAffinityGroupState("g")
+		re.Equal(1, state.RegionCount)
+		re.Equal(1, state.AffinityRegionCount)
 	})
 
 	for i, tt := range []struct {
@@ -562,7 +596,11 @@ func TestRegionCountStaleCache(t *testing.T) {
 			outside := newer.Clone(core.WithIncVersion(), core.WithStartKey(keyForTest(nonOverlappingRange.StartKey)),
 				core.WithEndKey(keyForTest(nonOverlappingRange.EndKey)))
 			reentered := newer.Clone(core.WithIncVersion(), core.WithIncVersion())
-			defer manager.InvalidCache(old.GetID())
+			cluster.PutRegion(old)
+			defer func() {
+				cluster.RemoveRegionIfExist(old.GetID())
+				manager.InvalidCache(old.GetID())
+			}()
 
 			checked := false
 			re.NoError(failpoint.EnableCall(lookupHook, func() {
@@ -573,40 +611,29 @@ func TestRegionCountStaleCache(t *testing.T) {
 				if tt.invalidate {
 					id := old.GetID()
 					if tt.unrelated {
-						id += inFlightSaveLookupBuckets // Collide without invalidating old.
+						id++ // Invalidate a different Region ID.
+					} else {
+						cluster.RemoveRegion(old)
 					}
 					manager.InvalidCache(id)
-					_, recorded := manager.evictedRegions.Peek(id)
-					re.True(recorded)
 					return
 				}
 				if tt.cacheNewer {
+					cluster.PutRegion(newer)
 					state, aligned := manager.GetAndCacheRegionAffinityGroupState(newer)
 					re.NotNil(state)
 					re.True(aligned)
 					re.Equal(2, manager.GetAffinityGroupState("g").RegionCount)
 				}
+				cluster.PutRegion(outside)
 				state, aligned := manager.GetAndCacheRegionAffinityGroupState(outside)
 				re.Nil(state)
 				re.False(aligned)
-				if !tt.cacheNewer {
-					// Keep old paused while patrol visits enough groupless Regions to
-					// overwrite its eviction record if those visits wrote to the cache.
-					evictionCount := manager.evictedRegions.Len()
-					for id, checked := old.GetID()+1, 0; checked < 10_000; id++ {
-						if id%inFlightSaveLookupBuckets == old.GetID()%inFlightSaveLookupBuckets {
-							continue
-						}
-						state, aligned := manager.GetAndCacheRegionAffinityGroupState(outside.Clone(core.WithNewRegionID(id)))
-						re.Nil(state)
-						re.False(aligned)
-						checked++
-					}
-					re.Equal(evictionCount, manager.evictedRegions.Len())
-				}
 			}))
 			defer func() { re.NoError(failpoint.Disable(lookupHook)) }()
-			manager.GetAndCacheRegionAffinityGroupState(old)
+			group, aligned := manager.GetAndCacheRegionAffinityGroupState(old)
+			re.Equal(tt.unrelated, group != nil)
+			re.Equal(tt.unrelated, aligned)
 			re.True(checked)
 
 			manager.RLock()
@@ -621,7 +648,8 @@ func TestRegionCountStaleCache(t *testing.T) {
 			re.Equal(wantCount, state.RegionCount)
 			re.Equal(wantCount, state.AffinityRegionCount)
 
-			state, aligned := manager.GetAndCacheRegionAffinityGroupState(reentered)
+			cluster.PutRegion(reentered)
+			state, aligned = manager.GetAndCacheRegionAffinityGroupState(reentered)
 			re.NotNil(state)
 			re.True(aligned)
 			re.Same(reentered, getGroupForTest(re, manager, "g").Regions[old.GetID()].region)
@@ -630,27 +658,6 @@ func TestRegionCountStaleCache(t *testing.T) {
 			re.Equal(2, state.AffinityRegionCount)
 		})
 	}
-
-	t.Run("range exit after a concurrent lookup saved an uncached region", func(t *testing.T) {
-		re := require.New(t)
-		inside := generateRegionForTest(106, []uint64{1, 2, 3}, ranges[1]).Clone(core.WithIncVersion())
-		outside := inside.Clone(core.WithIncVersion(), core.WithStartKey(keyForTest(nonOverlappingRange.StartKey)),
-			core.WithEndKey(keyForTest(nonOverlappingRange.EndKey)))
-		saved := false
-		re.NoError(failpoint.EnableCall(lookupHook, func() {
-			if !saved {
-				saved = true
-				manager.GetAndCacheRegionAffinityGroupState(inside)
-				re.Same(inside, getGroupForTest(re, manager, "g").Regions[inside.GetID()].region)
-			}
-		}))
-		defer func() { re.NoError(failpoint.Disable(lookupHook)) }()
-		group, aligned := manager.GetAndCacheRegionAffinityGroupState(outside)
-		re.Nil(group)
-		re.False(aligned)
-		re.True(saved)
-		re.NotContains(getGroupForTest(re, manager, "g").Regions, inside.GetID())
-	})
 
 	// Change peers, which bumps AffinityVer and invalidates affinity for the cached region.
 	_, err = manager.UpdateAffinityGroupPeers("g", 4, []uint64{4, 5, 6})
@@ -661,7 +668,8 @@ func TestRegionCountStaleCache(t *testing.T) {
 	testCacheStale(re, manager, region)
 
 	// Remove key ranges, which bumps AffinityVer and invalidates affinity for the cached region.
-	region = generateRegionForTest(200, []uint64{4, 5, 6}, ranges[0])
+	region = generateRegionForTest(200, []uint64{4, 5, 6}, ranges[0]).Clone(core.WithStartKey(mid))
+	cluster.PutRegion(region)
 	_, isAffinity = manager.GetAndCacheRegionAffinityGroupState(region)
 	re.True(isAffinity)
 	groupInfo = getGroupForTest(re, manager, "g")
@@ -739,10 +747,22 @@ func TestSyncOverlappingAffinityRanges(t *testing.T) {
 			group, _ := manager.GetAndCacheRegionAffinityGroupState(region)
 			re.Equal(a.GroupID, group.ID)
 
-			manager.SetLabelRuleBatchInProgress(false)
-			reconcile(false)
-			group, _ = manager.GetAndCacheRegionAffinityGroupState(region)
+			const lookupHook = "github.com/tikv/pd/pkg/schedule/affinity/afterRegionLabelLookup"
+			conflicted := false
+			re.NoError(failpoint.EnableCall(lookupHook, func() {
+				if conflicted {
+					return
+				}
+				conflicted = true
+				manager.SetLabelRuleBatchInProgress(false)
+				reconcile(false)
+			}))
+			t.Cleanup(func() { re.NoError(failpoint.Disable(lookupHook)) })
+			group, matched = manager.GetAndCacheRegionAffinityGroupState(region.Clone())
+			re.True(conflicted)
 			re.Nil(group)
+			re.False(matched)
+			re.Empty(getGroupForTest(re, manager, a.GroupID).Regions)
 
 			for i, bounds := range [][]keyutil.KeyRange{testKeyRanges("x", "y"), b.KeyRanges} {
 				change := GroupKeyRanges{GroupID: b.GroupID, KeyRanges: bounds}
@@ -995,16 +1015,17 @@ func TestLookupRacingWithLabelRuleChange(t *testing.T) {
 			re := require.New(t)
 			ctx := t.Context()
 			store := storage.NewStorageWithMemoryBackend()
-			storeInfos := core.NewStoresInfo()
-			storeInfos.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1, Address: "s1"}, core.SetLastHeartbeatTS(time.Now())))
+			cluster := core.NewBasicCluster()
+			cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1, Address: "s1"}, core.SetLastHeartbeatTS(time.Now())))
 			regionLabeler, err := labeler.NewRegionLabeler(ctx, store, time.Second*5)
 			re.NoError(err)
-			manager, err := NewManager(ctx, store, storeInfos, mockconfig.NewTestOptions(), regionLabeler)
+			manager, err := NewManager(ctx, store, cluster, mockconfig.NewTestOptions(), regionLabeler)
 			re.NoError(err)
 			re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: groupID, KeyRanges: tc.ranges}}))
 			_, err = manager.UpdateAffinityGroupPeers(groupID, 1, []uint64{1})
 			re.NoError(err)
 			region := generateRegionForTest(100, []uint64{1}, oldRange)
+			cluster.PutRegion(region)
 
 			changed := false
 			// Change the group after the lookup reads the labeler but before it reads the group.

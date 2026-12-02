@@ -193,6 +193,68 @@ func TestAffinityCheckerInvalidCache(t *testing.T) {
 	}
 }
 
+func TestAffinityCheckerPatrolSnapshotAfterPriorityRangeChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		f := newAffinityBalanceTest(t, 3)
+		groupID := balanceTestGroupID("_tidb_pt_100_p1")
+		start, end, nextEnd := balanceTestKey("a"), balanceTestKey("b"), balanceTestKey("c")
+		group := &affinity.Group{ID: groupID, LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}}
+		re.NoError(createAffinityGroupForTest(f.affinityManager, group, keyutil.NewKeyRange(start, end)))
+		f.AddLeaderRegionWithRange(1, start, end, 1, 2, 3)
+		old := f.GetRegion(1)
+		current := old.Clone(core.WithEndKey([]byte(nextEnd)), core.WithIncVersion())
+		re.NotEmpty(f.GetRegionLabeler().GetSplitKeys(current.GetStartKey(), current.GetEndKey()))
+
+		ctx := t.Context()
+		ops := operator.NewController(ctx, f.BasicCluster, f.GetSharedConfig(), nil)
+		controller := NewController(ctx, f.Cluster, f.PersistOptions, ops)
+		controller.splitChecker.PauseOrResume(60)
+		controller.workerCount = 1
+		patrol := controller.patrolRegionContext
+		patrol.init(ctx)
+		patrol.startPatrolRegionWorkers(controller)
+		defer patrol.stop()
+
+		parked, resume := make(chan struct{}), make(chan struct{})
+		resumePatrol := sync.OnceFunc(func() { close(resume) })
+		defer resumePatrol()
+		const lookupHook = "github.com/tikv/pd/pkg/schedule/affinity/afterRegionLabelLookup"
+		re.NoError(failpoint.EnableCall(lookupHook, func() {
+			select {
+			case <-parked:
+			default:
+				close(parked)
+				<-resume
+			}
+		}))
+		t.Cleanup(func() { re.NoError(failpoint.Disable(lookupHook)) })
+
+		patrol.regionChan <- old
+		synctest.Wait()
+		select {
+		case <-parked:
+		default:
+			t.Fatal("patrol did not reach the affinity lookup")
+		}
+		re.Zero(f.affinityManager.GetAffinityGroupState(groupID).RegionCount)
+
+		f.PutRegion(current)
+		controller.priorityInspector.addOrRemoveRegion(-1, current.GetID())
+		synctest.Sleep(f.GetCheckerConfig().GetPatrolRegionInterval()*10 + time.Nanosecond)
+		re.Equal([]uint64{current.GetID()}, controller.GetPriorityRegions())
+		checks := promtestutil.ToFloat64(affinityCheckerCounter)
+		controller.checkPriorityRegions()
+		re.Equal(checks+1, promtestutil.ToFloat64(affinityCheckerCounter))
+
+		resumePatrol()
+		synctest.Wait()
+		state := f.affinityManager.GetAffinityGroupState(groupID)
+		re.Zero(state.RegionCount)
+		re.Zero(state.AffinityRegionCount)
+	})
+}
+
 func TestAffinityCheckerTransferLeader(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()

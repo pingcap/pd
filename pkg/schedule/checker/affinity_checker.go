@@ -142,13 +142,7 @@ func (c *AffinityChecker) Check(region *core.RegionInfo) []*operator.Operator {
 		// Region doesn't belong to any affinity group.
 		return nil
 	}
-	// A merge can invalidate the cache before this snapshot is cached or refetched.
 	regionID := region.GetID()
-	defer func() {
-		if c.cluster.GetRegion(regionID) == nil {
-			c.affinityManager.InvalidCache(regionID)
-		}
-	}()
 	if c.cluster.GetRegion(regionID) == nil {
 		return nil
 	}
