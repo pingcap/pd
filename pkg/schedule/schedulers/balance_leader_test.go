@@ -33,6 +33,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
@@ -295,6 +296,81 @@ func (suite *balanceLeaderSchedulerTestSuite) TestTransferLeaderOut() {
 	re.Len(regions, 3)
 	for _, count := range targets {
 		re.Zero(count)
+	}
+}
+
+func TestBalanceLeaderWithUnhealthyPeers(t *testing.T) {
+	for _, unhealthy := range []struct {
+		name   string
+		option func(...*metapb.Peer) core.RegionCreateOption
+	}{
+		{
+			name: "pending",
+			option: func(peers ...*metapb.Peer) core.RegionCreateOption {
+				return core.WithPendingPeers(peers)
+			},
+		},
+		{
+			name: "down",
+			option: func(peers ...*metapb.Peer) core.RegionCreateOption {
+				downPeers := make([]*pdpb.PeerStats, 0, len(peers))
+				for _, peer := range peers {
+					downPeers = append(downPeers, &pdpb.PeerStats{Peer: peer, DownSeconds: 1000})
+				}
+				return core.WithDownPeers(downPeers)
+			},
+		},
+	} {
+		for _, direction := range []string{transferOut, transferIn} {
+			for _, placementRules := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/placement-rules=%t", unhealthy.name, direction, placementRules), func(t *testing.T) {
+					re := require.New(t)
+					cancel, _, tc, oc := prepareSchedulersTest()
+					defer cancel()
+					tc.SetEnablePlacementRules(placementRules)
+					tc.AddLeaderStore(1, 100)
+					tc.AddLeaderStore(2, 10)
+					tc.AddLeaderStore(3, 0)
+					region := tc.AddLeaderRegion(1, 1, 2, 3)
+					peer2, peer3 := region.GetStorePeer(2), region.GetStorePeer(3)
+
+					scheduler, err := CreateScheduler(types.BalanceLeaderScheduler, oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(types.BalanceLeaderScheduler, []string{"", ""}))
+					re.NoError(err)
+					lb := scheduler.(*balanceLeaderScheduler)
+					transfer := func() *operator.Operator {
+						kind := constant.NewScheduleKind(constant.LeaderKind, constant.ByCount)
+						solver := newSolver(plan.NewBalanceSchedulerPlan(), kind, tc, oc.GetOpInfluence(tc.GetBasicCluster()))
+						solver.Source, solver.Target = tc.GetStore(1), tc.GetStore(2)
+						if direction == transferOut {
+							return lb.transferLeaderOut(solver, nil)
+						}
+						return lb.transferLeaderIn(solver, nil)
+					}
+
+					// Store 3 has the lowest leader score, but its peer cannot receive a leader.
+					// Both directions must still allow a transfer between healthy peers 1 and 2.
+					tc.PutRegion(region.Clone(unhealthy.option(peer3)))
+					op := transfer()
+					re.NotNil(op)
+					operatorutil.CheckTransferLeader(re, op, operator.OpLeader, 1, 2)
+					ops, _ := lb.Schedule(tc, false)
+					re.Len(ops, 1)
+					operatorutil.CheckTransferLeader(re, ops[0], operator.OpLeader, 1, 2)
+
+					// No transfer is possible when both followers are unhealthy.
+					tc.PutRegion(region.Clone(unhealthy.option(peer2, peer3)))
+					re.Nil(transfer())
+					ops, _ = lb.Schedule(tc, false)
+					re.Empty(ops)
+
+					// A healthy learner or witness cannot become the leader either.
+					for _, role := range []core.RegionCreateOption{core.WithLearners([]*metapb.Peer{peer2}), core.WithWitness(peer2.GetId())} {
+						tc.PutRegion(region.Clone(unhealthy.option(peer3), role))
+						re.Nil(transfer())
+					}
+				})
+			}
+		}
 	}
 }
 
