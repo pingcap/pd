@@ -176,7 +176,7 @@ type serviceClient struct {
 	url       string
 	conn      *grpc.ClientConn
 	isLeader  bool
-	leaderURL string
+	leaderURL atomic.Pointer[string]
 
 	networkFailure atomic.Bool
 }
@@ -186,15 +186,23 @@ type serviceClient struct {
 // When testing, the URL is also bound to have a scheme.
 func newPDServiceClient(url, leaderURL string, conn *grpc.ClientConn, isLeader bool) *serviceClient {
 	cli := &serviceClient{
-		url:       url,
-		conn:      conn,
-		isLeader:  isLeader,
-		leaderURL: leaderURL,
+		url:      url,
+		conn:     conn,
+		isLeader: isLeader,
 	}
+	cli.leaderURL.Store(&leaderURL)
 	if conn == nil {
 		cli.networkFailure.Store(true)
 	}
 	return cli
+}
+
+func (c *serviceClient) setLeaderURL(url string) bool {
+	if *c.leaderURL.Load() == url {
+		return false
+	}
+	c.leaderURL.Store(&url)
+	return true
 }
 
 // GetURL implements ServiceClient.
@@ -211,7 +219,7 @@ func (c *serviceClient) BuildGRPCTargetContext(ctx context.Context, toLeader boo
 		return ctx
 	}
 	if toLeader {
-		return grpcutil.BuildForwardContext(ctx, c.leaderURL)
+		return grpcutil.BuildForwardContext(ctx, *c.leaderURL.Load())
 	}
 	return grpcutil.BuildFollowerHandleContext(ctx)
 }
@@ -1050,22 +1058,15 @@ func (c *serviceDiscovery) updateFollowers(members []*pdpb.Member, leaderID uint
 				url := tlsutil.PickMatchedURL(member.GetClientUrls(), c.tlsCfg)
 				if client, ok := c.followers.Load(url); ok {
 					existing := client.(*serviceClient)
-					conn := existing.GetClientConn()
-					reusingConn := conn != nil
-					if !reusingConn || existing.leaderURL != leaderURL {
-						if !reusingConn {
-							var err error
-							conn, err = c.GetOrCreateGRPCConn(url)
-							if err != nil || conn == nil {
-								log.Warn("[pd] failed to connect follower", zap.String("follower", url), errs.ZapError(err))
-								continue
-							}
+					if existing.GetClientConn() != nil {
+						changed = existing.setLeaderURL(leaderURL) || changed
+					} else {
+						conn, err := c.GetOrCreateGRPCConn(url)
+						if err != nil || conn == nil {
+							log.Warn("[pd] failed to connect follower", zap.String("follower", url), errs.ZapError(err))
+							continue
 						}
-						follower := newPDServiceClient(url, leaderURL, conn, false)
-						if reusingConn {
-							follower.networkFailure.Store(existing.networkFailure.Load())
-						}
-						c.followers.Store(url, follower)
+						c.followers.Store(url, newPDServiceClient(url, leaderURL, conn, false))
 						changed = true
 					}
 					delete(followers, url)

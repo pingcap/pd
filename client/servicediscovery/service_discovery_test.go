@@ -487,7 +487,21 @@ func TestUpdateServiceClientRefreshesFollowerForwarding(t *testing.T) {
 	}
 	for _, member := range members {
 		addr := member.GetClientUrls()[0]
-		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithUnaryInterceptor(func(_ context.Context, method string, _, reply any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
+				re.Equal(healthpb.Health_Check_FullMethodName, method)
+				resp := reply.(*healthpb.HealthCheckResponse)
+				resp.Status = healthpb.HealthCheckResponse_NOT_SERVING
+				if addr == followerURL {
+					// Switch leaders while the patrol is using the original follower.
+					re.NoError(discovery.updateServiceClient(members, members[1]))
+					current, ok := discovery.followers.Load(followerURL)
+					re.True(ok)
+					re.False(current.(*serviceClient).Available())
+					resp.Status = healthpb.HealthCheckResponse_SERVING
+				}
+				return nil
+			}))
 		re.NoError(err)
 		discovery.clientConns.Store(addr, conn)
 	}
@@ -508,23 +522,23 @@ func TestUpdateServiceClientRefreshesFollowerForwarding(t *testing.T) {
 	assertForwardedHost(oldFollower, leaderAURL)
 	oldFollower.networkFailure.Store(true)
 
-	re.NoError(discovery.updateServiceClient(members, members[1]))
+	discovery.checkFollowerHealth(ctx)
 	current, ok := discovery.followers.Load(followerURL)
 	re.True(ok)
 	follower := current.(*serviceClient)
-	assertForwardedHost(follower, leaderBURL)
-	re.NotSame(oldFollower, follower)
-	assertForwardedHost(oldFollower, leaderAURL)
-	re.False(follower.Available())
-	follower.networkFailure.Store(false)
 
 	for _, client := range discovery.GetAllServiceClients() {
 		if client.GetURL() != followerURL {
 			client.(*serviceClient).networkFailure.Store(true)
 		}
 	}
+	candidate := discovery.GetServiceClientByKind(UniversalAPIKind)
+	assertForwardedHost(candidate, leaderBURL)
+	re.Same(follower, candidate.(*serviceBalancerNode).ServiceClient)
+	re.Same(oldFollower, follower)
+	re.True(follower.Available())
+	assertForwardedHost(oldFollower, leaderBURL)
 	assertForwardedHost(discovery.GetServiceClient(), leaderBURL)
-	assertForwardedHost(discovery.GetServiceClientByKind(UniversalAPIKind), leaderBURL)
 
 	leaderID := members[1].GetMemberId()
 	re.False(discovery.updateFollowers(members, leaderID, leaderBURL))
