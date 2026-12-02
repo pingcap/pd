@@ -301,6 +301,7 @@ func (s *state) lookupKeyspaceGroupLocked(
 func (kgm *KeyspaceGroupManager) getKeyspaceGroupMetaWithCheck(
 	ctx context.Context,
 	keyspaceID, keyspaceGroupID uint32,
+	retryWatchLag bool,
 ) (*Allocator, *endpoint.KeyspaceGroup, uint32, uint64, error) {
 	s := &kgm.state
 	s.RLock()
@@ -318,12 +319,12 @@ func (kgm *KeyspaceGroupManager) getKeyspaceGroupMetaWithCheck(
 		// Keyspace metadata can change before the group watch delivers the new
 		// assignment. Leave the state unlocked for the etcd read.
 		s.RUnlock()
-		meta, _, readErr := kgm.storage.LoadKeyspaceMetaWithRevision(ctx, keyspaceID)
+		meta, metaRev, readErr := kgm.storage.LoadKeyspaceMetaWithRevision(ctx, keyspaceID)
 		if err := ctx.Err(); readErr != nil && err != nil {
 			return nil, nil, keyspaceGroupID, revision, err
 		}
 		s.RLock()
-		allocator, kg, groupID, revision, err := s.lookupKeyspaceGroupLocked(keyspaceID, keyspaceGroupID)
+		allocator, kg, groupID, revision, err = s.lookupKeyspaceGroupLocked(keyspaceID, keyspaceGroupID)
 		if allocator != nil || err != nil {
 			s.RUnlock()
 			return allocator, kg, groupID, revision, err
@@ -332,12 +333,17 @@ func (kgm *KeyspaceGroupManager) getKeyspaceGroupMetaWithCheck(
 			s.RUnlock()
 			return nil, nil, keyspaceGroupID, revision, readErr
 		}
+		// A configured assignment can predate a group split. Wait for watched membership.
 		if raw := meta.GetConfig()[constant.TSOKeyspaceGroupIDKey]; raw != "" {
-			parsed, err := strconv.ParseUint(raw, 10, 32)
-			if err != nil || uint32(parsed) != constant.DefaultKeyspaceGroupID {
-				s.RUnlock()
-				return nil, nil, keyspaceGroupID, revision, errs.ErrKeyspaceNotAssigned.FastGenByArgs(keyspaceID)
+			s.RUnlock()
+			err := errs.ErrKeyspaceNotAssigned.FastGenByArgs(keyspaceID)
+			if retryWatchLag && metaRev > 0 && uint64(metaRev) > revision {
+				if parsed, parseErr := strconv.ParseUint(raw, 10, 32); parseErr == nil && uint32(parsed) < mcs.MaxKeyspaceGroupCountInUse {
+					return nil, nil, keyspaceGroupID, revision, fmt.Errorf(
+						"keyspace %d %s while waiting for TSO group watch: %w", keyspaceID, errs.NotServedErr, err)
+				}
 			}
+			return nil, nil, keyspaceGroupID, revision, err
 		}
 	}
 	defer s.RUnlock()
@@ -1114,7 +1120,7 @@ func (kgm *KeyspaceGroupManager) FindGroupByKeyspaceID(
 	keyspaceID uint32,
 ) (*Allocator, *endpoint.KeyspaceGroup, uint32, uint64, error) {
 	curAllocator, curKeyspaceGroup, curKeyspaceGroupID, modRevision, err :=
-		kgm.getKeyspaceGroupMetaWithCheck(ctx, keyspaceID, constant.DefaultKeyspaceGroupID)
+		kgm.getKeyspaceGroupMetaWithCheck(ctx, keyspaceID, constant.DefaultKeyspaceGroupID, false)
 	if err != nil {
 		return nil, curKeyspaceGroup, curKeyspaceGroupID, modRevision, err
 	}
@@ -1128,7 +1134,7 @@ func (kgm *KeyspaceGroupManager) GetMember(
 	if err := checkKeySpaceGroupID(keyspaceGroupID); err != nil {
 		return nil, err
 	}
-	allocator, _, _, _, err := kgm.getKeyspaceGroupMetaWithCheck(kgm.ctx, keyspaceID, keyspaceGroupID)
+	allocator, _, _, _, err := kgm.getKeyspaceGroupMetaWithCheck(kgm.ctx, keyspaceID, keyspaceGroupID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1186,7 +1192,7 @@ func (kgm *KeyspaceGroupManager) HandleTSORequest(
 	if err := checkKeySpaceGroupID(keyspaceGroupID); err != nil {
 		return pdpb.Timestamp{}, keyspaceGroupID, err
 	}
-	allocator, _, curKeyspaceGroupID, _, err := kgm.getKeyspaceGroupMetaWithCheck(ctx, keyspaceID, keyspaceGroupID)
+	allocator, _, curKeyspaceGroupID, _, err := kgm.getKeyspaceGroupMetaWithCheck(ctx, keyspaceID, keyspaceGroupID, true)
 	if err != nil {
 		if ctx.Err() == nil && isTransientRoutingLookupError(err) {
 			// GetTS retries the existing "is not served" error.

@@ -34,6 +34,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
 	"go.uber.org/zap"
 
@@ -41,6 +42,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/log"
 
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
@@ -191,6 +193,92 @@ func (suite *keyspaceTestSuite) TestCreateLoadKeyspace() {
 	bootstrapKeyspace := mustLoadKeyspaces(re, suite.server, keyspace.GetBootstrapKeyspaceName())
 	re.Equal(keyspace.GetBootstrapKeyspaceName(), bootstrapKeyspace.Name)
 	re.Equal(keyspacepb.KeyspaceState_ENABLED, bootstrapKeyspace.State)
+}
+
+func (suite *keyspaceTestSuite) TestCreateKeyspaceRejectsStateUpdateDuringSplit() {
+	srv := suite.server.GetServer()
+	manager := srv.GetKeyspaceManager()
+	cfg := srv.GetPersistOptions().GetKeyspaceConfig().Clone()
+	cfg.WaitRegionSplit = false
+	srv.UpdateKeyspaceConfig(cfg)
+
+	const skipSplit = "github.com/tikv/pd/pkg/keyspace/skipSplitRegion"
+	const beforeCommit = "github.com/tikv/pd/pkg/storage/kv/beforeTxnCommit"
+	for _, params := range []*handlers.CreateKeyspaceByIDParams{
+		{Name: "allocated-id", Config: map[string]string{"test": "value"}},
+		{Name: "explicit-id", ID: new(uint32(100)), Config: map[string]string{"test": "value"}},
+	} {
+		suite.Run(params.Name, func() {
+			re := suite.Require()
+			ctx, cancel := context.WithTimeout(suite.T().Context(), 10*time.Second)
+			defer cancel()
+			re.NoError(failpoint.Disable(skipSplit))
+			defer func() { re.NoError(failpoint.Enable(skipSplit, "return(true)")) }()
+			labelPrefix := keypath.RegionLabelKeyPath(constant.RegionLabelIDPrefix)
+			ready, reached := context.WithCancel(ctx)
+			defer reached()
+			resume, release := context.WithCancel(ctx)
+			re.NoError(failpoint.EnableCall(beforeCommit, func(ops []clientv3.Op) {
+				for _, op := range ops {
+					if op.IsPut() && strings.HasPrefix(string(op.KeyBytes()), labelPrefix) {
+						reached()
+						<-resume.Done()
+						return
+					}
+				}
+			}))
+			defer func() { re.NoError(failpoint.Disable(beforeCommit)) }()
+			defer release()
+			var body []byte
+			var code int
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				body, code, err = PostKeyspace(ctx, suite.server, params)
+				done <- err
+			}()
+			select {
+			case <-ready.Done():
+				re.NoError(ctx.Err(), "create never reached the region label write")
+			case err := <-done:
+				suite.T().Fatalf("create returned HTTP %d before the region label write: %s (%v)", code, body, err)
+			}
+			meta := mustLoadKeyspaces(re, suite.server, params.Name)
+			re.Equal(keyspacepb.KeyspaceState_DISABLED, meta.GetState())
+			re.Equal("value", meta.GetConfig()["test"])
+
+			req, err := http.NewRequestWithContext(ctx, http.MethodPut,
+				suite.server.GetAddr()+keyspacesPrefix+"/"+params.Name+"/state",
+				strings.NewReader(`{"state":"enabled"}`))
+			re.NoError(err)
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := tests.TestDialClient.Do(req)
+			re.NoError(err)
+			defer resp.Body.Close()
+			re.Equal(http.StatusBadRequest, resp.StatusCode)
+			var message string
+			re.NoError(json.NewDecoder(resp.Body).Decode(&message))
+			re.Contains(message, "keyspace creation is in progress")
+			_, err = manager.UpdateKeyspaceStateByID(meta.GetId(), keyspacepb.KeyspaceState_ARCHIVED, 0)
+			re.ErrorIs(err, errs.ErrIllegalOperation)
+
+			release()
+			select {
+			case err := <-done:
+				re.NoError(err)
+				re.Equal(http.StatusOK, code, string(body))
+			case <-ctx.Done():
+				re.NoError(ctx.Err())
+			}
+			var created handlers.KeyspaceMeta
+			re.NoError(json.Unmarshal(body, &created))
+			re.Equal(keyspacepb.KeyspaceState_ENABLED, created.GetState())
+			labelID := keyspace.MakeTxnLabelRule(meta.GetId()).ID
+			re.NotNil(srv.GetRaftCluster().GetRegionLabeler().GetLabelRule(labelID))
+			success, _ := sendUpdateStateRequest(re, suite.server, params.Name, &handlers.UpdateStateParam{State: "disabled"})
+			re.True(success)
+		})
+	}
 }
 
 func auditMetricCounts(re *require.Assertions) map[string]float64 {

@@ -425,6 +425,55 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceWithTransitioningGroup() {
 	}
 }
 
+func (suite *keyspaceTestSuite) TestCreateKeyspaceCommitResponseError() {
+	re, manager := suite.Require(), suite.manager
+	storage := manager.store.(*endpoint.StorageEndpoint)
+	store := &keyspaceStorageWithCommitHook{KeyspaceStorage: storage}
+	manager.store = store
+	regionLabeler, err := labeler.NewRegionLabeler(suite.ctx, storage, time.Hour)
+	re.NoError(err)
+	const groupID = constant.DefaultKeyspaceGroupID
+	for i, name := range []string{"enable", "rollback"} {
+		id := uint32(i + 1)
+		meta := &keyspacepb.KeyspaceMeta{
+			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id},
+			Name:     name,
+			State:    keyspacepb.KeyspaceState_DISABLED,
+			Config:   map[string]string{TSOKeyspaceGroupIDKey: "0"},
+		}
+		re.NoError(manager.saveNewKeyspace(meta))
+		state, err := manager.GetKeyspaceStateByID(id)
+		re.NoError(err)
+		re.Equal(keyspacepb.KeyspaceState_DISABLED, state)
+		re.NoError(regionLabeler.SetLabelRule(buildLabelRule(id, txnRegionBound)))
+		store.afterCommit = func() error { return context.DeadlineExceeded }
+		if name == "enable" {
+			enabled, err := manager.enableKeyspaceAndAssignGroup(meta)
+			re.ErrorIs(err, context.DeadlineExceeded)
+			re.Nil(enabled)
+			state, err := manager.GetKeyspaceStateByID(id)
+			re.NoError(err)
+			re.Equal(keyspacepb.KeyspaceState_ENABLED, state)
+			cachedGroupID, err := manager.kgm.GetGroupByKeyspaceID(id)
+			re.NoError(err)
+			re.Equal(groupID, cachedGroupID)
+			group, err := manager.kgm.GetKeyspaceGroupByID(groupID)
+			re.NoError(err)
+			re.Contains(group.Keyspaces, id)
+			manager.rollbackKeyspaceCreation(meta, regionLabeler)
+			re.NotNil(regionLabeler.GetLabelRule(getRegionLabelID(id)))
+		} else {
+			manager.rollbackKeyspaceCreation(meta, regionLabeler)
+			_, err := manager.LoadKeyspaceByID(id)
+			re.ErrorIs(err, errs.ErrKeyspaceNotFound)
+			re.Nil(regionLabeler.GetLabelRule(getRegionLabelID(id)))
+			rule, err := storage.Load(keypath.RegionLabelKeyPath(getRegionLabelID(id)))
+			re.NoError(err)
+			re.Empty(rule)
+		}
+	}
+}
+
 func (suite *keyspaceTestSuite) TestCreateKeyspaceConcurrentWithGroupConfigUpdates() {
 	re := suite.Require()
 	manager := suite.manager
@@ -764,7 +813,7 @@ func (suite *keyspaceTestSuite) TestUpdateKeyspaceState() {
 			re.Equal(updated, loaded)
 			state, err := manager.GetKeyspaceStateByID(id)
 			re.NoError(err)
-			re.Equal(disabled, state)
+			re.Equal(enabled, state)
 			retried, err := manager.UpdateKeyspaceStateByID(id, enabled, oldTime+2)
 			re.NoError(err)
 			re.Equal(updated, retried)

@@ -436,7 +436,11 @@ func UpdateKeyspaceState(c *gin.Context) {
 	}
 	meta, err := manager.UpdateKeyspaceState(name, keyspacepb.KeyspaceState(targetState), time.Now().Unix())
 	if err != nil {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
+		status := http.StatusInternalServerError
+		if goerrors.Is(err, errs.ErrIllegalOperation) {
+			status = http.StatusBadRequest
+		}
+		c.AbortWithStatusJSON(status, err.Error())
 		return
 	}
 	c.IndentedJSON(http.StatusOK, &KeyspaceMeta{meta})
