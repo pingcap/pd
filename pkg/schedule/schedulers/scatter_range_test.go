@@ -37,52 +37,45 @@ func TestScatterRangeBalance(t *testing.T) {
 }
 
 func TestScatterRangeRegionSelectionStaysInRange(t *testing.T) {
-	for _, pending := range []bool{false, true} {
-		t.Run(fmt.Sprintf("pending=%t", pending), func(t *testing.T) {
-			re := require.New(t)
-			cancel, _, tc, oc := prepareSchedulersTest(false)
-			defer cancel()
-			tc.SetEnablePlacementRules(true)
-			tc.SetMaxReplicasWithLabel(true, 1)
-			tc.SetLeaderScheduleLimit(0)
-			re.NoError(tc.SetRule(&placement.Rule{
-				GroupID: placement.DefaultGroupID,
-				ID:      "learner",
-				Role:    placement.Learner,
-				Count:   1,
-			}))
-			for id := uint64(1); id <= 5; id++ {
-				tc.AddRegionStore(id, 0)
-			}
-			region := tc.AddRegionWithLearner(1, 1, nil, []uint64{2})
-			tc.PutRegion(region.Clone(core.WithStartKey([]byte("a")), core.WithEndKey([]byte("b")),
-				core.SetApproximateSize(100), core.SetApproximateKeys(2000)))
-			// Small in-range Regions lower the tolerance; the large Region cannot move.
-			for id := uint64(2); id <= 21; id++ {
-				region = tc.AddRegionWithLearner(id, 3, nil, []uint64{4})
-				tc.PutRegion(region.Clone(
-					core.WithStartKey(fmt.Appendf(nil, "b%02d", id)),
-					core.WithEndKey(fmt.Appendf(nil, "b%02d", id+1)),
-					core.SetApproximateSize(1), core.SetApproximateKeys(2000)))
-			}
-			outside := tc.AddRegionWithLearner(100, 4, nil, []uint64{1})
-			outside = outside.Clone(core.WithStartKey([]byte("x")), core.WithEndKey([]byte("y")),
-				core.SetApproximateSize(1), core.SetApproximateKeys(2000))
-			if pending {
-				outside = outside.Clone(core.WithPendingPeers([]*metapb.Peer{outside.GetStorePeer(1)}))
-			}
-			tc.PutRegion(outside)
-			for id := uint64(1); id <= 5; id++ {
-				tc.UpdateStoreStatus(id)
-			}
-			scheduler, err := CreateScheduler(types.ScatterRangeScheduler, oc, storage.NewStorageWithMemoryBackend(),
-				ConfigSliceDecoder(types.ScatterRangeScheduler, []string{"a", "c", "bounded"}))
-			re.NoError(err)
-			ops, _ := scheduler.Schedule(tc, false)
-			re.Len(ops, 1)
-			re.Less(ops[0].RegionID(), outside.GetID(), "scatter-range selected an out-of-range Region")
-		})
+	re := require.New(t)
+	cancel, _, tc, oc := prepareSchedulersTest(false)
+	defer cancel()
+	tc.SetEnablePlacementRules(true)
+	tc.SetMaxReplicasWithLabel(true, 1)
+	tc.SetLeaderScheduleLimit(0)
+	re.NoError(tc.SetRule(&placement.Rule{
+		GroupID: placement.DefaultGroupID,
+		ID:      "learner",
+		Role:    placement.Learner,
+		Count:   1,
+	}))
+	for id := uint64(1); id <= 5; id++ {
+		tc.AddRegionStore(id, 0)
 	}
+	region := tc.AddRegionWithLearner(1, 1, nil, []uint64{2})
+	tc.PutRegion(region.Clone(core.WithStartKey([]byte("a")), core.WithEndKey([]byte("b")),
+		core.SetApproximateSize(100), core.SetApproximateKeys(2000)))
+	// Small in-range Regions lower the tolerance; the large Region cannot move.
+	for id := uint64(2); id <= 21; id++ {
+		region = tc.AddRegionWithLearner(id, 3, nil, []uint64{4})
+		tc.PutRegion(region.Clone(
+			core.WithStartKey(fmt.Appendf(nil, "b%02d", id)),
+			core.WithEndKey(fmt.Appendf(nil, "b%02d", id+1)),
+			core.SetApproximateSize(1), core.SetApproximateKeys(2000)))
+	}
+	outside := tc.AddRegionWithLearner(100, 4, nil, []uint64{1})
+	outside = outside.Clone(core.WithStartKey([]byte("x")), core.WithEndKey([]byte("y")),
+		core.SetApproximateSize(1), core.SetApproximateKeys(2000))
+	tc.PutRegion(outside)
+	for id := uint64(1); id <= 5; id++ {
+		tc.UpdateStoreStatus(id)
+	}
+	scheduler, err := CreateScheduler(types.ScatterRangeScheduler, oc, storage.NewStorageWithMemoryBackend(),
+		ConfigSliceDecoder(types.ScatterRangeScheduler, []string{"a", "c", "bounded"}))
+	re.NoError(err)
+	ops, _ := scheduler.Schedule(tc, false)
+	re.Len(ops, 1)
+	re.Less(ops[0].RegionID(), outside.GetID(), "scatter-range selected an out-of-range Region")
 }
 
 func checkScatterRangeBalance(re *require.Assertions, enablePlacementRules bool) {

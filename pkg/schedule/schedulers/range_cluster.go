@@ -102,11 +102,6 @@ func (r *rangeCluster) GetTolerantSizeRatio() float64 {
 	return r.SchedulerCluster.GetSchedulerConfig().GetTolerantSizeRatio()
 }
 
-// RandPendingRegions returns regions with a pending peer on the store within the range.
-func (r *rangeCluster) RandPendingRegions(storeID uint64, ranges []keyutil.KeyRange) []*core.RegionInfo {
-	return r.subCluster.RandPendingRegions(storeID, ranges)
-}
-
 // RandFollowerRegions returns a random region that has a follower on the store.
 func (r *rangeCluster) RandFollowerRegions(storeID uint64, ranges []keyutil.KeyRange) []*core.RegionInfo {
 	return r.subCluster.RandFollowerRegions(storeID, ranges)
