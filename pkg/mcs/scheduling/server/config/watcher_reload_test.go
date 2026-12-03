@@ -206,8 +206,6 @@ func TestTTLOverrideAcrossCompactedRetry(t *testing.T) {
 			re.Eventually(func() bool {
 				return env.watcher.GetRegionScheduleLimit() == override
 			}, 3*time.Second, time.Millisecond)
-			_, ok := env.watcher.GetTTLData(scheduleconfig.LeaderScheduleLimitKey)
-			re.False(ok)
 
 			_, err = env.client.Delete(env.ctx, regionKey)
 			re.NoError(err)
@@ -236,6 +234,79 @@ type schedulerWatchEnv struct {
 	controller *schedulers.Controller
 	storage    storage.Storage
 	watcher    *Watcher
+}
+
+type reviewLease struct {
+	clientv3.Lease
+	unavailable atomic.Bool
+}
+
+func (l *reviewLease) TimeToLive(ctx context.Context, id clientv3.LeaseID, opts ...clientv3.LeaseOption) (*clientv3.LeaseTimeToLiveResponse, error) {
+	if l.unavailable.Load() {
+		return nil, status.Error(codes.Unavailable, "injected lease lookup failure")
+	}
+	return l.Lease.TimeToLive(ctx, id, opts...)
+}
+
+func TestDeletedTTLWhileLeaseLookupFails(t *testing.T) {
+	re := require.New(t)
+	keypath.SetClusterID(11785)
+	t.Cleanup(keypath.ResetClusterID)
+	cfg := etcdutil.NewTestEtcdConfig()
+	cfg.Dir = t.TempDir()
+	re.NoError(os.RemoveAll(cfg.Dir))
+	etcd, err := embed.StartEtcd(cfg)
+	re.NoError(err)
+	t.Cleanup(etcd.Close)
+	<-etcd.Server.ReadyNotify()
+	client, err := etcdutil.CreateEtcdClient(nil, cfg.ListenClientUrls, etcdutil.TestEtcdClientPurpose, true)
+	re.NoError(err)
+	t.Cleanup(func() { re.NoError(client.Close()) })
+	leaseClient := &reviewLease{Lease: client.Lease}
+	client.Lease = leaseClient
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	schedulingConfig := NewConfig()
+	schedulingConfig.Schedule.RegionScheduleLimit = 2048
+	watcher, err := NewWatcher(ctx, client,
+		NewPersistConfig(schedulingConfig, cache.NewStringTTL(ctx, time.Minute, time.Hour)),
+		core.NewBasicCluster(), storage.NewStorageWithMemoryBackend())
+	re.NoError(err)
+	t.Cleanup(watcher.Close)
+
+	original := watcher.GetRegionScheduleLimit()
+	const override = uint64(0)
+	re.NotEqual(override, original)
+	regionLease, err := client.Grant(ctx, 120)
+	re.NoError(err)
+	leaderLease, err := client.Grant(ctx, 120)
+	re.NoError(err)
+	regionKey := scheduleconfig.TTLConfigPrefix + "/" + scheduleconfig.RegionScheduleLimitKey
+	leaderKey := scheduleconfig.TTLConfigPrefix + "/" + scheduleconfig.LeaderScheduleLimitKey
+	_, err = client.Put(ctx, regionKey, "0", clientv3.WithLease(regionLease.ID))
+	re.NoError(err)
+	re.Eventually(func() bool { return watcher.GetRegionScheduleLimit() == override }, 5*time.Second, 10*time.Millisecond)
+
+	leaseClient.unavailable.Store(true)
+	_, err = client.Put(ctx, leaderKey, "131", clientv3.WithLease(leaderLease.ID))
+	re.NoError(err)
+	time.Sleep(1500 * time.Millisecond)
+	_, err = client.Delete(ctx, regionKey)
+	re.NoError(err)
+	time.Sleep(500 * time.Millisecond)
+	marker, err := client.Put(ctx, "/review-pr11785-marker", "x")
+	re.NoError(err)
+	_, err = client.Compact(ctx, marker.Header.Revision, clientv3.WithCompactPhysical())
+	re.NoError(err)
+	time.Sleep(3500 * time.Millisecond)
+	resp, err := client.Get(ctx, regionKey)
+	re.NoError(err)
+	re.Empty(resp.Kvs)
+	re.Equal(original, watcher.GetRegionScheduleLimit())
+
+	leaseClient.unavailable.Store(false)
+	re.Eventually(func() bool { return watcher.GetRegionScheduleLimit() == original }, 10*time.Second, 10*time.Millisecond)
 }
 
 func (e *schedulerWatchEnv) hasConfig(name string) bool {

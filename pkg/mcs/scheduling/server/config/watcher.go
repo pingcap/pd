@@ -215,28 +215,13 @@ func (cw *Watcher) refreshStoreRateLimits(cfg *sc.ScheduleConfig) {
 func (cw *Watcher) initializeTTLConfigWatcher() error {
 	var batchErr error
 	putFn := func(kv *mvccpb.KeyValue) error {
-		key := strings.TrimPrefix(string(kv.Key), sc.TTLConfigPrefix+"/")
-		value := string(kv.Value)
-		leaseID := kv.Lease
-		resp, err := cw.etcdClient.TimeToLive(cw.ctx, clientv3.LeaseID(leaseID))
-		failpoint.Inject("ttlConfigTimeToLiveTemporaryFail", func() {
-			err = status.Error(codes.Unavailable, "temporary ttl lookup failure")
-		})
+		err := cw.applyTTLConfig(cw.ctx, kv)
 		if err != nil {
-			// A missing lease is deterministic. Retrying it would stall later
-			// keys under this prefix. A broken etcd connection is not.
-			if cw.ctx.Err() != nil || !isTransientEtcdError(err) {
-				log.Warn("skip scheduling ttl config update",
-					zap.String("key", key), zap.Error(err))
-				return nil
-			}
 			if batchErr == nil {
 				batchErr = err
 			}
 			return err
 		}
-		log.Info("update scheduling ttl config", zap.String("key", key), zap.String("value", value))
-		cw.ttl.PutWithTTL(key, value, time.Duration(resp.TTL)*time.Second)
 		return nil
 	}
 	deleteFn := func(kv *mvccpb.KeyValue) error {
@@ -267,9 +252,87 @@ func (cw *Watcher) initializeTTLConfigWatcher() error {
 		}
 		return keys
 	})
+	// A lease lookup that keeps failing must not pin the watch to that
+	// revision: later deletes would never be read, and a snapshot would skip
+	// them while another key in it still fails. Reload the current prefix
+	// instead, and drop local entries that etcd no longer has.
+	cw.ttlConfigWatcher.SetCompactionReloadFn(cw.reloadTTLSnapshot)
 	cw.ttlConfigWatcher.SetRetryOnPostEventError()
 	cw.ttlConfigWatcher.StartWatchLoop()
 	return cw.ttlConfigWatcher.WaitLoad()
+}
+
+func (cw *Watcher) applyTTLConfig(ctx context.Context, kv *mvccpb.KeyValue) error {
+	key := strings.TrimPrefix(string(kv.Key), sc.TTLConfigPrefix+"/")
+	value := string(kv.Value)
+	resp, err := cw.etcdClient.TimeToLive(ctx, clientv3.LeaseID(kv.Lease))
+	failpoint.Inject("ttlConfigTimeToLiveTemporaryFail", func() {
+		err = status.Error(codes.Unavailable, "temporary ttl lookup failure")
+	})
+	if err != nil {
+		// A missing lease is deterministic. Retrying it would stall later
+		// keys under this prefix. A broken etcd connection is not.
+		if ctx.Err() != nil || !isTransientEtcdError(err) {
+			log.Warn("skip scheduling ttl config update",
+				zap.String("key", key), zap.Error(err))
+			return nil
+		}
+		return err
+	}
+	log.Info("update scheduling ttl config", zap.String("key", key), zap.String("value", value))
+	cw.ttl.PutWithTTL(key, value, time.Duration(resp.TTL)*time.Second)
+	return nil
+}
+
+// reloadTTLSnapshot applies the current TTL prefix and removes local entries
+// that are no longer in etcd. A key whose lease lookup fails stays untouched
+// and is retried; its failure does not keep a deleted sibling.
+func (cw *Watcher) reloadTTLSnapshot(ctx context.Context) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	seen := make(map[string]struct{})
+	var applyErr error
+	var revision int64
+	startKey := cw.ttlConfigPrefix
+	endKey := clientv3.GetPrefixRangeEnd(cw.ttlConfigPrefix)
+	for {
+		opts := []clientv3.OpOption{clientv3.WithRange(endKey)}
+		if revision > 0 {
+			opts = append(opts, clientv3.WithRev(revision))
+		}
+		resp, err := etcdutil.EtcdKVGetWithContext(ctx, cw.etcdClient, startKey, opts...)
+		if err != nil {
+			return 0, err
+		}
+		if revision == 0 {
+			revision = resp.Header.Revision
+		}
+		kvs := resp.Kvs
+		if resp.More && len(kvs) > 0 {
+			startKey = string(kvs[len(kvs)-1].Key)
+			kvs = kvs[:len(kvs)-1]
+		}
+		for _, kv := range kvs {
+			seen[string(kv.Key)] = struct{}{}
+			if err := cw.applyTTLConfig(ctx, kv); err != nil && applyErr == nil {
+				applyErr = err
+			}
+		}
+		if !resp.More {
+			break
+		}
+	}
+	for _, id := range cw.ttl.GetAllID() {
+		if _, ok := seen[cw.ttlConfigPrefix+"/"+id]; ok {
+			continue
+		}
+		cw.ttl.PutWithTTL(id, nil, 0)
+	}
+	if applyErr != nil {
+		return 0, applyErr
+	}
+	return revision + 1, nil
 }
 
 func (cw *Watcher) initializeSchedulerConfigWatcher() error {
