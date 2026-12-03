@@ -18,10 +18,15 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/server/v3/embed"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
 
@@ -36,6 +41,62 @@ import (
 )
 
 var errTestFollowerRegionStorage = stderrors.New("test follower region storage error")
+
+func TestRunFailureCancelsLoopContext(t *testing.T) {
+	cfg := embed.NewConfig()
+	cfg.TickMs = 0
+	s := &Server{ctx: t.Context(), etcdCfg: cfg}
+	require.ErrorContains(t, s.Run(), "heartbeat-interval")
+	require.ErrorIs(t, s.LoopContext().Err(), context.Canceled)
+}
+
+func TestHTTPServerShutdownDrainsRequests(t *testing.T) {
+	re := require.New(t)
+	entered, release, draining := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	releaseRequest := sync.OnceFunc(func() { close(release) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(entered)
+		<-release
+		_, _ = io.WriteString(w, "complete")
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(releaseRequest)
+	srv.Config.RegisterOnShutdown(func() { close(draining) })
+	s := &Server{}
+	s.registerHTTPServerShutdown(srv.Config, 5*time.Second)
+	requestDone := make(chan error, 1)
+	var body []byte
+	go func() {
+		resp, err := srv.Client().Get(srv.URL)
+		if err != nil {
+			requestDone <- err
+			return
+		}
+		defer resp.Body.Close()
+		body, err = io.ReadAll(resp.Body)
+		requestDone <- err
+	}()
+	<-entered
+	closed := make(chan struct{})
+	go func() {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		_ = srv.Config.Shutdown(ctx)
+		s.stopHTTPServerShutdowns()
+		close(closed)
+	}()
+	select {
+	case <-draining:
+	case <-time.After(5 * time.Second):
+		t.Fatal("HTTP server did not begin graceful shutdown")
+	}
+	releaseRequest()
+	re.NoError(<-requestDone)
+	re.Equal("complete", string(body))
+	<-closed
+	_, retained := s.httpServerShutdowns.Load(srv.Config)
+	re.False(retained)
+}
 
 func TestResetFollowerRegionCacheRequiresRegionStorage(t *testing.T) {
 	re := require.New(t)

@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -128,16 +129,18 @@ func (m *MockResourceGroupProvider) Put(ctx context.Context, key []byte, value [
 
 func TestWatchCompactionReloadsControllerState(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		failReload  bool
-		overrideRU  bool
-		emptyConfig bool
+		name           string
+		failReload     bool
+		overrideRU     bool
+		emptyConfig    bool
+		enableDegraded bool
 	}{
 		{name: "reload"},
 		{name: "reload retry", failReload: true},
 		{name: "custom RU", overrideRU: true},
 		{name: "custom RU without server config", overrideRU: true, emptyConfig: true},
 		{name: "without server config", emptyConfig: true},
+		{name: "enable degraded mode", enableDegraded: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -158,6 +161,9 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 				updated := DefaultConfig()
 				updated.RUVersionPolicy = &RUVersionPolicy{Default: 2}
 				updated.RequestUnit.ReadBaseCost = 1.5
+				if tc.enableDegraded {
+					updated.DegradedModeWaitDuration = NewDuration(time.Second)
+				}
 				updatedData, err := json.Marshal(updated)
 				re.NoError(err)
 				reloadResponse := &meta_storagepb.GetResponse{
@@ -273,6 +279,10 @@ func TestWatchCompactionReloadsControllerState(t *testing.T) {
 				re.Equal(expectedCost, controller.GetConfig().ReadBaseCost)
 				re.Equal(int64(21), metaRevision)
 				re.Equal(int64(21), configRevision)
+				if tc.enableDegraded {
+					time.Sleep(defaultTargetPeriod)
+					synctest.Wait()
+				}
 				data, err := proto.Marshal(group("changed", 16))
 				re.NoError(err)
 				nextMeta <- &metastorage.WatchResponse{Events: []*meta_storagepb.Event{{
@@ -553,6 +563,59 @@ func TestTryGetControllerConcurrentCreation(t *testing.T) {
 	for _, gc := range gcs {
 		re.Same(registered, gc)
 		re.Equal(5*time.Second, gc.mainCfg.LTBMaxWaitDuration)
+	}
+}
+
+func TestTryGetControllerDuringSnapshotReload(t *testing.T) {
+	for _, deleted := range []bool{false, true} {
+		t.Run(strconv.FormatBool(deleted), func(t *testing.T) {
+			re := require.New(t)
+			ctx := t.Context()
+			provider := &MockResourceGroupProvider{}
+			provider.On("Get", mock.Anything, mock.Anything, mock.Anything).Return(&meta_storagepb.GetResponse{}, nil)
+			controller, err := NewResourceGroupController(ctx, 1, provider, nil, constants.NullKeyspaceID)
+			re.NoError(err)
+			group := func(priority uint32) *rmpb.ResourceGroup {
+				return &rmpb.ResourceGroup{Name: "g", Priority: priority, Mode: rmpb.GroupMode_RUMode,
+					RUSettings: &rmpb.GroupRequestUnitSettings{RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 1000}}}}
+			}
+			started, release := make(chan struct{}), make(chan struct{})
+			provider.On("GetResourceGroup", mock.Anything, "g", mock.Anything).Run(func(mock.Arguments) {
+				close(started)
+				<-release
+			}).Return(group(1), nil).Once()
+			var current *rmpb.ResourceGroup
+			if !deleted {
+				current = group(8)
+			}
+			var snapshot []*rmpb.ResourceGroup
+			if current != nil {
+				snapshot = append(snapshot, current)
+			}
+			provider.On("LoadResourceGroups", mock.Anything).Return(snapshot, int64(20), nil)
+			provider.On("GetResourceGroup", mock.Anything, "g", mock.Anything).Return(current, nil)
+			result := make(chan error, 1)
+			go func() {
+				_, err := controller.tryGetResourceGroupController(ctx, "g", false)
+				result <- err
+			}()
+			<-started
+			_, err = controller.reloadResourceGroupMeta(ctx)
+			re.NoError(err)
+			close(release)
+			err = <-result
+			cached, ok := controller.loadGroupController("g")
+			if deleted {
+				re.Error(err)
+				re.False(ok, "a deleted group must not be resurrected by an older read")
+				_, retained := controller.requestSourceStates.Load("g")
+				re.False(retained, "an invalidated read must not leave request metrics state")
+			} else {
+				re.NoError(err)
+				re.True(ok)
+				re.Equal(uint32(8), cached.getMeta().Priority)
+			}
+		})
 	}
 }
 

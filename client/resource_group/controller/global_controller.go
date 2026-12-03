@@ -150,6 +150,8 @@ type ResourceGroupsController struct {
 	clientUniqueID      uint64
 	provider            ResourceGroupProvider
 	groupsController    sync.Map
+	groupMetaMu         sync.RWMutex
+	groupMetaGeneration uint64
 	requestSourceStates sync.Map
 	ruConfig            *RUConfig
 	keyspaceID          uint32
@@ -307,11 +309,9 @@ const (
 func (c *ResourceGroupsController) Start(ctx context.Context) {
 	c.loopCtx, c.loopCancel = context.WithCancel(ctx)
 	c.wg.Go(func() {
-		if c.ruConfig.DegradedModeWaitDuration > 0 {
-			c.run.responseDeadline = time.NewTimer(c.ruConfig.DegradedModeWaitDuration)
-			c.run.responseDeadline.Stop()
-			defer c.run.responseDeadline.Stop()
-		}
+		c.run.responseDeadline = time.NewTimer(c.ruConfig.DegradedModeWaitDuration)
+		c.run.responseDeadline.Stop()
+		defer c.run.responseDeadline.Stop()
 		cleanupTicker := time.NewTicker(defaultGroupCleanupInterval)
 		defer cleanupTicker.Stop()
 		stateUpdateTicker := time.NewTicker(defaultGroupStateUpdateInterval)
@@ -505,6 +505,10 @@ func (c *ResourceGroupsController) reloadResourceGroupMeta(ctx context.Context) 
 	if err != nil {
 		return 0, err
 	}
+	// Invalidate cache-miss reads begun before this snapshot before scanning the cache.
+	c.groupMetaMu.Lock()
+	c.groupMetaGeneration++
+	c.groupMetaMu.Unlock()
 	present := make(map[string]struct{}, len(groups))
 	for _, group := range groups {
 		present[group.GetName()] = struct{}{}
@@ -653,54 +657,66 @@ func (c *ResourceGroupsController) getDegradedResourceGroup(resourceGroupName st
 func (c *ResourceGroupsController) tryGetResourceGroupController(
 	ctx context.Context, name string, useTombstone bool,
 ) (*groupCostController, error) {
-	// Get from the local cache first.
-	gc, ok := c.loadGroupController(name)
-	if ok {
-		if !useTombstone && gc.tombstone.Load() {
+	for {
+		// Get from the local cache first.
+		gc, ok := c.loadGroupController(name)
+		if ok {
+			if !useTombstone && gc.tombstone.Load() {
+				return nil, NewResourceGroupNotExistErr(name)
+			}
+			return gc, nil
+		}
+
+		c.groupMetaMu.RLock()
+		generation := c.groupMetaGeneration
+		c.groupMetaMu.RUnlock()
+		isUseDegradedResourceGroup := false
+		// Call gRPC to fetch the resource group info.
+		group, err := c.provider.GetResourceGroup(ctx, name)
+		if err != nil {
+			if c.shouldUseDegradedResourceGroup(err) {
+				isUseDegradedResourceGroup = true
+				group = c.getDegradedResourceGroup(name)
+			} else {
+				return nil, normalizeGetResourceGroupError(err)
+			}
+		}
+		if group == nil {
 			return nil, NewResourceGroupNotExistErr(name)
 		}
-		return gc, nil
-	}
-
-	isUseDegradedResourceGroup := false
-	// Call gRPC to fetch the resource group info.
-	group, err := c.provider.GetResourceGroup(ctx, name)
-	if err != nil {
-		if c.shouldUseDegradedResourceGroup(err) {
-			isUseDegradedResourceGroup = true
-			group = c.getDegradedResourceGroup(name)
-		} else {
-			return nil, normalizeGetResourceGroupError(err)
-		}
-	}
-	if group == nil {
-		return nil, NewResourceGroupNotExistErr(name)
-	}
-	// Check again to prevent initializing the same resource group concurrently.
-	if gc, ok = c.loadGroupController(name); ok {
-		return gc, nil
-	}
-	// Initialize the resource group controller.
-	gc, err = newGroupCostController(
-		group,
-		c.GetConfig(),
-		c.lowTokenNotifyChan,
-		c.tokenBucketUpdateChan,
-		c.getOrCreateRequestSourceMetricsState(name),
-	)
-	if err != nil {
-		return nil, err
-	}
-	if !isUseDegradedResourceGroup {
 		// Check again to prevent initializing the same resource group concurrently.
+		if gc, ok = c.loadGroupController(name); ok {
+			return gc, nil
+		}
+		c.groupMetaMu.RLock()
+		if !isUseDegradedResourceGroup && generation != c.groupMetaGeneration {
+			c.groupMetaMu.RUnlock()
+			continue
+		}
+		// Initialize the resource group controller.
+		gc, err = newGroupCostController(
+			group,
+			c.GetConfig(),
+			c.lowTokenNotifyChan,
+			c.tokenBucketUpdateChan,
+			c.getOrCreateRequestSourceMetricsState(name),
+		)
+		if err != nil {
+			c.groupMetaMu.RUnlock()
+			return nil, err
+		}
 		var loaded bool
-		gc, loaded = c.loadOrStoreGroupController(name, gc)
-		if !loaded {
+		if !isUseDegradedResourceGroup {
+			// Check again to prevent initializing the same resource group concurrently.
+			gc, loaded = c.loadOrStoreGroupController(name, gc)
+		}
+		c.groupMetaMu.RUnlock()
+		if !isUseDegradedResourceGroup && !loaded {
 			metrics.ResourceGroupStatusGauge.WithLabelValues(name, group.Name).Set(1)
 			log.Info("[resource group controller] create resource group cost controller", zap.String("name", name))
 		}
+		return gc, nil
 	}
-	return gc, nil
 }
 
 // Do not delete the resource group immediately to prevent from interrupting the ongoing request,

@@ -17,8 +17,11 @@ package pd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -140,7 +143,9 @@ var _ metastorage.Client = (*fakeMetaStorageClient)(nil)
 
 type testRMServer struct {
 	rmpb.UnimplementedResourceManagerServer
-	id string
+	meta_storagepb.UnimplementedMetaStorageServer
+	id  string
+	get func(*meta_storagepb.GetRequest) (*meta_storagepb.GetResponse, error)
 
 	listCount   atomic.Int32
 	getCount    atomic.Int32
@@ -244,6 +249,7 @@ func startTestRMServer(t *testing.T, id string, opts ...func(*testRMServer)) (st
 		opt(rmServer)
 	}
 	rmpb.RegisterResourceManagerServer(server, rmServer)
+	meta_storagepb.RegisterMetaStorageServer(server, rmServer)
 
 	done := make(chan struct{})
 	go func() {
@@ -318,7 +324,85 @@ func TestGroupSettingsPathPrefixBytes(t *testing.T) {
 	re.Equal("resource_group/settings", string(prefix))
 	// Non-null keyspace should use the keyspace-specific prefix.
 	prefix = GroupSettingsPathPrefixBytes(1)
-	re.Contains(string(prefix), "resource_group/keyspace/settings/1")
+	re.Equal("resource_group/keyspace/settings/1/", string(prefix))
+	for _, other := range []string{"resource_group/keyspace/settings/10/g", "resource_group/keyspace/settings/11/g"} {
+		re.False(strings.HasPrefix(other, string(prefix)))
+	}
+}
+
+func (s *testRMServer) Get(_ context.Context, req *meta_storagepb.GetRequest) (*meta_storagepb.GetResponse, error) {
+	return s.get(req)
+}
+
+func TestLoadResourceGroupsSnapshot(t *testing.T) {
+	for _, size := range []int{-1, 32, 1500 << 10} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			re := require.New(t)
+			var snapshot []*meta_storagepb.KeyValue
+			for _, id := range []uint32{1, 10, 11} {
+				for _, name := range []string{"a", "b", "c"} {
+					if size < 0 {
+						continue
+					}
+					group := &rmpb.ResourceGroup{Name: name, Priority: id, BackgroundSettings: &rmpb.BackgroundSettings{JobTypes: []string{strings.Repeat("x", size)}}}
+					value, err := proto.Marshal(group)
+					re.NoError(err)
+					snapshot = append(snapshot, &meta_storagepb.KeyValue{Key: []byte(fmt.Sprintf("resource_group/keyspace/settings/%d/%s", id, name)), Value: value})
+				}
+			}
+			var requests atomic.Int32
+			var paged atomic.Bool
+			addr, _, cleanup := startTestRMServer(t, "snapshot", func(s *testRMServer) {
+				s.get = func(req *meta_storagepb.GetRequest) (*meta_storagepb.GetResponse, error) {
+					requests.Add(1)
+					revision := int64(10)
+					if paged.Load() {
+						// The store advances after the first page; later pages must retain revision 10.
+						if req.Revision != 10 {
+							t.Errorf("snapshot page revision = %d, want 10", req.Revision)
+						}
+						revision = 11
+					}
+					resp := &meta_storagepb.GetResponse{Header: &meta_storagepb.ResponseHeader{Revision: revision}}
+					for _, kv := range snapshot {
+						if string(kv.Key) >= string(req.Key) && string(kv.Key) < string(req.RangeEnd) {
+							resp.Count++
+							if req.Limit == 0 || int64(len(resp.Kvs)) < req.Limit {
+								resp.Kvs = append(resp.Kvs, kv)
+							}
+						}
+					}
+					resp.More = resp.Count > int64(len(resp.Kvs))
+					if resp.More && resp.Size() <= 4<<20 {
+						paged.Store(true)
+					}
+					return resp, nil
+				}
+			})
+			t.Cleanup(cleanup)
+			inner := newInnerClientForRMRouteTest(t, t.Context(), addr)
+			inner.keyspaceID = 1
+			groups, revision, err := (&client{inner: inner}).LoadResourceGroups(t.Context())
+			re.NoError(err)
+			re.Equal(int64(10), revision)
+			re.NotNil(groups)
+			if size < 0 {
+				re.Empty(groups)
+			} else {
+				re.Len(groups, 3)
+			}
+			for i, group := range groups {
+				re.Equal(string(rune('a'+i)), group.Name)
+				re.Equal(uint32(1), group.Priority)
+			}
+			if size == 1500<<10 {
+				re.True(paged.Load(), "the aggregate snapshot must exceed the default receive limit")
+				re.Greater(requests.Load(), int32(1))
+			} else {
+				re.Equal(int32(1), requests.Load())
+			}
+		})
+	}
 }
 
 func TestResourceManagerWritesUsePDAndReadsUseRM(t *testing.T) {

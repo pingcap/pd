@@ -19,12 +19,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -79,6 +81,7 @@ type watchResponseWriter struct {
 	started  chan struct{}
 	finished chan struct{}
 	once     *sync.Once
+	active   *atomic.Int32
 }
 
 func (w *watchResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -86,6 +89,8 @@ func (w *watchResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWr
 func (w *watchResponseWriter) Flush() { w.ResponseWriter.(http.Flusher).Flush() }
 
 func (w *watchResponseWriter) Write(data []byte) (int, error) {
+	w.active.Add(1)
+	defer w.active.Add(-1)
 	observed := false
 	if len(data) > 64<<10 {
 		w.once.Do(func() {
@@ -99,16 +104,44 @@ func (w *watchResponseWriter) Write(data []byte) (int, error) {
 	return w.ResponseWriter.Write(data)
 }
 
+type pausedReadConn struct {
+	net.Conn
+	paused    atomic.Bool
+	blocked   chan struct{}
+	closed    chan struct{}
+	readOnce  sync.Once
+	closeOnce sync.Once
+}
+
+func (c *pausedReadConn) Read(p []byte) (int, error) {
+	if c.paused.Load() {
+		c.readOnce.Do(func() { close(c.blocked) })
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *pausedReadConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
 func TestTLSWatchServerClose(t *testing.T) {
-	for _, method := range []string{"idle", "/keyspacepb.Keyspace/WatchKeyspaces", "/pdpb.PD/WatchGlobalConfig", "/meta_storagepb.MetaStorage/Watch"} {
+	for _, method := range []string{"idle", "/keyspacepb.Keyspace/WatchKeyspaces", "/pdpb.PD/WatchGlobalConfig", "/meta_storagepb.MetaStorage/Watch", "socket"} {
 		t.Run(method, func(t *testing.T) {
 			re := require.New(t)
+			watchMethod := method
+			if method == "socket" {
+				watchMethod = "/pdpb.PD/WatchGlobalConfig"
+			}
 			started, finished := make(chan struct{}), make(chan struct{})
 			var once sync.Once
+			var active atomic.Int32
 			const point = "github.com/tikv/pd/pkg/utils/grpcutil/watchHTTPResponseWriter"
 			re.NoError(failpoint.EnableCall(point, func(path string, writer *http.ResponseWriter) {
-				if path == method {
-					*writer = &watchResponseWriter{ResponseWriter: *writer, started: started, finished: finished, once: &once}
+				if path == watchMethod {
+					*writer = &watchResponseWriter{ResponseWriter: *writer, started: started, finished: finished, once: &once, active: &active}
 				}
 			}))
 			t.Cleanup(func() { re.NoError(failpoint.Disable(point)) })
@@ -116,8 +149,29 @@ func TestTLSWatchServerClose(t *testing.T) {
 			tlsConfig, err := srv.GetConfig().Security.ToClientTLSConfig()
 			re.NoError(err)
 			// Fixed flow-control windows keep large responses blocked until read.
-			conn, err := grpcutil.GetClientConn(t.Context(), srv.GetAddr(), tlsConfig,
-				grpc.WithStaticStreamWindowSize(64<<10), grpc.WithStaticConnWindowSize(1<<20))
+			dialOptions := []grpc.DialOption{grpc.WithStaticStreamWindowSize(64 << 10), grpc.WithStaticConnWindowSize(1 << 20)}
+			var socket atomic.Pointer[pausedReadConn]
+			if method == "socket" {
+				// All test responses fit these windows, so only the paused TCP reader
+				// can block the response writer.
+				dialOptions = []grpc.DialOption{
+					grpc.WithStaticStreamWindowSize(64 << 20), grpc.WithStaticConnWindowSize(256 << 20),
+					grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+						conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+						if err != nil {
+							return nil, err
+						}
+						if err := conn.(*net.TCPConn).SetReadBuffer(1024); err != nil {
+							_ = conn.Close()
+							return nil, err
+						}
+						paused := &pausedReadConn{Conn: conn, blocked: make(chan struct{}), closed: make(chan struct{})}
+						socket.Store(paused)
+						return paused, nil
+					}),
+				}
+			}
+			conn, err := grpcutil.GetClientConn(t.Context(), srv.GetAddr(), tlsConfig, dialOptions...)
 			re.NoError(err)
 			defer conn.Close()
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -155,6 +209,18 @@ func TestTLSWatchServerClose(t *testing.T) {
 				{"/pdpb.PD/WatchGlobalConfig", configs, &pdpb.WatchGlobalConfigResponse{}},
 				{"/meta_storagepb.MetaStorage/Watch", metas, &meta_storagepb.WatchResponse{}},
 			}
+			if method == "socket" {
+				socket.Load().paused.Store(true)
+				for range 32 {
+					_, err := srv.GetClient().Put(ctx, key, value)
+					re.NoError(err)
+				}
+				select {
+				case <-socket.Load().blocked:
+				case <-ctx.Done():
+					t.Fatal("TLS socket reader did not pause")
+				}
+			}
 			if method == "idle" {
 				for _, stream := range streams {
 					re.NoError(stream.stream.RecvMsg(stream.message))
@@ -173,20 +239,34 @@ func TestTLSWatchServerClose(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal("TLS watch did not enter the large response write")
 				}
-				select {
-				case <-finished:
-					t.Fatal("large response write completed without client reads")
-				case <-time.After(100 * time.Millisecond):
+				if method == "socket" {
+					re.Eventually(func() bool { return active.Load() > 0 }, 5*time.Second, time.Millisecond)
+					select {
+					case <-socket.Load().closed:
+						t.Fatal("TLS socket closed before Server.Close")
+					case <-time.After(100 * time.Millisecond):
+						re.Positive(active.Load(), "paused TCP reader did not keep the response write blocked")
+					}
+				} else {
+					select {
+					case <-finished:
+						t.Fatal("large response write completed without client reads")
+					case <-time.After(100 * time.Millisecond):
+					}
 				}
 			}
 			closed := make(chan struct{})
+			closeTimeout := 10 * time.Second
+			if method == "socket" {
+				closeTimeout = srv.GetMember().Etcd().Server.Cfg.ReqTimeout() + 5*time.Second
+			}
 			go func() {
 				srv.Close()
 				close(closed)
 			}()
 			select {
 			case <-closed:
-			case <-time.After(10 * time.Second):
+			case <-time.After(closeTimeout):
 				cancel()
 				select {
 				case <-closed:
@@ -196,6 +276,10 @@ func TestTLSWatchServerClose(t *testing.T) {
 				t.Fatal("live TLS watch streams blocked Server.Close")
 			}
 			re.NoError(ctx.Err())
+			if method == "socket" {
+				re.Zero(active.Load(), "TLS response writer survived Server.Close")
+				return
+			}
 			if method != "idle" {
 				select {
 				case <-finished:
