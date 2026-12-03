@@ -25,47 +25,58 @@ import (
 // results. Samples already matching unchanged immutable metadata need no further
 // role validation. Role projections are local to this query.
 func (f *HotPeerCache) getReadHotPeerStats(minHotDegree int) map[uint64][]*HotPeerStat {
-	regionIDs := make([]uint64, 0, len(f.peersOfRegion))
-	for regionID := range f.peersOfRegion {
-		regionIDs = append(regionIDs, regionID)
-	}
+	var idBuffer [core.RegionQueryBatchSize]uint64
+	var regionBuffer [core.RegionQueryBatchSize]*core.RegionInfo
+	regionIDs := idBuffer[:0]
 	var projected map[*HotPeerStat]*HotPeerStat
 	defaultAntiCount := f.kind.DefaultAntiCount()
-	for i, region := range f.cluster.GetRegionsByIDs(regionIDs) {
-		regionID := regionIDs[i]
-		previous := f.readRegions[regionID]
-		if region != nil && previous.meta != nil && previous.meta == region.GetMeta() && previous.leaderStoreID == region.GetLeader().GetStoreId() {
-			continue
-		}
-		peers := f.peersOfRegion[regionID]
-		matched := true
-		for j, peer := range peers {
-			role := readRoleForRegion(peer.sampledLeader, peer.peerID, peer.StoreID, region)
-			if (peer.readRole == readRoleInvalid) != (role == readRoleInvalid) {
-				peer = f.refreshReadPeer(peer, role)
-				peers[j] = peer
+	reconcile := func() {
+		for i, region := range f.cluster.GetRegionsByIDsInto(regionIDs, regionBuffer[:0]) {
+			regionID := regionIDs[i]
+			previous := f.readRegions[regionID]
+			if region != nil && previous.meta != nil && previous.meta == region.GetMeta() && previous.leaderStoreID == region.GetLeader().GetStoreId() {
+				continue
 			}
-			if peer.readRole != role {
-				matched = false
-				if role == readRoleInvalid || peer.HotDegree < minHotDegree || peer.inCold || peer.AntiCount != defaultAntiCount {
-					continue
+			peers := f.peersOfRegion[regionID]
+			matched := true
+			for j, peer := range peers {
+				role := readRoleForRegion(peer.sampledLeader, peer.peerID, peer.StoreID, region)
+				if (peer.readRole == readRoleInvalid) != (role == readRoleInvalid) {
+					peer = f.refreshReadPeer(peer, role)
+					peers[j] = peer
 				}
-				updated := *peer
-				updated.readRole = role
-				if projected == nil {
-					projected = make(map[*HotPeerStat]*HotPeerStat)
+				if peer.readRole != role {
+					matched = false
+					if role == readRoleInvalid || peer.HotDegree < minHotDegree || peer.inCold || peer.AntiCount != defaultAntiCount {
+						continue
+					}
+					updated := *peer
+					updated.readRole = role
+					if projected == nil {
+						projected = make(map[*HotPeerStat]*HotPeerStat)
+					}
+					projected[peer] = &updated
 				}
-				projected[peer] = &updated
+			}
+			if region == nil || !matched {
+				delete(f.readRegions, regionID)
+			} else {
+				if f.readRegions == nil {
+					f.readRegions = make(map[uint64]readRegionMeta, len(f.peersOfRegion))
+				}
+				f.readRegions[regionID] = readRegionMeta{meta: region.GetMeta(), leaderStoreID: region.GetLeader().GetStoreId()}
 			}
 		}
-		if region == nil || !matched {
-			delete(f.readRegions, regionID)
-		} else {
-			if f.readRegions == nil {
-				f.readRegions = make(map[uint64]readRegionMeta, len(f.peersOfRegion))
-			}
-			f.readRegions[regionID] = readRegionMeta{meta: region.GetMeta(), leaderStoreID: region.GetLeader().GetStoreId()}
+	}
+	for regionID := range f.peersOfRegion {
+		regionIDs = append(regionIDs, regionID)
+		if len(regionIDs) == len(idBuffer) {
+			reconcile()
+			regionIDs = regionIDs[:0]
 		}
+	}
+	if len(regionIDs) > 0 {
+		reconcile()
 	}
 	res := f.GetHotPeerStats(minHotDegree)
 	if len(projected) > 0 {

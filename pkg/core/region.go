@@ -52,8 +52,8 @@ const (
 	randomRegionMaxRetry = 10
 	// ScanRegionLimit is the default limit for the number of regions to scan in a region scan request.
 	ScanRegionLimit = 1000
-	// batchSearchSize is the default size for the number of IDs/keys/prevKeys to search in a batch.
-	batchSearchSize = 128
+	// RegionQueryBatchSize bounds the number of IDs/keys/prevKeys searched under one root read lock.
+	RegionQueryBatchSize = 128
 	// CollectFactor is the factor to collect the count of region.
 	CollectFactor = 0.9
 	// MaxBatchSplitCount bounds per-region allocations and bookkeeping, including
@@ -1751,7 +1751,7 @@ func (r *RegionsInfo) getRegionsByKeys(keys [][]byte) []*RegionInfo {
 	regions := make([]*RegionInfo, 0, len(keys))
 	// Split the keys into multiple batches, and search each batch separately.
 	// This is to avoid the lock contention on the `regionTree`.
-	for _, batch := range slice.SplitIntoBatches(keys, batchSearchSize) {
+	for _, batch := range slice.SplitIntoBatches(keys, RegionQueryBatchSize) {
 		r.t.RLock()
 		results := r.tree.searchByKeys(batch)
 		r.t.RUnlock()
@@ -1762,7 +1762,7 @@ func (r *RegionsInfo) getRegionsByKeys(keys [][]byte) []*RegionInfo {
 
 func (r *RegionsInfo) getRegionsByPrevKeys(prevKeys [][]byte) []*RegionInfo {
 	regions := make([]*RegionInfo, 0, len(prevKeys))
-	for _, batch := range slice.SplitIntoBatches(prevKeys, batchSearchSize) {
+	for _, batch := range slice.SplitIntoBatches(prevKeys, RegionQueryBatchSize) {
 		r.t.RLock()
 		results := r.tree.searchByPrevKeys(batch)
 		r.t.RUnlock()
@@ -1775,15 +1775,26 @@ func (r *RegionsInfo) getRegionsByPrevKeys(prevKeys [][]byte) []*RegionInfo {
 // entries for missing regions. It releases the root read lock between bounded
 // batches, so the entire result is not an atomic snapshot.
 func (r *RegionsInfo) GetRegionsByIDs(ids []uint64) []*RegionInfo {
-	regions := make([]*RegionInfo, 0, len(ids))
-	for _, batch := range slice.SplitIntoBatches(ids, batchSearchSize) {
+	return r.GetRegionsByIDsInto(ids, make([]*RegionInfo, 0, len(ids)))
+}
+
+// GetRegionsByIDsInto is GetRegionsByIDs with a caller-owned result buffer.
+// It replaces dst's contents, reusing its capacity when sufficient. Root read
+// locks are released between batches, before the caller processes the results.
+func (r *RegionsInfo) GetRegionsByIDsInto(ids []uint64, dst []*RegionInfo) []*RegionInfo {
+	dst = dst[:0]
+	if cap(dst) < len(ids) {
+		dst = make([]*RegionInfo, 0, len(ids))
+	}
+	for start := 0; start < len(ids); start += RegionQueryBatchSize {
+		batch := ids[start:min(start+RegionQueryBatchSize, len(ids))]
 		r.t.RLock()
 		for _, id := range batch {
-			regions = append(regions, r.getRegionLocked(id))
+			dst = append(dst, r.getRegionLocked(id))
 		}
 		r.t.RUnlock()
 	}
-	return regions
+	return dst
 }
 
 // sortOutKeyIDMap will iterate the regions, convert it to a slice of regionID that corresponds to the input regions.

@@ -1486,7 +1486,7 @@ func TestGetRegionsByIDs(t *testing.T) {
 
 	// Preserve input positions, including duplicate and missing IDs, across batches.
 	pattern := []uint64{3, 99, 1, 3, 2}
-	ids := make([]uint64, batchSearchSize+len(pattern))
+	ids := make([]uint64, RegionQueryBatchSize+len(pattern))
 	for i := range ids {
 		ids[i] = pattern[i%len(pattern)]
 	}
@@ -1499,6 +1499,20 @@ func TestGetRegionsByIDs(t *testing.T) {
 			re.Nil(got[i], "input position %d", i)
 		}
 	}
+
+	// Reuse a populated destination across batches, including missing IDs.
+	buffer := make([]*RegionInfo, len(ids)+1)
+	for i := range buffer {
+		buffer[i] = byID[1]
+	}
+	for _, size := range []int{len(ids), 3, 0, len(ids)} {
+		reused := regions.GetRegionsByIDsInto(ids[:size], buffer)
+		re.Equal(got[:size], reused)
+		if size > 0 {
+			re.Same(&buffer[0], &reused[0], "reuse the destination backing array")
+		}
+	}
+	re.Equal(got, regions.GetRegionsByIDsInto(ids, buffer[:1:1]), "grow an undersized destination")
 }
 
 func TestQueryRegions(t *testing.T) {

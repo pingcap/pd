@@ -489,7 +489,7 @@ func TestReadHotPeerStatsDoNotRenewSampleTTL(t *testing.T) {
 }
 
 func TestReadHotPeerStatsReconcileMetadata(t *testing.T) {
-	for _, regionCount := range []int{1, 257} {
+	for _, regionCount := range []int{1, 127, 128, 129, 257} {
 		t.Run(fmt.Sprintf("regions-%d", regionCount), func(t *testing.T) {
 			re := require.New(t)
 			cache, cluster, first, cancel := newReadProjectionTestCache(t)
