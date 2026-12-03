@@ -15,6 +15,7 @@
 package schedulers
 
 import (
+	"encoding/hex"
 	"fmt"
 	"testing"
 	"time"
@@ -30,6 +31,7 @@ import (
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/schedule/filter"
+	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/plan"
 	"github.com/tikv/pd/pkg/schedule/types"
@@ -963,12 +965,12 @@ func TestBalanceSmallRegionsAfterScaleOut(t *testing.T) {
 	}
 }
 
-// TestBalanceRegionRejectedFollowerDoesNotBlockLeader checks hot or unmovable followers do not hide movable leaders.
+// TestBalanceRegionRejectedFollowerDoesNotBlockLeader checks rejected followers do not hide movable leaders.
 func TestBalanceRegionRejectedFollowerDoesNotBlockLeader(t *testing.T) {
 	for _, sizes := range []struct {
 		rejected, movable int64
 	}{{1, 1}, {1, 100}, {100, 1}, {100, 100}} {
-		for _, rejection := range []string{"hot", "no target"} {
+		for _, rejection := range []string{"hot", "no target", "schedule deny"} {
 			for _, retryLimit := range []int{1, 10} {
 				for _, placementRules := range []bool{false, true} {
 					t.Run(fmt.Sprintf("%s/retries=%d/placement=%t/rejected-size=%d/movable-size=%d", rejection, retryLimit, placementRules, sizes.rejected, sizes.movable), func(t *testing.T) {
@@ -1013,10 +1015,23 @@ func TestBalanceRegionRejectedFollowerDoesNotBlockLeader(t *testing.T) {
 						re.Equal(rejected.GetID(), ops[0].RegionID())
 						operatorutil.CheckTransferPeer(re, ops[0], 0, 1, 5)
 
-						if rejection == "hot" {
+						switch rejection {
+						case "hot":
 							tc.SetHotRegionCacheHitsThreshold(3)
 							re.True(tc.IsRegionHot(rejected))
-						} else {
+						case "schedule deny":
+							re.NoError(tc.GetRegionLabeler().SetLabelRule(&labeler.LabelRule{
+								ID:       "denied-follower",
+								Labels:   []labeler.RegionLabel{{Key: "schedule", Value: "deny"}},
+								RuleType: labeler.KeyRange,
+								Data: []any{map[string]any{
+									"start_key": hex.EncodeToString(rejected.GetStartKey()),
+									"end_key":   hex.EncodeToString(rejected.GetEndKey()),
+								}},
+							}))
+							re.True(tc.GetRegionLabeler().ScheduleDisabled(rejected))
+							re.False(tc.GetRegionLabeler().ScheduleDisabled(movable))
+						default:
 							// Store 5 already holds a peer of the rejected region.
 							rejected = rejected.Clone(core.WithRemoveStorePeer(3), core.WithAddPeer(&metapb.Peer{Id: 9999, StoreId: 5}))
 							tc.PutRegion(rejected)
@@ -1037,7 +1052,13 @@ func TestBalanceRegionRejectedFollowerDoesNotBlockLeader(t *testing.T) {
 							}
 						}
 						sb.limits[1] = retryLimit
-						ops, _ = sb.Schedule(cluster, false)
+						if rejection == "schedule deny" {
+							controller := NewScheduleController(t.Context(), cluster, oc, sb)
+							defer controller.Stop()
+							ops = controller.Schedule(false)
+						} else {
+							ops, _ = sb.Schedule(cluster, false)
+						}
 						re.Len(ops, 1)
 						re.Equal(movable.GetID(), ops[0].RegionID())
 						operatorutil.CheckTransferPeer(re, ops[0], 0, 1, 5)

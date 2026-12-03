@@ -105,6 +105,7 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 	balanceRegionScheduleCounter.Inc()
 	stores := cluster.GetStores()
 	conf := cluster.GetSchedulerConfig()
+	regionLabeler := cluster.GetRegionLabeler()
 	snapshotFilter := filter.NewSnapshotSendFilter(stores, constant.Medium)
 	faultTargets := filter.SelectUnavailableTargetStores(stores, s.filters, conf, collector, s.filterCounter)
 	faultTargetIDs := make(map[uint64]struct{}, len(faultTargets))
@@ -192,6 +193,12 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 						break
 					}
 					if slices.Contains(rejectedRegions, region.GetID()) {
+						continue
+					}
+					if regionLabeler != nil && regionLabeler.ScheduleDisabled(region) {
+						if collector != nil {
+							collector.Collect(plan.SetResource(region), plan.SetStatus(plan.NewStatus(plan.StatusRegionLabelReject)))
+						}
 						continue
 					}
 					if scoreRejectedAttempts >= retryLimit {
