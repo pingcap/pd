@@ -107,8 +107,9 @@ type RPCClient interface {
 	// StoreGlobalConfig set the config from etcd
 	StoreGlobalConfig(ctx context.Context, configPath string, items []GlobalConfigItem) error
 	// WatchGlobalConfig returns a stream with all global config and updates
-	// The channel closes if its buffer fills. Reload with LoadGlobalConfig before
-	// restarting a closed watch to reconcile missed updates and deletions.
+	// The channel closes if its buffer fills. Reload with LoadGlobalConfig and
+	// reconcile missed updates and deletions. If the snapshot revision is R,
+	// restart the watch at R+1 to include changes made after the snapshot.
 	WatchGlobalConfig(ctx context.Context, configPath string, revision int64) (chan []GlobalConfigItem, error)
 
 	// GetExternalTimestamp returns external timestamp

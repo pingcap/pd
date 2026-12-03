@@ -38,8 +38,9 @@ type WatchResponse struct {
 // Client is the interface for meta storage client.
 type Client interface {
 	// Watch watches on a key or prefix.
-	// The channel closes if its buffer fills. Reload a snapshot before restarting
-	// a closed watch so missed updates and deletions are reconciled.
+	// The channel closes if its buffer fills. Reload a snapshot and reconcile
+	// missed updates and deletions. If the snapshot revision is R, restart the
+	// watch with opt.WithRev(R+1) to include changes made after the snapshot.
 	Watch(ctx context.Context, key []byte, opts ...opt.MetaStorageOption) (chan *WatchResponse, error)
 	// Get gets the value for a key.
 	Get(ctx context.Context, key []byte, opts ...opt.MetaStorageOption) (*meta_storagepb.GetResponse, error)
