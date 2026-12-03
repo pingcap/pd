@@ -30,7 +30,6 @@ import (
 	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/slice"
 	"github.com/tikv/pd/pkg/storage/endpoint"
-	"github.com/tikv/pd/pkg/utils/syncutil"
 	"github.com/tikv/pd/server"
 	"github.com/tikv/pd/server/apiv2/middlewares"
 )
@@ -283,11 +282,6 @@ type SplitKeyspaceGroupByIDParams struct {
 	EndKeyspaceID   uint32 `json:"end-keyspace-id"`
 }
 
-var patrolKeyspaceAssignmentState struct {
-	syncutil.RWMutex
-	patrolled bool
-}
-
 // SplitKeyspaceGroupByID splits keyspace group by ID into a new keyspace group with the given new ID.
 // And the keyspaces in the old keyspace group will be moved to the new keyspace group.
 func SplitKeyspaceGroupByID(c *gin.Context) {
@@ -328,18 +322,10 @@ func SplitKeyspaceGroupByID(c *gin.Context) {
 		return
 	}
 
-	patrolKeyspaceAssignmentState.Lock()
-	if !patrolKeyspaceAssignmentState.patrolled {
-		// Patrol keyspace assignment before splitting keyspace group.
-		err = manager.PatrolKeyspaceAssignment(splitParams.StartKeyspaceID, splitParams.EndKeyspaceID)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
-			patrolKeyspaceAssignmentState.Unlock()
-			return
-		}
-		patrolKeyspaceAssignmentState.patrolled = true
+	if err := manager.EnsureKeyspaceAssignmentPatrolled(c.Request.Context()); err != nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, err.Error())
+		return
 	}
-	patrolKeyspaceAssignmentState.Unlock()
 
 	// Split keyspace group.
 	err = groupManager.SplitKeyspaceGroupByID(
