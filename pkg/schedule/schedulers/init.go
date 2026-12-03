@@ -199,13 +199,7 @@ func schedulersRegister() {
 		if err := decoder(conf); err != nil {
 			return nil, err
 		}
-<<<<<<< HEAD
-=======
-		if conf.Batch == 0 {
-			conf.Batch = EvictLeaderBatchSize
-		}
 		rewrite := conf.normalizeEvictedStores()
->>>>>>> 6fd398ce9 (scheduler, evict-slow-store allow draining multiple store from AZ (#11047))
 		conf.cluster = opController.GetCluster()
 		sche := newEvictSlowStoreScheduler(opController, conf)
 		conf.init(sche.GetName(), storage, conf)
