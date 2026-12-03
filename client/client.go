@@ -725,7 +725,10 @@ func (c *client) GetLocalTSAsync(ctx context.Context, dcLocation string) TSFutur
 		defer span.Finish()
 	}
 
-	return c.dispatchTSORequestWithRetry(ctx, dcLocation)
+	return &tsoReissueFuture{
+		client: c, ctx: ctx, dcLocation: dcLocation,
+		first: c.dispatchTSORequestWithRetry(ctx, dcLocation, false),
+	}
 }
 
 const (
@@ -733,19 +736,31 @@ const (
 	dispatchRetryCount = 2
 )
 
-func (c *client) dispatchTSORequestWithRetry(ctx context.Context, dcLocation string) TSFuture {
+func (c *client) dispatchTSORequestWithRetry(ctx context.Context, dcLocation string, reissue bool) TSFuture {
 	var (
 		retryable bool
 		err       error
 		req       *tsoRequest
 	)
 	for i := range dispatchRetryCount {
-		// Do not delay for the first time.
 		if i > 0 {
-			time.Sleep(dispatchRetryDelay)
+			if err := waitTSORetryDelay(ctx, c.ctx, dispatchRetryDelay); err != nil {
+				return newTSORequestFastFail(err)
+			}
 		}
 		// Get the tsoClient each time, as it may be initialized or switched during the process.
-		tsoClient := c.getTSOClient()
+		var tsoClient *tsoClient
+		if reissue {
+			// A mode switch holds this lock across discovery and setup RPCs.
+			// Let the outer retry back off rather than block past its deadline.
+			if !c.TryRLock() {
+				return newTSORequestFastFail(errTSOReissueModeChanging)
+			}
+			tsoClient = c.tsoClient
+			c.RUnlock()
+		} else {
+			tsoClient = c.getTSOClient()
+		}
 		if tsoClient == nil {
 			err = errs.ErrClientGetTSO.FastGenByArgs("tso client is nil")
 			continue
@@ -760,10 +775,9 @@ func (c *client) dispatchTSORequestWithRetry(ctx context.Context, dcLocation str
 		}
 	}
 	if err != nil {
-		if req == nil {
-			return newTSORequestFastFail(err)
-		}
-		req.tryDone(err)
+		// The request may already be queued when dispatch detects shutdown.
+		// Do not signal it here: the dispatcher may still own its completion.
+		return newTSORequestFastFail(err)
 	}
 	return req
 }

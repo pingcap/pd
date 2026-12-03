@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"github.com/pingcap/errors"
+
+	"github.com/tikv/pd/client/errs"
 )
 
 // TSFuture is a future which promises to return a TSO.
@@ -32,7 +34,88 @@ type TSFuture interface {
 var (
 	_ TSFuture = (*tsoRequest)(nil)
 	_ TSFuture = (*tsoRequestFastFail)(nil)
+	_ TSFuture = (*tsoReissueFuture)(nil)
 )
+
+const (
+	tsoReissueBudget      = 1500 * time.Millisecond
+	tsoReissueDelay       = 100 * time.Millisecond
+	tsoReissueMaxAttempts = 15 // Excludes the initial attempt; includes deferred dispatches.
+)
+
+var errTSOReissueModeChanging = errors.New("TSO client service mode is changing")
+
+// tsoReissueFuture keeps the first dispatch eager and lets Wait drive retries.
+// Only one attempt is in flight at a time; the dispatcher owns each completion.
+type tsoReissueFuture struct {
+	client     *client
+	ctx        context.Context
+	dcLocation string
+	first      TSFuture
+}
+
+func (f *tsoReissueFuture) Wait() (int64, int64, error) {
+	physical, logical, err := f.first.Wait()
+	if err == nil || !isTSOReissueError(err) {
+		return physical, logical, err
+	}
+
+	retryCtx, cancel := context.WithTimeout(f.ctx, tsoReissueBudget)
+	defer cancel()
+	for range tsoReissueMaxAttempts {
+		if waitErr := waitTSORetryDelay(retryCtx, f.client.ctx, tsoReissueDelay); waitErr != nil {
+			return 0, 0, f.reissueStopError(err)
+		}
+		p, l, attemptErr := f.client.dispatchTSORequestWithRetry(retryCtx, f.dcLocation, true).Wait()
+		if attemptErr == nil {
+			return p, l, nil
+		}
+		if retryCtx.Err() != nil || f.client.ctx.Err() != nil {
+			return 0, 0, f.reissueStopError(err)
+		}
+		if attemptErr == errTSOReissueModeChanging {
+			continue
+		}
+		if !isTSOReissueError(attemptErr) {
+			return 0, 0, attemptErr
+		}
+		err = attemptErr
+	}
+	return 0, 0, f.reissueStopError(err)
+}
+
+func isTSOReissueError(err error) bool {
+	// An unexpected stream close alone doesn't establish a leader/primary handoff.
+	return errors.Cause(err) != errs.ErrClientTSOStreamClosed && errs.IsLeaderChange(err)
+}
+
+func (f *tsoReissueFuture) reissueStopError(lastHandoffErr error) error {
+	if err := f.ctx.Err(); err != nil {
+		return errors.WithStack(err)
+	}
+	if err := f.client.ctx.Err(); err != nil {
+		return errors.WithStack(err)
+	}
+	// The private retry limit shouldn't mask the server's handoff error.
+	return lastHandoffErr
+}
+
+func waitTSORetryDelay(ctx, clientCtx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-clientCtx.Done():
+		return clientCtx.Err()
+	case <-timer.C:
+		// Cancellation and the timer can become ready simultaneously.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return clientCtx.Err()
+	}
+}
 
 type tsoRequest struct {
 	requestCtx context.Context

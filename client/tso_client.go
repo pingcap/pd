@@ -681,7 +681,9 @@ func (c *tsoClient) dispatchRequest(request *tsoRequest) (bool, error) {
 		failpoint.Inject("delayDispatchTSORequest", func() {
 			time.Sleep(time.Second)
 		})
-		dispatcher.push(request)
+		if err := dispatcher.push(request); err != nil {
+			return false, err
+		}
 	}
 	// Check the contexts again to make sure the request is not been sent to a closed dispatcher.
 	// Never retry on these conditions to prevent unexpected data race.
@@ -692,6 +694,8 @@ func (c *tsoClient) dispatchRequest(request *tsoRequest) (bool, error) {
 		return false, request.clientCtx.Err()
 	case <-c.ctx.Done():
 		return false, c.ctx.Err()
+	case <-dispatcher.ctx.Done():
+		return false, dispatcher.ctx.Err()
 	default:
 	}
 	return false, nil

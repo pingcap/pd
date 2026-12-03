@@ -180,8 +180,17 @@ func (td *tsoDispatcher) close() {
 	td.revokePendingRequests(tsoErr)
 }
 
-func (td *tsoDispatcher) push(request *tsoRequest) {
-	td.tsoRequestCh <- request
+func (td *tsoDispatcher) push(request *tsoRequest) error {
+	select {
+	case <-request.requestCtx.Done():
+		return request.requestCtx.Err()
+	case <-request.clientCtx.Done():
+		return request.clientCtx.Err()
+	case <-td.ctx.Done():
+		return td.ctx.Err()
+	case td.tsoRequestCh <- request:
+		return nil
+	}
 }
 
 func (td *tsoDispatcher) handleDispatcher(wg *sync.WaitGroup) {
