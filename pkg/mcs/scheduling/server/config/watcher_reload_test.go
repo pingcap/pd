@@ -251,9 +251,12 @@ func startSchedulerConfigWatch(t *testing.T) *schedulerWatchEnv {
 		controller *schedulers.Controller
 		watcher    *Watcher
 	)
-	// Registered before the resources exist, so a later setup failure still
-	// closes whatever was acquired. t.Cleanup runs last-in first-out, and
-	// this one function keeps the success-path order.
+	cfg := etcdutil.NewTestEtcdConfig()
+	cfg.Dir = t.TempDir()
+	// Registered before the client and watcher exist, so a later setup failure
+	// still closes whatever was acquired. t.Cleanup runs last-in first-out.
+	// TempDir's cleanup is already registered, so the data directory is removed
+	// after etcd stops. This one function keeps the success-path order.
 	t.Cleanup(func() {
 		if watcher != nil {
 			watcher.Close()
@@ -270,9 +273,6 @@ func startSchedulerConfigWatch(t *testing.T) *schedulerWatchEnv {
 			etcd.Close()
 		}
 	})
-
-	cfg := etcdutil.NewTestEtcdConfig()
-	cfg.Dir = t.TempDir()
 	re.NoError(os.RemoveAll(cfg.Dir))
 	var err error
 	etcd, err = embed.StartEtcd(cfg)
