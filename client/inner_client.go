@@ -436,12 +436,7 @@ func (c *innerClient) dispatchTSORequestWithRetry(ctx context.Context) tso.TSFut
 			err = errs.ErrClientGetTSO.FastGenByArgs("tso client is nil")
 			continue
 		}
-		// Get a new request from the pool if it's not from the current pool.
-		if !req.IsFrom(tsoClient.GetRequestPool()) {
-			req = tsoClient.GetTSORequest(ctx)
-		}
-		retryable, err = tsoClient.DispatchRequest(req)
-		failpoint.InjectCall("afterDispatchTSORequest", ctx)
+		req, retryable, err = dispatchTSOAttempt(ctx, tsoClient, req)
 		if !retryable {
 			break
 		}
@@ -453,4 +448,36 @@ func (c *innerClient) dispatchTSORequestWithRetry(ctx context.Context) tso.TSFut
 		req.TryDone(err)
 	}
 	return req
+}
+
+func dispatchTSOAttempt(ctx context.Context, cli *tso.Cli, req *tso.Request) (*tso.Request, bool, error) {
+	if !req.IsFrom(cli.GetRequestPool()) {
+		req = cli.GetTSORequest(ctx)
+	}
+	retryable, err := cli.DispatchRequest(req)
+	failpoint.InjectCall("afterDispatchTSORequest", ctx)
+	return req, retryable, err
+}
+
+// redispatchTSORequest makes one dispatch attempt. It returns nil while the service mode
+// is changing or its TSO client is unavailable, so Wait can back off with the caller's context.
+func (c *innerClient) redispatchTSORequest(ctx context.Context) (tso.TSFuture, bool) {
+	if err := c.ctx.Err(); err != nil {
+		return tso.NewRequestFastFail(errors.WithStack(err)), false
+	}
+	// Mode switching holds the write lock during discovery and setup. Do not wait for it here.
+	if !c.TryRLock() {
+		return nil, true
+	}
+	cli := c.tsoClient
+	c.RUnlock()
+	if cli == nil {
+		return nil, true
+	}
+	req, retryable, err := dispatchTSOAttempt(ctx, cli, nil)
+	if err != nil {
+		// Dispatch did not transfer completion ownership to the dispatcher.
+		req.TryDone(err)
+	}
+	return req, retryable
 }

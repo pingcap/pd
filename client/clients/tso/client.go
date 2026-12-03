@@ -53,7 +53,9 @@ const (
 type Client interface {
 	// GetTS gets a timestamp from PD or TSO microservice.
 	GetTS(ctx context.Context) (int64, int64, error)
-	// GetTSAsync gets a timestamp from PD or TSO microservice, without block the caller.
+	// GetTSAsync starts a timestamp request without waiting for the result.
+	// Wait on the returned future can retry leader changes and closed TSO streams
+	// while the request context is active, up to the retry limit.
 	GetTSAsync(ctx context.Context) TSFuture
 	// GetMinTS gets a timestamp from PD or the minimal timestamp across all keyspace groups from
 	// the TSO microservice.

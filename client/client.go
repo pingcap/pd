@@ -542,6 +542,14 @@ func (c *client) getClientAndContext(ctx context.Context) (pdpb.PDClient, contex
 
 // GetTSAsync implements the TSOClient interface.
 func (c *client) GetTSAsync(ctx context.Context) tso.TSFuture {
+	return &tsoRetryFuture{
+		first:  c.dispatchTSORequest(ctx),
+		client: c.inner,
+		ctx:    ctx,
+	}
+}
+
+func (c *client) dispatchTSORequest(ctx context.Context) tso.TSFuture {
 	defer trace.StartRegion(ctx, "pdclient.GetTSAsync").End()
 	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
 		span = span.Tracer().StartSpan("pdclient.GetTSAsync", opentracing.ChildOf(span.Context()))
@@ -578,7 +586,7 @@ func (c *client) GetTS(ctx context.Context) (physical int64, logical int64, err 
 	})
 
 	for retryCount = range maxRetries {
-		resp := c.GetTSAsync(ctx)
+		resp := c.dispatchTSORequest(ctx)
 		physical, logical, err = resp.Wait()
 		// directly return if no error to avoid metrics recording
 		if err == nil {
@@ -622,7 +630,7 @@ func (c *client) GetTS(ctx context.Context) (physical int64, logical int64, err 
 func isRetryableGetTSError(err error) bool {
 	// A closed TSO stream, such as one evicted when the client switches to a new leader, does
 	// not mean that the TSO service fails, so retry on another stream.
-	return errs.IsLeaderChange(err) || errs.IsCalleeMismatch(err) || errs.ErrClientTSOStreamClosed.Equal(err)
+	return isTSOLeaderOrStreamError(err) || errs.IsCalleeMismatch(err)
 }
 
 // GetLocalTS implements the TSOClient interface.
