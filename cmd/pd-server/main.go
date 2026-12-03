@@ -21,7 +21,6 @@ import (
 	"strings"
 	"syscall"
 
-	jose "github.com/go-jose/go-jose/v4"
 	grpcprometheus "github.com/grpc-ecosystem/go-grpc-prometheus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -56,13 +55,6 @@ const (
 	rmMode         = "resource-manager"
 	serviceModeEnv = "PD_SERVICE_MODE"
 )
-
-func init() {
-	// Preserve Dashboard SSO compatibility with 8192-bit RSA keys, including
-	// unused keys in the provider's JWKS. Keep a finite limit for the go-jose
-	// JWK parsing DoS protection, and set it before serving any requests.
-	jose.MaxRSAModulusBits = 8192
-}
 
 func main() {
 	rootCmd := &cobra.Command{

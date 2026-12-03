@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package main
+//go:build !without_dashboard
+
+package dashboard_test
 
 import (
 	"context"
@@ -28,14 +30,7 @@ import (
 	"github.com/coreos/go-oidc/v3/oidc"
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/goleak"
-
-	"github.com/tikv/pd/pkg/utils/testutil"
 )
-
-func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
-}
 
 func TestDashboardSSORSAKeyLimit(t *testing.T) {
 	small, err := rsa.GenerateKey(rand.Reader, 2048)

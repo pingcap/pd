@@ -21,6 +21,8 @@ import (
 	"net/http"
 	"time"
 
+	jose "github.com/go-jose/go-jose/v4"
+
 	"github.com/pingcap/tidb-dashboard/pkg/apiserver"
 	"github.com/pingcap/tidb-dashboard/pkg/config"
 	"github.com/pingcap/tidb-dashboard/pkg/uiserver"
@@ -48,6 +50,12 @@ var (
 		PathPrefix: config.UIPathPrefix,
 	}
 )
+
+func init() {
+	// Preserve Dashboard SSO with 8192-bit RSA signing keys while keeping a
+	// finite limit on RSA JWK parsing. Set the limit before serving requests.
+	jose.MaxRSAModulusBits = 8192
+}
 
 // SetCheckInterval changes adapter.CheckInterval
 func SetCheckInterval(d time.Duration) {
