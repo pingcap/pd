@@ -25,6 +25,7 @@ import (
 
 	"github.com/coreos/go-semver/semver"
 	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
@@ -263,6 +264,10 @@ func (cw *Watcher) initializeTTLConfigWatcher() error {
 
 func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 	var batchErr error
+	// A failed batch does not record keys whose put already wrote MemoryKV.
+	// Compaction then reloads a snapshot and only deletes tracked keys, so a
+	// sibling removed in etcd would otherwise remain locally.
+	published := make(map[string]struct{})
 	noteTransient := func(err error) error {
 		if batchErr == nil {
 			batchErr = err
@@ -285,6 +290,7 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 				zap.Error(err))
 			return noteTransient(err)
 		}
+		published[key] = struct{}{}
 		// Ensure the scheduler config could be updated as soon as possible.
 		if sc := cw.getSchedulersController(); sc != nil {
 			err1 := sc.ReloadSchedulerConfig(name)
@@ -317,6 +323,7 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 		if err != nil {
 			return noteTransient(err)
 		}
+		delete(published, key)
 		return nil
 	}
 	cw.schedulerConfigWatcher = etcdutil.NewLoopWatcher(
@@ -334,6 +341,13 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 		true, /* withPrefix */
 	)
 	cw.schedulerConfigWatcher.SetReconcileDeletedKeys()
+	cw.schedulerConfigWatcher.SetAdditionalDeleteKeys(func() []string {
+		keys := make([]string, 0, len(published))
+		for key := range published {
+			keys = append(keys, key)
+		}
+		return keys
+	})
 	cw.schedulerConfigWatcher.SetRetryOnPostEventError()
 	cw.schedulerConfigWatcher.StartWatchLoop()
 	return cw.schedulerConfigWatcher.WaitLoad()
@@ -347,7 +361,15 @@ func isPermanentSchedulerConfigError(err error) bool {
 }
 
 func isTransientEtcdError(err error) bool {
-	switch status.Code(err) {
+	// etcd's client returns rpctypes.EtcdError after its own retries. That
+	// type does not implement a gRPC status, so status.Code reports Unknown
+	// for a timeout whose Code() is Unavailable.
+	code := status.Code(err)
+	var serverError rpctypes.EtcdError
+	if errors.As(err, &serverError) {
+		code = serverError.Code()
+	}
+	switch code {
 	case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted, codes.Aborted:
 		return true
 	default:

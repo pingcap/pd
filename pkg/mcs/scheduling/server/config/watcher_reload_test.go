@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	"go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
 	"go.uber.org/zap"
@@ -70,6 +71,10 @@ func TestTransientEtcdError(t *testing.T) {
 	re.False(isTransientEtcdError(status.Error(codes.NotFound, "missing lease")))
 	re.False(isTransientEtcdError(status.Error(codes.Canceled, "canceled")))
 	re.False(isTransientEtcdError(errors.New("lease not found")))
+	// The etcd client wraps a timeout as EtcdError. status.Code misses it.
+	re.Equal(codes.Unknown, status.Code(rpctypes.ErrTimeout))
+	re.True(isTransientEtcdError(rpctypes.ErrTimeout))
+	re.False(isTransientEtcdError(rpctypes.ErrUserNotFound))
 }
 
 func TestSchedulerConfigReloadRetriesTransientFailure(t *testing.T) {
@@ -134,6 +139,37 @@ func TestTTLConfigRetriesTransientLeaseLookup(t *testing.T) {
 	testutil.Eventually(re, func() bool {
 		value, ok := env.watcher.GetTTLData("zone")
 		return ok && value == "z1"
+	})
+}
+
+func TestCompactedRetryDropsDeletedSchedulerConfig(t *testing.T) {
+	re := require.New(t)
+	env := startSchedulerConfigWatch(t)
+	shuffle := keypath.SchedulerConfigPath(types.ShuffleRegionScheduler.String())
+	other := keypath.SchedulerConfigPath("review-sibling")
+	re.NoError(failpoint.Enable(schedulerConfigReloadFailpoint, "1*return(true)"))
+	t.Cleanup(func() {
+		re.NoError(failpoint.Disable(schedulerConfigReloadFailpoint))
+	})
+
+	_, err := env.client.Txn(env.ctx).Then(
+		clientv3.OpPut(shuffle, `{"ranges":[],"roles":["learner"]}`),
+		clientv3.OpPut(other, `{"ok":true}`),
+	).Commit()
+	re.NoError(err)
+	testutil.Eventually(re, func() bool {
+		return env.hasConfig("review-sibling") && schedulerRoles(env.controller) != "learner"
+	}, testutil.WithWaitFor(2*time.Second), testutil.WithTickInterval(5*time.Millisecond))
+
+	_, err = env.client.Delete(env.ctx, other)
+	re.NoError(err)
+	marker, err := env.client.Put(env.ctx, "/review-outside-watched-prefix", "marker")
+	re.NoError(err)
+	_, err = env.client.Compact(env.ctx, marker.Header.Revision, clientv3.WithCompactPhysical())
+	re.NoError(err)
+
+	testutil.Eventually(re, func() bool {
+		return schedulerRoles(env.controller) == "learner" && !env.hasConfig("review-sibling")
 	})
 }
 
