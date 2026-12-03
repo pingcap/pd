@@ -17,6 +17,7 @@ package filter
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/schedule/affinity"
+	"github.com/tikv/pd/pkg/schedule/plan"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 )
@@ -61,6 +63,72 @@ func TestRegionDownFilter(t *testing.T) {
 	}
 	region = region.Clone(core.WithDownPeers(append(region.GetDownPeers(), downPeer)))
 	re.Equal(filter.Select(region), statusRegionDownPeer)
+}
+
+func TestRegionLeaderBalanceFilter(t *testing.T) {
+	for _, unhealthy := range []struct {
+		name   string
+		option func(...*metapb.Peer) core.RegionCreateOption
+		status *plan.Status
+	}{
+		{
+			name: "pending",
+			option: func(peers ...*metapb.Peer) core.RegionCreateOption {
+				return core.WithPendingPeers(peers)
+			},
+			status: statusRegionPendingPeer,
+		},
+		{
+			name: "down",
+			option: func(peers ...*metapb.Peer) core.RegionCreateOption {
+				stats := make([]*pdpb.PeerStats, 0, len(peers))
+				for _, peer := range peers {
+					stats = append(stats, &pdpb.PeerStats{Peer: peer})
+				}
+				return core.WithDownPeers(stats)
+			},
+			status: statusRegionDownPeer,
+		},
+	} {
+		t.Run(unhealthy.name, func(t *testing.T) {
+			re := require.New(t)
+			tc := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
+			for id := uint64(1); id <= 3; id++ {
+				tc.AddRegionStore(id, 1)
+			}
+			region := tc.AddLeaderRegion(1, 1, 2, 3)
+			peer2, peer3 := region.GetStorePeer(2), region.GetStorePeer(3)
+			filter := NewRegionLeaderBalanceFilter(tc)
+			re.Equal(statusOK, filter.Select(region))
+
+			region = region.Clone(unhealthy.option(peer3))
+			re.Equal(unhealthy.status, filter.Select(region))
+			tc.SetStoreLastHeartbeatInterval(3, time.Minute)
+			re.Equal(statusOK, filter.Select(region))
+			tc.SetStoreLastHeartbeatInterval(3, 0)
+			re.Equal(unhealthy.status, filter.Select(region))
+
+			tc.SetStoreLastHeartbeatInterval(3, time.Minute)
+			region = region.Clone(unhealthy.option(peer2, peer3))
+			re.Equal(unhealthy.status, filter.Select(region))
+			tc.SetStoreLastHeartbeatInterval(2, time.Minute)
+			re.Equal(statusOK, filter.Select(region))
+
+			// Unknown stores must not qualify for the disconnected-store exception.
+			region = region.Clone(unhealthy.option(&metapb.Peer{Id: 4, StoreId: 4}))
+			re.Equal(unhealthy.status, filter.Select(region))
+
+			// An unhealthy peer on a connected store still rejects a mixed Region.
+			tc.SetStoreLastHeartbeatInterval(2, 0)
+			region = region.Clone(
+				core.WithPendingPeers([]*metapb.Peer{peer3}),
+				core.WithDownPeers([]*pdpb.PeerStats{{Peer: peer2}}),
+			)
+			re.Equal(statusRegionDownPeer, filter.Select(region))
+			tc.SetStoreLastHeartbeatInterval(2, time.Minute)
+			re.Equal(statusOK, filter.Select(region))
+		})
+	}
 }
 
 func TestRegionReplicatedFilter(t *testing.T) {

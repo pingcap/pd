@@ -101,6 +101,33 @@ func (*regionDownFilter) Select(region *core.RegionInfo) *plan.Status {
 	return statusOK
 }
 
+type regionLeaderBalanceFilter struct {
+	cluster sche.SharedCluster
+}
+
+// NewRegionLeaderBalanceFilter rejects pending and down peers unless their stores
+// are disconnected. Leader targets must still pass the operator builder's checks.
+func NewRegionLeaderBalanceFilter(cluster sche.SharedCluster) RegionFilter {
+	return &regionLeaderBalanceFilter{cluster: cluster}
+}
+
+// Select implements the RegionFilter interface.
+func (f *regionLeaderBalanceFilter) Select(region *core.RegionInfo) *plan.Status {
+	for _, peer := range region.GetPendingPeers() {
+		store := f.cluster.GetStore(peer.GetStoreId())
+		if store == nil || !store.IsDisconnected() {
+			return statusRegionPendingPeer
+		}
+	}
+	for _, peer := range region.GetDownPeers() {
+		store := f.cluster.GetStore(peer.GetPeer().GetStoreId())
+		if store == nil || !store.IsDisconnected() {
+			return statusRegionDownPeer
+		}
+	}
+	return statusOK
+}
+
 // RegionReplicatedFilter filters all unreplicated regions.
 type RegionReplicatedFilter struct {
 	cluster sche.SharedCluster
