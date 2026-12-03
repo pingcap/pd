@@ -16,6 +16,7 @@ package placement
 
 import (
 	"math"
+	"math/bits"
 	"slices"
 	"sort"
 	"strings"
@@ -69,7 +70,7 @@ func (f *RegionFit) Replace(srcStoreID uint64, dstStore *core.StoreInfo) bool {
 	}
 
 	prefix, _ := fit.Rule.isolationPrefix()
-	score, isolation := isolationStoreScore(srcStoreID, dstStore, fit.Stores, fit.Rule.LocationLabels, len(prefix), true)
+	score, isolation := isolationStoreScore(srcStoreID, dstStore, fit.Stores, fit.Rule.LocationLabels, len(prefix), fit.Rule.Count)
 	return isolation.preserves(fit.isolation) && score >= fit.IsolationScore
 }
 
@@ -389,7 +390,7 @@ func (w *fitWorker) run() {
 		if prefix, _ := rf.Rule.isolationPrefix(); len(prefix) > 0 {
 			rf.isolation.distinctGroups = len(rf.Stores)
 			if !rf.IsIsolationSatisfied() {
-				_, rf.isolation = isolationStoreScore(0, nil, rf.Stores, rf.Rule.LocationLabels, len(prefix), true)
+				_, rf.isolation = isolationStoreScore(0, nil, rf.Stores, rf.Rule.LocationLabels, len(prefix), rf.Rule.Count)
 			}
 		}
 	}
@@ -710,7 +711,7 @@ func newRuleFit(rule *Rule, peers []*fitPeer, supportWitness bool) *RuleFit {
 			rf.PeersWithDifferentRole = append(rf.PeersWithDifferentRole, p.Peer)
 		}
 	}
-	rf.IsolationScore, rf.isolation = isolationStoreScore(0, nil, rf.Stores, rule.LocationLabels, len(prefix), false)
+	rf.IsolationScore, rf.isolation = isolationStoreScore(0, nil, rf.Stores, rule.LocationLabels, len(prefix), 0)
 	return rf
 }
 
@@ -744,7 +745,8 @@ func countKnownLabels(store *core.StoreInfo, labels []string) (count int) {
 	return count
 }
 
-func isolationStoreScore(srcStoreID uint64, dstStore *core.StoreInfo, stores []*core.StoreInfo, labels []string, prefixLen int, countGroups bool) (score float64, isolation requiredIsolation) {
+// A zero ruleCount skips group counting while ranking candidate fits.
+func isolationStoreScore(srcStoreID uint64, dstStore *core.StoreInfo, stores []*core.StoreInfo, labels []string, prefixLen, ruleCount int) (score float64, isolation requiredIsolation) {
 	if len(labels) == 0 {
 		return score, isolation
 	}
@@ -754,7 +756,7 @@ func isolationStoreScore(srcStoreID uint64, dstStore *core.StoreInfo, stores []*
 		}
 		return store
 	}
-	countGroups = countGroups && prefixLen > 0
+	countGroups := ruleCount > 0 && prefixLen > 0
 	prefix := labels[:prefixLen]
 	hasMissingLabel := false
 	for i, raw := range stores {
@@ -777,13 +779,17 @@ func isolationStoreScore(srcStoreID uint64, dstStore *core.StoreInfo, stores []*
 		}
 	}
 	if hasMissingLabel {
-		isolation.distinctGroups = countIsolationGroups(stores, prefix, at)
+		// Rule count is stable across replacements and leader re-fits, even if
+		// the number of matched stores or undominated profiles changes.
+		isolation.distinctGroups = countIsolationGroups(stores, prefix, at, ruleCount <= maxExactIsolationProfiles)
 	}
 	return score, isolation
 }
 
-// countIsolationGroups groups compatible partial profiles in a canonical order.
-func countIsolationGroups(stores []*core.StoreInfo, labels []string, at func(*core.StoreInfo) *core.StoreInfo) int {
+const maxExactIsolationProfiles = 16
+
+// countIsolationGroups counts groups of compatible partial profiles.
+func countIsolationGroups(stores []*core.StoreInfo, labels []string, at func(*core.StoreInfo) *core.StoreInfo, exact bool) int {
 	includes := func(store, other *core.StoreInfo) bool {
 		for _, label := range labels {
 			if v := other.GetLabelValue(label); v != "" && !strings.EqualFold(v, store.GetLabelValue(label)) {
@@ -793,7 +799,7 @@ func countIsolationGroups(stores []*core.StoreInfo, labels []string, at func(*co
 		return true
 	}
 	// A more specific profile also covers its subsets.
-	var profileBuf [16]*core.StoreInfo
+	var profileBuf [maxExactIsolationProfiles]*core.StoreInfo
 	profiles := profileBuf[:0]
 	for _, raw := range stores {
 		store := at(raw)
@@ -803,6 +809,12 @@ func countIsolationGroups(stores []*core.StoreInfo, labels []string, at func(*co
 		}
 		profiles = slices.DeleteFunc(profiles, func(other *core.StoreInfo) bool { return includes(store, other) })
 		profiles = append(profiles, store)
+	}
+	if len(profiles) == 0 {
+		return min(len(stores), 1)
+	}
+	if exact {
+		return minIsolationGroups(profiles, labels)
 	}
 	slices.SortFunc(profiles, func(a, b *core.StoreInfo) int {
 		if d := countKnownLabels(b, labels) - countKnownLabels(a, labels); d != 0 {
@@ -815,7 +827,7 @@ func countIsolationGroups(stores []*core.StoreInfo, labels []string, at func(*co
 		}
 		return 0
 	})
-	var grpBuf, forbBuf [16]int
+	var grpBuf, forbBuf [maxExactIsolationProfiles]int
 	groups, forbiddenAt := grpBuf[:], forbBuf[:]
 	if len(profiles) > len(grpBuf) {
 		groups, forbiddenAt = make([]int, len(profiles)), make([]int, len(profiles))
@@ -834,7 +846,66 @@ func countIsolationGroups(stores []*core.StoreInfo, labels []string, at func(*co
 		groups[i] = group
 		used = max(used, group+1)
 	}
-	return max(min(len(stores), 1), used)
+	return used
+}
+
+// minIsolationGroups finds an exact coloring of the incompatibility graph.
+// Pairwise compatible profiles can all share a group by combining their known labels.
+func minIsolationGroups(profiles []*core.StoreInfo, labels []string) int {
+	var conflicts, groups [maxExactIsolationProfiles]uint16
+	lower, best := 1, len(profiles)
+	for i, store := range profiles {
+		for j, other := range profiles[:i] {
+			if store.CompareLocation(other, labels) >= 0 {
+				conflicts[i] |= 1 << j
+				conflicts[j] |= 1 << i
+				lower = 2
+			}
+		}
+	}
+
+	var search func(remaining uint16, used int)
+	search = func(remaining uint16, used int) {
+		if used >= best || best == lower {
+			return
+		}
+		if remaining == 0 {
+			best = used
+			return
+		}
+		// Color the most constrained profile first, breaking ties by its
+		// number of uncolored neighbors (DSATUR).
+		var bit, forbidden uint16
+		bestSaturation, bestDegree := -1, -1
+		for candidates := remaining; candidates != 0; candidates &= candidates - 1 {
+			i := bits.TrailingZeros16(candidates)
+			var blocked uint16
+			for group := range used {
+				if groups[group]&conflicts[i] != 0 {
+					blocked |= 1 << group
+				}
+			}
+			saturation := bits.OnesCount16(blocked)
+			degree := bits.OnesCount16(conflicts[i] & remaining)
+			if saturation > bestSaturation || (saturation == bestSaturation && degree > bestDegree) {
+				bit, forbidden = 1<<i, blocked
+				bestSaturation, bestDegree = saturation, degree
+			}
+		}
+		remaining &^= bit
+		// Try existing groups first to find a first-fit bound. Empty groups are interchangeable.
+		for group := range used {
+			if forbidden&(1<<group) == 0 {
+				groups[group] |= bit
+				search(remaining, used)
+				groups[group] &^= bit
+			}
+		}
+		groups[used] = bit
+		search(remaining, used+1)
+	}
+	search(uint16((uint32(1)<<len(profiles))-1), 0)
+	return best
 }
 
 // compareFold orders strings using the same Unicode folding as strings.EqualFold.

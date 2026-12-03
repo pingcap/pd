@@ -369,7 +369,7 @@ func TestIsolationScore(t *testing.T) {
 }
 
 func scoreIsolation(stores []*core.StoreInfo, labels []string, prefixLen int) (float64, requiredIsolation) {
-	return isolationStoreScore(0, nil, stores, labels, prefixLen, true)
+	return isolationStoreScore(0, nil, stores, labels, prefixLen, len(stores))
 }
 
 func storesWithLocations(labels []string, locations ...string) []*core.StoreInfo {
@@ -384,28 +384,65 @@ func storesWithLocations(labels []string, locations ...string) []*core.StoreInfo
 	return stores
 }
 
+func TestIsolationReplaceWithPartialProfiles(t *testing.T) {
+	labels := []string{"zone", "rack", "host"}
+	stores := storesWithLocations(labels, "//1", "/1/2", "2//2", "1/1/", "1/1/1")
+	rule := &Rule{Role: Voter, Count: 4, LocationLabels: labels, IsolationLevel: "host"}
+	region, err := makeRegion("1_leader,2,3,4")
+	require.NoError(t, err)
+	fit := fitRegion(stores, region, []*Rule{rule}, false)
+	require.True(t, fit.IsSatisfied())
+	require.True(t, fit.Replace(4, stores[4]))
+	require.Equal(t, 2, fit.RuleFits[0].isolation.distinctGroups)
+	_, after := isolationStoreScore(4, stores[4], fit.RuleFits[0].Stores, labels, len(labels), rule.Count)
+	require.Equal(t, 2, after.distinctGroups)
+
+	for _, tc := range []struct{ count, groups int }{{13, 10}, {17, 15}} {
+		t.Run(fmt.Sprintf("%d voters", tc.count), func(t *testing.T) {
+			locations := []string{"//1", "/1/2", "2//2", "1/1/", "2/1/"}
+			for len(locations) < tc.count {
+				locations = append(locations, fmt.Sprintf("%d//3", len(locations)-1))
+			}
+			// The replacement covers //1, reducing the number of undominated profiles by one.
+			stores := storesWithLocations(labels, append(locations, "1//1")...)
+			dstStore := stores[tc.count]
+			rule := &Rule{Role: Voter, Count: tc.count, LocationLabels: labels, IsolationLevel: "host"}
+			fit := fitRegion(stores, mockRegion(tc.count, 0), []*Rule{rule}, false)
+			require.True(t, fit.IsSatisfied())
+			rf := fit.RuleFits[0]
+			score, after := isolationStoreScore(3, dstStore, rf.Stores, labels, len(labels), rule.Count)
+			require.Equal(t, rf.IsolationScore, score)
+			require.Equal(t, rf.isolation.collidingPairs, after.collidingPairs)
+			require.True(t, fit.Replace(3, dstStore))
+			require.Equal(t, tc.groups, rf.isolation.distinctGroups)
+			require.Equal(t, tc.groups, after.distinctGroups)
+		})
+	}
+}
+
 func TestRequiredIsolationGroupsWithMissingLabels(t *testing.T) {
 	labels := []string{"zone", "rack", "host"}
 	for _, tc := range []struct {
-		name      string
-		locations []string
-		prefixLen int
-		groups    int
+		name                 string
+		locations            []string
+		prefixLen            int
+		groups, greedyGroups int
 	}{
-		{"unlabeled rack in another zone", []string{"A/1", "A/2", "B/"}, 2, 3},
-		{"unlabeled racks across zones", []string{"A/", "B/"}, 2, 2},
-		{"unlabeled zone", []string{"A/1", "A/2", "/"}, 2, 2},
-		{"racks without zones", []string{"/1", "/2"}, 2, 2},
-		{"rack without zone cannot share a rack", []string{"A/1", "A/", "B/1", "/2"}, 2, 3},
-		{"zone without rack can share a rack", []string{"A/1", "A/2", "B/1", "A/"}, 2, 3},
-		{"case-insensitive prefixes", []string{"A/Σ", "a/ς", "A/", "B/Σ"}, 2, 2},
-		{"case-insensitive partial profiles", []string{"/Σ", "/ς", "A/1", "/"}, 2, 2},
-		{"all labels missing", []string{"/", "//", "//h1"}, 2, 1},
-		{"known host below missing zone and rack", []string{"A/1/x", "B//x", "//y"}, 3, 3},
-		{"compatible profiles can combine labels", []string{"A//", "/1/", "//x"}, 3, 1},
-		{"conflict path", []string{"A//", "//y", "B/1/", "/2/x"}, 3, 2},
-		{"odd conflict cycle", []string{"A//", "B/1/", "/2/", "/1/x", "B//y"}, 3, 3},
-		{"no stores", nil, 2, 0},
+		{"unlabeled rack in another zone", []string{"A/1", "A/2", "B/"}, 2, 3, 3},
+		{"unlabeled racks across zones", []string{"A/", "B/"}, 2, 2, 2},
+		{"unlabeled zone", []string{"A/1", "A/2", "/"}, 2, 2, 2},
+		{"racks without zones", []string{"/1", "/2"}, 2, 2, 2},
+		{"rack without zone cannot share a rack", []string{"A/1", "A/", "B/1", "/2"}, 2, 3, 3},
+		{"zone without rack can share a rack", []string{"A/1", "A/2", "B/1", "A/"}, 2, 3, 3},
+		{"case-insensitive prefixes", []string{"A/Σ", "a/ς", "A/", "B/Σ"}, 2, 2, 2},
+		{"case-insensitive partial profiles", []string{"/Σ", "/ς", "A/1", "/"}, 2, 2, 2},
+		{"all labels missing", []string{"/", "//", "//h1"}, 2, 1, 1},
+		{"known host below missing zone and rack", []string{"A/1/x", "B//x", "//y"}, 3, 3, 3},
+		{"compatible profiles can combine labels", []string{"A//", "/1/", "//x"}, 3, 1, 1},
+		{"conflict path", []string{"A//", "//y", "B/1/", "/2/x"}, 3, 2, 2},
+		{"first fit needs an extra group", []string{"/1/2", "1/1/", "2//2", "//1"}, 3, 2, 3},
+		{"odd conflict cycle", []string{"A//", "B/1/", "/2/", "/1/x", "B//y"}, 3, 3, 3},
+		{"no stores", nil, 2, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stores := storesWithLocations(labels, tc.locations...)
@@ -416,14 +453,15 @@ func TestRequiredIsolationGroupsWithMissingLabels(t *testing.T) {
 			_, reversed := scoreIsolation(stores, labels, tc.prefixLen)
 			require.Equal(t, isolation, reversed)
 
-			repeated := slices.Repeat(stores, 32)
-			_, withDuplicates := scoreIsolation(repeated, labels, tc.prefixLen)
+			_, withDuplicates := scoreIsolation(slices.Repeat(stores, 2), labels, tc.prefixLen)
 			require.Equal(t, tc.groups, withDuplicates.distinctGroups)
+			_, withManyDuplicates := scoreIsolation(slices.Repeat(stores, 32), labels, tc.prefixLen)
+			require.Equal(t, tc.greedyGroups, withManyDuplicates.distinctGroups)
 		})
 	}
 }
 
-func TestRequiredIsolationWithCompleteLabelsDoesNotAllocate(t *testing.T) {
+func TestCountIsolationGroupsZeroAlloc(t *testing.T) {
 	labels := []string{"zone", "rack", "host"}
 	first := core.NewStoreInfoWithLabel(1, map[string]string{"zone": "A", "rack": "1"})
 	last := core.NewStoreInfoWithLabel(2, map[string]string{"zone": "B", "rack": "1"})
@@ -433,6 +471,30 @@ func TestRequiredIsolationWithCompleteLabelsDoesNotAllocate(t *testing.T) {
 	require.Zero(t, testing.AllocsPerRun(10, func() {
 		scoreIsolation(stores, labels, 2)
 	}))
+}
+
+func BenchmarkCountIsolationGroupsSixteenProfiles(b *testing.B) {
+	// The Mycielski graph of a 7-cycle needs four colors. A universal
+	// vertex brings the total to sixteen profiles and five colors.
+	const cycle = 7
+	labels := []string{"a", "b", "c", "d", "e", "f", "g", "apex", "universal"}
+	locations := make([]string, 2*cycle+2)
+	for i := range cycle {
+		prev, next := (i+cycle-1)%cycle, (i+1)%cycle
+		var original, duplicate [cycle + 2]string
+		original[i], original[prev], original[cycle+1] = "1", "2", "1"
+		duplicate[prev], duplicate[next], duplicate[cycle], duplicate[cycle+1] = "2", "2", "1", "1"
+		locations[i] = strings.Join(original[:], "/")
+		locations[i+cycle] = strings.Join(duplicate[:], "/")
+	}
+	locations[2*cycle] = strings.Repeat("/", cycle) + "2/1"
+	locations[2*cycle+1] = strings.Repeat("/", cycle+1) + "2"
+	profiles := storesWithLocations(labels, locations...)
+	require.Equal(b, 5, minIsolationGroups(profiles, labels))
+	b.ReportAllocs()
+	for b.Loop() {
+		minIsolationGroups(profiles, labels)
+	}
 }
 
 func TestFitRegionWithManyCompatiblePartialProfiles(t *testing.T) {
