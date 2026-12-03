@@ -1825,6 +1825,338 @@ func TestTransferLeaderBack(t *testing.T) {
 	re.Equal(3, rc.GetStoreCount())
 }
 
+// newExternalTSTestCluster starts a bootstrapped one-member cluster that accepts external
+// timestamps.
+func newExternalTSTestCluster(
+	ctx context.Context, re *require.Assertions, opts ...tests.ConfigOption,
+) (*tests.TestCluster, *tests.TestServer, pdpb.PDClient) {
+	tc, err := tests.NewTestCluster(ctx, 1, opts...)
+	re.NoError(err)
+	re.NoError(tc.RunInitialServers())
+	tc.WaitLeader()
+	leaderServer := tc.GetLeaderServer()
+	grpcPDClient := testutil.MustNewGrpcClient(re, leaderServer.GetAddr())
+	clusterID := leaderServer.GetClusterID()
+	bootstrapCluster(re, clusterID, grpcPDClient)
+	store := &metapb.Store{Id: 1, Version: "v6.0.0", Address: "127.0.0.1:1"}
+	resp, err := putStore(grpcPDClient, clusterID, store)
+	re.NoError(err)
+	re.Equal(pdpb.ErrorType_OK, resp.GetHeader().GetError().GetType())
+	putRegionWithLeader(re, leaderServer.GetRaftCluster(), leaderServer.GetAllocator(), 1)
+	return tc, leaderServer, grpcPDClient
+}
+
+// externalTSTestHelper drives external ts updates and inspects the GC hold on a test cluster.
+type externalTSTestHelper struct {
+	ctx       context.Context
+	re        *require.Assertions
+	svr       *server.Server
+	clusterID uint64
+	client    pdpb.PDClient
+	lastTS    uint64
+}
+
+func newExternalTSTestHelper(
+	ctx context.Context, re *require.Assertions,
+	leaderServer *tests.TestServer, client pdpb.PDClient,
+) *externalTSTestHelper {
+	return &externalTSTestHelper{
+		ctx:       ctx,
+		re:        re,
+		svr:       leaderServer.GetServer(),
+		clusterID: leaderServer.GetClusterID(),
+		client:    client,
+		// Physical time a few seconds back, so it never exceeds the global TSO.
+		lastTS: tsoutil.ComposeTS(time.Now().Add(-5*time.Second).UnixMilli(), 0),
+	}
+}
+
+func (h *externalTSTestHelper) nextTS() uint64 {
+	h.lastTS += 10
+	return h.lastTS
+}
+
+// set returns the error reported in the response header, if any.
+func (h *externalTSTestHelper) set(ts uint64) *pdpb.Error {
+	resp, err := h.client.SetExternalTimestamp(h.ctx, &pdpb.SetExternalTimestampRequest{
+		Header:    testutil.NewRequestHeader(h.clusterID),
+		Timestamp: ts,
+	})
+	h.re.NoError(err)
+	return resp.GetHeader().GetError()
+}
+
+func (h *externalTSTestHelper) mustSet(ts uint64) {
+	h.re.Nil(h.set(ts))
+}
+
+func (h *externalTSTestHelper) externalTS() uint64 {
+	return h.svr.GetExternalTS()
+}
+
+func (h *externalTSTestHelper) setTTL(ttl time.Duration) {
+	cfg := h.svr.GetPDServerConfig()
+	cfg.ExternalTSGCSafePointTTL = typeutil.NewDuration(ttl)
+	h.re.NoError(h.svr.SetPDServerConfig(*cfg))
+}
+
+func (h *externalTSTestHelper) hold() (safePoint uint64, expiredAt int64, found bool) {
+	ssps, err := h.svr.GetStorage().LoadAllServiceGCSafePoints()
+	h.re.NoError(err)
+	for _, ssp := range ssps {
+		if ssp.ServiceID == server.ExternalTSServiceSafePointID {
+			return ssp.SafePoint, ssp.ExpiredAt, true
+		}
+	}
+	return 0, 0, false
+}
+
+func (h *externalTSTestHelper) requireHold(safePoint uint64) {
+	sp, _, found := h.hold()
+	h.re.True(found)
+	h.re.Equal(safePoint, sp)
+}
+
+func (h *externalTSTestHelper) removeHold() {
+	h.re.NoError(h.svr.GetStorage().RemoveServiceGCSafePoint(server.ExternalTSServiceSafePointID))
+}
+
+// advanceGCWorker emulates the TiDB GC worker moving its safepoint forward.
+func (h *externalTSTestHelper) advanceGCWorker(safePoint uint64) {
+	resp, err := h.client.UpdateServiceGCSafePoint(h.ctx, &pdpb.UpdateServiceGCSafePointRequest{
+		Header:    testutil.NewRequestHeader(h.clusterID),
+		ServiceId: []byte("gc_worker"),
+		TTL:       math.MaxInt64,
+		SafePoint: safePoint,
+	})
+	h.re.NoError(err)
+	h.re.Nil(resp.GetHeader().GetError())
+}
+
+func TestExternalTimestampGCSafePoint(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tc, leaderServer, grpcPDClient := newExternalTSTestCluster(ctx, re)
+	defer tc.Destroy()
+	h := newExternalTSTestHelper(ctx, re, leaderServer, grpcPDClient)
+
+	// Off by default.
+	ts1 := h.nextTS()
+	h.mustSet(ts1)
+	_, _, found := h.hold()
+	re.False(found)
+
+	// Enabled online: the hold trails one update and expires after the TTL.
+	h.setTTL(time.Hour)
+	ts2 := h.nextTS()
+	h.mustSet(ts2)
+	sp, expiredAt, found := h.hold()
+	re.True(found)
+	re.Equal(ts1, sp)
+	re.InDelta(time.Now().Add(time.Hour).Unix(), expiredAt, 10)
+
+	ts3 := h.nextTS()
+	h.mustSet(ts3)
+	h.requireHold(ts2)
+
+	// A rejected (non-increasing) external ts leaves the hold alone.
+	re.NotNil(h.set(ts3 - 1))
+	h.requireHold(ts2)
+	re.Equal(ts3, h.externalTS())
+
+	// Without further external ts updates the hold expires and is dropped. Load the min
+	// service safepoint as of after the expiry rather than waiting for it.
+	_, err := h.svr.GetStorage().LoadMinServiceGCSafePoint(time.Now().Add(time.Hour - time.Minute))
+	re.NoError(err)
+	h.requireHold(ts2)
+	_, err = h.svr.GetStorage().LoadMinServiceGCSafePoint(time.Now().Add(time.Hour + time.Minute))
+	re.NoError(err)
+	_, _, found = h.hold()
+	re.False(found)
+
+	// Disabling removes the existing hold right away, while external ts is frozen, and
+	// no new one is set.
+	h.mustSet(h.nextTS())
+	h.requireHold(ts3)
+	h.setTTL(0)
+	_, _, found = h.hold()
+	re.False(found)
+	h.mustSet(h.nextTS())
+	_, _, found = h.hold()
+	re.False(found)
+}
+
+func TestExternalTimestampGCSafePointRemovedOnLeaderStartWhenDisabled(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tc, leaderServer, grpcPDClient := newExternalTSTestCluster(ctx, re,
+		func(conf *config.Config, _ string) {
+			conf.PDServerCfg.ExternalTSGCSafePointTTL = typeutil.NewDuration(time.Hour)
+		})
+	defer tc.Destroy()
+	h := newExternalTSTestHelper(ctx, re, leaderServer, grpcPDClient)
+	ts := h.nextTS()
+	h.mustSet(ts)
+	h.requireHold(ts)
+
+	// Disable the TTL without going through SetPDServerConfig, as if the leader stopped
+	// after saving the change but before removing the hold.
+	opts := leaderServer.GetPersistOptions()
+	cfg := opts.GetPDServerConfig().Clone()
+	cfg.ExternalTSGCSafePointTTL = typeutil.NewDuration(0)
+	opts.SetPDServerConfig(cfg)
+	re.NoError(opts.Persist(h.svr.GetStorage()))
+	h.requireHold(ts)
+
+	re.NoError(leaderServer.ResignLeader())
+	re.NotEmpty(tc.WaitLeader())
+	testutil.Eventually(re, func() bool {
+		_, _, found := h.hold()
+		return !found
+	})
+}
+
+func TestExternalTimestampGCSafePointFallback(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tc, leaderServer, grpcPDClient := newExternalTSTestCluster(ctx, re,
+		func(conf *config.Config, _ string) {
+			conf.PDServerCfg.ExternalTSGCSafePointTTL = typeutil.NewDuration(time.Hour)
+		})
+	defer tc.Destroy()
+	h := newExternalTSTestHelper(ctx, re, leaderServer, grpcPDClient)
+
+	// No current external ts: hold at the new one.
+	ts1 := h.nextTS()
+	h.mustSet(ts1)
+	h.requireHold(ts1)
+
+	// GC has passed the current external ts: hold at the new one.
+	h.removeHold()
+	h.advanceGCWorker(ts1 + 1)
+	ts2 := h.nextTS()
+	h.mustSet(ts2)
+	h.requireHold(ts2)
+
+	// GC has passed both: the external ts must not advance.
+	h.removeHold()
+	ts3 := h.nextTS()
+	h.advanceGCWorker(ts3 + 1)
+	re.NotNil(h.set(ts3))
+	re.Equal(ts2, h.externalTS())
+	_, _, found := h.hold()
+	re.False(found)
+}
+
+func TestExternalTimestampGCSafePointConcurrentSetters(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tc, leaderServer, grpcPDClient := newExternalTSTestCluster(ctx, re,
+		func(conf *config.Config, _ string) {
+			conf.PDServerCfg.ExternalTSGCSafePointTTL = typeutil.NewDuration(time.Hour)
+		})
+	defer tc.Destroy()
+	h := newExternalTSTestHelper(ctx, re, leaderServer, grpcPDClient)
+
+	// Start from a set external ts so every racing update holds at the current one,
+	// not the new one, which is what the watcher's invariant relies on.
+	h.mustSet(h.nextTS())
+	// Interleave timestamps across setters so updates race with smaller ones.
+	const setters, perSetter = 8, 50
+	tss := make([][]uint64, setters)
+	var maxTS uint64
+	for range perSetter {
+		for i := range setters {
+			maxTS = h.nextTS()
+			tss[i] = append(tss[i], maxTS)
+		}
+	}
+
+	stop := make(chan struct{})
+	watchErr := make(chan error, 1)
+	go func() {
+		var lastTS uint64
+		for {
+			select {
+			case <-stop:
+				watchErr <- nil
+				return
+			default:
+			}
+			// Read the hold before the external ts: the hold is at the external ts current
+			// when it was written, so it is never above a later read of the external ts.
+			ssps, err := h.svr.GetStorage().LoadAllServiceGCSafePoints()
+			if err != nil {
+				watchErr <- err
+				return
+			}
+			ts := h.svr.GetExternalTS()
+			if ts < lastTS {
+				watchErr <- fmt.Errorf("external ts moved backwards from %d to %d", lastTS, ts)
+				return
+			}
+			lastTS = ts
+			for _, ssp := range ssps {
+				if ssp.ServiceID == server.ExternalTSServiceSafePointID && ssp.SafePoint > ts {
+					watchErr <- fmt.Errorf("hold %d is above external ts %d", ssp.SafePoint, ts)
+					return
+				}
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for _, own := range tss {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for _, ts := range own {
+				// Smaller timestamps losing the race are rejected; that is expected.
+				_, _ = grpcPDClient.SetExternalTimestamp(ctx, &pdpb.SetExternalTimestampRequest{
+					Header:    testutil.NewRequestHeader(h.clusterID),
+					Timestamp: ts,
+				})
+			}
+		}()
+	}
+	wg.Wait()
+	close(stop)
+	re.NoError(<-watchErr)
+
+	re.Equal(maxTS, h.externalTS())
+	sp, _, found := h.hold()
+	re.True(found)
+	re.Less(sp, maxTS)
+}
+
+func TestExternalTimestampGCSafePointFailureBlocksUpdate(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tc, leaderServer, grpcPDClient := newExternalTSTestCluster(ctx, re,
+		func(conf *config.Config, _ string) {
+			conf.PDServerCfg.ExternalTSGCSafePointTTL = typeutil.NewDuration(time.Hour)
+		})
+	defer tc.Destroy()
+	h := newExternalTSTestHelper(ctx, re, leaderServer, grpcPDClient)
+	const fp = "github.com/tikv/pd/server/externalTSServiceGCSafePointFail"
+	re.NoError(failpoint.Enable(fp, "return(true)"))
+	defer func() { re.NoError(failpoint.Disable(fp)) }()
+
+	re.NotNil(h.set(h.nextTS()))
+	re.Zero(h.externalTS())
+
+	// Turning the feature off unblocks updates.
+	h.setTTL(0)
+	ts := h.nextTS()
+	h.mustSet(ts)
+	re.Equal(ts, h.externalTS())
+}
+
 func TestExternalTimestamp(t *testing.T) {
 	re := require.New(t)
 	ctx, cancel := context.WithCancel(context.Background())
