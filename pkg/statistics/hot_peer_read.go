@@ -113,11 +113,18 @@ func (f *HotPeerCache) refreshReadMetadataForStores(storeIDs, extraIDs []uint64)
 	for _, regionID := range extraIDs {
 		metadata[regionID] = nil
 	}
-	regionIDs := make([]uint64, 0, len(metadata))
+	regionIDs := f.readMetadataIDs[:0]
+	if cap(regionIDs) < len(metadata) {
+		regionIDs = make([]uint64, 0, len(metadata))
+	}
 	for regionID := range metadata {
 		regionIDs = append(regionIDs, regionID)
 	}
-	for i, region := range f.cluster.GetRegionsByIDs(regionIDs) {
+	f.readMetadataIDs = regionIDs[:0]
+	regions := f.cluster.GetRegionsByIDsInto(regionIDs, f.readMetadataRegions)
+	f.readMetadataRegions = regions[:0]
+	defer clear(regions)
+	for i, region := range regions {
 		regionID := regionIDs[i]
 		metadata[regionID] = region
 		f.refreshReadRegion(regionID, region)

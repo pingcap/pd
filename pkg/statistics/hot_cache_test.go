@@ -549,7 +549,7 @@ func TestReadMetadataDoesNotRetainRemovedRegions(t *testing.T) {
 	defer cancel()
 	seedReadProjectionSamples(t, cache, region)
 	cache.GetHotPeerStats(utils.Read, 3)
-	remaining := make(chan [3]int, 1)
+	remaining := make(chan [5]int, 1)
 	re.True(cache.CheckReadAsync(func(owner *HotPeerCache) {
 		validated := len(owner.readRegions)
 		for _, peer := range region.GetPeers() {
@@ -557,12 +557,20 @@ func TestReadMetadataDoesNotRetainRemovedRegions(t *testing.T) {
 			removed.actionType = utils.Remove
 			owner.UpdateStat(&removed)
 		}
-		remaining <- [3]int{validated, len(owner.peersOfRegion), len(owner.readRegions)}
+		retained := 0
+		for _, region := range owner.readMetadataRegions[:cap(owner.readMetadataRegions)] {
+			if region != nil {
+				retained++
+			}
+		}
+		remaining <- [5]int{validated, len(owner.peersOfRegion), len(owner.readRegions), retained, cap(owner.readMetadataRegions)}
 	}))
 	counts := <-remaining
 	re.Equal(1, counts[0], "the samples must match the validated metadata before removal")
 	re.Zero(counts[1], "metadata refresh must not retain historically hot Region IDs")
 	re.Zero(counts[2], "removal must release the validated metadata")
+	re.Zero(counts[3], "lookup buffers must not retain Region snapshots")
+	re.Positive(counts[4], "sample processing must exercise the reusable lookup buffer")
 
 	cache.GetHotPeerStats(utils.Read, 0)
 
@@ -720,7 +728,8 @@ func TestReadInvalidPeerThresholdsMatchRemoval(t *testing.T) {
 			cache := NewHotCache(ctx, cluster)
 			reference := NewHotPeerCache(ctx, cluster, utils.Read)
 			var removed []*core.RegionInfo
-			for i := range validCount + 2*TopNN + 5 {
+			// Restoring invalid descriptors must cross a metadata lookup batch.
+			for i := range validCount + core.RegionQueryBatchSize + 1 {
 				regionID := uint64(i + 1)
 				region := newBenchmarkRegion(regionID, 1).Clone(
 					core.WithStartKey([]byte(fmt.Sprintf("%08d", regionID))),

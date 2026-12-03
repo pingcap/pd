@@ -144,6 +144,10 @@ type HotPeerCache struct {
 	readRegions map[uint64]readRegionMeta
 	// Only HotCache-managed read caches reconcile accepted routing metadata.
 	managedRead bool
+	// The read owner reuses lookup buffers across metadata refreshes. Region
+	// pointers are cleared after use so the buffers do not retain snapshots.
+	readMetadataIDs     []uint64
+	readMetadataRegions []*core.RegionInfo
 }
 
 // NewHotPeerCache creates a HotPeerCache
