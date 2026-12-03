@@ -40,7 +40,6 @@ import (
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	etcdtypes "go.etcd.io/etcd/client/pkg/v3/types"
 	clientv3 "go.etcd.io/etcd/client/v3"
-	etcdconfig "go.etcd.io/etcd/server/v3/config"
 	"go.etcd.io/etcd/server/v3/embed"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -237,8 +236,7 @@ type Server struct {
 
 	grpcServiceRateLimiter *ratelimit.Controller
 	grpcServiceLabels      map[string]struct{}
-	grpcServer             atomic.Pointer[grpc.Server]
-	httpServerShutdowns    sync.Map
+	grpcServer             *grpc.Server
 
 	serviceAuditBackendLabels map[string]*audit.BackendLabels
 
@@ -330,24 +328,7 @@ func CreateServer(ctx context.Context, cfg *config.Config, services []string, le
 		s.GetResourceGroupMetadataManager()
 	}
 	// Register the micro services REST path.
-	if etcdCfg.UserHandlers == nil {
-		etcdCfg.UserHandlers = make(map[string]http.Handler)
-	}
 	s.registry.InstallAllRESTHandler(s, etcdCfg.UserHandlers)
-	serverConfig := etcdconfig.ServerConfig{TickMs: etcdCfg.TickMs, ElectionTicks: etcdCfg.ElectionTicks()}
-	shutdownTimeout := serverConfig.ReqTimeout()
-	// TLS shares the HTTP listener with gRPC. Abort blocked HTTP/2 writes when
-	// shutting down, before embedded etcd waits for its HTTP and gRPC handlers.
-	for _, path := range []string{"/keyspacepb.Keyspace/WatchKeyspaces", "/pdpb.PD/WatchGlobalConfig", "/meta_storagepb.MetaStorage/Watch"} {
-		etcdCfg.UserHandlers[path] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			s.registerHTTPServerShutdown(r.Context().Value(http.ServerContextKey).(*http.Server), shutdownTimeout)
-			if s.LoopContext().Err() != nil {
-				http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
-				return
-			}
-			grpcutil.ServeHTTPWithContext(s.LoopContext(), s.grpcServer.Load(), w, r)
-		})
-	}
 
 	etcdCfg.ServiceRegister = func(gs *grpc.Server) {
 		grpcServer := &GrpcServer{Server: s}
@@ -363,7 +344,7 @@ func CreateServer(ctx context.Context, cfg *config.Config, services []string, le
 		}
 		// Register the micro services GRPC service.
 		s.registry.InstallAllGRPCServices(s, gs)
-		s.grpcServer.Store(gs)
+		s.grpcServer = gs
 	}
 	s.etcdCfg = etcdCfg
 	s.lg = cfg.Logger
@@ -388,10 +369,7 @@ func (s *Server) startEtcd(ctx context.Context) (retErr error) {
 		if etcd.Server != nil {
 			etcd.Server.Stop()
 		}
-		go func() {
-			etcd.Close()
-			s.stopHTTPServerShutdowns()
-		}()
+		go etcd.Close()
 		s.closeEtcdClients()
 	}
 	defer func() {
@@ -436,7 +414,7 @@ func (s *Server) startEtcd(ctx context.Context) (retErr error) {
 }
 
 func (s *Server) initGRPCServiceLabels() {
-	for name, serviceInfo := range s.grpcServer.Load().GetServiceInfo() {
+	for name, serviceInfo := range s.grpcServer.GetServiceInfo() {
 		if name == gRPCServiceName {
 			for _, methodInfo := range serviceInfo.Methods {
 				s.grpcServiceLabels[methodInfo.Name] = struct{}{}
@@ -698,7 +676,6 @@ func (s *Server) Close() {
 
 	if s.member.Etcd() != nil {
 		s.member.Close()
-		s.stopHTTPServerShutdowns()
 	}
 
 	if s.hbStreams != nil {
@@ -733,32 +710,6 @@ func (s *Server) Close() {
 	log.Info("close server")
 }
 
-func (s *Server) registerHTTPServerShutdown(server *http.Server, timeout time.Duration) {
-	ctx, cancel := context.WithCancel(context.Background())
-	if _, loaded := s.httpServerShutdowns.LoadOrStore(server, cancel); loaded {
-		cancel()
-		return
-	}
-	server.RegisterOnShutdown(func() {
-		// Let etcd begin shutdown and preserve its graceful request timeout before
-		// interrupting socket writes that would otherwise block grpc.Server.Stop.
-		timer := time.AfterFunc(timeout, func() {
-			if err := server.Close(); err != nil {
-				log.Warn("failed to close HTTP server", zap.Error(err))
-			}
-		})
-		context.AfterFunc(ctx, func() { timer.Stop() })
-	})
-}
-
-func (s *Server) stopHTTPServerShutdowns() {
-	s.httpServerShutdowns.Range(func(key, value any) bool {
-		value.(context.CancelFunc)()
-		s.httpServerShutdowns.Delete(key)
-		return true
-	})
-}
-
 // IsClosed checks whether server is closed or not.
 func (s *Server) IsClosed() bool {
 	return s.isRunning.Load() == 0
@@ -782,7 +733,6 @@ func (s *Server) Run() (retErr error) {
 		s.serverLoopCancel()
 		s.closeEtcdClients()
 		s.member.Close()
-		s.stopHTTPServerShutdowns()
 		s.grpcServiceRateLimiter.Close()
 		s.serviceRateLimiter.Close()
 		return err
