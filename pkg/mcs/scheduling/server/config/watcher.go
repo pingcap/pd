@@ -257,6 +257,16 @@ func (cw *Watcher) initializeTTLConfigWatcher() error {
 		true, /* withPrefix */
 	)
 	cw.ttlConfigWatcher.SetReconcileDeletedKeys()
+	// A failed batch does not record a TTL entry that was already applied.
+	// The snapshot reconciliation has to see those live entries, or a key
+	// deleted in etcd before compaction stays in the running limits.
+	cw.ttlConfigWatcher.SetAdditionalDeleteKeys(func() []string {
+		keys := cw.ttl.GetAllID()
+		for i := range keys {
+			keys[i] = sc.TTLConfigPrefix + "/" + keys[i]
+		}
+		return keys
+	})
 	cw.ttlConfigWatcher.SetRetryOnPostEventError()
 	cw.ttlConfigWatcher.StartWatchLoop()
 	return cw.ttlConfigWatcher.WaitLoad()

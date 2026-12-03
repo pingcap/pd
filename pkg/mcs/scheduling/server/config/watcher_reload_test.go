@@ -17,6 +17,7 @@ package config
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -171,6 +172,56 @@ func TestCompactedRetryDropsDeletedSchedulerConfig(t *testing.T) {
 	testutil.Eventually(re, func() bool {
 		return schedulerRoles(env.controller) == "learner" && !env.hasConfig("review-sibling")
 	})
+}
+
+func TestTTLOverrideAcrossCompactedRetry(t *testing.T) {
+	for _, compact := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compact_%t", compact), func(t *testing.T) {
+			re := require.New(t)
+			env := startSchedulerConfigWatch(t)
+			leaderKey := scheduleconfig.TTLConfigPrefix + "/" + scheduleconfig.LeaderScheduleLimitKey
+			regionKey := scheduleconfig.TTLConfigPrefix + "/" + scheduleconfig.RegionScheduleLimitKey
+			expectedRegion := env.watcher.GetRegionScheduleLimit()
+			const override uint64 = 777
+			re.NotEqual(override, expectedRegion)
+			lease, err := env.client.Grant(env.ctx, 120)
+			re.NoError(err)
+			const ttlFailpoint = "github.com/tikv/pd/pkg/mcs/scheduling/server/config/ttlConfigTimeToLiveTemporaryFail"
+			re.NoError(failpoint.Enable(ttlFailpoint, "1*return(true)"))
+			t.Cleanup(func() {
+				re.NoError(failpoint.Disable(ttlFailpoint))
+			})
+
+			_, err = env.client.Txn(env.ctx).Then(
+				clientv3.OpPut(leaderKey, "131", clientv3.WithLease(lease.ID)),
+				clientv3.OpPut(regionKey, "777", clientv3.WithLease(lease.ID)),
+			).Commit()
+			re.NoError(err)
+			re.Eventually(func() bool {
+				return env.watcher.GetRegionScheduleLimit() == override
+			}, 3*time.Second, time.Millisecond)
+			_, ok := env.watcher.GetTTLData(scheduleconfig.LeaderScheduleLimitKey)
+			re.False(ok)
+
+			_, err = env.client.Delete(env.ctx, regionKey)
+			re.NoError(err)
+			marker, err := env.client.Put(env.ctx, "/review-marker", "marker")
+			re.NoError(err)
+			if compact {
+				_, err = env.client.Compact(env.ctx, marker.Header.Revision, clientv3.WithCompactPhysical())
+				re.NoError(err)
+			}
+			re.Eventually(func() bool {
+				return env.watcher.GetLeaderScheduleLimit() == 131
+			}, 5*time.Second, 10*time.Millisecond)
+			resp, err := env.client.Get(env.ctx, regionKey)
+			re.NoError(err)
+			re.Empty(resp.Kvs)
+			re.Eventually(func() bool {
+				return env.watcher.GetRegionScheduleLimit() == expectedRegion
+			}, time.Second, 10*time.Millisecond)
+		})
+	}
 }
 
 type schedulerWatchEnv struct {
