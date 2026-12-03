@@ -20,6 +20,7 @@ import (
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/schedule/affinity"
 	sche "github.com/tikv/pd/pkg/schedule/core"
+	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/schedule/plan"
 	"github.com/tikv/pd/pkg/slice"
@@ -67,6 +68,23 @@ func SelectOneRegion(regions []*core.RegionInfo, collector *plan.Collector, filt
 type RegionFilter interface {
 	// Return plan.Status show whether be filtered
 	Select(region *core.RegionInfo) *plan.Status
+}
+
+type regionLabelFilter struct {
+	labeler *labeler.RegionLabeler
+}
+
+// NewRegionLabelFilter creates a RegionFilter that excludes Regions labeled schedule=deny.
+func NewRegionLabelFilter(regionLabeler *labeler.RegionLabeler) RegionFilter {
+	return &regionLabelFilter{labeler: regionLabeler}
+}
+
+// Select implements the RegionFilter interface.
+func (f *regionLabelFilter) Select(region *core.RegionInfo) *plan.Status {
+	if f.labeler != nil && f.labeler.ScheduleDisabled(region) {
+		return statusRegionLabelReject
+	}
+	return statusOK
 }
 
 type regionPendingFilter struct {

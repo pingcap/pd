@@ -15,6 +15,7 @@
 package filter
 
 import (
+	"encoding/hex"
 	"fmt"
 	"testing"
 
@@ -27,8 +28,37 @@ import (
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/schedule/affinity"
+	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 )
+
+func TestRegionLabelFilter(t *testing.T) {
+	re := require.New(t)
+	denied := core.NewTestRegionInfo(1, 1, []byte("a"), []byte("b"))
+	allowed := core.NewTestRegionInfo(2, 1, []byte("c"), []byte("d"))
+	regions := []*core.RegionInfo{denied, allowed}
+	re.Same(denied, SelectOneRegion(regions, nil, NewRegionLabelFilter(nil)))
+
+	cluster := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
+	regionLabeler := cluster.GetRegionLabeler()
+	filter := NewRegionLabelFilter(regionLabeler)
+	re.Same(denied, SelectOneRegion(regions, nil, filter))
+	re.NoError(regionLabeler.SetLabelRule(&labeler.LabelRule{
+		ID:       "denied-region",
+		Labels:   []labeler.RegionLabel{{Key: "schedule", Value: "deny"}},
+		RuleType: labeler.KeyRange,
+		Data: []any{map[string]any{
+			"start_key": hex.EncodeToString(denied.GetStartKey()),
+			"end_key":   hex.EncodeToString(denied.GetEndKey()),
+		}},
+	}))
+	re.Same(statusRegionLabelReject, filter.Select(denied))
+	re.Same(allowed, SelectOneRegion(regions, nil, filter))
+	re.Nil(SelectOneRegion(regions[:1], nil, filter))
+
+	re.NoError(regionLabeler.DeleteLabelRule("denied-region"))
+	re.Same(denied, SelectOneRegion(regions, nil, filter))
+}
 
 func TestRegionPendingFilter(t *testing.T) {
 	re := require.New(t)
