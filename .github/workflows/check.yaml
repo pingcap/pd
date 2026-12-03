@@ -27,6 +27,9 @@ jobs:
           SWAGGER=1 make build
           make tools
           make check
+      - name: Test pd-server Dashboard SSO
+        run: |
+          make gotest GOTEST_ARGS='./cmd/pd-server -tags deadlock -race -run TestDashboardSSORSAKeyLimit -count=1 -timeout=5m'
       - name: Save linter cache on push
         if: github.event_name == 'push' && steps.lint-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
