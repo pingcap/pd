@@ -287,9 +287,7 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 	putFn := func(kv *mvccpb.KeyValue) error {
 		key := string(kv.Key)
 		name := strings.TrimPrefix(key, cw.schedulerConfigPathPrefix)
-		failpoint.Inject("countSchedulerConfigPut", func() {
-			schedulerConfigPutAttempts.Add(1)
-		})
+		failpoint.InjectCall("countSchedulerConfigPut")
 		log.Info("update scheduler config", zap.String("name", name),
 			zap.String("value", string(kv.Value)))
 		err := cw.storage.SaveSchedulerConfig(name, kv.Value)
@@ -362,9 +360,6 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 	cw.schedulerConfigWatcher.StartWatchLoop()
 	return cw.schedulerConfigWatcher.WaitLoad()
 }
-
-// schedulerConfigPutAttempts is incremented only while countSchedulerConfigPut is enabled.
-var schedulerConfigPutAttempts atomic.Int32
 
 func isPermanentSchedulerConfigError(err error) bool {
 	return errors.Is(err, errs.ErrJSONUnmarshal) || errors.Is(err, errs.ErrSchedulerConfig)

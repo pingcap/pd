@@ -21,6 +21,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -104,11 +105,14 @@ func TestMalformedSchedulerConfigDoesNotBlockLaterUpdates(t *testing.T) {
 	before := schedulerRoles(env.controller)
 	re.Equal("leader,follower,learner", before)
 
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/mcs/scheduling/server/config/countSchedulerConfigPut", "return(true)"))
+	var schedulerConfigPutAttempts atomic.Int32
+	const countSchedulerConfigPut = "github.com/tikv/pd/pkg/mcs/scheduling/server/config/countSchedulerConfigPut"
+	re.NoError(failpoint.EnableCall(countSchedulerConfigPut, func() {
+		schedulerConfigPutAttempts.Add(1)
+	}))
 	t.Cleanup(func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/mcs/scheduling/server/config/countSchedulerConfigPut"))
+		re.NoError(failpoint.Disable(countSchedulerConfigPut))
 	})
-	schedulerConfigPutAttempts.Store(0)
 
 	_, err := env.client.Put(env.ctx, keypath.SchedulerConfigPath(types.ShuffleRegionScheduler.String()), `{`)
 	re.NoError(err)
@@ -119,7 +123,9 @@ func TestMalformedSchedulerConfigDoesNotBlockLaterUpdates(t *testing.T) {
 		return env.hasConfig("other-scheduler")
 	})
 	time.Sleep(3 * time.Second)
-	re.LessOrEqual(schedulerConfigPutAttempts.Load(), int32(4))
+	attempts := schedulerConfigPutAttempts.Load()
+	re.Positive(attempts)
+	re.LessOrEqual(attempts, int32(4))
 	re.Equal(before, schedulerRoles(env.controller))
 }
 
