@@ -1,0 +1,222 @@
+// Copyright 2026 TiKV Project Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package config
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/server/v3/embed"
+	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
+	"github.com/pingcap/log"
+
+	"github.com/tikv/pd/pkg/cache"
+	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/mock/mockcluster"
+	"github.com/tikv/pd/pkg/mock/mockconfig"
+	scheduleconfig "github.com/tikv/pd/pkg/schedule/config"
+	"github.com/tikv/pd/pkg/schedule/operator"
+	"github.com/tikv/pd/pkg/schedule/schedulers"
+	"github.com/tikv/pd/pkg/schedule/types"
+	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
+	"github.com/tikv/pd/pkg/utils/testutil"
+)
+
+const schedulerConfigReloadFailpoint = "github.com/tikv/pd/pkg/schedule/schedulers/loadSchedulerConfigTemporaryFail"
+
+var registerSchedulersOnce sync.Once
+
+func TestPermanentSchedulerConfigError(t *testing.T) {
+	re := require.New(t)
+	re.True(isPermanentSchedulerConfigError(errs.ErrJSONUnmarshal.FastGenByArgs()))
+	re.True(isPermanentSchedulerConfigError(errs.ErrSchedulerConfig.FastGenByArgs("invalid pending-weight")))
+	re.False(isPermanentSchedulerConfigError(errors.New("temporary scheduler config reload failure")))
+	re.False(isPermanentSchedulerConfigError(errs.ErrNotBootstrapped.FastGenByArgs()))
+}
+
+func TestTransientEtcdError(t *testing.T) {
+	re := require.New(t)
+	re.True(isTransientEtcdError(status.Error(codes.Unavailable, "down")))
+	re.True(isTransientEtcdError(status.Error(codes.DeadlineExceeded, "timeout")))
+	re.True(isTransientEtcdError(status.Error(codes.ResourceExhausted, "full")))
+	re.True(isTransientEtcdError(status.Error(codes.Aborted, "abort")))
+	re.False(isTransientEtcdError(status.Error(codes.NotFound, "missing lease")))
+	re.False(isTransientEtcdError(status.Error(codes.Canceled, "canceled")))
+	re.False(isTransientEtcdError(errors.New("lease not found")))
+}
+
+func TestSchedulerConfigReloadRetriesTransientFailure(t *testing.T) {
+	re := require.New(t)
+	env := startSchedulerConfigWatch(t)
+
+	re.NoError(failpoint.Enable(schedulerConfigReloadFailpoint, "1*return(true)"))
+	t.Cleanup(func() {
+		re.NoError(failpoint.Disable(schedulerConfigReloadFailpoint))
+	})
+
+	_, err := env.client.Put(env.ctx, keypath.SchedulerConfigPath(types.ShuffleRegionScheduler.String()),
+		`{"ranges":[],"roles":["learner"]}`)
+	re.NoError(err)
+	_, err = env.client.Put(env.ctx, keypath.SchedulerConfigPath("other-scheduler"), `{"ok":true}`)
+	re.NoError(err)
+
+	testutil.Eventually(re, func() bool {
+		return schedulerRoles(env.controller) == "learner" && env.hasConfig("other-scheduler")
+	})
+}
+
+func TestMalformedSchedulerConfigDoesNotBlockLaterUpdates(t *testing.T) {
+	re := require.New(t)
+	env := startSchedulerConfigWatch(t)
+	before := schedulerRoles(env.controller)
+	re.Equal("leader,follower,learner", before)
+
+	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/mcs/scheduling/server/config/countSchedulerConfigPut", "return(true)"))
+	t.Cleanup(func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/mcs/scheduling/server/config/countSchedulerConfigPut"))
+	})
+	schedulerConfigPutAttempts.Store(0)
+
+	_, err := env.client.Put(env.ctx, keypath.SchedulerConfigPath(types.ShuffleRegionScheduler.String()), `{`)
+	re.NoError(err)
+	_, err = env.client.Put(env.ctx, keypath.SchedulerConfigPath("other-scheduler"), `{"ok":true}`)
+	re.NoError(err)
+
+	testutil.Eventually(re, func() bool {
+		return env.hasConfig("other-scheduler")
+	})
+	time.Sleep(3 * time.Second)
+	re.LessOrEqual(schedulerConfigPutAttempts.Load(), int32(4))
+	re.Equal(before, schedulerRoles(env.controller))
+}
+
+func TestTTLConfigRetriesTransientLeaseLookup(t *testing.T) {
+	re := require.New(t)
+	env := startSchedulerConfigWatch(t)
+	const ttlFailpoint = "github.com/tikv/pd/pkg/mcs/scheduling/server/config/ttlConfigTimeToLiveTemporaryFail"
+	re.NoError(failpoint.Enable(ttlFailpoint, "1*return(true)"))
+	t.Cleanup(func() {
+		re.NoError(failpoint.Disable(ttlFailpoint))
+	})
+
+	lease, err := env.client.Grant(env.ctx, 60)
+	re.NoError(err)
+	_, err = env.client.Put(env.ctx, scheduleconfig.TTLConfigPrefix+"/zone", "z1", clientv3.WithLease(lease.ID))
+	re.NoError(err)
+
+	testutil.Eventually(re, func() bool {
+		value, ok := env.watcher.GetTTLData("zone")
+		return ok && value == "z1"
+	})
+}
+
+type schedulerWatchEnv struct {
+	ctx        context.Context
+	client     *clientv3.Client
+	controller *schedulers.Controller
+	storage    storage.Storage
+	watcher    *Watcher
+}
+
+func (e *schedulerWatchEnv) hasConfig(name string) bool {
+	cfg, err := e.storage.LoadSchedulerConfig(name)
+	return err == nil && cfg == `{"ok":true}`
+}
+
+func startSchedulerConfigWatch(t *testing.T) *schedulerWatchEnv {
+	t.Helper()
+	re := require.New(t)
+	registerSchedulersOnce.Do(schedulers.Register)
+	keypath.SetClusterID(11782)
+	t.Cleanup(keypath.ResetClusterID)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cfg := etcdutil.NewTestEtcdConfig()
+	cfg.Dir = t.TempDir()
+	re.NoError(os.RemoveAll(cfg.Dir))
+	etcd, err := embed.StartEtcd(cfg)
+	re.NoError(err)
+	client, err := etcdutil.CreateEtcdClient(nil, cfg.ListenClientUrls, etcdutil.TestEtcdClientPurpose, true)
+	re.NoError(err)
+	<-etcd.Server.ReadyNotify()
+
+	backend := storage.NewStorageWithMemoryBackend()
+	opt := mockconfig.NewTestOptions()
+	cluster := mockcluster.NewCluster(ctx, opt)
+	opController := operator.NewController(ctx, cluster.GetBasicCluster(), cluster.GetSchedulerConfig(), nil)
+	controller := schedulers.NewController(ctx, cluster, backend, opController)
+	scheduler, err := schedulers.CreateScheduler(
+		types.ShuffleRegionScheduler,
+		opController,
+		backend,
+		schedulers.ConfigSliceDecoder(types.ShuffleRegionScheduler, []string{"", ""}),
+	)
+	re.NoError(err)
+	re.NoError(controller.AddScheduler(scheduler))
+
+	watcher, err := NewWatcher(
+		ctx,
+		client,
+		NewPersistConfig(NewConfig(), cache.NewStringTTL(ctx, time.Minute, time.Hour)),
+		core.NewBasicCluster(),
+		backend,
+	)
+	re.NoError(err)
+	watcher.SetSchedulersController(controller)
+
+	t.Cleanup(func() {
+		watcher.Close()
+		re.NoError(controller.RemoveScheduler(types.ShuffleRegionScheduler.String()))
+		controller.Wait()
+		cancel()
+		re.NoError(client.Close())
+		etcd.Close()
+	})
+	return &schedulerWatchEnv{ctx: ctx, client: client, controller: controller, storage: backend, watcher: watcher}
+}
+
+func schedulerRoles(controller *schedulers.Controller) string {
+	scheduler := controller.GetScheduler(types.ShuffleRegionScheduler.String())
+	if scheduler == nil {
+		return ""
+	}
+	encoded, err := scheduler.EncodeConfig()
+	if err != nil {
+		log.Warn("encode shuffle config", zap.Error(err))
+		return ""
+	}
+	var decoded struct {
+		Roles []string `json:"roles"`
+	}
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		return ""
+	}
+	return strings.Join(decoded.Roles, ",")
+}

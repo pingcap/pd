@@ -27,7 +27,10 @@ import (
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/core"
@@ -209,12 +212,26 @@ func (cw *Watcher) refreshStoreRateLimits(cfg *sc.ScheduleConfig) {
 }
 
 func (cw *Watcher) initializeTTLConfigWatcher() error {
+	var batchErr error
 	putFn := func(kv *mvccpb.KeyValue) error {
 		key := strings.TrimPrefix(string(kv.Key), sc.TTLConfigPrefix+"/")
 		value := string(kv.Value)
 		leaseID := kv.Lease
 		resp, err := cw.etcdClient.TimeToLive(cw.ctx, clientv3.LeaseID(leaseID))
+		failpoint.Inject("ttlConfigTimeToLiveTemporaryFail", func() {
+			err = status.Error(codes.Unavailable, "temporary ttl lookup failure")
+		})
 		if err != nil {
+			// A missing lease is deterministic. Retrying it would stall later
+			// keys under this prefix. A broken etcd connection is not.
+			if cw.ctx.Err() != nil || !isTransientEtcdError(err) {
+				log.Warn("skip scheduling ttl config update",
+					zap.String("key", key), zap.Error(err))
+				return nil
+			}
+			if batchErr == nil {
+				batchErr = err
+			}
 			return err
 		}
 		log.Info("update scheduling ttl config", zap.String("key", key), zap.String("value", value))
@@ -230,20 +247,34 @@ func (cw *Watcher) initializeTTLConfigWatcher() error {
 		cw.ctx, &cw.wg,
 		cw.etcdClient,
 		"scheduling-ttl-config-watcher", cw.ttlConfigPrefix,
-		func([]*clientv3.Event) error { return nil },
+		func([]*clientv3.Event) error {
+			batchErr = nil
+			return nil
+		},
 		putFn, deleteFn,
-		func([]*clientv3.Event) error { return nil },
+		func([]*clientv3.Event) error { return batchErr },
 		true, /* withPrefix */
 	)
 	cw.ttlConfigWatcher.SetReconcileDeletedKeys()
+	cw.ttlConfigWatcher.SetRetryOnPostEventError()
 	cw.ttlConfigWatcher.StartWatchLoop()
 	return cw.ttlConfigWatcher.WaitLoad()
 }
 
 func (cw *Watcher) initializeSchedulerConfigWatcher() error {
+	var batchErr error
+	noteTransient := func(err error) error {
+		if batchErr == nil {
+			batchErr = err
+		}
+		return err
+	}
 	putFn := func(kv *mvccpb.KeyValue) error {
 		key := string(kv.Key)
 		name := strings.TrimPrefix(key, cw.schedulerConfigPathPrefix)
+		failpoint.Inject("countSchedulerConfigPut", func() {
+			schedulerConfigPutAttempts.Add(1)
+		})
 		log.Info("update scheduler config", zap.String("name", name),
 			zap.String("value", string(kv.Value)))
 		err := cw.storage.SaveSchedulerConfig(name, kv.Value)
@@ -252,7 +283,7 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 				zap.String("event-kv-key", key),
 				zap.String("trimmed-key", name),
 				zap.Error(err))
-			return err
+			return noteTransient(err)
 		}
 		// Ensure the scheduler config could be updated as soon as possible.
 		if sc := cw.getSchedulersController(); sc != nil {
@@ -265,16 +296,28 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 					zap.Error(err1))
 				return nil
 			}
-			return err1
+			if err1 != nil && isPermanentSchedulerConfigError(err1) {
+				// Replaying one bad payload would stall later keys under this prefix.
+				log.Warn("skip malformed scheduler config",
+					zap.String("scheduler-name", name), zap.Error(err1))
+				return nil
+			}
+			if err1 != nil {
+				return noteTransient(err1)
+			}
 		}
 		return nil
 	}
 	deleteFn := func(kv *mvccpb.KeyValue) error {
 		key := string(kv.Key)
 		log.Info("remove scheduler config", zap.String("key", key))
-		return cw.storage.RemoveSchedulerConfig(
+		err := cw.storage.RemoveSchedulerConfig(
 			strings.TrimPrefix(key, cw.schedulerConfigPathPrefix),
 		)
+		if err != nil {
+			return noteTransient(err)
+		}
+		return nil
 	}
 	cw.schedulerConfigWatcher = etcdutil.NewLoopWatcher(
 		cw.ctx, &cw.wg,
@@ -282,14 +325,34 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 		"scheduling-scheduler-config-watcher",
 		// To keep the consistency with the previous code, we should trim the suffix `/`.
 		strings.TrimSuffix(cw.schedulerConfigPathPrefix, "/"),
-		func([]*clientv3.Event) error { return nil },
+		func([]*clientv3.Event) error {
+			batchErr = nil
+			return nil
+		},
 		putFn, deleteFn,
-		func([]*clientv3.Event) error { return nil },
+		func([]*clientv3.Event) error { return batchErr },
 		true, /* withPrefix */
 	)
 	cw.schedulerConfigWatcher.SetReconcileDeletedKeys()
+	cw.schedulerConfigWatcher.SetRetryOnPostEventError()
 	cw.schedulerConfigWatcher.StartWatchLoop()
 	return cw.schedulerConfigWatcher.WaitLoad()
+}
+
+// schedulerConfigPutAttempts is incremented only while countSchedulerConfigPut is enabled.
+var schedulerConfigPutAttempts atomic.Int32
+
+func isPermanentSchedulerConfigError(err error) bool {
+	return errors.Is(err, errs.ErrJSONUnmarshal) || errors.Is(err, errs.ErrSchedulerConfig)
+}
+
+func isTransientEtcdError(err error) bool {
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted, codes.Aborted:
+		return true
+	default:
+		return false
+	}
 }
 
 // Close closes the watcher.
