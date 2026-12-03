@@ -43,21 +43,27 @@ func TestDashboardSSORSAKeyLimit(t *testing.T) {
 	large, err := rsa.GenerateKey(rand.Reader, 8192)
 	require.NoError(t, err)
 
-	// The modulus must be rejected before this unused key can be verified.
 	n := new(big.Int).Lsh(big.NewInt(1), 8192)
 	n.SetBit(n, 0, 1)
 	oversized := &rsa.PublicKey{N: n, E: 65537}
+
+	// go-oidc skips unsupported keys in a JWKS; parsing the key directly checks the limit.
+	t.Run("8193-bit JWK is rejected", func(t *testing.T) {
+		raw, err := json.Marshal(jose.JSONWebKey{Key: oversized})
+		require.NoError(t, err)
+		var key jose.JSONWebKey
+		require.ErrorIs(t, json.Unmarshal(raw, &key), jose.ErrUnsupportedKeyType)
+	})
 
 	for _, tc := range []struct {
 		name       string
 		signingKey *rsa.PrivateKey
 		extraKey   *rsa.PublicKey
-		wantErr    bool
 	}{
 		{name: "2048-bit signing key", signingKey: small},
 		{name: "8192-bit signing key", signingKey: large},
 		{name: "2048-bit signer and unused 8192-bit key", signingKey: small, extraKey: &large.PublicKey},
-		{name: "2048-bit signer and unused 8193-bit key", signingKey: small, extraKey: oversized, wantErr: true},
+		{name: "2048-bit signer and unused 8193-bit key", signingKey: small, extraKey: oversized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			keys := []jose.JSONWebKey{{Key: &tc.signingKey.PublicKey, KeyID: "signing", Algorithm: "RS256", Use: "sig"}}
@@ -93,11 +99,6 @@ func TestDashboardSSORSAKeyLimit(t *testing.T) {
 				ClientID: "dashboard", SupportedSigningAlgs: []string{"RS256"},
 			})
 			token, err := verifier.Verify(ctx, raw)
-			if tc.wantErr {
-				require.ErrorContains(t, err, "modulus too large")
-				require.Nil(t, token)
-				return
-			}
 			require.NoError(t, err)
 			require.Equal(t, "dashboard-user", token.Subject)
 		})
