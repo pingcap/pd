@@ -245,12 +245,39 @@ func startSchedulerConfigWatch(t *testing.T) *schedulerWatchEnv {
 	t.Cleanup(keypath.ResetClusterID)
 
 	ctx, cancel := context.WithCancel(context.Background())
+	var (
+		etcd       *embed.Etcd
+		client     *clientv3.Client
+		controller *schedulers.Controller
+		watcher    *Watcher
+	)
+	// Registered before the resources exist, so a later setup failure still
+	// closes whatever was acquired. t.Cleanup runs last-in first-out, and
+	// this one function keeps the success-path order.
+	t.Cleanup(func() {
+		if watcher != nil {
+			watcher.Close()
+		}
+		if controller != nil {
+			re.NoError(controller.RemoveScheduler(types.ShuffleRegionScheduler.String()))
+			controller.Wait()
+		}
+		cancel()
+		if client != nil {
+			re.NoError(client.Close())
+		}
+		if etcd != nil {
+			etcd.Close()
+		}
+	})
+
 	cfg := etcdutil.NewTestEtcdConfig()
 	cfg.Dir = t.TempDir()
 	re.NoError(os.RemoveAll(cfg.Dir))
-	etcd, err := embed.StartEtcd(cfg)
+	var err error
+	etcd, err = embed.StartEtcd(cfg)
 	re.NoError(err)
-	client, err := etcdutil.CreateEtcdClient(nil, cfg.ListenClientUrls, etcdutil.TestEtcdClientPurpose, true)
+	client, err = etcdutil.CreateEtcdClient(nil, cfg.ListenClientUrls, etcdutil.TestEtcdClientPurpose, true)
 	re.NoError(err)
 	<-etcd.Server.ReadyNotify()
 
@@ -258,7 +285,7 @@ func startSchedulerConfigWatch(t *testing.T) *schedulerWatchEnv {
 	opt := mockconfig.NewTestOptions()
 	cluster := mockcluster.NewCluster(ctx, opt)
 	opController := operator.NewController(ctx, cluster.GetBasicCluster(), cluster.GetSchedulerConfig(), nil)
-	controller := schedulers.NewController(ctx, cluster, backend, opController)
+	created := schedulers.NewController(ctx, cluster, backend, opController)
 	scheduler, err := schedulers.CreateScheduler(
 		types.ShuffleRegionScheduler,
 		opController,
@@ -266,9 +293,10 @@ func startSchedulerConfigWatch(t *testing.T) *schedulerWatchEnv {
 		schedulers.ConfigSliceDecoder(types.ShuffleRegionScheduler, []string{"", ""}),
 	)
 	re.NoError(err)
-	re.NoError(controller.AddScheduler(scheduler))
+	re.NoError(created.AddScheduler(scheduler))
+	controller = created
 
-	watcher, err := NewWatcher(
+	watcher, err = NewWatcher(
 		ctx,
 		client,
 		NewPersistConfig(NewConfig(), cache.NewStringTTL(ctx, time.Minute, time.Hour)),
@@ -277,15 +305,6 @@ func startSchedulerConfigWatch(t *testing.T) *schedulerWatchEnv {
 	)
 	re.NoError(err)
 	watcher.SetSchedulersController(controller)
-
-	t.Cleanup(func() {
-		watcher.Close()
-		re.NoError(controller.RemoveScheduler(types.ShuffleRegionScheduler.String()))
-		controller.Wait()
-		cancel()
-		re.NoError(client.Close())
-		etcd.Close()
-	})
 	return &schedulerWatchEnv{ctx: ctx, client: client, controller: controller, storage: backend, watcher: watcher}
 }
 
