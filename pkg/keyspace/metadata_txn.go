@@ -23,15 +23,14 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 
-	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/keypath"
 )
 
-// Leader value, leader lease, and the transaction cancellation marker.
-const keyspaceMetadataTxnComparisons = 3
+// The transaction cancellation marker.
+const keyspaceMetadataTxnComparisons = 1
 
 type boundaryChange struct {
 	id       uint32
@@ -95,8 +94,9 @@ func (manager *Manager) runKeyspaceMetadataTxn(
 	ctx context.Context,
 	term *BoundaryCacheTerm,
 	run func(*keyspaceMetadataTxn) error,
+	conditions ...clientv3.Cmp,
 ) error {
-	_, err := manager.commitKeyspaceMetadataTxn(ctx, term, run)
+	_, err := manager.commitKeyspaceMetadataTxn(ctx, term, run, conditions...)
 	return err
 }
 
@@ -104,32 +104,35 @@ func (manager *Manager) commitKeyspaceMetadataTxn(
 	ctx context.Context,
 	term *BoundaryCacheTerm,
 	run func(*keyspaceMetadataTxn) error,
+	conditions ...clientv3.Cmp,
 ) (kv.TxnCommit, error) {
-	if term == nil {
-		if manager.boundaryMember != nil {
-			return kv.TxnCommit{}, errs.ErrNotLeader
-		}
+	if manager.boundaryMember == nil && term == nil {
 		return kv.TxnCommit{}, manager.store.RunInTxn(ctx, func(txn kv.Txn) error { return run(&keyspaceMetadataTxn{Txn: txn}) })
 	}
-	if term.owner != manager || !term.valid() {
-		return kv.TxnCommit{}, errs.ErrNotLeader
+	if term != nil && (term.owner != manager || !term.valid()) {
+		term = nil
 	}
 	runner, ok := manager.store.(kv.RevisionTxnRunner)
 	if !ok {
 		return kv.TxnCommit{}, errors.New("keyspace storage does not report commit revisions")
 	}
-	token := term.sequence.Add(1)
-	conditions := append(term.Comparisons(), clientv3.Compare(clientv3.CreateRevision(term.cancelKey(token)), "=", 0))
+	var token uint64
+	if term != nil {
+		token = term.sequence.Add(1)
+		cancelCmp := clientv3.Compare(clientv3.CreateRevision(term.cancelKey(token)), "=", 0)
+		conditions = append([]clientv3.Cmp{cancelCmp}, conditions...)
+	}
 	var changes []boundaryChange
 	commit, err := runner.RunInTxnWithConditionsAndRevision(ctx, conditions, func(txn kv.Txn) error {
 		staged := &keyspaceMetadataTxn{Txn: txn, tracked: true}
 		if err := run(staged); err != nil {
 			return err
 		}
-		if !term.register(staged.changes) {
-			return errs.ErrNotLeader
+		// Retirement stops publication, even if a staged write goes on to
+		// commit. Some callbacks have already committed a TSO membership move.
+		if term != nil && term.register(staged.changes) {
+			changes = staged.changes
 		}
-		changes = staged.changes
 		return nil
 	})
 	failpoint.InjectCall("afterKeyspaceMetadataCommit", changes, commit)

@@ -393,25 +393,6 @@ func (txn *etcdTxn) LoadRange(key, endKey string, limit int) (keys []string, val
 	return keys, values, err
 }
 
-// LoadRangeWithRevision reads the latest values in [key, end) using the transaction context.
-func (txn *etcdTxn) LoadRangeWithRevision(key, end string, limit int) ([]KeyValuePair, error) {
-	resp, err := etcdutil.EtcdKVGetWithContext(txn.ctx, txn.kv.client, key,
-		clientv3.WithRange(end), clientv3.WithLimit(int64(limit)))
-	if err != nil {
-		return nil, err
-	}
-	pairs := make([]KeyValuePair, 0, len(resp.Kvs))
-	for _, item := range resp.Kvs {
-		pairs = append(pairs, KeyValuePair{Key: string(item.Key), Value: string(item.Value), ModRevision: item.ModRevision})
-	}
-	return pairs, nil
-}
-
-// AddComparisons adds comparisons that must hold at commit.
-func (txn *etcdTxn) AddComparisons(conditions ...clientv3.Cmp) {
-	txn.conditions = append(txn.conditions, conditions...)
-}
-
 func (txn *etcdTxn) commit(reportWrites bool) (TxnCommit, error) {
 	failpoint.InjectCall("beforeTxnCommit", txn.operations)
 	failpoint.Inject("slowTxn", func() {

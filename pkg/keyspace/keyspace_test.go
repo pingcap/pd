@@ -1065,14 +1065,6 @@ func (suite *keyspaceTestSuite) TestChecker() {
 	re.True(suite.manager.KeyspaceExist(10000))
 	re.False(suite.manager.KeyspaceExist(10001))
 	re.False(suite.manager.KeyspaceExist(10002))
-
-	// keyspace id in range check.
-	arr, exist := suite.manager.GetKeyspaceIDInRange(10000, 10010, 1)
-	re.True(exist)
-	re.Equal([]uint32{10000}, arr)
-	arr, exist = suite.manager.GetKeyspaceIDInRange(10005, 10010, 1)
-	re.False(exist)
-	re.Empty(arr)
 }
 
 func (suite *keyspaceTestSuite) TestGCBarrierRemovalInvalidationAfterCommit() {
@@ -1104,29 +1096,6 @@ func (suite *keyspaceTestSuite) TestGCBarrierRemovalInvalidationAfterCommit() {
 	re.Equal(1, calls)
 }
 
-// TestRemoveKeyspaceCleansCache verifies that RemoveKeyspace deletes the
-// keyspace's entry from the in-memory cache, not just from the legacy
-// keyspaceNameLookup/keyspaceStateLookup maps, so a fully removed keyspace
-// does not leak a stale cache entry forever.
-func (suite *keyspaceTestSuite) TestRemoveKeyspaceCleansCache() {
-	re := suite.Require()
-	meta := &keyspacepb.KeyspaceMeta{
-		Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: 20000},
-		Name:           "to-be-removed",
-		State:          keyspacepb.KeyspaceState_TOMBSTONE,
-		CreatedAt:      time.Now().Unix(),
-		StateChangedAt: time.Now().Unix(),
-	}
-	_, err := suite.manager.saveNewKeyspace(nil, meta)
-	re.NoError(err)
-	_, found := suite.manager.cache.getKeyspaceByID(meta.GetId())
-	re.True(found)
-
-	re.NoError(suite.manager.RemoveKeyspace(meta.GetId()))
-	_, found = suite.manager.cache.getKeyspaceByID(meta.GetId())
-	re.False(found)
-}
-
 // TestAssignGroupAndSaveKeyspace verifies that keyspace creation tolerates a
 // stale pre-lock group check: if all meta-service groups are gone by the time
 // the lock is held, the keyspace is created without an assignment instead of
@@ -1141,7 +1110,7 @@ func TestAssignGroupAndSaveKeyspace(t *testing.T) {
 	emptyMgm := NewMetaServiceGroupManager(store, map[string]string{}, nil)
 	managerNoGroup := NewKeyspaceManager(ctx, store, nil, mockid.NewIDAllocator(), &mockConfig{}, kgm, emptyMgm)
 	ks := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 100}, Name: "ks-stale-precheck", Config: map[string]string{}}
-	re.NoError(managerNoGroup.assignGroupAndSaveKeyspace(nil, true, ks))
+	re.NoError(managerNoGroup.assignGroupAndSaveKeyspace(true, ks))
 	re.NotContains(ks.GetConfig(), MetaServiceGroupIDKey)
 	loaded, err := managerNoGroup.LoadKeyspace("ks-stale-precheck")
 	re.NoError(err)
@@ -1154,7 +1123,7 @@ func TestAssignGroupAndSaveKeyspace(t *testing.T) {
 	re.NoError(mgm.PatchStatus(ctx, "g1", &MetaServiceGroupStatusPatch{Enabled: &enabled}))
 	managerWithGroup := NewKeyspaceManager(ctx, store, nil, mockid.NewIDAllocator(), &mockConfig{}, kgm, mgm)
 	ks2 := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 101}, Name: "ks-with-group", Config: map[string]string{}}
-	re.NoError(managerWithGroup.assignGroupAndSaveKeyspace(nil, true, ks2))
+	re.NoError(managerWithGroup.assignGroupAndSaveKeyspace(true, ks2))
 	re.Equal("g1", ks2.GetConfig()[MetaServiceGroupIDKey])
 
 	// A group that exists but is disabled must not fail creation: the keyspace is
@@ -1162,7 +1131,7 @@ func TestAssignGroupAndSaveKeyspace(t *testing.T) {
 	disabledMgm := NewMetaServiceGroupManager(store, map[string]string{"g2": "addr2"}, nil)
 	managerDisabled := NewKeyspaceManager(ctx, store, nil, mockid.NewIDAllocator(), &mockConfig{}, kgm, disabledMgm)
 	ks3 := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 102}, Name: "ks-disabled-group", Config: map[string]string{}}
-	re.NoError(managerDisabled.assignGroupAndSaveKeyspace(nil, true, ks3))
+	re.NoError(managerDisabled.assignGroupAndSaveKeyspace(true, ks3))
 	re.NotContains(ks3.GetConfig(), MetaServiceGroupIDKey)
 }
 

@@ -66,8 +66,8 @@ const (
 	// status updates and stops earlier when needed.
 	maxKeyspaceRemovalTxnOps    = etcdutil.MaxEtcdTxnOps
 	maxKeyspaceRemovalBatchSize = (maxKeyspaceRemovalTxnOps - 1) / 2
-	// Compare the group plus the leader value, leader lease and cancel marker.
-	keyspaceRemovalFixedComparisons = 1 + keyspaceMetadataTxnComparisons
+	// Compare the group, the existing leader value and lease, and the cancel marker.
+	keyspaceRemovalFixedComparisons = 3 + keyspaceMetadataTxnComparisons
 	// Even if every keyspace updates a distinct assignment, this many removals
 	// stay within the transaction limit and need no dynamic batch bookkeeping.
 	maxKeyspaceRemovalGuaranteedSingleTxnSize = min(
@@ -977,7 +977,7 @@ func (m *GroupManager) RemoveKeyspacesFromGroup(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if leadership == nil || (km != nil && km.boundaryMember != nil) {
+	if leadership == nil {
 		return m.removeKeyspacesFromGroupWithConditions(ctx, groupID, km, keyspaceIDs, nil)
 	}
 	term, ok := leadership.CaptureTerm()
@@ -1096,7 +1096,7 @@ func (m *GroupManager) runKeyspaceRemovalTxn(
 			return run(&keyspaceMetadataTxn{Txn: txn})
 		})
 	}
-	return km.runKeyspaceMetadataTxn(ctx, term, run)
+	return km.runKeyspaceMetadataTxn(ctx, term, run, conditions...)
 }
 
 // refreshKeyspaceGroupCacheAfterRemovalErrorLocked reloads the authoritative
@@ -1457,10 +1457,6 @@ func (m *GroupManager) removeKeyspacesFromGroupBatch(
 
 // UpdateKeyspaceForGroup updates the keyspace field for the keyspace group.
 func (m *GroupManager) UpdateKeyspaceForGroup(userKind endpoint.UserKind, groupID string, keyspaceID uint32, mutation int) error {
-	return m.updateKeyspaceForGroupInTerm(nil, userKind, groupID, keyspaceID, mutation)
-}
-
-func (m *GroupManager) updateKeyspaceForGroupInTerm(term *BoundaryCacheTerm, userKind endpoint.UserKind, groupID string, keyspaceID uint32, mutation int) error {
 	if m == nil {
 		return nil
 	}
@@ -1479,12 +1475,12 @@ func (m *GroupManager) updateKeyspaceForGroupInTerm(term *BoundaryCacheTerm, use
 	})
 	m.Lock()
 	defer m.Unlock()
-	return m.updateKeyspaceForGroupLocked(term, userKind, id, keyspaceID, mutation)
+	return m.updateKeyspaceForGroupLocked(userKind, id, keyspaceID, mutation)
 }
 
-func (m *GroupManager) updateKeyspaceForGroupLocked(term *BoundaryCacheTerm, userKind endpoint.UserKind, groupID uint64, keyspaceID uint32, mutation int) error {
+func (m *GroupManager) updateKeyspaceForGroupLocked(userKind endpoint.UserKind, groupID uint64, keyspaceID uint32, mutation int) error {
 	var kg *endpoint.KeyspaceGroup
-	if err := m.runMembershipTxn(term, func(txn kv.Txn) error {
+	if err := m.store.RunInTxn(m.ctx, func(txn kv.Txn) error {
 		var err error
 		kg, err = m.store.LoadKeyspaceGroup(txn, uint32(groupID))
 		if err != nil {
@@ -1523,16 +1519,6 @@ func (m *GroupManager) updateKeyspaceForGroupLocked(term *BoundaryCacheTerm, use
 	return nil
 }
 
-func (m *GroupManager) runMembershipTxn(term *BoundaryCacheTerm, run func(kv.Txn) error) error {
-	if term == nil {
-		return m.store.RunInTxn(m.ctx, run)
-	}
-	if !term.valid() {
-		return errs.ErrNotLeader
-	}
-	return m.runKeyspaceGroupTxn(m.ctx, term.Comparisons(), run)
-}
-
 // UpdateKeyspaceGroup updates the keyspace group.
 func (m *GroupManager) UpdateKeyspaceGroup(oldGroupID, newGroupID string, oldUserKind, newUserKind endpoint.UserKind, keyspaceID uint32) error {
 	if m == nil {
@@ -1540,13 +1526,12 @@ func (m *GroupManager) UpdateKeyspaceGroup(oldGroupID, newGroupID string, oldUse
 	}
 	m.membershipMutationLock.Lock()
 	defer m.membershipMutationLock.Unlock()
-	return m.updateKeyspaceGroupWithMembershipLockHeld(nil, oldGroupID, newGroupID, oldUserKind, newUserKind, keyspaceID)
+	return m.updateKeyspaceGroupWithMembershipLockHeld(oldGroupID, newGroupID, oldUserKind, newUserKind, keyspaceID)
 }
 
 // updateKeyspaceGroupWithMembershipLockHeld updates the keyspace group while
 // the caller holds membershipMutationLock for writing.
 func (m *GroupManager) updateKeyspaceGroupWithMembershipLockHeld(
-	term *BoundaryCacheTerm,
 	oldGroupID, newGroupID string,
 	oldUserKind, newUserKind endpoint.UserKind,
 	keyspaceID uint32,
@@ -1562,7 +1547,7 @@ func (m *GroupManager) updateKeyspaceGroupWithMembershipLockHeld(
 	m.Lock()
 	defer m.Unlock()
 	var oldKG, newKG *endpoint.KeyspaceGroup
-	if err := m.runMembershipTxn(term, func(txn kv.Txn) error {
+	if err := m.store.RunInTxn(m.ctx, func(txn kv.Txn) error {
 		var err error
 		oldKG, err = m.store.LoadKeyspaceGroup(txn, uint32(oldID))
 		if err != nil {

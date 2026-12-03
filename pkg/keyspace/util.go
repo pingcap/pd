@@ -15,16 +15,13 @@
 package keyspace
 
 import (
-	"bytes"
 	"container/heap"
 	"encoding/hex"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/gogo/protobuf/proto"
-	"github.com/google/btree"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
@@ -35,8 +32,6 @@ import (
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/storage/endpoint"
-	"github.com/tikv/pd/pkg/utils/keyutil"
-	"github.com/tikv/pd/pkg/utils/syncutil"
 	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 )
 
@@ -444,9 +439,6 @@ func ExtractKeyspaceID(key []byte) (id uint32, bound regionBoundType, ok bool) {
 
 // Checker is an interface to check keyspace existence.
 type Checker interface {
-	// GetKeyspaceIDInRange returns the keyspace IDs in the range [start, end].
-	// It returns the keyspace IDs by desc and a boolean indicating whether there is any keyspace in the range.
-	GetKeyspaceIDInRange(start, end uint32, limit int) ([]uint32, bool)
 	// KeyspaceExist returns whether the keyspace ID exists.
 	KeyspaceExist(keyspaceID uint32) bool
 }
@@ -534,147 +526,6 @@ func RegionSpansMultipleKeyspaces(startKey, endKey []byte, checker Checker) bool
 	startExist := checker.KeyspaceExist(startKeyspaceID)
 	endExist := checker.KeyspaceExist(endKeyspaceID)
 	return startExist || endExist
-}
-
-const scanLimit = 10
-
-// GetKeyspaceSplitKeys returns the keys at which the region [startKey, endKey)
-// must be split so that no region spans more than one keyspace. keyType is the
-// cluster-wide keyspace API mode (raw or txn); only that mode's keyspace
-// boundaries are considered. It returns nil when no split is needed.
-func GetKeyspaceSplitKeys(startKey, endKey []byte, keyType coreconstant.KeyType, checker Checker) [][]byte {
-	if checker == nil {
-		return nil
-	}
-	boundType := keyTypeToRegionBoundType(keyType)
-
-	// A start key that is empty or not a keyspace key of this mode means the
-	// region begins before any keyspace; an absent or foreign end key means it
-	// runs to the end of this mode's keyspace space.
-	startID := constant.StartKeyspaceID
-	if len(startKey) != 0 {
-		if id, kt, ok := ExtractKeyspaceID(startKey); ok && kt == boundType {
-			startID = id
-		}
-	}
-	endID := constant.MaxValidKeyspaceID
-	if len(endKey) != 0 {
-		if id, kt, ok := ExtractKeyspaceID(endKey); ok && kt == boundType {
-			endID = id
-		}
-	}
-	if startID >= endID {
-		return nil
-	}
-
-	ids, ok := checker.GetKeyspaceIDInRange(startID, endID, scanLimit)
-	if !ok || len(ids) == 0 {
-		return nil
-	}
-	var splitKeys [][]byte
-	for _, id := range ids {
-		lo, hi := boundType.bounds(MakeRegionBound(id))
-		if keyutil.Between(startKey, endKey, lo) {
-			splitKeys = append(splitKeys, lo)
-		}
-		if keyutil.Between(startKey, endKey, hi) {
-			splitKeys = append(splitKeys, hi)
-		}
-	}
-	if len(splitKeys) == 0 {
-		return nil
-	}
-	slices.SortFunc(splitKeys, bytes.Compare)
-	return slices.CompactFunc(splitKeys, bytes.Equal)
-}
-
-type keyspaceItem struct {
-	keyspaceID uint32
-	name       string
-	state      keyspacepb.KeyspaceState
-}
-
-// Less compares two keyspaceItem.
-func (s *keyspaceItem) Less(than keyspaceItem) bool {
-	return s.keyspaceID < than.keyspaceID
-}
-
-// Cache is a cache for keyspace information, which is used to quickly determine keyspace existence and get keyspace name by ID.
-type Cache struct {
-	syncutil.RWMutex
-	tree *btree.BTreeG[keyspaceItem]
-}
-
-// NewCache creates a new Cache.
-func NewCache() *Cache {
-	return &Cache{
-		tree: btree.NewG(2, func(i, j keyspaceItem) bool {
-			return i.Less(j)
-		}),
-	}
-}
-
-func (s *Cache) getKeyspaceByID(keyspaceID uint32) (keyspaceItem, bool) {
-	s.RLock()
-	defer s.RUnlock()
-	item, found := s.tree.Get(keyspaceItem{keyspaceID: keyspaceID})
-	return item, found
-}
-
-// Save saves the keyspace information to the cache. It will replace the old information if the keyspace ID already exists.
-func (s *Cache) Save(keyspaceID uint32, name string, state keyspacepb.KeyspaceState) {
-	s.Lock()
-	defer s.Unlock()
-	item := keyspaceItem{keyspaceID: keyspaceID, name: name, state: state}
-	s.tree.ReplaceOrInsert(item)
-}
-
-// DeleteKeyspace deletes a keyspace by ID.
-func (s *Cache) DeleteKeyspace(keyspaceID uint32) {
-	s.Lock()
-	defer s.Unlock()
-	s.tree.Delete(keyspaceItem{keyspaceID: keyspaceID})
-}
-
-func (s *Cache) scanAllKeyspaces(f func(keyspaceID uint32, name string) bool) {
-	s.RLock()
-	defer s.RUnlock()
-	s.tree.Ascend(func(i keyspaceItem) bool {
-		return f(i.keyspaceID, i.name)
-	})
-}
-
-// KeyspaceExist checks if a keyspace exists by ID.
-func (s *Cache) KeyspaceExist(id uint32) bool {
-	s.RLock()
-	defer s.RUnlock()
-	item, found := s.tree.Get(keyspaceItem{keyspaceID: id})
-	if found && item.state == keyspacepb.KeyspaceState_TOMBSTONE {
-		return false
-	}
-	return found
-}
-
-// GetKeyspaceIDInRange returns the keyspace IDs in the range [start, end].
-func (s *Cache) GetKeyspaceIDInRange(start, end uint32, limit int) ([]uint32, bool) {
-	s.RLock()
-	defer s.RUnlock()
-	ret := make([]uint32, 0, max(limit, 0))
-	found := false
-	s.tree.DescendLessOrEqual(keyspaceItem{keyspaceID: end}, func(item keyspaceItem) bool {
-		// The tree is scanned in descending order, so once an item falls below
-		// start, every later item does too; nothing further can match.
-		if item.keyspaceID < start {
-			return false
-		}
-		if item.state == keyspacepb.KeyspaceState_TOMBSTONE {
-			return true
-		}
-		ret = append(ret, item.keyspaceID)
-		found = true
-		return limit <= 0 || len(ret) < limit
-	})
-	return ret, found
 }
 
 // NewKeyspaceMeta creates a KeyspaceMeta from the given marshaled protobuf data.

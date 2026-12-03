@@ -313,6 +313,10 @@ func (suite *keyspaceTestSuite) TestEmbeddedMetadataCreationRollback() {
 				raw, txn, ready := rc.GetKeyspaceBoundaryIDs(r, r, 1)
 				return ready && len(raw)+len(txn) == 1
 			}, 10*time.Second, 10*time.Millisecond)
+			// A repeated DISABLED update must not keep a failed creation's name reserved.
+			meta, err := suite.manager.UpdateKeyspaceState(name, keyspacepb.KeyspaceState_DISABLED, time.Now().Unix())
+			re.NoError(err)
+			re.Equal(keyspacepb.KeyspaceState_DISABLED, meta.GetState())
 			unblock()
 			select {
 			case err := <-result:
@@ -320,8 +324,11 @@ func (suite *keyspaceTestSuite) TestEmbeddedMetadataCreationRollback() {
 			case <-time.After(10 * time.Second):
 				t.Fatal("create rollback did not finish")
 			}
-			_, err := suite.manager.LoadKeyspace(name)
+			_, err = suite.manager.LoadKeyspaceByID(allocated)
 			re.ErrorIs(err, errs.ErrKeyspaceNotFound)
+			mapping, err := server.GetClient().Get(t.Context(), keypath.KeyspaceIDPath(name))
+			re.NoError(err)
+			re.Empty(mapping.Kvs)
 			raw, txn, ready := rc.GetKeyspaceBoundaryIDs(r, r, 1)
 			re.True(ready)
 			re.Empty(raw)

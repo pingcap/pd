@@ -898,7 +898,7 @@ func (s *Server) bootstrapCluster(req *pdpb.BootstrapRequest) (*pdpb.BootstrapRe
 
 	// Cluster bootstrap is already durable. As with Start, initialize its
 	// keyspaces in the current local campaign if leadership changed since
-	// the cluster write. Reserved and preallocated writes retain that term.
+	// the cluster write. Metadata transactions track the cache active when they start.
 	if err = s.keyspaceManager.Bootstrap(); err != nil {
 		log.Warn("bootstrapping keyspace manager failed", errs.ZapError(err))
 	}

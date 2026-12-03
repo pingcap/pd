@@ -55,7 +55,7 @@ const (
 	boundaryClosed
 )
 
-// BoundaryCacheTerm owns the boundary index and write fence for one PD leader lease.
+// BoundaryCacheTerm owns the boundary index and write tracking for one PD leader lease.
 type BoundaryCacheTerm struct {
 	leadership election.LeadershipTerm
 	lease      *election.Lease
@@ -179,11 +179,6 @@ func (t *BoundaryCacheTerm) Wait() {
 	<-t.done
 }
 
-// Comparisons fences a write to the captured leadership.
-func (t *BoundaryCacheTerm) Comparisons() []clientv3.Cmp {
-	return t.leadership.Comparisons()
-}
-
 // BindBoundaryLabeler installs the region labeler constructed for lease.
 func (manager *Manager) BindBoundaryLabeler(lease *election.Lease, rules *labeler.RegionLabeler) error {
 	// An already committed cluster bootstrap can start the cluster before the
@@ -202,7 +197,7 @@ func (manager *Manager) BindBoundaryLabeler(lease *election.Lease, rules *labele
 	return nil
 }
 
-// CaptureBoundaryCacheTerm binds a metadata operation to its original leader.
+// CaptureBoundaryCacheTerm returns the active cache for operations that require a leader.
 func (manager *Manager) CaptureBoundaryCacheTerm() (*BoundaryCacheTerm, error) {
 	if manager.boundaryMember == nil {
 		return nil, nil
@@ -536,7 +531,7 @@ func (t *BoundaryCacheTerm) reloadUnknownKeyspace(id uint32, tokens map[uint64]i
 		return record, nil
 	}
 	failpoint.InjectCall("beforeBoundaryTxnCancel", id)
-	resp, err := kv.NewSlowLogTxnWithContext(t.ctx, client).If(t.Comparisons()...).Then(cancels...).Commit()
+	resp, err := kv.NewSlowLogTxnWithContext(t.ctx, client).If(t.leadership.Comparisons()...).Then(cancels...).Commit()
 	if err != nil {
 		return boundaryRecord{}, err
 	}

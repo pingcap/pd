@@ -16,8 +16,8 @@ package keyspace
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -36,6 +36,7 @@ import (
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/member"
 	"github.com/tikv/pd/pkg/mock/mockid"
+	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
@@ -216,16 +217,17 @@ func TestPDBoundaryUnknownCreateRecovery(t *testing.T) {
 			require.NoError(t, err)
 			_, err = client.Delete(t.Context(), path)
 			require.NoError(t, err)
-			txn := client.Txn(t.Context()).If(append(term.Comparisons(),
+			txn := client.Txn(t.Context()).If(
 				clientv3.Compare(clientv3.CreateRevision(path), "=", 0),
-				clientv3.Compare(clientv3.CreateRevision(marker), "=", 0))...).Then(meta)
+				clientv3.Compare(clientv3.CreateRevision(marker), "=", 0)).Then(meta)
 
 			canceling := make(chan struct{})
+			signalCanceling := sync.OnceFunc(func() { close(canceling) })
 			release := make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })
 			const hook = "github.com/tikv/pd/pkg/keyspace/beforeBoundaryTxnCancel"
 			require.NoError(t, failpoint.EnableCall(hook, func(uint32) {
-				close(canceling)
+				signalCanceling()
 				<-release
 			}))
 			t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
@@ -371,7 +373,7 @@ func TestPDBoundaryRecoveryDistinguishesCorruptAndMissingMetadata(t *testing.T) 
 	requireBoundaryIDs(t, manager, r)
 }
 
-func TestPDBoundaryTermResignFencesMetadataAndPausedPage(t *testing.T) {
+func TestPDBoundaryTermResignDiscardsPausedPageAndLatePublication(t *testing.T) {
 	manager, pd, oldTerm := newBoundaryTestTerm(t)
 	require.True(t, pd.TryPromoteSelf())
 	const id = 500
@@ -406,10 +408,10 @@ func TestPDBoundaryTermResignFencesMetadataAndPausedPage(t *testing.T) {
 	r := IDRange{Start: id, End: id}
 	manager.LookupBoundaryIDs(&r, nil, 10, coreconstant.Raw)
 	boundaryTestAwait(t, pageReady)
-	failed := make(chan error, 1)
+	done := make(chan error, 1)
 	go func() {
 		_, err := manager.UpdateKeyspaceStateByID(id, keyspacepb.KeyspaceState_TOMBSTONE, 1)
-		failed <- err
+		done <- err
 	}()
 	boundaryTestAwait(t, commitReady)
 	pd.Resign()
@@ -425,18 +427,20 @@ func TestPDBoundaryTermResignFencesMetadataAndPausedPage(t *testing.T) {
 	oldTerm.Close()
 	require.Same(t, newTerm, manager.boundaryTerm.Load())
 	unblockPage()
+	oldTerm.Wait()
+	requireBoundaryIDs(t, manager, r, id)
 	unblockCommit()
 	select {
-	case err := <-failed:
-		require.True(t, errors.Is(err, errs.ErrEtcdTxnConflict) || errors.Is(err, errs.ErrNotLeader), "%v", err)
+	case err := <-done:
+		require.NoError(t, err)
 	case <-time.After(boundaryTestTimeout):
 		t.Fatal("old commit did not return")
 	}
-	oldTerm.Wait()
+	// The new term already scanned this ID and never receives the old term's commit.
 	requireBoundaryIDs(t, manager, r, id)
 	state, err = manager.GetKeyspaceStateByID(id)
 	require.NoError(t, err)
-	require.Equal(t, keyspacepb.KeyspaceState_ARCHIVED, state)
+	require.Equal(t, keyspacepb.KeyspaceState_TOMBSTONE, state)
 	_, err = manager.UpdateKeyspaceStateByID(id, keyspacepb.KeyspaceState_TOMBSTONE, 2)
 	require.NoError(t, err)
 	requireBoundaryIDs(t, manager, r)
@@ -582,7 +586,7 @@ func (s *delayedKeyspaceStateStorage) RunInTxnWithConditionsAndRevision(
 }
 
 func TestPDKeyspaceStateCacheConvergesAfterLateCommit(t *testing.T) {
-	manager, _, term := newBoundaryTestTerm(t)
+	manager, pd, term := newBoundaryTestTerm(t)
 	const id uint32 = 195
 	_, err := manager.saveNewKeyspace(term, boundaryTestMeta(id, keyspacepb.KeyspaceState_ENABLED))
 	require.NoError(t, err)
@@ -599,6 +603,8 @@ func TestPDKeyspaceStateCacheConvergesAfterLateCommit(t *testing.T) {
 	manager.store = store
 	_, err = manager.UpdateKeyspaceStateByID(id, keyspacepb.KeyspaceState_DISABLED, 1)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+	pd.Resign()
+	campaignBoundaryTestTerm(t, manager, pd)
 	loaded, err := manager.GetKeyspaceStateByID(id)
 	require.NoError(t, err)
 	require.Equal(t, keyspacepb.KeyspaceState_ENABLED, loaded)
@@ -678,6 +684,8 @@ func TestPDKeyspaceMutationsValidateMetadataPathID(t *testing.T) {
 	require.ErrorContains(t, err, "does not match path")
 	_, err = manager.UpdateKeyspaceConfig(meta.GetName(), []*Mutation{{Op: OpPut, Key: RegionBoundType, Value: "txn"}})
 	require.ErrorContains(t, err, "does not match path")
+	_, err = manager.UpdateKeyspaceConfig(meta.GetName(), []*Mutation{{Op: OpPut, Key: TSOKeyspaceGroupIDKey, Value: "1"}})
+	require.ErrorContains(t, err, "does not match path")
 	resp, err := pd.Client().Get(t.Context(), keypath.KeyspaceMetaPath(payloadID))
 	require.NoError(t, err)
 	require.Empty(t, resp.Kvs)
@@ -696,7 +704,7 @@ func TestPDKeyspaceMutationsValidateMetadataPathID(t *testing.T) {
 	require.Zero(t, updated.GetId())
 }
 
-func TestPDKeyspaceCreateKeepsOriginalTermAfterDisabledCommit(t *testing.T) {
+func TestPDKeyspaceCreateRollsBackAfterLeadershipChange(t *testing.T) {
 	manager, pd, term := newBoundaryTestTerm(t)
 	require.True(t, pd.TryPromoteSelf())
 	const hook = "github.com/tikv/pd/pkg/keyspace/afterKeyspaceMetadataCommit"
@@ -719,8 +727,6 @@ func TestPDKeyspaceCreateKeepsOriginalTermAfterDisabledCommit(t *testing.T) {
 	}()
 	boundaryTestAwait(t, committed)
 	pd.Resign()
-	newTerm := campaignBoundaryTestTerm(t, manager, pd)
-	require.True(t, pd.TryPromoteSelf())
 	unblock()
 	select {
 	case err := <-done:
@@ -729,18 +735,61 @@ func TestPDKeyspaceCreateKeepsOriginalTermAfterDisabledCommit(t *testing.T) {
 		t.Fatal("old create did not finish")
 	}
 	term.Wait()
-	require.Same(t, newTerm, manager.boundaryTerm.Load())
-	meta, err := manager.LoadKeyspaceByID(id)
-	require.NoError(t, err)
-	require.Equal(t, keyspacepb.KeyspaceState_DISABLED, meta.GetState())
-	r := IDRange{Start: id, End: id}
-	require.Eventually(t, func() bool {
-		_, found, ready := manager.LookupBoundaryIDs(nil, &r, 1, coreconstant.Txn)
-		return ready && len(found) == 1 && found[0] == id
-	}, boundaryTestTimeout, 10*time.Millisecond)
+	_, err := manager.LoadKeyspaceByID(id)
+	require.ErrorIs(t, err, errs.ErrKeyspaceNotFound)
+	_, err = manager.LoadKeyspace("old-term-create")
+	require.ErrorIs(t, err, errs.ErrKeyspaceNotFound)
 	group, err := manager.kgm.GetKeyspaceGroupByID(constant.DefaultKeyspaceGroupID)
 	require.NoError(t, err)
 	require.NotContains(t, group.Keyspaces, id)
+}
+
+func TestPDPreAllocKeyspaceStartsAfterLeadershipChange(t *testing.T) {
+	manager, pd, _ := newBoundaryTestTerm(t)
+	const name = "prealloc1"
+	manager.config = &mockConfig{PreAlloc: []string{name}}
+	bindLabeler := func() {
+		rules, err := labeler.NewRegionLabeler(t.Context(), manager.store.(endpoint.RuleStorage), time.Hour)
+		require.NoError(t, err)
+		require.NoError(t, manager.BindBoundaryLabeler(pd.GetLeadership().GetLease(), rules))
+	}
+	bindLabeler()
+
+	reached, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	const hook = "github.com/tikv/pd/pkg/keyspace/beforePreAllocKeyspace"
+	require.NoError(t, failpoint.EnableCall(hook, func(keyspaceName string) {
+		if keyspaceName == name {
+			close(reached)
+			<-release
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
+	require.NoError(t, manager.Bootstrap())
+	boundaryTestAwait(t, reached)
+
+	pd.Resign()
+	campaignBoundaryTestTerm(t, manager, pd)
+	bindLabeler()
+	require.True(t, pd.TryPromoteSelf())
+	unblock()
+
+	require.Eventually(t, func() bool {
+		meta, err := manager.LoadKeyspace(name)
+		if err != nil || meta.GetState() != keyspacepb.KeyspaceState_ENABLED {
+			return false
+		}
+		group, err := manager.kgm.GetKeyspaceGroupByID(constant.DefaultKeyspaceGroupID)
+		return err == nil && slices.Contains(group.Keyspaces, meta.GetId())
+	}, boundaryTestTimeout, 10*time.Millisecond)
+	meta, err := manager.LoadKeyspace(name)
+	require.NoError(t, err)
+	r := IDRange{Start: meta.GetId(), End: meta.GetId()}
+	require.Eventually(t, func() bool {
+		_, ids, ready := manager.LookupBoundaryIDs(nil, &r, 1, coreconstant.Txn)
+		return ready && slices.Equal(ids, []uint32{meta.GetId()})
+	}, boundaryTestTimeout, 10*time.Millisecond)
 }
 
 func TestPDBoundaryGroupDeletionUsesTermAndPublishesEachBatch(t *testing.T) {
@@ -766,56 +815,70 @@ func TestPDBoundaryGroupDeletionUsesTermAndPublishesEachBatch(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	requireBoundaryIDs(t, manager, IDRange{Start: first, End: first + maxKeyspaceRemovalBatchSize - 1})
 	requireBoundaryIDs(t, manager, IDRange{Start: last, End: last}, last)
+
+	const commitHook = "github.com/tikv/pd/pkg/storage/kv/beforeTxnCommit"
+	switchLeader := sync.OnceFunc(func() {
+		pd.Resign()
+		campaignBoundaryTestTerm(t, manager, pd)
+		require.True(t, pd.TryPromoteSelf())
+	})
+	require.NoError(t, failpoint.EnableCall(commitHook, func(ops []clientv3.Op) {
+		for _, op := range ops {
+			if op.IsDelete() && string(op.KeyBytes()) == keypath.KeyspaceMetaPath(last) {
+				switchLeader()
+			}
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(commitHook)) })
+	_, err = manager.kgm.RemoveKeyspacesFromGroup(t.Context(), constant.DefaultKeyspaceGroupID, manager, pd.GetLeadership(), ids)
+	require.ErrorIs(t, err, errs.ErrEtcdTxnConflict)
+	requireBoundaryIDs(t, manager, IDRange{Start: last, End: last}, last)
+
 	_, err = manager.kgm.RemoveKeyspacesFromGroup(t.Context(), constant.DefaultKeyspaceGroupID, manager, pd.GetLeadership(), ids)
 	require.NoError(t, err)
 	requireBoundaryIDs(t, manager, IDRange{Start: first, End: last})
 }
 
-func TestPDKeyspacePatrolComparesOnlyWrittenRevisions(t *testing.T) {
+func TestPDKeyspaceGroupMovePreservesCommitAcrossLeadershipChange(t *testing.T) {
 	manager, pd, term := newBoundaryTestTerm(t)
-	const id = 185
-	const assignedID = id + 1
-	_, err := manager.saveNewKeyspace(term, boundaryTestMeta(id, keyspacepb.KeyspaceState_ENABLED))
+	require.True(t, pd.TryPromoteSelf())
+	const keyspaceID uint32 = 200
+	require.NoError(t, manager.kgm.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{
+		{ID: 1, UserKind: endpoint.Basic.String()},
+	}))
+	meta := boundaryTestMeta(keyspaceID, keyspacepb.KeyspaceState_ENABLED)
+	meta.Config[UserKindKey] = endpoint.Basic.String()
+	meta.Config[TSOKeyspaceGroupIDKey] = "0"
+	_, err := manager.saveNewKeyspace(term, meta)
 	require.NoError(t, err)
-	assigned := boundaryTestMeta(assignedID, keyspacepb.KeyspaceState_ENABLED)
-	assigned.Config[TSOKeyspaceGroupIDKey] = "0"
-	_, err = manager.saveNewKeyspace(term, assigned)
-	require.NoError(t, err)
-	term.mu.RLock()
-	initial := term.revisions[id]
-	term.mu.RUnlock()
-	rewrite := installPDMetadataRewrite(t, pd.Client(), id, id)
-	require.ErrorIs(t, manager.PatrolKeyspaceAssignment(id, assignedID), errs.ErrEtcdTxnConflict)
-	rewrite.Store(assignedID)
-	require.NoError(t, manager.PatrolKeyspaceAssignment(id, assignedID))
-	updated, err := manager.LoadKeyspaceByID(id)
-	require.NoError(t, err)
-	require.Equal(t, "0", updated.GetConfig()[TSOKeyspaceGroupIDKey])
-	term.mu.RLock()
-	latest := term.revisions[id]
-	term.mu.RUnlock()
-	require.Greater(t, latest, initial)
-}
+	require.NoError(t, manager.kgm.UpdateKeyspaceForGroup(endpoint.Basic, "0", keyspaceID, opAdd))
+	r := IDRange{Start: keyspaceID, End: keyspaceID}
+	requireBoundaryIDs(t, manager, r, keyspaceID)
 
-func installPDMetadataRewrite(t *testing.T, client *clientv3.Client, changedID, rewrittenID uint32) *atomic.Uint32 {
-	t.Helper()
-	target := &atomic.Uint32{}
-	target.Store(rewrittenID)
+	switched := false
 	const hook = "github.com/tikv/pd/pkg/storage/kv/beforeTxnCommit"
 	require.NoError(t, failpoint.EnableCall(hook, func(ops []clientv3.Op) {
 		for _, op := range ops {
-			if string(op.KeyBytes()) != keypath.KeyspaceMetaPath(changedID) {
+			if !op.IsPut() || string(op.KeyBytes()) != keypath.KeyspaceMetaPath(keyspaceID) {
 				continue
 			}
-			path := keypath.KeyspaceMetaPath(target.Load())
-			resp, err := client.Get(t.Context(), path)
+			target, err := manager.kgm.GetKeyspaceGroupByID(1)
 			require.NoError(t, err)
-			require.Len(t, resp.Kvs, 1)
-			_, err = client.Put(t.Context(), path, string(resp.Kvs[0].Value))
-			require.NoError(t, err)
-			break
+			require.Contains(t, target.Keyspaces, keyspaceID, "membership must have committed before the metadata write")
+			pd.Resign()
+			campaignBoundaryTestTerm(t, manager, pd)
+			require.True(t, pd.TryPromoteSelf())
+			switched = true
+			return
 		}
 	}))
 	t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
-	return target
+
+	_, err = manager.UpdateKeyspaceConfig(meta.GetName(), []*Mutation{{Op: OpPut, Key: TSOKeyspaceGroupIDKey, Value: "1"}})
+	require.True(t, switched)
+	require.NoError(t, err)
+	persisted, err := manager.LoadKeyspaceByID(keyspaceID)
+	require.NoError(t, err)
+	require.Equal(t, "1", persisted.GetConfig()[TSOKeyspaceGroupIDKey])
+	requireBoundaryIDs(t, manager, r, keyspaceID)
 }

@@ -148,13 +148,6 @@ type RevisionTxn interface {
 	LoadWithRevision(key string) (string, int64, error)
 }
 
-// VersionedRangeTxn reads a range without implicitly adding comparisons.
-// Callers can compare the revisions of just the keys they intend to write.
-type VersionedRangeTxn interface {
-	LoadRangeWithRevision(key, end string, limit int) ([]KeyValuePair, error)
-	AddComparisons(...clientv3.Cmp)
-}
-
 // TxnCommit reports the revision of a confirmed write. On error,
 // MayHaveCommitted means that the commit RPC was attempted and its result is unknown.
 type TxnCommit struct {
