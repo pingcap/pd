@@ -375,8 +375,7 @@ func isTransientEtcdError(err error) bool {
 	// type does not implement a gRPC status, so status.Code reports Unknown
 	// for a timeout whose Code() is Unavailable.
 	code := status.Code(err)
-	var serverError rpctypes.EtcdError
-	if errors.As(err, &serverError) {
+	if serverError, ok := errors.AsType[rpctypes.EtcdError](err); ok {
 		code = serverError.Code()
 	}
 	switch code {
