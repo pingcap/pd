@@ -88,9 +88,9 @@ type balanceSolver struct {
 	minHotDegree  int
 
 	// maxDstCPUUsage and storesLoads gate destinations on total store CPU;
-	// storesLoads is only taken when maxDstCPUUsage > 0. readPeerCPU holds the
-	// read CPU of read-hot peers, so a write solver can count the read CPU that
-	// moves with a write peer; it is only taken for write solvers.
+	// storesLoads is only taken when maxDstCPUUsage > 0. readPeerCPU caches the
+	// read CPU of the peers a write solver has looked up, so it can count the
+	// read CPU that moves with a write peer; only write solvers fill it.
 	maxDstCPUUsage float64
 	storesLoads    map[uint64]statistics.StoreKindLoads
 	readPeerCPU    map[regionStore]float64
@@ -142,11 +142,6 @@ func (bs *balanceSolver) init() {
 		bs.storesLoads = bs.GetStoresLoads()
 		if bs.rwTy == utils.Write {
 			bs.readPeerCPU = make(map[regionStore]float64)
-			for storeID, peers := range bs.GetHotPeerStats(utils.Read) {
-				for _, peer := range peers {
-					bs.readPeerCPU[regionStore{peer.RegionID, storeID}] = peer.GetLoad(utils.CPUDim)
-				}
-			}
 		}
 	}
 	rankFormulaVersion := bs.sche.conf.getRankFormulaVersion()
@@ -1045,7 +1040,10 @@ type regionStore struct {
 
 // hotPeerCPU returns the CPU a hot peer takes with it when it moves. For a read
 // peer it is the peer's read CPU. Write CPU is not reported per region, so for a
-// write peer it is the read CPU of the same peer, if that peer is read-hot.
+// write peer it is the read CPU of the same peer. That comes from the read hot
+// cache itself, not from GetHotPeerStats, which leaves out peers that are not
+// read-hot yet, are cooling down, or are below the hot degree threshold. A peer
+// the read hot cache does not track counts as 0.
 func (bs *balanceSolver) hotPeerCPU(peer *statistics.HotPeerStat) float64 {
 	if bs.maxDstCPUUsage <= 0 || peer == nil {
 		return 0
@@ -1053,7 +1051,15 @@ func (bs *balanceSolver) hotPeerCPU(peer *statistics.HotPeerStat) float64 {
 	if bs.rwTy == utils.Read {
 		return peer.GetLoad(utils.CPUDim)
 	}
-	return bs.readPeerCPU[regionStore{peer.RegionID, peer.StoreID}]
+	key := regionStore{peer.RegionID, peer.StoreID}
+	cpu, ok := bs.readPeerCPU[key]
+	if !ok {
+		if readPeer := bs.GetHotPeerStat(utils.Read, peer.RegionID, peer.StoreID); readPeer != nil {
+			cpu = readPeer.GetLoad(utils.CPUDim)
+		}
+		bs.readPeerCPU[key] = cpu
+	}
+	return cpu
 }
 
 // pendingCPU returns the net read and write CPU of hot peers moving into the

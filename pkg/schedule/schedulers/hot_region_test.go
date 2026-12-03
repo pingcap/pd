@@ -1864,6 +1864,13 @@ func TestHotPeerCPU(t *testing.T) {
 	re.Zero(writeSolver.hotPeerCPU(&statistics.HotPeerStat{RegionID: 2, StoreID: 1}))
 	re.Zero(writeSolver.hotPeerCPU(nil))
 
+	// A peer that the read hot cache tracks but that is not listed as read-hot,
+	// here because it is below the hot degree threshold, still takes its read CPU along.
+	tc.SetHotRegionCacheHitsThreshold(utils.DefaultAotSize + 1)
+	re.Empty(tc.GetHotPeerStats(utils.Read)[1])
+	writeSolver = newBalanceSolver(hb, tc, utils.Write, transferLeader)
+	re.Equal(100.0, writeSolver.hotPeerCPU(&statistics.HotPeerStat{RegionID: 1, StoreID: 1}))
+
 	hb.conf.MaxDstStoreCPUUsage = 0
 	writeSolver = newBalanceSolver(hb, tc, utils.Write, transferLeader)
 	re.Nil(writeSolver.readPeerCPU)
