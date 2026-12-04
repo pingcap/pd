@@ -19,12 +19,14 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/schedule"
 	"github.com/tikv/pd/pkg/schedule/checker"
 	sc "github.com/tikv/pd/pkg/schedule/config"
@@ -58,6 +60,9 @@ type schedulingController struct {
 	hotStat     *statistics.HotStat
 	slowStat    *statistics.SlowStat
 	running     bool
+
+	// Boundary lookups must not take mu while stopping the coordinator.
+	boundaryWatcher atomic.Pointer[keyspace.BoundaryWatcher]
 }
 
 // newSchedulingController creates a new scheduling controller.
@@ -85,18 +90,25 @@ func (sc *schedulingController) stopSchedulingJobs() bool {
 	sc.coordinator.Stop()
 	sc.cancel()
 	sc.wg.Wait()
+	if watcher := sc.boundaryWatcher.Swap(nil); watcher != nil {
+		watcher.Close()
+	}
 	sc.running = false
 	log.Info("scheduling service is stopped")
 	return true
 }
 
-func (sc *schedulingController) startSchedulingJobs(cluster sche.ClusterInformer, hbstreams *hbstream.HeartbeatStreams) {
+func (c *RaftCluster) startSchedulingJobs() {
+	sc := c.schedulingController
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 	if sc.running {
 		return
 	}
-	sc.initCoordinatorLocked(sc.parentCtx, cluster, hbstreams)
+	sc.initCoordinatorLocked(sc.parentCtx, c, c.hbstreams)
+	watcher := keyspace.StartBoundaryWatcher(sc.ctx, c.etcdClient, "pd-keyspace-meta-watcher",
+		&keyspace.BoundaryCache{}, sc.coordinator.GetCheckerController().AddSuspectKeyRange, true /* retryInitialLoad */)
+	sc.boundaryWatcher.Store(watcher)
 	sc.wg.Add(3)
 	go sc.runCoordinator()
 	go sc.runStatsBackgroundJobs()

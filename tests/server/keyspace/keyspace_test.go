@@ -36,6 +36,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/checker"
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
@@ -153,8 +154,18 @@ func (suite *keyspaceTestSuite) checkEmbeddedLabelBoundaries(id uint32) {
 
 	labelID := "keyspaces/" + strconv.FormatUint(uint64(id), endpoint.SpaceIDBase)
 	re.NoError(regionLabeler.DeleteLabelRule(labelID))
-	re.Nil(split.Check(region(1, start, end)))
-	re.True(checker.AllowMerge(cluster, region(1, start, at), region(2, at, end)))
+	testutil.Eventually(re, func() bool {
+		op := split.Check(region(1, start, end))
+		return op != nil && op.Desc() == "keyspace-split-region" &&
+			!checker.AllowMerge(cluster, region(1, start, at), region(2, at, end))
+	})
+
+	_, err := suite.server.GetEtcdClient().Delete(suite.T().Context(), keypath.KeyspaceMetaPath(id))
+	re.NoError(err)
+	testutil.Eventually(re, func() bool {
+		return split.Check(region(1, start, end)) == nil &&
+			checker.AllowMerge(cluster, region(1, start, at), region(2, at, end))
+	})
 }
 
 func checkLabelRule(re *require.Assertions, id uint32, regionLabeler *labeler.RegionLabeler) {

@@ -298,6 +298,17 @@ func (c *RaftCluster) GetSharedConfig() sc.SharedConfigProvider {
 	return c.GetOpts()
 }
 
+// GetKeyspaceBoundaryIDs looks up watched keyspace boundaries for embedded scheduling.
+func (c *RaftCluster) GetKeyspaceBoundaryIDs(raw, txn *keyspace.IDRange, limit int) (rawIDs, txnIDs []uint32, ready bool) {
+	if c.schedulingController != nil {
+		if watcher := c.boundaryWatcher.Load(); watcher != nil {
+			return watcher.Lookup(raw, txn, limit, c.GetSharedConfig().GetKeyType())
+		}
+	}
+	// No embedded scheduling jobs are using the keyspace metadata index.
+	return nil, nil, true
+}
+
 // LoadClusterStatus loads the cluster status.
 func (c *RaftCluster) LoadClusterStatus() (*Status, error) {
 	bootstrapTime, err := c.loadBootstrapTime()
@@ -575,7 +586,7 @@ func (c *RaftCluster) checkSchedulingService() {
 	if c.isKeyspaceGroupEnabled {
 		servers, err := discovery.Discover(c.etcdClient, constant.SchedulingServiceName)
 		if c.opt.GetMicroserviceConfig().IsSchedulingFallbackEnabled() && (err != nil || len(servers) == 0) {
-			c.startSchedulingJobs(c, c.hbstreams)
+			c.startSchedulingJobs()
 			c.UnsetServiceIndependent(constant.SchedulingServiceName)
 		} else {
 			if c.stopSchedulingJobs() || c.coordinator == nil {
@@ -586,7 +597,7 @@ func (c *RaftCluster) checkSchedulingService() {
 			}
 		}
 	} else {
-		c.startSchedulingJobs(c, c.hbstreams)
+		c.startSchedulingJobs()
 		c.UnsetServiceIndependent(constant.SchedulingServiceName)
 	}
 	if c.progressManager == nil {

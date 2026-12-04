@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package keyspace_meta
+package keyspace
 
 import (
 	"context"
@@ -26,65 +26,41 @@ import (
 
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 
-	"github.com/tikv/pd/pkg/keyspace"
+	coreconstant "github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/keyspace/constant"
-	"github.com/tikv/pd/pkg/schedule/checker"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 )
 
-// Watcher is used to watch the PD for any keyspace meta changes.
-type Watcher struct {
-	ctx    context.Context
+// BoundaryWatcher maintains a scheduling boundary cache from committed keyspace metadata.
+type BoundaryWatcher struct {
+	done   <-chan struct{}
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	// keyspaceMetaPathPrefix:
-	//   - Key: /pd/{cluster_id}/keyspaces/meta/{keyspace_id}
-	//   - Value: keyspace.KeyspaceMeta
-	keyspaceMetaPathPrefix string
-
-	etcdClient *clientv3.Client
-
-	// checkerController is used to add the suspect key ranges to the checker when the rule changed.
-	checkerController *checker.Controller
-	// keyspaceCache is used to cache keyspace metadata from watch events.
-	keyspaceCache *keyspace.BoundaryCache
-
-	// watcher is used to watch the keyspace meta changes in etcd.
+	cache   *BoundaryCache
 	watcher *etcdutil.LoopWatcher
 }
 
-// NewWatcher creates a new Watcher instance.
-func NewWatcher(
+// StartBoundaryWatcher starts watching keyspace metadata without waiting for
+// the initial snapshot. Set retryInitialLoad when the caller can serve without it.
+func StartBoundaryWatcher(
 	ctx context.Context,
 	etcdClient *clientv3.Client,
-	checkerController *checker.Controller,
-	keyspaceCache *keyspace.BoundaryCache) (*Watcher, error) {
+	name string,
+	cache *BoundaryCache,
+	addSuspectRange func(start, end []byte),
+	retryInitialLoad bool,
+) *BoundaryWatcher {
 	ctx, cancel := context.WithCancel(ctx)
-	rw := &Watcher{
-		ctx:                    ctx,
-		cancel:                 cancel,
-		keyspaceMetaPathPrefix: keypath.KeyspaceMetaPrefix(),
-		etcdClient:             etcdClient,
-		checkerController:      checkerController,
-		keyspaceCache:          keyspaceCache,
-	}
-	err := rw.initializeKeyspaceMetaWatcher()
-	if err != nil {
-		rw.Close()
-		return nil, err
-	}
-	return rw, nil
-}
-
-func (rw *Watcher) initializeKeyspaceMetaWatcher() error {
+	rw := &BoundaryWatcher{done: ctx.Done(), cancel: cancel, cache: cache}
+	prefix := keypath.KeyspaceMetaPrefix()
 	var (
 		staged   []*keyspacepb.KeyspaceMeta
 		batchErr error
 	)
 	readEvent := func(kv *mvccpb.KeyValue, deleted bool) (*keyspacepb.KeyspaceMeta, error) {
-		keyspaceID, err := rw.extractKeyspaceIDFromMetaKey(string(kv.Key))
+		keyspaceID, err := extractKeyspaceIDFromMetaKey(string(kv.Key), prefix)
 		if err != nil {
 			return nil, err
 		}
@@ -99,7 +75,7 @@ func (rw *Watcher) initializeKeyspaceMetaWatcher() error {
 				State:    keyspacepb.KeyspaceState_TOMBSTONE,
 			}, nil
 		}
-		meta, err := keyspace.NewKeyspaceMeta(string(kv.Value))
+		meta, err := NewKeyspaceMeta(string(kv.Value))
 		if err != nil {
 			return nil, err
 		}
@@ -125,9 +101,9 @@ func (rw *Watcher) initializeKeyspaceMetaWatcher() error {
 		return nil
 	}
 	enqueueSuspectRanges := func(id uint32) {
-		bound := keyspace.MakeRegionBound(id)
-		rw.checkerController.AddSuspectKeyRange(bound.RawLeftBound, bound.RawRightBound)
-		rw.checkerController.AddSuspectKeyRange(bound.TxnLeftBound, bound.TxnRightBound)
+		bound := MakeRegionBound(id)
+		addSuspectRange(bound.RawLeftBound, bound.RawRightBound)
+		addSuspectRange(bound.TxnLeftBound, bound.TxnRightBound)
 	}
 	preEventsFn := func([]*clientv3.Event) error {
 		staged, batchErr = nil, nil
@@ -135,13 +111,13 @@ func (rw *Watcher) initializeKeyspaceMetaWatcher() error {
 	}
 	postEventsFn := func([]*clientv3.Event) error {
 		if batchErr != nil {
-			rw.keyspaceCache.Invalidate()
+			cache.Invalidate()
 			// Atomic load callbacks recover failed batches with the same
 			// snapshot retry and backoff used for compaction.
 			return batchErr
 		}
 		if len(staged) != 0 {
-			for _, id := range rw.keyspaceCache.Apply(staged) {
+			for _, id := range cache.Apply(staged) {
 				enqueueSuspectRanges(id)
 			}
 			staged = nil
@@ -149,11 +125,10 @@ func (rw *Watcher) initializeKeyspaceMetaWatcher() error {
 		return nil
 	}
 	rw.watcher = etcdutil.NewLoopWatcher(
-		rw.ctx, &rw.wg,
-		rw.etcdClient,
-		"scheduling-keyspace-meta-watcher",
-		// To keep the consistency with the previous code, we should trim the suffix `/`.
-		rw.keyspaceMetaPathPrefix,
+		ctx, &rw.wg,
+		etcdClient,
+		name,
+		prefix,
 		preEventsFn,
 		func(kv *mvccpb.KeyValue) error { return stage(kv, false) },
 		func(kv *mvccpb.KeyValue) error { return stage(kv, true) },
@@ -161,10 +136,10 @@ func (rw *Watcher) initializeKeyspaceMetaWatcher() error {
 		true, /* withPrefix */
 	)
 	rw.watcher.SetSnapshotCallbacks(
-		rw.keyspaceCache.Invalidate,
+		cache.Invalidate,
 		func(complete bool) {
 			if complete {
-				rw.keyspaceCache.Replace(staged)
+				cache.Replace(staged)
 				for _, meta := range staged {
 					enqueueSuspectRanges(meta.GetId())
 				}
@@ -172,12 +147,15 @@ func (rw *Watcher) initializeKeyspaceMetaWatcher() error {
 			staged = nil
 		},
 	)
+	if retryInitialLoad {
+		rw.watcher.SetRetryInitialLoad()
+	}
 	rw.watcher.StartWatchLoop()
-	return rw.watcher.WaitLoad()
+	return rw
 }
 
-func (rw *Watcher) extractKeyspaceIDFromMetaKey(key string) (uint32, error) {
-	idStr := strings.TrimPrefix(key, rw.keyspaceMetaPathPrefix)
+func extractKeyspaceIDFromMetaKey(key, prefix string) (uint32, error) {
+	idStr := strings.TrimPrefix(key, prefix)
 	id, err := strconv.ParseUint(idStr, 10, 32)
 	if err != nil {
 		return 0, fmt.Errorf("parse keyspace id from key %q: %w", key, err)
@@ -185,8 +163,23 @@ func (rw *Watcher) extractKeyspaceIDFromMetaKey(key string) (uint32, error) {
 	return uint32(id), nil
 }
 
+// WaitLoad waits for the initial snapshot.
+func (rw *BoundaryWatcher) WaitLoad() error {
+	return rw.watcher.WaitLoad()
+}
+
+// Lookup returns boundaries from the current snapshot while the watcher is active.
+func (rw *BoundaryWatcher) Lookup(raw, txn *IDRange, limit int, keyType coreconstant.KeyType) (rawIDs, txnIDs []uint32, ready bool) {
+	select {
+	case <-rw.done:
+		return nil, nil, false
+	default:
+		return rw.cache.Lookup(raw, txn, limit, keyType)
+	}
+}
+
 // Close closes the watcher.
-func (rw *Watcher) Close() {
+func (rw *BoundaryWatcher) Close() {
 	rw.cancel()
 	rw.wg.Wait()
 }

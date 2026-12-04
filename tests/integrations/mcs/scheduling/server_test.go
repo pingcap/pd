@@ -33,18 +33,21 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
 	coreconstant "github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/core/storelimit"
+	"github.com/tikv/pd/pkg/keyspace"
 	scheduling "github.com/tikv/pd/pkg/mcs/scheduling/server"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/schedule/affinity"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/schedulers"
 	"github.com/tikv/pd/pkg/schedule/types"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server"
@@ -276,10 +279,36 @@ func (suite *serverTestSuite) TestSchedulingServiceFallback() {
 		}
 		return cluster.IsBackgroundJobsRunning()
 	})
+	// A bad record prevents the initial boundary snapshot, but not PD fallback.
+	const id = 7009
+	path := keypath.KeyspaceMetaPath(id)
+	client := leaderServer.GetClient()
+	_, err = client.Put(suite.ctx, path, "\xff")
+	re.NoError(err)
+	defer func() {
+		_, err := client.Delete(suite.ctx, path)
+		re.NoError(err)
+	}()
 	tc.GetPrimaryServer().Close()
-	// Stop scheduling server. PD will execute scheduling jobs again.
+	pdCluster := leaderServer.GetRaftCluster()
 	testutil.Eventually(re, func() bool {
-		return suite.pdLeader.GetServer().GetRaftCluster().IsSchedulingControllerRunning()
+		return pdCluster.IsSchedulingControllerRunning()
+	})
+	idRange := &keyspace.IDRange{Start: id, End: id}
+	_, _, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, nil, 1)
+	re.False(ready)
+	meta := &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id},
+		Name:     "fallback-metadata",
+		Config:   map[string]string{keyspace.RegionBoundType: "raw"},
+	}
+	value, err := meta.Marshal()
+	re.NoError(err)
+	_, err = client.Put(suite.ctx, path, string(value))
+	re.NoError(err)
+	testutil.Eventually(re, func() bool {
+		rawIDs, _, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, nil, 1)
+		return ready && len(rawIDs) == 1 && rawIDs[0] == id
 	})
 	tc1, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
 	re.NoError(err)
@@ -287,8 +316,11 @@ func (suite *serverTestSuite) TestSchedulingServiceFallback() {
 	tc1.WaitForPrimaryServing(re)
 	// After scheduling server is started, PD will not execute scheduling jobs.
 	testutil.Eventually(re, func() bool {
-		return !suite.pdLeader.GetServer().GetRaftCluster().IsSchedulingControllerRunning()
+		return !pdCluster.IsSchedulingControllerRunning()
 	})
+	rawIDs, _, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, nil, 1)
+	re.True(ready)
+	re.Empty(rawIDs)
 	// Scheduling server is responsible for executing scheduling jobs again.
 	testutil.Eventually(re, func() bool {
 		primaryServer := tc1.GetPrimaryServer()
