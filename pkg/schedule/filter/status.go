@@ -44,6 +44,7 @@ var (
 	statusStoreNotMatchIsolation = plan.NewStatus(plan.StatusStoreNotMatchIsolation)
 
 	// region filter status
+	statusRegionLabelReject                 = plan.NewStatus(plan.StatusRegionLabelReject)
 	statusRegionPendingPeer                 = plan.NewStatus(plan.StatusRegionUnhealthy)
 	statusRegionDownPeer                    = plan.NewStatus(plan.StatusRegionUnhealthy)
 	statusRegionEmpty                       = plan.NewStatus(plan.StatusRegionEmpty)

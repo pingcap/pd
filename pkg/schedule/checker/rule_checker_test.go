@@ -852,12 +852,15 @@ func (suite *ruleCheckerTestSuite) TestBetterReplacement2() {
 	suite.cluster.AddLabelsStore(4, 1, map[string]string{"zone": "z2", "host": "host1"})
 	suite.cluster.AddLeaderRegionWithRange(1, "", "", 1, 2, 3)
 	err := suite.ruleManager.SetRule(&placement.Rule{
-		GroupID:        placement.DefaultGroupID,
-		ID:             "test",
-		Index:          100,
-		Override:       true,
-		Role:           placement.Voter,
-		Count:          3,
+		GroupID:  placement.DefaultGroupID,
+		ID:       "test",
+		Index:    100,
+		Override: true,
+		Role:     placement.Voter,
+		Count:    3,
+		LabelConstraints: []placement.LabelConstraint{
+			{Key: core.EngineKey, Op: placement.NotIn, Values: []string{core.EngineTiFlash}},
+		},
 		LocationLabels: []string{"zone", "host"},
 	})
 	re.NoError(err)
@@ -865,6 +868,15 @@ func (suite *ruleCheckerTestSuite) TestBetterReplacement2() {
 	re.NotNil(op)
 	re.Equal("move-to-better-location", op.Desc())
 	re.Equal(uint64(4), op.Step(0).(operator.AddLearner).ToStore)
+
+	// The higher region score makes the explicitly labeled TiKV store the source.
+	suite.cluster.AddLabelsStore(2, 2, map[string]string{"zone": "z1", "host": "host2", core.EngineKey: core.EngineTiKV})
+	op = suite.rc.Check(suite.cluster.GetRegion(1))
+	re.NotNil(op)
+	re.Equal("move-to-better-location", op.Desc())
+	re.Equal(uint64(4), op.Step(0).(operator.AddLearner).ToStore)
+	re.Equal(uint64(2), op.Step(2).(operator.RemovePeer).FromStore)
+
 	suite.cluster.AddLeaderRegionWithRange(1, "", "", 1, 3, 4)
 	op = suite.rc.Check(suite.cluster.GetRegion(1))
 	re.Nil(op)

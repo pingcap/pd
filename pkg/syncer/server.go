@@ -547,11 +547,13 @@ func (s *RegionSyncer) syncFullRegionsLocked(ctx context.Context, name string, s
 			log.Error("failed to wait rate limit", errs.ZapError(err))
 			return err
 		}
-		lastIndex += len(metas)
 		if err := syncStream.sendStreamIfOpen(resp); err != nil {
 			log.Error("failed to send sync region response", errs.ZapError(errs.ErrGRPCSend, err))
 			return err
 		}
+		// Sent regions no longer need to keep their snapshot versions alive.
+		clear(regions[lastIndex : lastIndex+len(metas)])
+		lastIndex += len(metas)
 		metas = metas[:0]
 		stats = stats[:0]
 		leaders = leaders[:0]
