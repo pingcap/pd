@@ -181,7 +181,7 @@ func (t *BoundaryCacheTerm) finish(token uint64, changes []boundaryChange, commi
 			if tokens == nil {
 				tokens = make(map[uint64]int64)
 				t.unknown[id] = tokens
-				t.unqueued.ReplaceOrInsert(id)
+				t.markForRefreshLocked(id)
 			}
 			tokens[token] = change.compared
 		}

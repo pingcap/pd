@@ -124,17 +124,19 @@ func TestPDBoundaryCacheLazyPages(t *testing.T) {
 	manager, pd, term := newBoundaryTestTerm(t)
 	client := pd.Client()
 	ctx := t.Context()
-	const badID = 1000
+	const badID = 10 + boundaryPageSize
 	var ops []clientv3.Op
-	for id := uint32(10); id < 10+boundaryPageSize; id++ {
+	for id := uint32(10); id < 10+2*boundaryPageSize; id++ {
 		ops = append(ops, boundaryTestPut(t, boundaryTestMeta(id, keyspacepb.KeyspaceState_DISABLED)))
-		if len(ops) == etcdutil.MaxEtcdTxnOps || id == 9+boundaryPageSize {
+		if len(ops) == etcdutil.MaxEtcdTxnOps || id == 9+2*boundaryPageSize {
 			_, err := client.Txn(ctx).Then(ops...).Commit()
 			require.NoError(t, err)
 			ops = ops[:0]
 		}
 	}
 	bad, err := client.Put(ctx, keypath.KeyspaceMetaPath(badID), "invalid proto")
+	require.NoError(t, err)
+	_, err = client.Txn(ctx).Then(boundaryTestPut(t, boundaryTestMeta(2001, keyspacepb.KeyspaceState_DISABLED))).Commit()
 	require.NoError(t, err)
 
 	var reads atomic.Int32
@@ -187,14 +189,90 @@ func TestPDBoundaryCacheLazyPages(t *testing.T) {
 	require.Eventually(t, func() bool {
 		term.mu.RLock()
 		defer term.mu.RUnlock()
-		return term.state == boundaryIdle && len(term.queued) == 0
+		return term.state == boundaryReady && len(term.queued) == 0
 	}, boundaryTestTimeout, time.Millisecond*10)
 	requireBoundaryIDs(t, manager, low, 1)
-	require.Never(t, func() bool { return reads.Load() != 2 }, 100*time.Millisecond, 10*time.Millisecond)
+	requireBoundaryIDs(t, manager, IDRange{Start: badID + 1, End: badID + 1}, badID+1)
+	requireBoundaryIDs(t, manager, IDRange{Start: 2000, End: 2001}, 2001, 2000)
+	require.Equal(t, int32(3), reads.Load())
+
+	badRange := IDRange{Start: badID, End: badID}
+	rawIDs, _, ready := manager.LookupBoundaryIDs(&badRange, nil, 10, coreconstant.Raw)
+	require.False(t, ready)
+	require.Empty(t, rawIDs)
+	_, txnIDs, ready := manager.LookupBoundaryIDs(nil, &badRange, 10, coreconstant.Raw)
+	require.False(t, ready, "the corrupt value cannot establish a boundary mode")
+	require.Empty(t, txnIDs)
+	require.Eventually(t, func() bool {
+		term.mu.RLock()
+		defer term.mu.RUnlock()
+		return term.queued[badID] != nil && term.queued[badID].at.After(time.Now())
+	}, boundaryTestTimeout, 10*time.Millisecond)
+	requireBoundaryIDs(t, manager, IDRange{Start: 2000, End: 2001}, 2001, 2000)
+
 	_, err = client.Txn(ctx).Then(boundaryTestPut(t, boundaryTestMeta(badID, keyspacepb.KeyspaceState_ARCHIVED))).Commit()
 	require.NoError(t, err)
-	requireBoundaryIDs(t, manager, high, 2000, badID)
-	require.Equal(t, int32(3), reads.Load())
+	requireBoundaryIDs(t, manager, badRange, badID)
+	require.Equal(t, int32(3), reads.Load(), "repair should use a point read, not restart the scan")
+
+	term.mu.Lock()
+	term.applyIfNewerLocked(boundaryRecord{id: badID, revision: bad.Header.Revision, unreadable: true})
+	term.mu.Unlock()
+	rawIDs, _, ready = manager.LookupBoundaryIDs(&badRange, nil, 10, coreconstant.Raw)
+	require.True(t, ready, "a stale unreadable observation must not hide a newer repair")
+	require.Equal(t, []uint32{badID}, rawIDs)
+}
+
+func TestPDBoundaryCachePageRetryBackoff(t *testing.T) {
+	manager, pd, term := newBoundaryTestTerm(t)
+	require.True(t, pd.TryPromoteSelf())
+	client := pd.Client()
+	ctx := t.Context()
+	const id = 42
+	path := keypath.KeyspaceMetaPrefix() + "unparseable"
+	_, err := client.Txn(ctx).Then(
+		boundaryTestPut(t, boundaryTestMeta(id, keyspacepb.KeyspaceState_ENABLED)),
+		clientv3.OpPut(path, "invalid proto"),
+	).Commit()
+	require.NoError(t, err)
+
+	var reads atomic.Int32
+	const hook = "github.com/tikv/pd/pkg/keyspace/beforeBoundaryPageRead"
+	require.NoError(t, failpoint.EnableCall(hook, func(string) { reads.Add(1) }))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
+	r := IDRange{Start: id, End: id}
+	_, _, ready := manager.LookupBoundaryIDs(&r, nil, 10, coreconstant.Raw)
+	require.False(t, ready)
+	require.Eventually(t, func() bool {
+		term.mu.RLock()
+		defer term.mu.RUnlock()
+		return reads.Load() == 1 && term.state == boundaryIdle
+	}, boundaryTestTimeout, 10*time.Millisecond)
+	term.mu.Lock()
+	retryAt := term.pageRetryAt
+	// Keep the cooldown active while the test issues new queries, even on a
+	// slow runner. Restore the original deadline before checking the worker.
+	term.pageRetryAt = time.Now().Add(boundaryTestTimeout)
+	term.mu.Unlock()
+	require.False(t, retryAt.IsZero())
+
+	_, err = client.Delete(ctx, path)
+	require.NoError(t, err)
+	for range 5 {
+		_, _, ready = manager.LookupBoundaryIDs(&r, nil, 10, coreconstant.Raw)
+		require.False(t, ready)
+	}
+	term.mu.Lock()
+	state := term.state
+	term.pageRetryAt = retryAt
+	term.mu.Unlock()
+	require.Equal(t, boundaryIdle, state, "queries during cooldown must not restart the scan")
+	require.Never(t, func() bool {
+		return reads.Load() > 1
+	}, max(0, time.Until(retryAt))+100*time.Millisecond, 10*time.Millisecond, "the deadline alone must not restart the scan")
+
+	requireBoundaryIDs(t, manager, r, id)
+	require.Equal(t, int32(2), reads.Load())
 }
 
 func TestPDBoundaryUnknownCreateRecovery(t *testing.T) {

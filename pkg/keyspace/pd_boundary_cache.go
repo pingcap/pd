@@ -16,7 +16,6 @@ package keyspace
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -41,6 +40,7 @@ import (
 
 const (
 	boundaryPageSize        = 256
+	boundaryPageBackoff     = time.Second
 	boundaryRefreshPerTurn  = 4
 	boundaryRefreshBackoff  = time.Second
 	boundaryRefreshTxnLimit = etcdutil.MaxEtcdTxnOps
@@ -70,19 +70,20 @@ type BoundaryCacheTerm struct {
 	mu           syncutil.RWMutex
 	state        boundaryLoadState
 	coveredUntil string
+	pageRetryAt  time.Time
 	index        boundaryIndex
 	revisions    map[uint32]int64
 	labeler      *labeler.RegionLabeler
 
-	// unsettled indexes the union of in-flight and unknown IDs. unqueued
-	// lets a query find IDs that still need a refresh without scanning past
-	// in-flight transactions or already queued IDs.
-	pending   map[uint32]int
-	unsettled *btree.BTreeG[uint32]
-	unknown   map[uint32]map[uint64]int64 // ID -> transaction sequence -> compared revision
-	unqueued  *btree.BTreeG[uint32]
-	refreshes *btree.BTreeG[*boundaryRefresh]
-	queued    map[uint32]*boundaryRefresh
+	// unsettled indexes in-flight writes, ambiguous writes, and unreadable
+	// records. unqueued indexes the IDs that need a refresh and are not queued.
+	pending    map[uint32]int
+	unsettled  *btree.BTreeG[uint32]
+	unknown    map[uint32]map[uint64]int64 // ID -> transaction sequence -> compared revision
+	unreadable map[uint32]int64            // ID -> unreadable record's mod revision
+	unqueued   *btree.BTreeG[uint32]
+	refreshes  *btree.BTreeG[*boundaryRefresh]
+	queued     map[uint32]*boundaryRefresh
 }
 
 type boundaryRefresh struct {
@@ -91,9 +92,10 @@ type boundaryRefresh struct {
 }
 
 type boundaryRecord struct {
-	id       uint32
-	mode     regionBoundType
-	revision int64
+	id         uint32
+	mode       regionBoundType
+	revision   int64
+	unreadable bool
 }
 
 // BeginBoundaryCacheTerm ensures the campaign has a cache and starts its idle worker.
@@ -140,6 +142,7 @@ func (manager *Manager) installBoundaryCacheTerm(ctx context.Context, lease *ele
 		pending:      make(map[uint32]int),
 		unsettled:    btree.NewOrderedG[uint32](2),
 		unknown:      make(map[uint32]map[uint64]int64),
+		unreadable:   make(map[uint32]int64),
 		unqueued:     btree.NewOrderedG[uint32](2),
 		refreshes: btree.NewG(2, func(a, b *boundaryRefresh) bool {
 			if a.at.Equal(b.at) {
@@ -168,7 +171,8 @@ func (t *BoundaryCacheTerm) Close() {
 	t.owner.boundaryTerm.CompareAndSwap(t, nil)
 	t.coveredUntil = ""
 	t.index, t.revisions, t.labeler = boundaryIndex{}, nil, nil
-	t.pending, t.unsettled, t.unknown, t.unqueued = nil, nil, nil, nil
+	t.pending, t.unsettled = nil, nil
+	t.unknown, t.unreadable, t.unqueued = nil, nil, nil
 	t.refreshes, t.queued = nil, nil
 	t.mu.Unlock()
 	t.cancel()
@@ -252,32 +256,36 @@ func (manager *Manager) LookupBoundaryIDs(raw, txn *IDRange, limit int, keyType 
 		term.mu.RUnlock()
 		return rawIDs, txnIDs, true
 	}
-	var unknown []uint32
+	var refreshIDs []uint32
 	for _, r := range [2]*IDRange{raw, txn} {
 		idsInBoundaryRange(term.unqueued, r, boundaryRefreshPerTurn, func(id uint32) {
-			unknown = append(unknown, id)
+			refreshIDs = append(refreshIDs, id)
 		})
 	}
-	start := !covered && term.state == boundaryIdle
+	start := !covered && term.canStartScanLocked()
 	term.mu.RUnlock()
-	if start || len(unknown) > 0 {
-		term.requestWork(raw, txn, start, unknown)
+	if start || len(refreshIDs) > 0 {
+		term.requestWork(raw, txn, start, refreshIDs)
 	}
 	return nil, nil, false
 }
 
-func (t *BoundaryCacheTerm) requestWork(raw, txn *IDRange, start bool, unknown []uint32) {
+func (t *BoundaryCacheTerm) canStartScanLocked() bool {
+	return t.state == boundaryIdle && !time.Now().Before(t.pageRetryAt)
+}
+
+func (t *BoundaryCacheTerm) requestWork(raw, txn *IDRange, start bool, refreshIDs []uint32) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !t.valid() {
 		return
 	}
-	wake := start && t.state == boundaryIdle && (!t.covered(raw) || !t.covered(txn))
+	wake := start && t.canStartScanLocked() && (!t.covered(raw) || !t.covered(txn))
 	if wake {
 		t.state = boundaryLoading
 	}
-	for _, id := range unknown {
-		if _, queued := t.queued[id]; !queued && len(t.unknown[id]) > 0 {
+	for _, id := range refreshIDs {
+		if _, queued := t.queued[id]; !queued && t.needsRefreshLocked(id) {
 			t.queueRefreshLocked(&boundaryRefresh{id: id, at: time.Now()})
 			wake = true
 		}
@@ -287,6 +295,17 @@ func (t *BoundaryCacheTerm) requestWork(raw, txn *IDRange, start bool, unknown [
 		case t.wake <- struct{}{}:
 		default:
 		}
+	}
+}
+
+func (t *BoundaryCacheTerm) needsRefreshLocked(id uint32) bool {
+	return len(t.unknown[id]) > 0 || t.unreadable[id] > 0
+}
+
+func (t *BoundaryCacheTerm) markForRefreshLocked(id uint32) {
+	t.unsettled.ReplaceOrInsert(id)
+	if _, queued := t.queued[id]; !queued {
+		t.unqueued.ReplaceOrInsert(id)
 	}
 }
 
@@ -363,6 +382,7 @@ func (t *BoundaryCacheTerm) loadPage() {
 		t.mu.Lock()
 		if t.valid() {
 			t.state = boundaryIdle
+			t.pageRetryAt = time.Now().Add(boundaryPageBackoff)
 		}
 		t.mu.Unlock()
 		if t.ctx.Err() == nil {
@@ -411,7 +431,9 @@ func decodeBoundaryPage(prefix string, resp *clientv3.GetResponse) ([]boundaryRe
 		}
 		meta, err := DecodeBoundaryMeta(string(entry.Value), id)
 		if err != nil {
-			return nil, fmt.Errorf("decode keyspace boundary %d: %w", id, err)
+			log.Warn("failed to decode keyspace boundary", zap.Uint32("keyspace-id", id), zap.Error(err))
+			records = append(records, boundaryRecord{id: id, revision: entry.ModRevision, unreadable: true})
+			continue
 		}
 		records = append(records, boundaryRecord{id: id, mode: boundaryMode(meta), revision: entry.ModRevision})
 	}
@@ -419,10 +441,18 @@ func decodeBoundaryPage(prefix string, resp *clientv3.GetResponse) ([]boundaryRe
 }
 
 func (t *BoundaryCacheTerm) applyIfNewerLocked(record boundaryRecord) {
-	if record.revision > t.revisions[record.id] {
-		t.revisions[record.id] = record.revision
-		t.index.set(record.id, record.mode)
+	id := record.id
+	if record.revision <= max(t.revisions[id], t.unreadable[id]) {
+		return
 	}
+	if record.unreadable {
+		t.unreadable[id] = record.revision
+		t.markForRefreshLocked(id)
+		return
+	}
+	delete(t.unreadable, id)
+	t.revisions[id] = record.revision
+	t.index.set(id, record.mode)
 }
 
 func (t *BoundaryCacheTerm) clearSupersededLocked(id uint32) {
@@ -435,16 +465,14 @@ func (t *BoundaryCacheTerm) clearSupersededLocked(id uint32) {
 }
 
 func (t *BoundaryCacheTerm) pruneUnsettledLocked(id uint32) {
-	if len(t.unknown[id]) != 0 {
+	if t.needsRefreshLocked(id) {
 		return
 	}
-	if _, exists := t.unknown[id]; exists {
-		delete(t.unknown, id)
-		t.unqueued.Delete(id)
-		if work, queued := t.queued[id]; queued {
-			t.refreshes.Delete(work)
-			delete(t.queued, id)
-		}
+	delete(t.unknown, id)
+	t.unqueued.Delete(id)
+	if work, queued := t.queued[id]; queued {
+		t.refreshes.Delete(work)
+		delete(t.queued, id)
 	}
 	if t.pending[id] == 0 {
 		t.unsettled.Delete(id)
@@ -478,8 +506,10 @@ func (t *BoundaryCacheTerm) refreshOne() bool {
 	if !t.valid() {
 		return false
 	}
-	if err == nil {
+	if err == nil || record.unreadable {
 		t.applyIfNewerLocked(record)
+	}
+	if err == nil {
 		for token := range tokens {
 			delete(t.unknown[work.id], token)
 		}
@@ -511,13 +541,13 @@ func (t *BoundaryCacheTerm) reloadUnknownKeyspace(id uint32, tokens map[uint64]i
 		entry := resp.Kvs[0]
 		meta, err := DecodeBoundaryMeta(string(entry.Value), id)
 		if err != nil {
-			return boundaryRecord{}, err
+			return boundaryRecord{id: id, revision: entry.ModRevision, unreadable: true}, err
 		}
 		return boundaryRecord{id: id, mode: boundaryMode(meta), revision: entry.ModRevision}, nil
 	}
 	record, err := read()
 	if err != nil {
-		return boundaryRecord{}, err
+		return record, err
 	}
 	var cancels []clientv3.Op
 	for token, compared := range tokens {
