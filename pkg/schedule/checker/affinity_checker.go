@@ -15,11 +15,6 @@
 package checker
 
 import (
-<<<<<<< HEAD
-	"bytes"
-=======
-	"container/list"
->>>>>>> 9602901bd3 (mcs: schedule against watched keyspace boundaries (#11705))
 	"context"
 	"slices"
 	"time"
@@ -409,8 +404,8 @@ func (c *AffinityChecker) checkAffinityMergeTarget(region, adjacent *core.Region
 
 // allowAffinityMerge enforces hard split boundaries without applying merge_option=deny.
 func (c *AffinityChecker) allowAffinityMerge(region, adjacent *core.RegionInfo) bool {
-	start, middle, end, ok := mergeKeyRange(region, adjacent)
-	return ok && allowMergeAcrossBoundaries(c.cluster, c.cluster.GetRegionLabeler(), start, middle, end)
+	start, end, ok := mergeKeyRange(region, adjacent)
+	return ok && allowMergeAcrossBoundaries(c.cluster, c.cluster.GetRegionLabeler(), start, end)
 }
 
 // Presence flags for tracking store locations

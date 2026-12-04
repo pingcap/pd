@@ -30,12 +30,7 @@ import (
 
 	"github.com/pingcap/log"
 
-<<<<<<< HEAD
-=======
-	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
-	"github.com/tikv/pd/pkg/core/storelimit"
->>>>>>> 9602901bd3 (mcs: schedule against watched keyspace boundaries (#11705))
 	"github.com/tikv/pd/pkg/errs"
 	sc "github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/schedulers"
