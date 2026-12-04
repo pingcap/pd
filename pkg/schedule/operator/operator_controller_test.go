@@ -1451,6 +1451,14 @@ func (suite *operatorControllerTestSuite) TestReplaceMergeOperatorPreservesNewOp
 		return cluster, controller, source, target
 	}
 
+	newUnsyncedPair := func(source, target *core.RegionInfo, kind OpKind) (*Operator, *Operator) {
+		opA := NewOperator("manual-merge", "test", source.GetID(), source.GetRegionEpoch(), kind, 10, TransferLeader{FromStore: 1, ToStore: 2})
+		opB := NewOperator("manual-merge", "test", target.GetID(), target.GetRegionEpoch(), kind, 10, TransferLeader{FromStore: 1, ToStore: 2})
+		opA.SetAdditionalInfo(string(RelatedMergeRegion), strconv.FormatUint(target.GetID(), 10))
+		opB.SetAdditionalInfo(string(RelatedMergeRegion), strconv.FormatUint(source.GetID(), 10))
+		return opA, opB
+	}
+
 	suite.Run("AddOperator replaces one side of merge pair", func() {
 		re := suite.Require()
 		cluster, controller, source, target := newSetup()
@@ -1596,29 +1604,27 @@ func (suite *operatorControllerTestSuite) TestReplaceMergeOperatorPreservesNewOp
 		re.Equal(uint64(0), controller.OperatorCount(OpMerge))
 	})
 
-	suite.Run("manual merge operators without Sync remain accepted and resist stale cleanup", func() {
+	suite.Run("unsynced manual pair is accepted in interleaved AddOperator batch", func() {
 		re := suite.Require()
 		cluster, controller, source, target := newSetup()
 		extra := suite.newRegionInfo(303, "3c", "3d", 10, 10, []uint64{305, 1}, []uint64{306, 2})
 		cluster.PutRegion(extra)
 
-		newUnsyncedPair := func(kind OpKind) (*Operator, *Operator) {
-			opA := NewOperator("manual-merge", "test", source.GetID(), source.GetRegionEpoch(), kind, 10, TransferLeader{FromStore: 1, ToStore: 2})
-			opB := NewOperator("manual-merge", "test", target.GetID(), target.GetRegionEpoch(), kind, 10, TransferLeader{FromStore: 1, ToStore: 2})
-			opA.SetAdditionalInfo(string(RelatedMergeRegion), strconv.FormatUint(target.GetID(), 10))
-			opB.SetAdditionalInfo(string(RelatedMergeRegion), strconv.FormatUint(source.GetID(), 10))
-			return opA, opB
-		}
-
-		// Batched AddOperator (including interleaved non-merge ops) accepts unsynced reciprocal pairs.
-		opA, opB := newUnsyncedPair(OpMerge)
+		opA, opB := newUnsyncedPair(source, target, OpMerge)
 		extraOp := NewOperator("extra-transfer", "test", extra.GetID(), extra.GetRegionEpoch(), OpLeader, 10, TransferLeader{FromStore: 1, ToStore: 2})
 		re.True(controller.AddOperator(opA, extraOp, opB))
 		re.Same(opA, controller.GetOperator(source.GetID()))
 		re.Same(opB, controller.GetOperator(target.GetID()))
-		re.True(controller.RemoveOperator(extraOp))
+		re.Same(extraOp, controller.GetOperator(extra.GetID()))
+	})
+
+	suite.Run("unsynced waiting pair resists stale cleanup and cancels partner on replacement", func() {
+		re := suite.Require()
+		_, controller, source, target := newSetup()
 
 		// Delayed cleanup from opA must not cancel a newer unsynced generation.
+		opA, opB := newUnsyncedPair(source, target, OpMerge)
+		re.True(controller.AddOperator(opA, opB))
 		re.True(controller.deleteOperatorWithoutBury(opA))
 		re.True(controller.deleteOperatorWithoutBury(opB))
 		re.True(opA.Cancel(AdminStop))
@@ -1627,7 +1633,7 @@ func (suite *operatorControllerTestSuite) TestReplaceMergeOperatorPreservesNewOp
 		controller.buryOperator(opB)
 
 		// AddWaitingOperator accepts unsynced reciprocal pairs and preserves them against stale cleanup.
-		waitA, waitB := newUnsyncedPair(OpMerge)
+		waitA, waitB := newUnsyncedPair(source, target, OpMerge)
 		re.Equal(2, controller.AddWaitingOperator(waitA, waitB))
 		re.Same(waitA, controller.GetOperator(source.GetID()))
 		re.Same(waitB, controller.GetOperator(target.GetID()))
@@ -1645,21 +1651,27 @@ func (suite *operatorControllerTestSuite) TestReplaceMergeOperatorPreservesNewOp
 		re.Nil(controller.GetOperator(source.GetID()))
 		re.Equal(CANCELED, waitA.Status())
 		re.Equal(REPLACED, waitB.Status())
-		re.True(controller.RemoveOperator(replacement))
 		re.Equal(uint64(0), controller.OperatorCount(OpMerge))
-		re.Equal(uint64(0), controller.OperatorCount(OpAdmin))
+	})
+
+	suite.Run("unsynced split pair resists stale cleanup and yields to higher priority split pair", func() {
+		re := suite.Require()
+		_, controller, source, target := newSetup()
+		staleA, staleB := newUnsyncedPair(source, target, OpMerge)
+		re.True(controller.AddOperator(staleA, staleB))
+		re.True(controller.RemoveOperator(staleA))
 
 		// Split AddOperator(splitA); AddOperator(splitB) without Sync pairs both operators,
 		// resists stale cleanup, and allows higher-priority split replacement.
-		splitA, splitB := newUnsyncedPair(OpMerge)
+		splitA, splitB := newUnsyncedPair(source, target, OpMerge)
 		re.True(controller.AddOperator(splitA))
 		re.True(controller.AddOperator(splitB))
-		controller.removeRelatedMergeOperator(waitA)
+		controller.removeRelatedMergeOperator(staleA)
 		re.Same(splitA, controller.GetOperator(source.GetID()))
 		re.Same(splitB, controller.GetOperator(target.GetID()))
 		re.Equal(uint64(2), controller.OperatorCount(OpMerge))
 
-		higherA, higherB := newUnsyncedPair(OpAdmin | OpMerge)
+		higherA, higherB := newUnsyncedPair(source, target, OpAdmin|OpMerge)
 		re.True(controller.AddOperator(higherA))
 		re.True(controller.AddOperator(higherB))
 		re.Same(higherA, controller.GetOperator(source.GetID()))
@@ -1674,13 +1686,18 @@ func (suite *operatorControllerTestSuite) TestReplaceMergeOperatorPreservesNewOp
 		re.Nil(controller.GetOperator(target.GetID()))
 		re.Equal(CANCELED, higherB.Status())
 		re.Equal(uint64(0), controller.OperatorCount(OpAdmin))
+	})
+
+	suite.Run("reverse-order higher priority unsynced split pair replaces complete pair", func() {
+		re := suite.Require()
+		_, controller, source, target := newSetup()
 
 		// Reverse-order higher-priority unsynced split replacement of a complete pair
 		// preserves both replacement operators because the existing pair's token is already claimed.
-		origA, origB := newUnsyncedPair(OpMerge)
+		origA, origB := newUnsyncedPair(source, target, OpMerge)
 		re.True(controller.AddOperator(origA))
 		re.True(controller.AddOperator(origB))
-		completeRevA, completeRevB := newUnsyncedPair(OpAdmin | OpMerge)
+		completeRevA, completeRevB := newUnsyncedPair(source, target, OpAdmin|OpMerge)
 		re.True(controller.AddOperator(completeRevB))
 		re.True(controller.AddOperator(completeRevA))
 		re.Same(completeRevA, controller.GetOperator(source.GetID()))
@@ -1693,12 +1710,17 @@ func (suite *operatorControllerTestSuite) TestReplaceMergeOperatorPreservesNewOp
 		re.Equal(CANCELED, completeRevB.Status())
 		re.Equal(uint64(0), controller.OperatorCount(OpMerge))
 		re.Equal(uint64(0), controller.OperatorCount(OpAdmin))
+	})
 
-		// Synced higher-priority pairs submitted in reverse order or interleaved with
-		// lower-priority unsynced split submissions always preserve both halves.
-		syncedOrphanA, _ := newUnsyncedPair(OpMerge)
+	suite.Run("reverse-order synced higher priority pair replaces unsynced orphan", func() {
+		re := suite.Require()
+		_, controller, source, target := newSetup()
+
+		// Synced higher-priority pairs submitted in reverse order after a lower-priority
+		// unsynced split submission preserve both halves.
+		syncedOrphanA, _ := newUnsyncedPair(source, target, OpMerge)
 		re.True(controller.AddOperator(syncedOrphanA))
-		syncedRevA, syncedRevB := newUnsyncedPair(OpAdmin | OpMerge)
+		syncedRevA, syncedRevB := newUnsyncedPair(source, target, OpAdmin|OpMerge)
 		syncedRevA.Sync(syncedRevB)
 		re.True(controller.AddOperator(syncedRevB))
 		re.True(controller.AddOperator(syncedRevA))
@@ -1711,9 +1733,16 @@ func (suite *operatorControllerTestSuite) TestReplaceMergeOperatorPreservesNewOp
 		re.Equal(CANCELED, syncedRevB.Status())
 		re.Equal(uint64(0), controller.OperatorCount(OpMerge))
 		re.Equal(uint64(0), controller.OperatorCount(OpAdmin))
+	})
 
-		lowA, lowB := newUnsyncedPair(OpMerge)
-		syncedHighA, syncedHighB := newUnsyncedPair(OpAdmin | OpMerge)
+	suite.Run("synced higher priority pair interleaved with lower priority unsynced split pair", func() {
+		re := suite.Require()
+		_, controller, source, target := newSetup()
+
+		// Synced higher-priority pairs interleaved with lower-priority unsynced split
+		// submissions preserve both halves.
+		lowA, lowB := newUnsyncedPair(source, target, OpMerge)
+		syncedHighA, syncedHighB := newUnsyncedPair(source, target, OpAdmin|OpMerge)
 		syncedHighA.Sync(syncedHighB)
 		re.True(controller.AddOperator(lowA))
 		re.True(controller.AddOperator(syncedHighA))
@@ -1730,10 +1759,14 @@ func (suite *operatorControllerTestSuite) TestReplaceMergeOperatorPreservesNewOp
 		re.Equal(CANCELED, syncedHighB.Status())
 		re.Equal(uint64(0), controller.OperatorCount(OpMerge))
 		re.Equal(uint64(0), controller.OperatorCount(OpAdmin))
+	})
 
-		// Legacy split-submitted reciprocal merge pair with different priorities shares
-		// one pair token so removing either half cancels its partner cleanly.
-		for _, removePassive := range []bool{true, false} {
+	// Legacy split-submitted reciprocal merge pair with different priorities shares
+	// one pair token so removing either half cancels its partner cleanly.
+	for _, removePassive := range []bool{true, false} {
+		suite.Run(fmt.Sprintf("legacy mixed-priority split pair cancels partner/remove passive %v", removePassive), func() {
+			re := suite.Require()
+			_, controller, source, target := newSetup()
 			step := MergeRegion{FromRegion: source.GetMeta(), ToRegion: target.GetMeta()}
 			active := NewOperator("manual-merge", "test", source.GetID(), source.GetRegionEpoch(), OpMerge, 10, step)
 			step.IsPassive = true
@@ -1754,16 +1787,21 @@ func (suite *operatorControllerTestSuite) TestReplaceMergeOperatorPreservesNewOp
 			re.Nil(controller.GetOperator(source.GetID()))
 			re.Nil(controller.GetOperator(target.GetID()))
 			re.Equal(uint64(0), controller.OperatorCount(OpMerge))
-		}
+		})
+	}
+
+	suite.Run("replacing lower-priority half of mixed-priority split pair cancels old partner", func() {
+		re := suite.Require()
+		_, controller, source, target := newSetup()
 
 		// Replacing the lower-priority half of a mixed-priority split pair with an even
 		// higher-priority operator must still cancel the old higher-priority partner
 		// instead of rebinding across mismatched priorities.
-		mixedActive, mixedPassive := newUnsyncedPair(OpMerge)
+		mixedActive, mixedPassive := newUnsyncedPair(source, target, OpMerge)
 		mixedPassive.SetPriorityLevel(mixedActive.GetPriorityLevel() + 1)
 		re.True(controller.AddOperator(mixedActive))
 		re.True(controller.AddOperator(mixedPassive))
-		urgentA, urgentB := newUnsyncedPair(OpAdmin | OpMerge)
+		urgentA, urgentB := newUnsyncedPair(source, target, OpAdmin|OpMerge)
 		re.True(controller.AddOperator(urgentA))
 		re.Equal(REPLACED, mixedActive.Status())
 		re.Equal(CANCELED, mixedPassive.Status())
@@ -1776,6 +1814,11 @@ func (suite *operatorControllerTestSuite) TestReplaceMergeOperatorPreservesNewOp
 		re.Equal(CANCELED, urgentB.Status())
 		re.Equal(uint64(0), controller.OperatorCount(OpMerge))
 		re.Equal(uint64(0), controller.OperatorCount(OpAdmin))
+	})
+
+	suite.Run("reversed-direction replacement does not rebind to old passive partner", func() {
+		re := suite.Require()
+		_, controller, source, target := newSetup()
 
 		// Reversed-direction replacement (B->A passive on source replacing A->B active on source)
 		// must NOT rebind to the old A->B passive on target even when priorities match.
@@ -1808,11 +1851,15 @@ func (suite *operatorControllerTestSuite) TestReplaceMergeOperatorPreservesNewOp
 		re.True(controller.RemoveOperator(baPassive))
 		re.Equal(CANCELED, baActive.Status())
 		re.Equal(uint64(0), controller.OperatorCount(OpMerge))
+	})
 
-		// Same-direction replacement of a mixed-priority split pair (in either initial
-		// submission order) must cancel the old higher-priority partner instead of
-		// cross-pairing it with the new attempt, so the new partner is admitted cleanly.
-		for _, oldPassiveFirst := range []bool{false, true} {
+	// Same-direction replacement of a mixed-priority split pair (in either initial
+	// submission order) must cancel the old higher-priority partner instead of
+	// cross-pairing it with the new attempt, so the new partner is admitted cleanly.
+	for _, oldPassiveFirst := range []bool{false, true} {
+		suite.Run(fmt.Sprintf("same-direction replacement of mixed-priority split pair/old passive first %v", oldPassiveFirst), func() {
+			re := suite.Require()
+			_, controller, source, target := newSetup()
 			oldStep := MergeRegion{FromRegion: source.GetMeta(), ToRegion: target.GetMeta()}
 			oldA := NewOperator("old", "test", source.GetID(), source.GetRegionEpoch(), OpMerge, 10, oldStep)
 			oldStep.IsPassive = true
@@ -1848,7 +1895,12 @@ func (suite *operatorControllerTestSuite) TestReplaceMergeOperatorPreservesNewOp
 			re.True(controller.RemoveOperator(newA))
 			re.Equal(CANCELED, newB.Status())
 			re.Equal(uint64(0), controller.OperatorCount(OpMerge))
-		}
+		})
+	}
+
+	suite.Run("opposite-direction split operator does not claim active merge token", func() {
+		re := suite.Require()
+		_, controller, source, target := newSetup()
 
 		// An incompatible opposite-direction split operator must not claim the initial
 		// token of an active merge half, so replacing it with the real partner preserves
@@ -1879,11 +1931,16 @@ func (suite *operatorControllerTestSuite) TestReplaceMergeOperatorPreservesNewOp
 		re.Equal(CANCELED, keepABPassive.Status())
 		re.Equal(uint64(0), controller.OperatorCount(OpMerge))
 		re.Equal(uint64(0), controller.OperatorCount(OpAdmin))
+	})
+
+	suite.Run("concurrent unsynced split AddOperator shares one token", func() {
+		re := suite.Require()
+		_, controller, source, target := newSetup()
 
 		// Concurrent split AddOperator(opA) and AddOperator(opB) without Sync must share one token
 		// so removing either half always cancels its partner.
 		for iter := range 50 {
-			concA, concB := newUnsyncedPair(OpMerge)
+			concA, concB := newUnsyncedPair(source, target, OpMerge)
 			ready := make(chan struct{})
 			wg := new(sync.WaitGroup)
 			var okA, okB bool
@@ -1911,11 +1968,16 @@ func (suite *operatorControllerTestSuite) TestReplaceMergeOperatorPreservesNewOp
 			re.Nil(controller.GetOperator(target.GetID()))
 			re.Equal(uint64(0), controller.OperatorCount(OpMerge))
 		}
+	})
+
+	suite.Run("concurrent ensureMergePair pairs unsynced source with exactly one partner", func() {
+		re := suite.Require()
+		_, _, source, target := newSetup()
 
 		// Concurrent ensureMergePair calls racing on the same unsynced source must
 		// pair with exactly one partner without racing or leaving a broken token.
 		for range 50 {
-			sharedA, partner1 := newUnsyncedPair(OpMerge)
+			sharedA, partner1 := newUnsyncedPair(source, target, OpMerge)
 			partner2 := NewOperator("manual-merge", "test", target.GetID(), target.GetRegionEpoch(), OpMerge, 10, TransferLeader{FromStore: 1, ToStore: 2})
 			partner2.SetAdditionalInfo(string(RelatedMergeRegion), strconv.FormatUint(source.GetID(), 10))
 			start := make(chan struct{})
