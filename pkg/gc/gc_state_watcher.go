@@ -485,8 +485,8 @@ func (m *GCStateManager) terminateGCStateWatcher(
 	m.terminateGCStateWatcherLocked(watcher, cause, reason)
 }
 
-// Metadata changes only publish removals; live upserts come from successful
-// safe-point updates.
+// publishGCStateRemovals evicts cached safe points before notifying watchers
+// about keyspaces removed from the enabled index.
 func (m *GCStateManager) publishGCStateRemovals(generation *gcStateGeneration, ids []uint32) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -494,6 +494,7 @@ func (m *GCStateManager) publishGCStateRemovals(generation *gcStateGeneration, i
 		return
 	}
 	for _, id := range ids {
+		m.gcStateCache.remove(id)
 		m.publishGCStateChangeLocked(NewGCStateRemoved(id))
 	}
 }
