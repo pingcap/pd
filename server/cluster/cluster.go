@@ -215,6 +215,12 @@ type RaftCluster struct {
 
 	stopGCStateManager       func()
 	resetSchedulingCacheFunc func(context.Context) error
+	// Keep remote invalidation pending independently of unsafe recovery's stage.
+	// Separate versions prevent an in-flight reset from acknowledging a newer one.
+	schedulingCacheResetVersion   atomic.Uint64
+	schedulingCacheResetCompleted atomic.Uint64
+	// Serialize remote resets without making recovery wait on network I/O.
+	schedulingCacheResetMu syncutil.Mutex
 
 	// onStoreBuried is an optional callback invoked (at least once) with a store's
 	// ID right after it's buried, for cleanup that only the owning package can do
@@ -546,8 +552,9 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 	checkSchedulingDuration := time.Since(checkSchedulingStart)
 	log.Info("check scheduling service completed", zap.Duration("cost", checkSchedulingDuration))
 	backgroundJobsStart := time.Now()
-	c.wg.Add(11)
+	c.wg.Add(12)
 	go c.runServiceCheckJob()
+	go c.runSchedulingCacheResetJob()
 	go c.runMetricsCollectionJob()
 	go c.runNodeStateCheckJob()
 	go c.syncRegions()
@@ -3103,18 +3110,76 @@ func (c *RaftCluster) SetResetSchedulingCacheFunc(fn func(context.Context) error
 	c.resetSchedulingCacheFunc = fn
 }
 
+// ResetRegionCache clears the local cache and requests independent scheduling
+// cache invalidation. A separate job retries only the remote operation,
+// outside the recovery lock, while scheduling responses remain halted.
+func (c *RaftCluster) ResetRegionCache() {
+	c.schedulingController.ResetRegionCache()
+	if c.IsServiceIndependent(constant.SchedulingServiceName) {
+		c.schedulingCacheResetVersion.Add(1)
+	}
+}
+
 // ResetPreparedAndResetRegionCache atomically pauses local scheduling and
 // clears the local region cache. It also resets the active scheduling service
 // when scheduling runs independently.
 func (c *RaftCluster) ResetPreparedAndResetRegionCache(ctx context.Context) error {
 	c.ResetRegionCache()
+	return c.resetSchedulingCache(ctx)
+}
+
+// IsSchedulingCacheResetPending reports whether responses from the independent
+// scheduling service must wait for its cache invalidation to be acknowledged.
+func (c *RaftCluster) IsSchedulingCacheResetPending() bool {
+	return c.schedulingCacheResetCompleted.Load() < c.schedulingCacheResetVersion.Load() &&
+		c.IsServiceIndependent(constant.SchedulingServiceName)
+}
+
+func (c *RaftCluster) runSchedulingCacheResetJob() {
+	defer logutil.LogPanic()
+	defer c.wg.Done()
+
+	ticker := time.NewTicker(schedulingServiceCheckInterval)
+	defer ticker.Stop()
+	for {
+		if c.IsSchedulingCacheResetPending() && c.schedulingCacheResetMu.TryLock() {
+			ctx, cancel := context.WithTimeout(c.ctx, schedulingServiceCheckInterval)
+			if err := c.resetSchedulingCacheLocked(ctx); err != nil {
+				log.Warn("failed to reset scheduling service cache", zap.Error(err))
+			}
+			cancel()
+			c.schedulingCacheResetMu.Unlock()
+		}
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (c *RaftCluster) resetSchedulingCache(ctx context.Context) error {
+	c.schedulingCacheResetMu.Lock()
+	defer c.schedulingCacheResetMu.Unlock()
+	return c.resetSchedulingCacheLocked(ctx)
+}
+
+func (c *RaftCluster) resetSchedulingCacheLocked(ctx context.Context) error {
+	version := c.schedulingCacheResetVersion.Load()
+	if c.schedulingCacheResetCompleted.Load() >= version {
+		return nil
+	}
 	if !c.IsServiceIndependent(constant.SchedulingServiceName) {
 		return nil
 	}
 	if c.resetSchedulingCacheFunc == nil {
 		return errs.ErrNotFoundSchedulingPrimary.FastGenByArgs()
 	}
-	return c.resetSchedulingCacheFunc(ctx)
+	if err := c.resetSchedulingCacheFunc(ctx); err != nil {
+		return err
+	}
+	c.schedulingCacheResetCompleted.Store(version)
+	return nil
 }
 
 // SetServiceIndependent sets the service to be independent.

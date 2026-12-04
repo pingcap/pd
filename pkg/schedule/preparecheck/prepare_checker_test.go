@@ -234,7 +234,7 @@ func TestStorePreparationPreservesStoreStates(t *testing.T) {
 	}
 }
 
-func TestResetPreparedWithStaleRemovingStoreReport(t *testing.T) {
+func TestResetPreparedWithStaleStoreReport(t *testing.T) {
 	for _, state := range []metapb.NodeState{
 		metapb.NodeState_Preparing,
 		metapb.NodeState_Serving,
@@ -277,7 +277,11 @@ func TestResetPreparedWithStaleRemovingStoreReport(t *testing.T) {
 				re.Empty(cluster.GetRangeHoles())
 				re.Equal(1, cluster.GetStoreRegionCount(2))
 				re.Equal(uint32(2), cluster.GetStore(2).GetStoreStats().GetRegionCount())
-				re.Equal(state == metapb.NodeState_Removing, checker.Check(cluster))
+				// Relax full scheduling readiness without changing the original
+				// Preparing/Serving store-preparation threshold.
+				re.Equal(state == metapb.NodeState_Removing,
+					areStoreRegionsCollected(cluster, core.CollectFactor, false))
+				re.Equal(state == metapb.NodeState_Removing || disconnected, checker.Check(cluster))
 			})
 		}
 	}

@@ -154,10 +154,12 @@ func areStoreRegionsCollected(c *core.BasicCluster, factor float64, includeRemov
 		}
 		storeID := store.GetID()
 		collected := c.GetNotFromStorageRegionsCntByStore(storeID)
-		// Removing stores can stop reporting while their peers are removed.
-		// Check their current membership rather than an obsolete reported count.
+		// Unavailable stores can retain obsolete counts while their peers are
+		// removed. Full scheduling readiness uses their current membership;
+		// the original store-preparation threshold still uses reported counts.
+		useReportedCount := !store.IsRemoving() && (!includeRemoving || !store.IsDisconnected())
 		if float64(collected) < float64(c.GetStoreRegionCount(storeID))*factor ||
-			(!store.IsRemoving() && float64(collected) < float64(store.GetStoreStats().GetRegionCount())*factor) {
+			(useReportedCount && float64(collected) < float64(store.GetStoreStats().GetRegionCount())*factor) {
 			return false
 		}
 	}

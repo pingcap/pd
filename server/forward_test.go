@@ -15,6 +15,8 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"io"
 	"testing"
 
@@ -25,6 +27,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/server/cluster"
 	"github.com/tikv/pd/server/config"
@@ -65,6 +68,35 @@ func TestForwardSchedulingHeartbeatChangeSplit(t *testing.T) {
 			re.Equal(testCase.changeSplit, forwarded.GetChangeSplit())
 		})
 	}
+}
+
+func TestForwardSchedulingHeartbeatWaitsForCacheReset(t *testing.T) {
+	re := require.New(t)
+	rc := cluster.NewRaftCluster(t.Context(), nil, core.NewBasicCluster(), storage.NewStorageWithMemoryBackend(), nil, nil, nil, nil)
+	re.NoError(rc.InitCluster(nil, config.NewPersistOptions(config.NewConfig()), nil, nil))
+	rc.SetServiceIndependent(constant.SchedulingServiceName)
+	fail := true
+	rc.SetResetSchedulingCacheFunc(func(context.Context) error {
+		if fail {
+			return errors.New("scheduling service unavailable")
+		}
+		return nil
+	})
+	re.Error(rc.ResetPreparedAndResetRegionCache(t.Context()))
+	re.False(rc.IsSchedulingHalted(), "only remote responses should wait for cache invalidation")
+	response := &schedulingpb.RegionHeartbeatResponse{RegionId: 2}
+	forward := func() []*pdpb.RegionHeartbeatResponse {
+		source := &testSchedulingHeartbeatClient{response: response}
+		destination := &testPDHeartbeatServer{}
+		errCh := make(chan error, 1)
+		forwardRegionHeartbeatToScheduling(rc, source, &heartbeatServer{stream: destination}, errCh)
+		re.ErrorIs(<-errCh, io.EOF)
+		return destination.responses
+	}
+	re.Empty(forward())
+	fail = false
+	re.NoError(rc.ResetPreparedAndResetRegionCache(t.Context()))
+	re.Len(forward(), 1)
 }
 
 type testSchedulingHeartbeatClient struct {
