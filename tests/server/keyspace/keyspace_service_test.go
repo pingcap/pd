@@ -71,7 +71,19 @@ func (suite *keyspaceTestSuite) TestWatchKeyspacesCancellation() {
 				}
 			}
 			if mode == "server" {
-				suite.cancel()
+				closed := make(chan struct{})
+				go func() {
+					suite.server.GetServer().Close()
+					close(closed)
+				}()
+				select {
+				case <-closed:
+				case <-time.After(5 * time.Second):
+					cancel()
+					re.FailNow("server close blocked on keyspace watch")
+				}
+				re.NoError(service.Context().Err(), "server close must leave the parent context live")
+				re.NoError(ctx.Err(), "server close must stop the watch without client cancellation")
 			} else {
 				cancel()
 			}
