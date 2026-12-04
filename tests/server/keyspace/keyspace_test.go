@@ -15,9 +15,13 @@
 package keyspace
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"strconv"
 	"testing"
 	"time"
@@ -265,6 +269,31 @@ func TestProtectedKeyspace(t *testing.T) {
 			mutations := makeMutations()
 			_, err = manager.UpdateKeyspaceConfig(c.protectedKeyspaceName, mutations)
 			re.NoError(err)
+
+			if c.protectedKeyspaceName == constant.SystemKeyspaceName {
+				groupID := "etcd-group-0"
+				payload, err := json.Marshal(map[string]any{
+					"config": map[string]string{keyspace.MetaServiceGroupIDKey: groupID},
+				})
+				re.NoError(err)
+				req, err := http.NewRequest(
+					http.MethodPatch,
+					server.GetAddr()+"/pd/api/v2/keyspaces/"+c.protectedKeyspaceName+"/config",
+					bytes.NewReader(payload),
+				)
+				re.NoError(err)
+				resp, err := tests.TestDialClient.Do(req)
+				re.NoError(err)
+				body, err := io.ReadAll(resp.Body)
+				re.NoError(err)
+				re.NoError(resp.Body.Close())
+				re.Equal(http.StatusBadRequest, resp.StatusCode, string(body))
+				re.Contains(string(body), "system keyspace cannot be assigned to a meta-service group")
+
+				meta, err = manager.LoadKeyspace(c.protectedKeyspaceName)
+				re.NoError(err)
+				re.NotContains(meta.GetConfig(), keyspace.MetaServiceGroupIDKey)
+			}
 		})
 	}
 }

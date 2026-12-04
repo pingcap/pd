@@ -369,7 +369,8 @@ func keyspaceConfigErrorStatus(err error) int {
 		return http.StatusConflict
 	case goerrors.Is(err, errs.ErrKeyspaceGCConfigInvalid), goerrors.Is(err, errs.ErrKeyspaceGCModeMismatch),
 		goerrors.Is(err, errs.ErrKeyspaceGCModeImmutable), goerrors.Is(err, errs.ErrKeyspaceLegacyGCConfigUnsupported),
-		goerrors.Is(err, errs.ErrUnknownMetaServiceGroup), goerrors.Is(err, errs.ErrMetaServiceGroupDisabled):
+		goerrors.Is(err, errs.ErrUnknownMetaServiceGroup), goerrors.Is(err, errs.ErrMetaServiceGroupDisabled),
+		goerrors.Is(err, errs.ErrSystemKeyspaceMetaServiceGroup):
 		return http.StatusBadRequest
 	default:
 		return http.StatusInternalServerError
