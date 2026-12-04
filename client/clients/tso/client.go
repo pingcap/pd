@@ -170,6 +170,11 @@ func (c *Cli) Close() {
 	log.Info("[tso] tso client is closed")
 }
 
+// IsClosed reports whether the TSO client has been canceled.
+func (c *Cli) IsClosed() bool {
+	return c.ctx.Err() != nil
+}
+
 // scheduleUpdateTSOConnectionCtxs schedules the update of the TSO connection contexts.
 func (c *Cli) scheduleUpdateTSOConnectionCtxs() {
 	select {

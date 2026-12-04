@@ -47,12 +47,12 @@ func isTSOLeaderOrStreamError(err error) bool {
 	return errs.IsLeaderChange(err) || errs.ErrClientTSOStreamClosed.Equal(err)
 }
 
-// retryAsyncTSO retries after the first failed completion. A skipped or retryable
-// dispatch counts as a round and preserves the previous completion error.
+// retryAsyncTSO retries after the first failed completion. An unavailable or
+// replaced TSO client uses a round and preserves the previous completion error.
 func retryAsyncTSO(
 	ctx context.Context,
 	lastErr error,
-	dispatch func(context.Context) (tso.TSFuture, bool),
+	redispatch func(context.Context) (int64, int64, bool, error),
 ) (physical int64, logical int64, err error) {
 	backoff := retry.InitialBackoffer(sd.UpdateMemberBackOffBaseTime, sd.UpdateMemberMaxBackoffTime, 0)
 	attempts := 0 // includes the initial completion
@@ -69,19 +69,18 @@ func retryAsyncTSO(
 			// so it waits before dispatching the first retry.
 			return lastErr
 		}
-		future, dispatchRetryable := dispatch(ctx)
-		if future == nil {
-			return lastErr
-		}
-		var waitErr error
-		physical, logical, waitErr = future.Wait()
-		if waitErr == nil {
+		var (
+			waitErr  error
+			tryAgain bool
+		)
+		physical, logical, tryAgain, waitErr = redispatch(ctx)
+		if waitErr == nil && !tryAgain {
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
 			return errors.WithStack(err)
 		}
-		if dispatchRetryable {
+		if tryAgain {
 			return lastErr
 		}
 		lastErr = waitErr

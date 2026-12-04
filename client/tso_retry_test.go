@@ -17,6 +17,7 @@ package pd
 import (
 	"context"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -29,6 +30,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/client/clients/tso"
@@ -44,12 +46,12 @@ func TestAsyncTSORetryBackoff(t *testing.T) {
 		lastErr := status.Error(codes.Unknown, "not primary")
 		var intervals []time.Duration
 		lastAttempt := time.Now()
-		_, _, err := retryAsyncTSO(ctx, firstErr, func(requestCtx context.Context) (tso.TSFuture, bool) {
+		_, _, err := retryAsyncTSO(ctx, firstErr, func(requestCtx context.Context) (int64, int64, bool, error) {
 			require.Equal(t, ctx, requestCtx)
 			now := time.Now()
 			intervals = append(intervals, now.Sub(lastAttempt))
 			lastAttempt = now
-			return tso.NewRequestFastFail(lastErr), false
+			return 0, 0, false, lastErr
 		})
 		require.ErrorIs(t, err, lastErr)
 		require.Len(t, intervals, 15)
@@ -67,18 +69,19 @@ func TestAsyncTSORetryStopsOnOtherErrors(t *testing.T) {
 			status.Error(codes.Unknown, "unrelated server error"),
 			status.Error(codes.FailedPrecondition, errs.MismatchCalleeIDErr),
 			status.Error(codes.DeadlineExceeded, "upstream timed out"),
+			status.Error(codes.Canceled, "upstream canceled"),
 		} {
 			rounds := 0
-			_, _, err := retryAsyncTSO(t.Context(), wantErr, func(context.Context) (tso.TSFuture, bool) {
+			_, _, err := retryAsyncTSO(t.Context(), wantErr, func(context.Context) (int64, int64, bool, error) {
 				rounds++
-				return tso.NewRequestFastFail(wantErr), false
+				return 0, 0, false, wantErr
 			})
 			require.ErrorIs(t, err, wantErr)
 			require.Zero(t, rounds)
 
-			_, _, err = retryAsyncTSO(t.Context(), errs.ErrClientTSOStreamClosed, func(context.Context) (tso.TSFuture, bool) {
+			_, _, err = retryAsyncTSO(t.Context(), errs.ErrClientTSOStreamClosed, func(context.Context) (int64, int64, bool, error) {
 				rounds++
-				return tso.NewRequestFastFail(wantErr), false
+				return 0, 0, false, wantErr
 			})
 			require.ErrorIs(t, err, wantErr)
 			require.Equal(t, 1, rounds)
@@ -95,9 +98,9 @@ func TestAsyncTSORetryCancellation(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 				cancel()
 			}()
-			_, _, err := retryAsyncTSO(ctx, errs.ErrClientTSOStreamClosed, func(context.Context) (tso.TSFuture, bool) {
+			_, _, err := retryAsyncTSO(ctx, errs.ErrClientTSOStreamClosed, func(context.Context) (int64, int64, bool, error) {
 				t.Fatal("dispatched a retry after cancellation")
-				return nil, false
+				return 0, 0, false, nil
 			})
 			require.ErrorIs(t, err, context.Canceled)
 		})
@@ -131,9 +134,10 @@ func (d *tsoRetryTestDiscovery) GetOrCreateGRPCConn(string) (*grpc.ClientConn, e
 
 type tsoRetryTestServer struct {
 	pdpb.UnimplementedPDServer
-	firstErr error
-	received chan struct{}
-	requests atomic.Int32
+	firstErr       error
+	received       chan struct{}
+	blockAfterFail bool
+	requests       atomic.Int32
 }
 
 func (s *tsoRetryTestServer) Tso(stream pdpb.PD_TsoServer) error {
@@ -142,9 +146,13 @@ func (s *tsoRetryTestServer) Tso(stream pdpb.PD_TsoServer) error {
 		if err != nil {
 			return err
 		}
-		if s.requests.Add(1) == 1 {
+		if s.requests.Add(1) == 1 && s.received != nil {
 			close(s.received)
 			return s.firstErr
+		}
+		if s.blockAfterFail {
+			<-stream.Context().Done()
+			return stream.Context().Err()
 		}
 		if err := stream.Send(&pdpb.TsoResponse{
 			Count:     req.GetCount(),
@@ -153,6 +161,29 @@ func (s *tsoRetryTestServer) Tso(stream pdpb.PD_TsoServer) error {
 			return err
 		}
 	}
+}
+
+func newTSORetryTestClient(t *testing.T, ctx context.Context, server *tsoRetryTestServer) (*tso.Cli, func()) {
+	t.Helper()
+	grpcServer := grpc.NewServer()
+	pdpb.RegisterPDServer(grpcServer, server)
+	listener := bufconn.Listen(1024 * 1024)
+	t.Cleanup(grpcServer.Stop)
+	go func() { _ = grpcServer.Serve(listener) }()
+
+	conn, err := grpc.NewClient("passthrough:///tso",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		}))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	discovery := &tsoRetryTestDiscovery{ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil), conn: conn}
+	cli := tso.NewClient(ctx, opt.NewOption(), discovery, &tso.PDStreamBuilderFactory{})
+	cli.Setup()
+	closeClient := sync.OnceFunc(cli.Close)
+	t.Cleanup(closeClient)
+	return cli, closeClient
 }
 
 func TestGetTSAsyncRetriesFailedStream(t *testing.T) {
@@ -165,26 +196,9 @@ func TestGetTSAsyncRetriesFailedStream(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := &tsoRetryTestServer{firstErr: tc.err, received: make(chan struct{})}
-			grpcServer := grpc.NewServer()
-			pdpb.RegisterPDServer(grpcServer, server)
-			listener := bufconn.Listen(1024 * 1024)
-			t.Cleanup(grpcServer.Stop)
-			go func() { _ = grpcServer.Serve(listener) }()
-
-			conn, err := grpc.NewClient("passthrough:///tso",
-				grpc.WithTransportCredentials(insecure.NewCredentials()),
-				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-					return listener.DialContext(ctx)
-				}))
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, conn.Close()) })
-			discovery := &tsoRetryTestDiscovery{ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil), conn: conn}
-			options := opt.NewOption()
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			cli := tso.NewClient(ctx, options, discovery, &tso.PDStreamBuilderFactory{})
-			cli.Setup()
-			defer cli.Close()
+			cli, _ := newTSORetryTestClient(t, ctx, server)
 			inner := &innerClient{ctx: ctx}
 			inner.tsoClient = cli
 			c := &client{inner: inner}
@@ -200,6 +214,72 @@ func TestGetTSAsyncRetriesFailedStream(t *testing.T) {
 			require.Equal(t, int64(100), physical)
 			require.Equal(t, int64(1), logical)
 			require.Equal(t, int32(2), server.requests.Load())
+		})
+	}
+}
+
+func TestGetTSAsyncRetriesReplacedClient(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		hook         string
+		cancelCaller bool
+		closePD      bool
+	}{
+		{name: "before-dispatch", hook: "beforeRedispatchTSORequest"},
+		{name: "after-enqueue", hook: "afterDispatchTSORequest"},
+		{name: "caller-canceled", hook: "afterDispatchTSORequest", cancelCaller: true},
+		{name: "pd-client-closed", hook: "afterDispatchTSORequest", closePD: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientCtx, cancelClient := context.WithCancel(t.Context())
+			defer cancelClient()
+			requestCtx, cancelRequest := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancelRequest()
+			oldServer := &tsoRetryTestServer{
+				firstErr:       status.Error(codes.Unknown, "not leader"),
+				received:       make(chan struct{}),
+				blockAfterFail: true,
+			}
+			newServer := &tsoRetryTestServer{}
+			oldClient, closeOldClient := newTSORetryTestClient(t, clientCtx, oldServer)
+			newClient, _ := newTSORetryTestClient(t, clientCtx, newServer)
+			inner := &innerClient{ctx: clientCtx}
+			inner.tsoClient = oldClient
+			c := &client{inner: inner}
+
+			// Enable the hook after the first dispatch so it only interrupts a retry.
+			future := c.GetTSAsync(requestCtx)
+			hook := "github.com/tikv/pd/client/" + tc.hook
+			replaced := false
+			require.NoError(t, failpoint.EnableCall(hook, func(ctx context.Context) {
+				if replaced || ctx != requestCtx {
+					return
+				}
+				replaced = true
+				if tc.cancelCaller {
+					cancelRequest()
+				}
+				if tc.closePD {
+					cancelClient()
+				}
+				inner.Lock()
+				inner.tsoClient = newClient
+				closeOldClient()
+				inner.Unlock()
+			}))
+			t.Cleanup(func() { require.NoError(t, failpoint.Disable(hook)) })
+
+			physical, logical, err := future.Wait()
+			require.True(t, replaced, "the client must be replaced during a retry")
+			if tc.cancelCaller || tc.closePD {
+				require.ErrorIs(t, err, context.Canceled)
+				require.Zero(t, newServer.requests.Load())
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, int64(100), physical)
+				require.Equal(t, int64(1), logical)
+				require.Equal(t, int32(1), newServer.requests.Load())
+			}
 		})
 	}
 }

@@ -17,6 +17,7 @@ package pd
 import (
 	"context"
 	"crypto/tls"
+	goerrors "errors"
 	"sync"
 	"time"
 
@@ -459,25 +460,36 @@ func dispatchTSOAttempt(ctx context.Context, cli *tso.Cli, req *tso.Request) (*t
 	return req, retryable, err
 }
 
-// redispatchTSORequest makes one dispatch attempt. It returns nil while the service mode
-// is changing or its TSO client is unavailable, so Wait can back off with the caller's context.
-func (c *innerClient) redispatchTSORequest(ctx context.Context) (tso.TSFuture, bool) {
+// redispatchTSORequest dispatches and waits for one fresh request. It asks the
+// future to try again if the current TSO client is unavailable or replaced.
+func (c *innerClient) redispatchTSORequest(ctx context.Context) (physical, logical int64, tryAgain bool, err error) {
 	if err := c.ctx.Err(); err != nil {
-		return tso.NewRequestFastFail(errors.WithStack(err)), false
+		return 0, 0, false, errors.WithStack(err)
 	}
 	// Mode switching holds the write lock during discovery and setup. Do not wait for it here.
 	if !c.TryRLock() {
-		return nil, true
+		return 0, 0, true, nil
 	}
 	cli := c.tsoClient
 	c.RUnlock()
 	if cli == nil {
-		return nil, true
+		return 0, 0, true, nil
 	}
-	req, retryable, err := dispatchTSOAttempt(ctx, cli, nil)
-	if err != nil {
+	failpoint.InjectCall("beforeRedispatchTSORequest", ctx)
+	req, dispatchRetryable, dispatchErr := dispatchTSOAttempt(ctx, cli, nil)
+	if dispatchErr != nil {
 		// Dispatch did not transfer completion ownership to the dispatcher.
-		req.TryDone(err)
+		req.TryDone(dispatchErr)
 	}
-	return req, retryable
+	physical, logical, err = req.Wait()
+	if err == nil {
+		return physical, logical, false, nil
+	}
+	// The attempt can be canceled by replacing this TSO client, before or after
+	// enqueueing. A cancellation from a still-active client is a terminal error.
+	replaced := cli.IsClosed() && (goerrors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled)
+	if closeErr := c.ctx.Err(); closeErr != nil {
+		return 0, 0, false, errors.WithStack(closeErr)
+	}
+	return 0, 0, dispatchRetryable || replaced, err
 }
