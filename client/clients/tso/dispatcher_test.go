@@ -497,7 +497,7 @@ func TestTSOReconnectSkipsRedundantDiscovery(t *testing.T) {
 				require.True(t, client.conCtxMgr.Store(ctx, cancel, mockStreamURL, stream))
 				builds = 0
 			}
-			require.NoError(t, client.tryConnectToTSO(client.ctx, time.Now().Add(client.option.Timeout)))
+			require.NoError(t, client.tryConnectToTSO(client.ctx, new(time.Time)))
 			require.Zero(t, svc.scheduleCount.Load(), "successful reconnect must not queue another membership RPC")
 			require.Equal(t, 1, client.conCtxMgr.Size())
 			expected := 1
@@ -521,7 +521,7 @@ func TestTSOReconnectFailureRefreshesBeforeBackoff(t *testing.T) {
 	client := newRecoveryTestClient(t, opt.NewOption(), svc, builder)
 	client.leaderURL.Store(mockStreamURL)
 	svc.onSchedule = client.cancel
-	require.ErrorIs(t, client.tryConnectToTSO(client.ctx, time.Now().Add(client.option.Timeout)), errConnect)
+	require.ErrorIs(t, client.tryConnectToTSO(client.ctx, new(time.Time)), errConnect)
 	require.Equal(t, int32(1), svc.scheduleCount.Load())
 	require.Equal(t, 1, builds)
 }
@@ -655,7 +655,7 @@ func TestTSOReconnectForwardingBudget(t *testing.T) {
 				}
 			}
 
-			err := client.tryConnectToTSO(client.ctx, time.Now().Add(client.option.Timeout))
+			err := client.tryConnectToTSO(client.ctx, new(time.Time))
 			if tt.canceled {
 				require.Equal(t, codes.Canceled, status.Code(err))
 				require.Zero(t, client.conCtxMgr.Size(), "active cancellation must not trigger forwarding")
@@ -823,7 +823,7 @@ func TestTSOLeaderChangeCancelsObsoleteBuild(t *testing.T) {
 	client = newRecoveryTestClient(t, opt.NewOption(), svc, builder)
 	client.leaderURL.Store("old-leader")
 	finished := make(chan error, 1)
-	go func() { finished <- client.tryConnectToTSO(client.ctx, time.Now().Add(client.option.Timeout)) }()
+	go func() { finished <- client.tryConnectToTSO(client.ctx, new(time.Time)) }()
 	var obsolete context.Context
 	select {
 	case obsolete = <-started:
@@ -1116,7 +1116,7 @@ func TestDispatcherUsesPublishedStreamDuringRecovery(t *testing.T) {
 			var client *Cli
 			publish := func() error {
 				if !tt.forwarded && !tt.blockedBuild {
-					return client.tryConnectToTSO(client.ctx, time.Now().Add(client.option.Timeout))
+					return client.tryConnectToTSO(client.ctx, new(time.Time))
 				}
 				ctx, cancel := context.WithCancel(client.ctx)
 				url := "leader"
@@ -1464,7 +1464,6 @@ func TestDispatcherStreamRecoveryTimeout(t *testing.T) {
 		nilConn  bool
 		switches int
 	}{
-		{name: "blocked-lookup"},
 		{name: "superseded-lookups", switches: 2 * constants.MaxRetryTimes},
 		{name: "superseded-nil-lookups", nilConn: true, switches: 2 * constants.MaxRetryTimes},
 	} {
@@ -1526,6 +1525,118 @@ func TestDispatcherStreamRecoveryTimeout(t *testing.T) {
 			require.NoError(t, err)
 			require.Positive(t, physical)
 			require.NoError(t, client.conCtxMgr.GetConnectionCtx("leader-ready").Ctx.Err())
+		})
+	}
+}
+
+func TestTSORecoveryAfterSlowTarget(t *testing.T) {
+	const oldLeader, newLeader, follower = "old-leader", "new-leader", "follower"
+	for _, tc := range []struct {
+		name          string
+		proxy         bool
+		forwarding    bool
+		healthURL     string
+		changeOnRetry bool
+	}{
+		{name: "direct-lookup"},
+		{name: "between-direct-attempts", changeOnRetry: true},
+		{name: "forwarding-health", forwarding: true, healthURL: follower},
+		{name: "proxy-health", proxy: true, healthURL: oldLeader},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			option := opt.NewOption()
+			option.Timeout = 500 * time.Millisecond
+			option.EnableForwarding = tc.forwarding
+			option.SetEnableTSOFollowerProxy(tc.proxy)
+			lookupStarted, releaseLookup := make(chan struct{}), make(chan struct{})
+			healthStarted := make(chan struct{})
+			buildStarted, releaseBuild := make(chan struct{}), make(chan struct{})
+			unblockLookup := sync.OnceFunc(func() { close(releaseLookup) })
+			unblockBuild := sync.OnceFunc(func() { close(releaseBuild) })
+			defer unblockLookup()
+			defer unblockBuild()
+			var healthOnce, buildOnce sync.Once
+			svc := &recoveryTestDiscovery{countingServiceDiscovery: &countingServiceDiscovery{
+				conns: make(map[string]*grpc.ClientConn),
+			}}
+			svc.serving.Store(oldLeader)
+			svc.members.Store([]string{oldLeader})
+			svc.backups.Store([]string{follower})
+			for _, url := range []string{oldLeader, newLeader, follower} {
+				conn, err := grpc.NewClient(url, grpc.WithTransportCredentials(insecure.NewCredentials()),
+					grpc.WithUnaryInterceptor(func(ctx context.Context, _ string, _, reply any,
+						_ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption,
+					) error {
+						if url == tc.healthURL {
+							healthOnce.Do(func() { close(healthStarted) })
+							<-ctx.Done()
+							return status.FromContextError(ctx.Err()).Err()
+						}
+						reply.(*healthpb.HealthCheckResponse).Status = healthpb.HealthCheckResponse_SERVING
+						return nil
+					}))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, conn.Close()) })
+				svc.conns[url] = conn
+			}
+			var oldLookups atomic.Int32
+			svc.getConn = func(ctx context.Context, url string) (*grpc.ClientConn, error) {
+				if url == oldLeader && oldLookups.Add(1) == 1 {
+					close(lookupStarted)
+					select {
+					case <-releaseLookup:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return svc.conns[url], nil
+			}
+			var client *Cli
+			builder := reconnectTestBuilder(func(ctx context.Context, _ context.CancelFunc, _ time.Duration) (*tsoStream, error) {
+				if client.getLeaderURL() != newLeader {
+					return nil, status.Error(codes.Unavailable, "old leader unavailable")
+				}
+				buildOnce.Do(func() { close(buildStarted) })
+				select {
+				case <-releaseBuild:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return newTSOStream(ctx, newLeader, newMockTSOStreamImpl(ctx, resultModeGenerated)), nil
+			})
+			client = newRecoveryTestClient(t, option, svc, builder)
+			client.leaderURL.Store(oldLeader)
+			changeLeader := func() {
+				svc.serving.Store(newLeader)
+				svc.members.Store([]string{newLeader})
+				require.NoError(t, client.updateTSOLeaderURL(newLeader))
+			}
+			if tc.changeOnRetry {
+				var changeOnce sync.Once
+				svc.onSchedule = func() { changeOnce.Do(changeLeader) }
+			}
+			_, req := startRecoveryDispatcher(t, client)
+			waitForRecovery(t, lookupStarted, time.Second, "old target lookup did not start")
+			// A stable lookup can outlast the stream retry-wait timeout. It must
+			// not consume the retry window for a target that is not known yet.
+			_, _, err := req.waitTimeout(2 * option.Timeout)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			if tc.changeOnRetry || tc.healthURL != "" {
+				unblockLookup()
+			}
+			if tc.healthURL != "" {
+				waitForRecovery(t, healthStarted, 5*time.Second, "old target health check did not start")
+			}
+			if !tc.changeOnRetry {
+				changeLeader()
+			}
+			waitForRecovery(t, buildStarted, time.Second, "new leader was not attempted")
+			_, _, err = req.waitTimeout(option.Timeout / 4)
+			require.ErrorIs(t, err, context.DeadlineExceeded, "the original batch must wait for the new target's recovery")
+			unblockBuild()
+			physical, _, err := req.waitTimeout(time.Second)
+			require.NoError(t, err, "the original batch must use the healthy new leader")
+			require.Positive(t, physical)
 		})
 	}
 }
@@ -2014,7 +2125,7 @@ func TestTSOConnectionUpdaterRestoresDirectStreamAfterProxyDisabled(t *testing.T
 			option.SetEnableTSOFollowerProxy(true)
 			client := newRecoveryTestClient(t, option, svc, builder)
 			client.leaderURL.Store(leaderURL)
-			require.NoError(t, client.updateConnectionCtxs(client.ctx, time.Now().Add(client.option.Timeout)))
+			require.NoError(t, client.updateConnectionCtxs(client.ctx, new(time.Time)))
 			require.False(t, client.conCtxMgr.Exist(leaderURL))
 			follower := client.conCtxMgr.GetConnectionCtx(followerURL)
 			require.NotNil(t, follower)

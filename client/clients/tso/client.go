@@ -402,14 +402,14 @@ func (c *Cli) connectionCtxsUpdater() {
 			c.recoveryMu.Unlock()
 			go func(result *recoveryResult) {
 				defer close(result.done)
-				retryDeadline := time.Now().Add(c.option.Timeout)
+				var retryDeadline time.Time
 				for {
-					result.err = c.updateConnectionCtxs(ctx, retryDeadline)
+					result.err = c.updateConnectionCtxs(ctx, &retryDeadline)
 					if result.err != context.Canceled || ctx.Err() != nil {
 						return
 					}
 					// Superseded work still owes its waiters recovery for the current target.
-					if !time.Now().Before(retryDeadline) {
+					if !c.allowRecoveryRetry(&retryDeadline) {
 						result.err = context.DeadlineExceeded
 						return
 					}
@@ -455,7 +455,7 @@ func (c *Cli) connectionCtxsUpdater() {
 }
 
 // updateConnectionCtxs will choose the proper way to update the connections.
-func (c *Cli) updateConnectionCtxs(ctx context.Context, retryDeadline time.Time) error {
+func (c *Cli) updateConnectionCtxs(ctx context.Context, retryDeadline *time.Time) error {
 	var err error
 	if c.option.GetEnableTSOFollowerProxy() {
 		err = c.tryConnectToTSOWithProxy(ctx)
@@ -468,11 +468,20 @@ func (c *Cli) updateConnectionCtxs(ctx context.Context, retryDeadline time.Time)
 	return err
 }
 
+// allowRecoveryRetry bounds target changes without charging a slow stable target
+// against recovery for the first new target.
+func (c *Cli) allowRecoveryRetry(deadline *time.Time) bool {
+	if deadline.IsZero() {
+		*deadline = time.Now().Add(c.option.Timeout)
+	}
+	return time.Now().Before(*deadline)
+}
+
 // tryConnectToTSO will try to connect to the TSO leader. If the connection becomes unreachable
 // and enableForwarding is true, it will create a new connection to a follower to do the forwarding,
 // while a new daemon will be created also to switch back to a normal leader connection ASAP the
 // connection comes back to normal.
-func (c *Cli) tryConnectToTSO(ctx context.Context, retryDeadline time.Time) error {
+func (c *Cli) tryConnectToTSO(ctx context.Context, retryDeadline *time.Time) error {
 	var (
 		networkErrNum uint64
 		err           error
@@ -500,7 +509,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context, retryDeadline time.Time) erro
 		recovery := c.trackRecovery(cancel, c.getLeaderURL(), directRecovery)
 		if recovery == nil {
 			cancel()
-			if !time.Now().Before(retryDeadline) {
+			if !c.allowRecoveryRetry(retryDeadline) {
 				return context.DeadlineExceeded
 			}
 			continue
@@ -509,7 +518,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context, retryDeadline time.Time) erro
 		url = recovery.url
 		if url != previousURL {
 			// Bound target changes without interrupting a slow attempt on a stable leader.
-			if previousURL != "" && !time.Now().Before(retryDeadline) {
+			if previousURL != "" && !c.allowRecoveryRetry(retryDeadline) {
 				c.finishRecovery(cctx, recovery)
 				cancel()
 				return context.DeadlineExceeded
@@ -535,7 +544,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context, retryDeadline time.Time) erro
 			stream = nil
 			err = context.Canceled
 			c.svcDiscovery.ScheduleCheckMemberChanged()
-			if !time.Now().Before(retryDeadline) {
+			if !c.allowRecoveryRetry(retryDeadline) {
 				return context.DeadlineExceeded
 			}
 			continue
@@ -593,8 +602,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context, retryDeadline time.Time) erro
 	if networkErrNum != constants.MaxRetryTimes {
 		return err
 	}
-	// Membership changes can replace a backup after direct retries have already
-	// exhausted retryDeadline. Bound those replacements independently, without
+	// Bound backup replacements independently of leader and mode changes, without
 	// restarting direct recovery or interrupting a stable backup's slow attempt.
 	fallbackDeadline := time.Now().Add(c.option.Timeout)
 	for {
