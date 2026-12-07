@@ -404,12 +404,13 @@ func (c *Cli) connectionCtxsUpdater() {
 				defer close(result.done)
 				var retryDeadline time.Time
 				for {
+					mayRetry := retryDeadline.IsZero() || time.Now().Before(retryDeadline)
 					result.err = c.updateConnectionCtxs(ctx, &retryDeadline)
 					if result.err != context.Canceled || ctx.Err() != nil {
 						return
 					}
 					// Superseded work still owes its waiters recovery for the current target.
-					if !c.allowRecoveryRetry(&retryDeadline) {
+					if !c.allowRecoveryRetry(&retryDeadline) && !mayRetry {
 						result.err = context.DeadlineExceeded
 						return
 					}
@@ -516,12 +517,11 @@ func (c *Cli) tryConnectToTSO(ctx context.Context, retryDeadline *time.Time) err
 		}
 		previousURL := url
 		url = recovery.url
+		mayRetry := true
 		if url != previousURL {
-			// Bound target changes without interrupting a slow attempt on a stable leader.
-			if previousURL != "" && !c.allowRecoveryRetry(retryDeadline) {
-				c.finishRecovery(cctx, recovery)
-				cancel()
-				return context.DeadlineExceeded
+			// Attempt the selected target before deciding whether a failure may be retried.
+			if previousURL != "" || !retryDeadline.IsZero() {
+				mayRetry = c.allowRecoveryRetry(retryDeadline)
 			}
 			attempts, networkErrNum = 0, 0
 		}
@@ -544,7 +544,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context, retryDeadline *time.Time) err
 			stream = nil
 			err = context.Canceled
 			c.svcDiscovery.ScheduleCheckMemberChanged()
-			if !c.allowRecoveryRetry(retryDeadline) {
+			if !c.allowRecoveryRetry(retryDeadline) && !mayRetry {
 				return context.DeadlineExceeded
 			}
 			continue
@@ -585,6 +585,9 @@ func (c *Cli) tryConnectToTSO(ctx context.Context, retryDeadline *time.Time) err
 			networkErrNum++
 		}
 		cancel()
+		if !mayRetry {
+			return context.DeadlineExceeded
+		}
 		attempts++
 		// Refresh failed attempts before waiting so a leader change can interrupt
 		// the retry interval. The dispatcher can use existing follower streams
