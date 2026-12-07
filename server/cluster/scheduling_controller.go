@@ -99,7 +99,9 @@ func (sc *schedulingController) startSchedulingJobs(cluster sche.ClusterInformer
 	if sc.running {
 		return
 	}
+	sc.cacheMu.Lock()
 	sc.initCoordinatorLocked(sc.parentCtx, cluster, hbstreams)
+	sc.cacheMu.Unlock()
 	sc.wg.Add(3)
 	go sc.runCoordinator()
 	go sc.runStatsBackgroundJobs()
@@ -111,13 +113,13 @@ func (sc *schedulingController) startSchedulingJobs(cluster sche.ClusterInformer
 func (sc *schedulingController) initCoordinator(ctx context.Context, cluster sche.ClusterInformer, hbstreams *hbstream.HeartbeatStreams) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
+	sc.cacheMu.Lock()
 	sc.initCoordinatorLocked(ctx, cluster, hbstreams)
+	sc.cacheMu.Unlock()
 	sc.coordinator.InitSchedulers(false)
 }
 
 func (sc *schedulingController) initCoordinatorLocked(ctx context.Context, cluster sche.ClusterInformer, hbstreams *hbstream.HeartbeatStreams) {
-	sc.cacheMu.Lock()
-	defer sc.cacheMu.Unlock()
 	sc.ctx, sc.cancel = context.WithCancel(ctx)
 	sc.coordinator = schedule.NewCoordinator(sc.ctx, cluster, hbstreams)
 }

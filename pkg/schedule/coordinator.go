@@ -269,11 +269,13 @@ func (c *Coordinator) Run() {
 			return
 		}
 	}
+	c.wg.Add(1)
+	go c.runPrepareChecker()
+
 	log.Info("coordinator starts to run schedulers")
 	c.InitSchedulers(true)
 
-	c.wg.Add(5)
-	go c.runPrepareChecker()
+	c.wg.Add(4)
 	// Starts to patrol regions.
 	go c.PatrolRegions()
 	// Checks suspect key ranges
