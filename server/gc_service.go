@@ -36,6 +36,7 @@ import (
 	"github.com/tikv/pd/pkg/utils/grpcutil"
 	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
+	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 )
 
 const (
@@ -975,9 +976,12 @@ func (s *GrpcServer) GetAllKeyspacesGCStates(ctx context.Context, request *pdpb.
 	}, nil
 }
 
-// WatchGCStates streams effective GC state changes from this PD server.
-// On NextGen, loading initial states requires warmup to be enabled for the current leader term.
+// WatchGCStates streams effective GC state changes on NextGen.
+// Loading initial states requires warmup to be enabled for the current leader term.
 func (s *GrpcServer) WatchGCStates(request *pdpb.WatchGCStatesRequest, stream pdpb.PD_WatchGCStatesServer) error {
+	if !kerneltype.IsNextGen() {
+		return status.Error(codes.Unimplemented, "watch gc states requires nextgen")
+	}
 	done, err := s.rateLimitCheck()
 	if err != nil {
 		return err

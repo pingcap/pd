@@ -324,6 +324,13 @@ func withGCStateWarmup(conf *config.Config, _ string) {
 	conf.PDServerCfg.GCStateCacheWarmupConcurrency = 1
 }
 
+func requireNextGenWatchGCStates(t *testing.T) {
+	t.Helper()
+	if !kerneltype.IsNextGen() {
+		t.Skip("WatchGCStates requires NextGen")
+	}
+}
+
 func newWatchGCStatesCluster(t *testing.T, serverCount int, bootstrap bool, opts ...tests.ConfigOption) *tests.TestCluster {
 	t.Helper()
 	re := require.New(t)
@@ -1609,6 +1616,7 @@ func testGCReadLeaderTransferRetiresInFlightLoad(t *testing.T, readRPC func(cont
 }
 
 func TestWatchGCStatesInitialAndSkipInitialRegistrationBoundary(t *testing.T) {
+	requireNextGenWatchGCStates(t)
 	re := require.New(t)
 	cluster := newWatchGCStatesCluster(t, 1, true, withGCStateWarmup)
 	leaderServer := cluster.GetLeaderServer()
@@ -1658,9 +1666,7 @@ func TestWatchGCStatesInitialAndSkipInitialRegistrationBoundary(t *testing.T) {
 }
 
 func TestWatchGCStatesWithoutWarmup(t *testing.T) {
-	if !kerneltype.IsNextGen() {
-		t.Skip("warmup configuration applies to NextGen")
-	}
+	requireNextGenWatchGCStates(t)
 	re := require.New(t)
 	leader := newWatchGCStatesCluster(t, 1, true).GetLeaderServer()
 	client := newWatchGCStatesClient(t, leader.GetAddr())
@@ -1681,29 +1687,39 @@ func TestWatchGCStatesWithoutWarmup(t *testing.T) {
 	re.Equal(uint64(10), state.GetTxnSafePoint())
 }
 
-func TestWatchGCStatesUsesIndexOnlyInNextGen(t *testing.T) {
+func TestWatchGCStatesUsesEnabledKeyspaceIndex(t *testing.T) {
+	requireNextGenWatchGCStates(t)
 	cluster := newWatchGCStatesCluster(t, 1, true, withGCStateWarmup)
 	leader := cluster.GetLeaderServer()
 	require.NotNil(t, leader)
 	const legacyIterator = "github.com/tikv/pd/pkg/gc/iterateAllKeyspacesGCStatesError"
-	const legacyError = "legacy keyspace iterator reached"
 	require.NoError(t, failpoint.Enable(legacyIterator, `return("legacy keyspace iterator reached")`))
 	defer func() { require.NoError(t, failpoint.Disable(legacyIterator)) }()
 
 	client := newWatchGCStatesClient(t, leader.GetAddr())
 	stream, _ := openWatchGCStates(t, client, testutil.NewRequestHeader(leader.GetClusterID()), false)
+	state := recvWatchGCStateForKeyspace(t, stream, constant.NullKeyspaceID)
+	require.False(t, state.GetIsKeyspaceLevelGc())
+}
+
+func TestWatchGCStatesUnavailableOnClassic(t *testing.T) {
 	if kerneltype.IsNextGen() {
-		state := recvWatchGCStateForKeyspace(t, stream, constant.NullKeyspaceID)
-		require.False(t, state.GetIsKeyspaceLevelGc())
-		return
+		t.Skip("requires Classic PD")
 	}
-	response, err := stream.Recv()
-	require.Nil(t, response)
-	require.ErrorContains(t, err, legacyError)
-	require.Equal(t, codes.Unavailable, status.Code(err))
+	leader := newWatchGCStatesCluster(t, 1, true, withGCStateWarmup).GetLeaderServer()
+	client := newWatchGCStatesClient(t, leader.GetAddr())
+	header := testutil.NewRequestHeader(leader.GetClusterID())
+	for _, skipInitial := range []bool{false, true} {
+		stream, cancel := openWatchGCStates(t, client, header, skipInitial)
+		response, err := stream.Recv()
+		cancel()
+		require.Nil(t, response)
+		require.Equal(t, codes.Unimplemented, status.Code(err))
+	}
 }
 
 func TestWatchGCStatesRequestPreflight(t *testing.T) {
+	requireNextGenWatchGCStates(t)
 	tests := []struct {
 		name     string
 		setup    func(*testing.T) (string, *pdpb.RequestHeader)
@@ -1752,6 +1768,7 @@ func TestWatchGCStatesRequestPreflight(t *testing.T) {
 }
 
 func TestWatchGCStatesSendFailureCleansUpPublicHandler(t *testing.T) {
+	requireNextGenWatchGCStates(t)
 	for _, route := range []string{"direct", "forwarded"} {
 		t.Run(route, func(t *testing.T) {
 			re := require.New(t)
@@ -1814,6 +1831,7 @@ func TestWatchGCStatesSendFailureCleansUpPublicHandler(t *testing.T) {
 }
 
 func TestWatchGCStatesHoldsRateLimitTokenForStreamLifetime(t *testing.T) {
+	requireNextGenWatchGCStates(t)
 	re := require.New(t)
 	cluster := newWatchGCStatesCluster(t, 1, true)
 	leaderServer := cluster.GetLeaderServer()
@@ -1851,6 +1869,7 @@ func TestWatchGCStatesHoldsRateLimitTokenForStreamLifetime(t *testing.T) {
 }
 
 func TestWatchGCStatesTerminatesOnLeaderTransferAndReinitializes(t *testing.T) {
+	requireNextGenWatchGCStates(t)
 	for _, forwarded := range []bool{false, true} {
 		name := "direct"
 		if forwarded {
@@ -1957,6 +1976,7 @@ func waitWatchGCStatesSignal(t *testing.T, signal <-chan struct{}, message strin
 }
 
 func TestWatchGCStatesBlockedSendCleansUpPublicHandler(t *testing.T) {
+	requireNextGenWatchGCStates(t)
 	const liveQueueCapacity = 1024
 	for _, tc := range []struct {
 		name      string
@@ -2106,6 +2126,7 @@ func openForwardedWatchGCStates(t *testing.T, client pdpb.PDClient, header *pdpb
 }
 
 func TestWatchGCStatesForwarding(t *testing.T) {
+	requireNextGenWatchGCStates(t)
 	re := require.New(t)
 	cluster := newWatchGCStatesCluster(t, 2, true, withGCStateWarmup)
 	leader := cluster.GetLeaderServer()
