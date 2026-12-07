@@ -288,7 +288,7 @@ func TestMetadataSplitBounds(t *testing.T) {
 	for _, meta := range metas {
 		records = append(records, boundaryRecordFromMeta(meta))
 	}
-	cache.replace(records)
+	require.True(t, cache.replace(t.Context(), records))
 	for _, tc := range []struct {
 		name       string
 		start, end []byte
@@ -314,10 +314,10 @@ func TestMetadataSplitBounds(t *testing.T) {
 
 func TestUnknownMetadataBoundaries(t *testing.T) {
 	cache := &BoundaryCache{}
-	cache.replace([]boundaryRecord{
+	require.True(t, cache.replace(t.Context(), []boundaryRecord{
 		{id: 4, mode: unknownRegionBound},
 		{id: 6, mode: txnRegionBound},
-	})
+	}))
 	finder := rawFallbackFinder{cache}
 	raw := func(id uint32) []byte { return MakeRegionBound(id).RawLeftBound }
 	txn := func(id uint32) []byte { return MakeRegionBound(id).TxnLeftBound }

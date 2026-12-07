@@ -17,6 +17,7 @@ package keyspace
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"slices"
 	"sort"
 
@@ -173,15 +174,25 @@ func (c *BoundaryCache) invalidate() {
 	c.ready = false
 }
 
-// replace installs a complete snapshot and makes boundary lookups available.
-func (c *BoundaryCache) replace(records []boundaryRecord) {
+// replace installs a complete snapshot unless the watcher has been canceled.
+func (c *BoundaryCache) replace(ctx context.Context, records []boundaryRecord) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	index := boundaryIndex{byID: make(map[uint32]regionBoundType, len(records))}
 	for _, record := range records {
+		if ctx.Err() != nil {
+			return false
+		}
 		index.apply(record)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if ctx.Err() != nil {
+		return false
+	}
 	c.index, c.ready = index, true
+	return true
 }
 
 // apply updates the index atomically for one batch and returns the IDs whose

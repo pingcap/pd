@@ -134,15 +134,19 @@ func StartBoundaryWatcher(
 	rw.watcher.SetSnapshotCallbacks(
 		cache.invalidate,
 		func(complete bool) {
-			if complete {
-				cache.replace(staged)
-				for _, record := range staged {
-					if !record.deleted && record.mode != unknownRegionBound {
-						enqueueSuspectRanges(record.id)
-					}
+			records := staged
+			staged = nil
+			if !complete || !cache.replace(ctx, records) {
+				return
+			}
+			for _, record := range records {
+				if ctx.Err() != nil {
+					return
+				}
+				if !record.deleted && record.mode != unknownRegionBound {
+					enqueueSuspectRanges(record.id)
 				}
 			}
-			staged = nil
 		},
 	)
 	if retryInitialLoad {
