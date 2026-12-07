@@ -759,6 +759,10 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 				var reloadFn func(context.Context) (int64, error)
 				if lw.retryOnPostEventError {
 					if lw.compactionReloadFn == nil {
+						// The batch will be replayed, and a compaction before that
+						// replay only deletes keys recorded here. Keep the ones
+						// whose callbacks already published.
+						lw.noteAppliedKeys(appliedEvents)
 						// Recreate the watch from the unadvanced revision so the
 						// consumer can apply the same event batch again.
 						return revision, err
@@ -784,13 +788,7 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 					continue
 				}
 			} else {
-				for _, event := range appliedEvents {
-					if event.Type == clientv3.EventTypeDelete {
-						delete(lw.loadedKeys, string(event.Kv.Key))
-					} else {
-						lw.loadedKeys[string(event.Kv.Key)] = struct{}{}
-					}
-				}
+				lw.noteAppliedKeys(appliedEvents)
 			}
 			// For batched history, the header can be ahead of the last event.
 			// Resume after the last event so a new watch still sees later batches.
@@ -1177,6 +1175,18 @@ func (lw *LoopWatcher) SetCompactionReloadFn(fn func(context.Context) (int64, er
 // by SetAtomicLoadCallbacks.
 func (lw *LoopWatcher) SetRetryOnPostEventError() {
 	lw.retryOnPostEventError = true
+}
+
+// noteAppliedKeys records callbacks that already returned nil. appliedEvents is
+// empty unless deletion reconciliation is enabled, which also allocates loadedKeys.
+func (lw *LoopWatcher) noteAppliedKeys(events []*clientv3.Event) {
+	for _, event := range events {
+		if event.Type == clientv3.EventTypeDelete {
+			delete(lw.loadedKeys, string(event.Kv.Key))
+			continue
+		}
+		lw.loadedKeys[string(event.Kv.Key)] = struct{}{}
+	}
 }
 
 // SetReconcileDeletedKeys enables deletion reconciliation and full snapshot

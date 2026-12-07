@@ -1820,6 +1820,59 @@ func (suite *loopWatcherTestSuite) TestWatcherDoesNotAdvanceAfterLivePostCallbac
 	}
 }
 
+func (suite *loopWatcherTestSuite) TestFailedPostRecordsAppliedKeys() {
+	re := suite.Require()
+	ctx, cancel := context.WithTimeout(suite.ctx, 3*time.Second)
+	defer cancel()
+
+	const prefix = "TestFailedPostRecordsAppliedKeys/"
+	keep := prefix + "keep"
+	gone := prefix + "gone"
+	_, err := suite.client.Put(ctx, keep, "old")
+	re.NoError(err)
+	goneResp, err := suite.client.Put(ctx, gone, "old")
+	re.NoError(err)
+
+	postErr := errors.New("post callback failed")
+	watcher := NewLoopWatcher(
+		ctx,
+		&sync.WaitGroup{},
+		suite.client,
+		"test",
+		prefix,
+		func([]*clientv3.Event) error { return nil },
+		func(*mvccpb.KeyValue) error { return nil },
+		func(*mvccpb.KeyValue) error { return nil },
+		func([]*clientv3.Event) error { return postErr },
+		true, /* withPrefix */
+	)
+	watcher.SetReconcileDeletedKeys()
+	watcher.SetRetryOnPostEventError()
+	watcher.loadedKeys[gone] = struct{}{}
+
+	watchDone := make(chan error, 1)
+	go func() {
+		_, watchErr := watcher.watch(ctx, goneResp.Header.Revision+1)
+		watchDone <- watchErr
+	}()
+	_, err = suite.client.Txn(suite.ctx).Then(
+		clientv3.OpPut(keep, "new"),
+		clientv3.OpDelete(gone),
+	).Commit()
+	re.NoError(err)
+
+	select {
+	case err := <-watchDone:
+		re.ErrorIs(err, postErr)
+	case <-time.After(3 * time.Second):
+		suite.T().Fatal("watcher advanced after the failed live event batch")
+	}
+	_, recorded := watcher.loadedKeys[keep]
+	re.True(recorded)
+	_, stillTracked := watcher.loadedKeys[gone]
+	re.False(stillTracked)
+}
+
 func (suite *loopWatcherTestSuite) TestCustomCompactionReloadDoesNotEnableLivePostRetry() {
 	re := suite.Require()
 	ctx, cancel := context.WithCancel(suite.ctx)

@@ -241,17 +241,6 @@ func (cw *Watcher) initializeTTLConfigWatcher() error {
 		func([]*clientv3.Event) error { return batchErr },
 		true, /* withPrefix */
 	)
-	cw.ttlConfigWatcher.SetReconcileDeletedKeys()
-	// A failed batch does not record a TTL entry that was already applied.
-	// The snapshot reconciliation has to see those live entries, or a key
-	// deleted in etcd before compaction stays in the running limits.
-	cw.ttlConfigWatcher.SetAdditionalDeleteKeys(func() []string {
-		keys := cw.ttl.GetAllID()
-		for i := range keys {
-			keys[i] = sc.TTLConfigPrefix + "/" + keys[i]
-		}
-		return keys
-	})
 	// A lease lookup that keeps failing must not pin the watch to that
 	// revision: later deletes would never be read, and a snapshot would skip
 	// them while another key in it still fails. Reload the current prefix
@@ -337,10 +326,6 @@ func (cw *Watcher) reloadTTLSnapshot(ctx context.Context) (int64, error) {
 
 func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 	var batchErr error
-	// A failed batch does not record keys whose put already wrote MemoryKV.
-	// Compaction then reloads a snapshot and only deletes tracked keys, so a
-	// sibling removed in etcd would otherwise remain locally.
-	published := make(map[string]struct{})
 	noteTransient := func(err error) error {
 		if batchErr == nil {
 			batchErr = err
@@ -361,7 +346,6 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 				zap.Error(err))
 			return noteTransient(err)
 		}
-		published[key] = struct{}{}
 		// Ensure the scheduler config could be updated as soon as possible.
 		if sc := cw.getSchedulersController(); sc != nil {
 			err1 := sc.ReloadSchedulerConfig(name)
@@ -380,7 +364,10 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 				return nil
 			}
 			if err1 != nil {
-				return noteTransient(err1)
+				// MemoryKV already has this value. Keep the callback successful
+				// so the key stays reconcilable, and let the batch retry the reload.
+				noteTransient(err1)
+				return nil
 			}
 		}
 		return nil
@@ -394,7 +381,6 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 		if err != nil {
 			return noteTransient(err)
 		}
-		delete(published, key)
 		return nil
 	}
 	cw.schedulerConfigWatcher = etcdutil.NewLoopWatcher(
@@ -412,13 +398,6 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 		true, /* withPrefix */
 	)
 	cw.schedulerConfigWatcher.SetReconcileDeletedKeys()
-	cw.schedulerConfigWatcher.SetAdditionalDeleteKeys(func() []string {
-		keys := make([]string, 0, len(published))
-		for key := range published {
-			keys = append(keys, key)
-		}
-		return keys
-	})
 	cw.schedulerConfigWatcher.SetRetryOnPostEventError()
 	cw.schedulerConfigWatcher.StartWatchLoop()
 	return cw.schedulerConfigWatcher.WaitLoad()
