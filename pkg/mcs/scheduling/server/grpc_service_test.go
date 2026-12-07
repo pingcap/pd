@@ -310,7 +310,7 @@ func TestRegionHeartbeatsDoNotWaitForPrepareCount(t *testing.T) {
 	cluster.httpClient = pd.Client()
 	checkDone := make(chan struct{})
 	go func() {
-		checker.Check(cluster.BasicCluster)
+		coordinator.ShouldRun()
 		close(checkDone)
 	}()
 	t.Cleanup(func() { release(); <-checkDone })
@@ -347,7 +347,7 @@ func TestRegionHeartbeatsDoNotWaitForPrepareCount(t *testing.T) {
 	cluster.UpdateAllStoreStatus()
 	release()
 	<-checkDone
-	re.True(checker.Check(cluster.BasicCluster))
+	re.True(coordinator.ShouldRun())
 	re.NoError(cluster.HandleRegionHeartbeat(region))
 	re.NotNil(streams.PopMsg(), "dispatch must resume after preparation")
 }

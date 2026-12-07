@@ -368,10 +368,20 @@ func (t *regionTree) getAdjacentRegions(region *RegionInfo) (prev, next *regionI
 
 // GetAdjacentItem returns the adjacent range item.
 func (t *regionTree) getAdjacentItem(item *regionItem) (prev *regionItem, next *regionItem) {
-	floor, prev, next, found := t.tree.GetFloorWithNeighbors(item)
-	if found && !bytes.Equal(floor.GetStartKey(), item.GetStartKey()) {
-		prev = floor
-	}
+	t.tree.AscendGreaterOrEqual(item, func(i *regionItem) bool {
+		if bytes.Equal(item.GetStartKey(), i.GetStartKey()) {
+			return true
+		}
+		next = i
+		return false
+	})
+	t.tree.DescendLessOrEqual(item, func(i *regionItem) bool {
+		if bytes.Equal(item.GetStartKey(), i.GetStartKey()) {
+			return true
+		}
+		prev = i
+		return false
+	})
 	return prev, next
 }
 

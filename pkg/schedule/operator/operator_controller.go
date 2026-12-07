@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -34,7 +35,6 @@ import (
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/hbstream"
-	"github.com/tikv/pd/pkg/schedule/preparecheck"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/syncutil"
 	"github.com/tikv/pd/pkg/versioninfo"
@@ -81,6 +81,128 @@ func (c *opCounter) getCountByKind(kind OpKind) uint64 {
 	return c.count[kind]
 }
 
+// Preparation coordinates scheduling readiness and execution across cache resets.
+// The coordinator owns one instance, shared through its operator controller.
+type Preparation struct {
+	syncutil.RWMutex
+	// Keep execution separate from readiness checks, which may wait on PD.
+	executionMu syncutil.RWMutex
+	state       atomic.Pointer[preparationState]
+	afterReset  bool
+}
+
+type preparationState struct {
+	prepared bool
+	since    time.Time
+	elapsed  time.Duration
+}
+
+func (preparation *Preparation) readPrepared() bool {
+	state := preparation.state.Load()
+	return state != nil && state.prepared
+}
+
+// updatePreparedState updates readiness and its execution clock together under the write lock.
+func (preparation *Preparation) updatePreparedState(prepared bool) {
+	previous := preparation.state.Load()
+	if previous == nil && !prepared || previous != nil && previous.prepared == prepared {
+		return
+	}
+	now := time.Now()
+	state := &preparationState{prepared: prepared, since: now}
+	if previous != nil {
+		state.elapsed = previous.elapsed
+		if previous.prepared {
+			state.elapsed += now.Sub(previous.since)
+		}
+	}
+	preparation.state.Store(state)
+}
+
+// ActiveTime returns elapsed scheduling time, excluding preparation intervals.
+// It does not take the readiness lock and can be read from guarded callbacks.
+func (preparation *Preparation) ActiveTime() time.Duration {
+	for {
+		state := preparation.state.Load()
+		if state == nil {
+			return 0
+		}
+		if !state.prepared {
+			return state.elapsed
+		}
+		now := time.Now()
+		if preparation.state.Load() == state {
+			return state.elapsed + now.Sub(state.since)
+		}
+	}
+}
+
+// Check evaluates readiness while excluding reset and scheduling decisions.
+// check must not re-enter methods that acquire the preparation lock.
+func (preparation *Preparation) Check(check func(afterReset bool) bool) bool {
+	preparation.Lock()
+	defer preparation.Unlock()
+	if preparation.readPrepared() {
+		return true
+	}
+	if !check(preparation.afterReset) {
+		return false
+	}
+	preparation.updatePreparedState(true)
+	return true
+}
+
+// IsPrepared reports the published readiness state.
+func (preparation *Preparation) IsPrepared() bool {
+	return preparation != nil && preparation.readPrepared()
+}
+
+// RunIfPrepared runs fn while readiness remains valid, skipping busy checks or resets.
+// fn must not re-enter methods that acquire the preparation lock.
+func (preparation *Preparation) RunIfPrepared(fn func()) bool {
+	if preparation == nil || !preparation.TryRLock() {
+		return false
+	}
+	defer preparation.RUnlock()
+	if !preparation.readPrepared() {
+		return false
+	}
+	fn()
+	return true
+}
+
+// RunWithPreparedState runs fn with a readiness snapshot while excluding reset.
+// fn must not acquire the preparation lock; heartbeat dispatch can run during metadata checks.
+func (preparation *Preparation) RunWithPreparedState(fn func(prepared, afterReset bool)) bool {
+	if preparation == nil || !preparation.executionMu.TryRLock() {
+		return false
+	}
+	defer preparation.executionMu.RUnlock()
+	fn(preparation.readPrepared(), preparation.afterReset)
+	return true
+}
+
+// SetPrepared marks readiness for tests that do not run the coordinator.
+func (preparation *Preparation) SetPrepared() {
+	preparation.Lock()
+	defer preparation.Unlock()
+	preparation.updatePreparedState(true)
+}
+
+// ResetAndRun invalidates readiness and runs fn while scheduling and checks are fenced.
+// fn must not re-enter methods that acquire the preparation lock.
+func (preparation *Preparation) ResetAndRun(fn func()) {
+	preparation.Lock()
+	defer preparation.Unlock()
+	preparation.executionMu.Lock()
+	defer preparation.executionMu.Unlock()
+	preparation.updatePreparedState(false)
+	preparation.afterReset = true
+	if fn != nil {
+		fn()
+	}
+}
+
 // Controller is used to limit the speed of scheduling.
 type Controller struct {
 	operators      sync.Map
@@ -88,7 +210,7 @@ type Controller struct {
 	config         config.SharedConfigProvider
 	cluster        *core.BasicCluster
 	hbStreams      *hbstream.HeartbeatStreams
-	prepareChecker *preparecheck.Checker
+	prepareChecker *Preparation
 
 	// fast path, TTLUint64 is safe for concurrent.
 	fastOperators *cache.TTLUint64
@@ -129,16 +251,32 @@ func NewController(ctx context.Context, cluster *core.BasicCluster, config confi
 
 // SetPrepareChecker binds automatic operator admission, dispatch, and execution time
 // to the coordinator's readiness. Must be called before the controller starts running.
-func (oc *Controller) SetPrepareChecker(checker *preparecheck.Checker) {
+func (oc *Controller) SetPrepareChecker(checker *Preparation) {
 	oc.prepareChecker = checker
 }
 
-func (oc *Controller) runWithPreparation(fn func(prepared bool)) {
+func (oc *Controller) runWithPreparation(fn func(prepared, afterReset bool)) {
 	if oc.prepareChecker == nil {
-		fn(true)
+		fn(true, false)
 		return
 	}
 	oc.prepareChecker.RunWithPreparedState(fn)
+}
+
+// IsPrepared reports readiness, or true for a standalone controller.
+func (oc *Controller) IsPrepared() bool {
+	prepared := false
+	oc.runWithPreparation(func(ready bool, _ bool) { prepared = ready })
+	return prepared
+}
+
+// RunIfPrepared runs fn while the cluster remains prepared.
+func (oc *Controller) RunIfPrepared(fn func()) bool {
+	if oc.prepareChecker == nil {
+		fn()
+		return true
+	}
+	return oc.prepareChecker.RunIfPrepared(fn)
 }
 
 // Admin operations use the target Region's metadata and remain available while
@@ -184,12 +322,12 @@ func (oc *Controller) GetHBStreams() *hbstream.HeartbeatStreams {
 
 // Dispatch is used to dispatch the operator of a region.
 func (oc *Controller) Dispatch(region *core.RegionInfo, source string, recordOpStepWithTTL func(regionID uint64)) {
-	oc.runWithPreparation(func(prepared bool) {
-		oc.dispatchOperator(region, source, recordOpStepWithTTL, prepared)
+	oc.runWithPreparation(func(prepared, afterReset bool) {
+		oc.dispatchOperator(region, source, recordOpStepWithTTL, prepared, afterReset)
 	})
 }
 
-func (oc *Controller) dispatchOperator(region *core.RegionInfo, source string, recordOpStepWithTTL func(regionID uint64), prepared bool) {
+func (oc *Controller) dispatchOperator(region *core.RegionInfo, source string, recordOpStepWithTTL func(regionID uint64), prepared, afterReset bool) {
 	// Check existed
 	if op := oc.GetOperator(region.GetID()); op != nil && canRunOperator(prepared, op) {
 		failpoint.Inject("concurrentRemoveOperator", func() {
@@ -207,7 +345,18 @@ func (oc *Controller) dispatchOperator(region *core.RegionInfo, source string, r
 		switch op.Status() {
 		case STARTED:
 			operatorCounter.WithLabelValues(op.Desc(), "check").Inc()
-			if oc.checkStaleOperator(op, step, region, prepared) {
+			// Cache invalidation can leave notifier snapshots older than the recollected metadata.
+			if afterReset {
+				// A newer heartbeat may have advanced the operator after this snapshot was read.
+				if current := oc.cluster.GetRegion(region.GetID()); current != nil {
+					latest, epoch := region.GetRegionEpoch(), current.GetRegionEpoch()
+					if latest.GetConfVer() < epoch.GetConfVer() || latest.GetVersion() < epoch.GetVersion() ||
+						(region.GetTerm() > 0 && region.GetTerm() < current.GetTerm()) {
+						return
+					}
+				}
+			}
+			if (source == DispatchFromHeartBeat || afterReset) && oc.checkStaleOperator(op, step, region, prepared) {
 				return
 			}
 			oc.SendScheduleCommand(region, step, source)
@@ -268,21 +417,6 @@ func (oc *Controller) checkStaleOperator(op *Operator, step OpStep, region *core
 	_, isTransferLeader := step.(TransferLeader)
 	needStoreHealthCheck := op.NeedStoreHealthCheck() && isTransferLeader
 	err := step.CheckInProgress(oc.cluster, oc.config, region, needStoreHealthCheck)
-	origin := op.RegionEpoch()
-	latest := region.GetRegionEpoch()
-	changes := latest.GetConfVer() - origin.GetConfVer()
-	if err == nil && changes <= op.ConfVerChanged(region) {
-		return false
-	}
-	// A concurrent heartbeat may have advanced the operator beyond this
-	// snapshot. Check freshness after validation, before canceling it.
-	if current := oc.cluster.GetRegion(region.GetID()); current != nil {
-		epoch := current.GetRegionEpoch()
-		if latest.GetConfVer() < epoch.GetConfVer() || latest.GetVersion() < epoch.GetVersion() ||
-			(region.GetTerm() > 0 && region.GetTerm() < current.GetTerm()) {
-			return true
-		}
-	}
 	if err != nil {
 		log.Info("operator is stale", zap.Uint64("region-id", op.RegionID()), errs.ZapError(err))
 		if oc.RemoveOperator(op, StaleStatus) {
@@ -291,6 +425,13 @@ func (oc *Controller) checkStaleOperator(op *Operator, step OpStep, region *core
 			return true
 		}
 	}
+	// When the "source" is heartbeat, the region may have a newer
+	// confver than the region that the operator holds. In this case,
+	// the operator is stale, and will not be executed even we would
+	// have sent it to TiKV servers. Here, we just cancel it.
+	origin := op.RegionEpoch()
+	latest := region.GetRegionEpoch()
+	changes := latest.GetConfVer() - origin.GetConfVer()
 	if changes > op.ConfVerChanged(region) {
 		log.Info("operator is stale",
 			zap.Uint64("region-id", op.RegionID()),
@@ -368,7 +509,7 @@ func (oc *Controller) pollNeedDispatchRegion(prepared bool) (r *core.RegionInfo,
 
 // PushOperators periodically pushes the unfinished operator to the executor(TiKV).
 func (oc *Controller) PushOperators(recordOpStepWithTTL func(regionID uint64)) {
-	oc.runWithPreparation(func(prepared bool) {
+	oc.runWithPreparation(func(prepared, afterReset bool) {
 		var paused []*operatorWithTime
 		defer func() {
 			for _, item := range paused {
@@ -384,7 +525,7 @@ func (oc *Controller) PushOperators(recordOpStepWithTTL func(regionID uint64)) {
 				return
 			}
 			if r != nil {
-				oc.dispatchOperator(r, DispatchFromNotifierQueue, recordOpStepWithTTL, prepared)
+				oc.dispatchOperator(r, DispatchFromNotifierQueue, recordOpStepWithTTL, prepared, afterReset)
 			}
 		}
 	})
@@ -393,7 +534,7 @@ func (oc *Controller) PushOperators(recordOpStepWithTTL func(regionID uint64)) {
 // AddWaitingOperator adds operators to waiting operators.
 func (oc *Controller) AddWaitingOperator(ops ...*Operator) int {
 	added := 0
-	oc.runWithPreparation(func(prepared bool) {
+	oc.runWithPreparation(func(prepared bool, _ bool) {
 		if oc.checkPreparation(prepared, ops...) {
 			added = oc.queueWaitingOperators(prepared, ops...)
 		}
@@ -460,7 +601,7 @@ func (oc *Controller) queueWaitingOperators(prepared bool, ops ...*Operator) int
 // AddOperator adds operators to the running operators.
 func (oc *Controller) AddOperator(ops ...*Operator) bool {
 	added := false
-	oc.runWithPreparation(func(prepared bool) {
+	oc.runWithPreparation(func(prepared bool, _ bool) {
 		if oc.checkPreparation(prepared, ops...) {
 			added = oc.admitOperators(ops...)
 		}
@@ -497,7 +638,7 @@ func (oc *Controller) admitOperators(ops ...*Operator) bool {
 
 // PromoteWaitingOperator promotes operators from waiting operators.
 func (oc *Controller) PromoteWaitingOperator() {
-	oc.runWithPreparation(oc.promoteWaitingOperators)
+	oc.runWithPreparation(func(prepared bool, _ bool) { oc.promoteWaitingOperators(prepared) })
 }
 
 func (oc *Controller) promoteWaitingOperators(prepared bool) {

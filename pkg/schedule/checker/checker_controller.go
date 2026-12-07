@@ -35,7 +35,6 @@ import (
 	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/schedule/operator"
-	"github.com/tikv/pd/pkg/schedule/preparecheck"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/logutil"
 )
@@ -95,19 +94,11 @@ type Controller struct {
 	// patrolRegionScanLimit is the limit of regions to scan.
 	// It is calculated by the number of regions.
 	patrolRegionScanLimit int
-	prepareChecker        *preparecheck.Checker
 	metrics               *checkerControllerMetrics
 }
 
-// NewController creates a checker controller that is ready to run independently.
+// NewController create a new Controller.
 func NewController(ctx context.Context, cluster sche.CheckerCluster, conf config.CheckerConfigProvider, opController *operator.Controller) *Controller {
-	prepareChecker := preparecheck.NewChecker(cluster.GetPrepareRegionCount)
-	prepareChecker.SetPrepared()
-	return NewControllerWithPrepareChecker(ctx, cluster, conf, opController, prepareChecker)
-}
-
-// NewControllerWithPrepareChecker creates a checker controller using the cluster's shared readiness checker.
-func NewControllerWithPrepareChecker(ctx context.Context, cluster sche.CheckerCluster, conf config.CheckerConfigProvider, opController *operator.Controller, prepareChecker *preparecheck.Checker) *Controller {
 	pendingProcessedRegions := cache.NewIDTTL(ctx, time.Minute, 3*time.Minute)
 	ruleManager := cluster.GetRuleManager()
 	c := &Controller{
@@ -128,7 +119,6 @@ func NewControllerWithPrepareChecker(ctx context.Context, cluster sche.CheckerCl
 		patrolRegionContext:     &PatrolRegionContext{},
 		interval:                cluster.GetCheckerConfig().GetPatrolRegionInterval(),
 		patrolRegionScanLimit:   calculateScanLimit(cluster),
-		prepareChecker:          prepareChecker,
 		metrics:                 newCheckerControllerMetrics(),
 	}
 	c.splitScatter = newSplitScatterController(ctx, cluster, opController, c.AddPendingProcessedRegions)
@@ -158,7 +148,7 @@ func (c *Controller) PatrolRegions() {
 			})
 			c.updateTickerIfNeeded(ticker)
 			c.updatePatrolWorkersIfNeeded()
-			if !c.prepareChecker.IsPrepared() {
+			if !c.opController.IsPrepared() {
 				continue
 			}
 			if c.cluster.IsSchedulingHalted() {
@@ -226,7 +216,7 @@ func (c *Controller) PatrolRegions() {
 }
 
 func (c *Controller) dispatchSplitScatterRegions() {
-	c.prepareChecker.RunIfPrepared(c.splitScatter.dispatchSplitScatterRegions)
+	c.opController.RunIfPrepared(c.splitScatter.dispatchSplitScatterRegions)
 }
 
 func (c *Controller) updateTickerIfNeeded(ticker *time.Ticker) {
@@ -290,7 +280,7 @@ func (c *Controller) checkPendingProcessedRegions() {
 
 // checkPriorityRegions checks priority regions
 func (c *Controller) checkPriorityRegions() {
-	c.prepareChecker.RunIfPrepared(func() {
+	c.opController.RunIfPrepared(func() {
 		items := c.GetPriorityRegions()
 		removes := make([]uint64, 0)
 		priorityListGauge.Set(float64(len(items)))
@@ -414,7 +404,7 @@ func (c *Controller) CheckRegion(region *core.RegionInfo) []*operator.Operator {
 }
 
 func (c *Controller) tryAddOperators(region *core.RegionInfo) {
-	c.prepareChecker.RunIfPrepared(func() {
+	c.opController.RunIfPrepared(func() {
 		c.tryAddOperatorsLocked(region)
 	})
 }

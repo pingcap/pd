@@ -131,13 +131,14 @@ func TestDispatchSplitScatterRegionsRequiresPrepared(t *testing.T) {
 	putSplitScatterRegion(tc, 102, "t", "")
 	advanceSplitScatterSourceVersion(t, tc)
 
-	controller.prepareChecker.ResetPrepared()
+	preparation := &operator.Preparation{}
+	oc.SetPrepareChecker(preparation)
 	controller.dispatchSplitScatterRegions()
 	for _, regionID := range []uint64{100, 101, 102} {
 		re.Nil(oc.GetOperator(regionID))
 	}
 
-	controller.prepareChecker.SetPrepared()
+	preparation.SetPrepared()
 	controller.dispatchSplitScatterRegions()
 	var op *operator.Operator
 	for _, regionID := range []uint64{100, 101, 102} {
