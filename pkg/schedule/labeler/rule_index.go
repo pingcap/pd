@@ -80,15 +80,6 @@ func (i *labelRuleIndex) delete(id string) {
 	delete(i.rules, id)
 }
 
-func (i *labelRuleIndex) removeExpiredLabels(rule *LabelRule, now time.Time) bool {
-	if !rule.checkAndRemoveExpireLabels(now) {
-		return false
-	}
-	// Rebuild on publish to refresh minExpire together with the range view.
-	i.rangesDirty = true
-	return true
-}
-
 func (i *labelRuleIndex) buildRanges() {
 	if !i.rangesDirty {
 		return

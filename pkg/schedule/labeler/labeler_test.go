@@ -15,6 +15,7 @@
 package labeler
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -677,4 +678,81 @@ func TestGC(t *testing.T) {
 		labeler.RUnlock()
 		re.LessOrEqual(currentRuleLen, 5)
 	})
+}
+
+type pauseAfterLabelRuleCommit struct {
+	endpoint.RuleStorage
+	committed chan struct{}
+	resume    chan struct{}
+}
+
+func (s *pauseAfterLabelRuleCommit) RunInTxn(ctx context.Context, f func(kv.Txn) error) error {
+	committed, resume := s.committed, s.resume
+	s.committed, s.resume = nil, nil
+	err := s.RuleStorage.RunInTxn(ctx, f)
+	if committed != nil {
+		close(committed)
+		<-resume
+	}
+	return err
+}
+
+func TestGCConcurrentRuleUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		partial bool
+		patch   bool
+	}{
+		{name: "delete_vs_set"},
+		{name: "partial_expiry_vs_set", partial: true},
+		{name: "delete_vs_patch", patch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				memory := kv.NewMemoryKV()
+				store := &pauseAfterLabelRuleCommit{RuleStorage: endpoint.NewStorageEndpoint(memory, nil)}
+				l, err := NewRegionLabeler(t.Context(), store, time.Hour)
+				require.NoError(t, err)
+				old := &LabelRule{
+					ID:       "rule",
+					Labels:   []RegionLabel{{Key: "old", Value: "expiring", TTL: "1s"}},
+					RuleType: KeyRange,
+					Data:     MakeKeyRanges("01", "02"),
+				}
+				if tc.partial {
+					old.Labels = append(old.Labels, RegionLabel{Key: "other", Value: "persistent"})
+				}
+				require.NoError(t, l.SetLabelRule(old))
+				synctest.Sleep(2 * time.Second)
+
+				replacement := &LabelRule{
+					ID:       old.ID,
+					Labels:   []RegionLabel{{Key: "new", Value: "persistent"}},
+					RuleType: KeyRange,
+					Data:     MakeKeyRanges("03", "04"),
+				}
+				committed, resume := make(chan struct{}), make(chan struct{})
+				store.committed, store.resume = committed, resume
+				writeErr := make(chan error, 1)
+				go func() {
+					if tc.patch {
+						writeErr <- l.Patch(LabelRulePatch{SetRules: []*LabelRule{replacement}})
+					} else {
+						writeErr <- l.SetLabelRule(replacement)
+					}
+				}()
+				<-committed
+				l.checkAndClearExpiredLabels()
+				close(resume)
+				require.NoError(t, <-writeErr)
+
+				require.Equal(t, replacement, l.GetLabelRule(old.ID))
+				stored, err := memory.Load(keypath.RegionLabelKeyPath(old.ID))
+				require.NoError(t, err)
+				expected, err := json.Marshal(replacement)
+				require.NoError(t, err)
+				require.JSONEq(t, string(expected), stored)
+			})
+		})
+	}
 }

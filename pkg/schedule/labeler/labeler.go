@@ -16,7 +16,10 @@ package labeler
 
 import (
 	"context"
+	"hash/maphash"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -35,6 +38,10 @@ import (
 // RegionLabeler is utility to label regions.
 type RegionLabeler struct {
 	storage endpoint.RuleStorage
+	// Foreground mutations lock stripes in order before taking the index lock.
+	// GC only tries to acquire a stripe while holding the index lock.
+	ruleLocks    [1024]sync.Mutex
+	ruleLockSeed maphash.Seed
 	syncutil.RWMutex
 	ruleIndex labelRuleIndex
 	ctx       context.Context
@@ -55,8 +62,9 @@ func NewRegionLabeler(ctx context.Context, storage endpoint.RuleStorage, gcInter
 	}()
 
 	l := &RegionLabeler{
-		storage: storage,
-		ctx:     ctx,
+		storage:      storage,
+		ruleLockSeed: maphash.MakeSeed(),
+		ctx:          ctx,
 	}
 
 	if err := l.loadRules(); err != nil {
@@ -88,25 +96,62 @@ func (l *RegionLabeler) checkAndClearExpiredLabels() {
 	now := time.Now()
 	l.Lock()
 	defer l.Unlock()
-
 	if l.ruleIndex.minExpire == nil || l.ruleIndex.minExpire.After(now) {
 		return
 	}
-	var err error
+	for id, rule := range l.ruleIndex.rules {
+		if rule.expireBefore(now) {
+			l.clearExpiredLabelsLocked(id, rule, now)
+		}
+	}
+}
 
-	for key, rule := range l.ruleIndex.rules {
-		if !l.ruleIndex.removeExpiredLabels(rule, now) {
-			continue
+func (l *RegionLabeler) clearExpiredLabelsLocked(id string, rule *LabelRule, now time.Time) {
+	lock := &l.ruleLocks[l.ruleLockIndex(id)]
+	// A writer may have already committed and be waiting to publish to the index.
+	if !lock.TryLock() {
+		return
+	}
+	defer lock.Unlock()
+
+	updated := *rule
+	if !updated.checkAndRemoveExpireLabels(now) {
+		return
+	}
+	err := l.storage.RunInTxn(l.ctx, func(txn kv.Txn) error {
+		if len(updated.Labels) == 0 {
+			return l.storage.DeleteRegionRule(txn, id)
 		}
-		if len(rule.Labels) == 0 {
-			_, err = l.DeleteLabelRuleLocked(key)
-		} else {
-			err = l.storage.RunInTxn(l.ctx, func(txn kv.Txn) error {
-				return l.storage.SaveRegionRule(txn, rule.ID, rule)
-			})
-		}
-		if err != nil {
-			log.Error("failed to save rule expired label rule", zap.String("rule-key", key), zap.Error(err))
+		return l.storage.SaveRegionRule(txn, id, &updated)
+	})
+	if err != nil {
+		log.Error("failed to clear expired labels", zap.String("rule-key", id), zap.Error(err))
+		return
+	}
+	if len(updated.Labels) == 0 {
+		l.ruleIndex.delete(id)
+	} else {
+		l.ruleIndex.set(&updated)
+	}
+}
+
+func (l *RegionLabeler) ruleLockIndex(id string) int {
+	return int(maphash.String(l.ruleLockSeed, id) % uint64(len(l.ruleLocks)))
+}
+
+func (l *RegionLabeler) lockRules(ids []string) func() {
+	indices := make([]int, len(ids))
+	for i, id := range ids {
+		indices[i] = l.ruleLockIndex(id)
+	}
+	slices.Sort(indices)
+	indices = slices.Compact(indices)
+	for _, i := range indices {
+		l.ruleLocks[i].Lock()
+	}
+	return func() {
+		for _, i := range slices.Backward(indices) {
+			l.ruleLocks[i].Unlock()
 		}
 	}
 }
@@ -258,6 +303,10 @@ func (l *RegionLabeler) SetLabelRule(rule *LabelRule) error {
 	if err := rule.checkAndAdjust(); err != nil {
 		return err
 	}
+	lock := &l.ruleLocks[l.ruleLockIndex(rule.ID)]
+	lock.Lock()
+	defer lock.Unlock()
+
 	if err := l.storage.RunInTxn(l.ctx, func(txn kv.Txn) error {
 		return l.storage.SaveRegionRule(txn, rule.ID, rule)
 	}); err != nil {
@@ -291,6 +340,10 @@ func (l *RegionLabeler) SetLabelRuleLocked(rule *LabelRule) (*LabelRule, error) 
 
 // DeleteLabelRule removes a LabelRule.
 func (l *RegionLabeler) DeleteLabelRule(id string) error {
+	lock := &l.ruleLocks[l.ruleLockIndex(id)]
+	lock.Lock()
+	defer lock.Unlock()
+
 	if err := l.storage.RunInTxn(l.ctx, func(txn kv.Txn) error {
 		return l.storage.DeleteRegionRule(txn, id)
 	}); err != nil {
@@ -325,50 +378,56 @@ func (l *RegionLabeler) DeleteLabelRuleLocked(id string) (*LabelRule, error) {
 
 // Patch updates multiple region rules in a batch.
 func (l *RegionLabeler) Patch(patch LabelRulePatch) error {
-	// setRulesMap is used to solve duplicate entries in DeleteRules and SetRules.
-	// Note: We maintain compatibility with the previous behavior, which is to process DeleteRules before SetRules
-	// If there are duplicate rules, we will prioritize SetRules and select the last one from SetRules.
-	setRulesMap := make(map[string]*LabelRule)
-
+	// The last set wins for each ID. A nil entry represents a deletion.
+	rules := make(map[string]*LabelRule)
 	for _, rule := range patch.SetRules {
 		if err := rule.checkAndAdjust(); err != nil {
 			return err
 		}
-		setRulesMap[rule.ID] = rule
+		rules[rule.ID] = rule
 	}
 
-	// save to storage
-	var batch []func(kv.Txn) error
-	for _, key := range patch.DeleteRules {
-		if _, ok := setRulesMap[key]; ok {
+	// Apply deletions before sets and retain the order for publishing committed batches.
+	ids := make([]string, 0, len(rules)+len(patch.DeleteRules))
+	for _, id := range patch.DeleteRules {
+		if _, ok := rules[id]; ok {
 			continue
 		}
-		localKey := key
+		rules[id] = nil
+		ids = append(ids, id)
+	}
+	for id, rule := range rules {
+		if rule != nil {
+			ids = append(ids, id)
+		}
+	}
+	batch := make([]func(kv.Txn) error, 0, len(ids))
+	for _, id := range ids {
 		batch = append(batch, func(txn kv.Txn) error {
-			return l.storage.DeleteRegionRule(txn, localKey)
+			if rule := rules[id]; rule != nil {
+				return l.storage.SaveRegionRule(txn, id, rule)
+			}
+			return l.storage.DeleteRegionRule(txn, id)
 		})
 	}
-	for _, rule := range setRulesMap {
-		localID, localRule := rule.ID, rule
-		batch = append(batch, func(txn kv.Txn) error {
-			return l.storage.SaveRegionRule(txn, localID, localRule)
-		})
-	}
-	if err := endpoint.RunBatchOpInTxn(l.ctx, l.storage, batch); err != nil {
+
+	unlockRules := l.lockRules(ids)
+	defer unlockRules()
+	committed, err := endpoint.RunBatchOpInTxnWithCount(l.ctx, l.storage, batch)
+	if committed == 0 {
 		return err
 	}
 
-	// update in-memory states.
 	l.Lock()
 	defer l.Unlock()
-
-	for _, key := range patch.DeleteRules {
-		l.ruleIndex.delete(key)
+	for _, id := range ids[:committed] {
+		if rule := rules[id]; rule != nil {
+			l.ruleIndex.set(rule)
+		} else {
+			l.ruleIndex.delete(id)
+		}
 	}
-	for _, rule := range setRulesMap {
-		l.ruleIndex.set(rule)
-	}
-	return nil
+	return err
 }
 
 // GetRegionLabel returns the label of the region for a key.
