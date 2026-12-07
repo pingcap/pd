@@ -1873,6 +1873,61 @@ func (suite *loopWatcherTestSuite) TestFailedPostRecordsAppliedKeys() {
 	re.False(stillTracked)
 }
 
+func (suite *loopWatcherTestSuite) TestFailedSnapshotKeepsWrittenKeys() {
+	re := suite.Require()
+	const prefix = "TestFailedSnapshotKeepsWrittenKeys/"
+	kept := prefix + "kept"
+	fresh := prefix + "fresh"
+	suite.put(re, kept, "old")
+
+	published := make(map[string]string)
+	postErr := errors.New("post callback failed")
+	failPost := false
+	watcher := NewLoopWatcher(
+		suite.ctx,
+		&suite.wg,
+		suite.client,
+		"test",
+		prefix,
+		func([]*clientv3.Event) error { return nil },
+		func(kv *mvccpb.KeyValue) error {
+			published[string(kv.Key)] = string(kv.Value)
+			return nil
+		},
+		func(kv *mvccpb.KeyValue) error {
+			delete(published, string(kv.Key))
+			return nil
+		},
+		func([]*clientv3.Event) error {
+			if failPost {
+				return postErr
+			}
+			return nil
+		},
+		true, /* withPrefix */
+	)
+	watcher.SetReconcileDeletedKeys()
+
+	_, err := watcher.load(suite.ctx)
+	re.NoError(err)
+	re.Equal(map[string]string{kept: "old"}, published)
+
+	suite.put(re, fresh, "new")
+	failPost = true
+	_, err = watcher.load(suite.ctx)
+	re.ErrorIs(err, postErr)
+	re.Equal(map[string]string{kept: "old", fresh: "new"}, published)
+	_, recorded := watcher.loadedKeys[fresh]
+	re.True(recorded, "a key written before post failed must stay reconcilable")
+
+	_, err = suite.client.Delete(suite.ctx, fresh)
+	re.NoError(err)
+	failPost = false
+	_, err = watcher.load(suite.ctx)
+	re.NoError(err)
+	re.Equal(map[string]string{kept: "old"}, published)
+}
+
 func (suite *loopWatcherTestSuite) TestCustomCompactionReloadDoesNotEnableLivePostRetry() {
 	re := suite.Require()
 	ctx, cancel := context.WithCancel(suite.ctx)

@@ -243,9 +243,11 @@ func (cw *Watcher) initializeTTLConfigWatcher() error {
 	)
 	// A lease lookup that keeps failing must not pin the watch to that
 	// revision: later deletes would never be read, and a snapshot would skip
-	// them while another key in it still fails. Reload the current prefix
-	// instead, and drop local entries that etcd no longer has.
+	// them while another key in it still fails. The same snapshot also covers
+	// the first load and its retries: callback errors have to propagate, and
+	// entries already cached but absent from etcd have to be dropped.
 	cw.ttlConfigWatcher.SetCompactionReloadFn(cw.reloadTTLSnapshot)
+	cw.ttlConfigWatcher.SetInitialLoadFn(cw.reloadTTLSnapshot)
 	cw.ttlConfigWatcher.SetRetryOnPostEventError()
 	cw.ttlConfigWatcher.StartWatchLoop()
 	return cw.ttlConfigWatcher.WaitLoad()

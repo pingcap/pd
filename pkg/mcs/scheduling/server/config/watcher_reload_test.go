@@ -180,6 +180,148 @@ func TestCompactedRetryDropsDeletedSchedulerConfig(t *testing.T) {
 	})
 }
 
+func TestInitialTTLLoadRetriesTransientFirstKey(t *testing.T) {
+	re := require.New(t)
+	env := startSchedulerConfigWatch(t)
+	env.watcher.Close()
+
+	lease, err := env.client.Grant(env.ctx, 60)
+	re.NoError(err)
+	_, err = env.client.Txn(env.ctx).Then(
+		clientv3.OpPut(scheduleconfig.TTLConfigPrefix+"/alpha", "a", clientv3.WithLease(lease.ID)),
+		clientv3.OpPut(scheduleconfig.TTLConfigPrefix+"/beta", "b", clientv3.WithLease(lease.ID)),
+	).Commit()
+	re.NoError(err)
+	const ttlFailpoint = "github.com/tikv/pd/pkg/mcs/scheduling/server/config/ttlConfigTimeToLiveTemporaryFail"
+	re.NoError(failpoint.Enable(ttlFailpoint, "1*return(true)"))
+	t.Cleanup(func() { re.NoError(failpoint.Disable(ttlFailpoint)) })
+
+	watcher, err := NewWatcher(
+		env.ctx,
+		env.client,
+		NewPersistConfig(NewConfig(), cache.NewStringTTL(env.ctx, time.Minute, time.Hour)),
+		core.NewBasicCluster(),
+		env.storage,
+	)
+	re.NoError(err)
+	env.watcher = watcher
+	second, found := watcher.GetTTLData("beta")
+	re.True(found, "the sibling proves the startup snapshot ran")
+	re.Equal("b", second)
+	first, found := watcher.GetTTLData("alpha")
+	re.True(found, "startup must retry the first key on a transient lease lookup error")
+	re.Equal("a", first)
+}
+
+func TestRebuiltTTLWatcherDropsDeletedRegionLimit(t *testing.T) {
+	re := require.New(t)
+	env := startSchedulerConfigWatch(t)
+	schedule := *env.watcher.GetScheduleConfig()
+	schedule.RegionScheduleLimit = 2048
+	env.watcher.SetScheduleConfig(&schedule)
+	original := env.watcher.GetRegionScheduleLimit()
+	re.Equal(uint64(2048), original)
+	regionKey := scheduleconfig.TTLConfigPrefix + "/" + scheduleconfig.RegionScheduleLimitKey
+	lease, err := env.client.Grant(env.ctx, 120)
+	re.NoError(err)
+	_, err = env.client.Put(env.ctx, regionKey, "0", clientv3.WithLease(lease.ID))
+	re.NoError(err)
+	re.Eventually(func() bool { return env.watcher.GetRegionScheduleLimit() == 0 }, 5*time.Second, 10*time.Millisecond)
+
+	persist := env.watcher.PersistConfig
+	env.watcher.Close()
+	_, err = env.client.Delete(env.ctx, regionKey)
+	re.NoError(err)
+	resp, err := env.client.Get(env.ctx, regionKey)
+	re.NoError(err)
+	re.Empty(resp.Kvs)
+
+	rebuilt, err := NewWatcher(env.ctx, env.client, persist, core.NewBasicCluster(), env.storage)
+	re.NoError(err)
+	env.watcher = rebuilt
+	re.Equal(original, rebuilt.GetRegionScheduleLimit())
+}
+
+func TestFailedSchedulerSnapshotDropsDeletedKey(t *testing.T) {
+	re := require.New(t)
+	env := startSchedulerConfigWatch(t)
+	shuffle := types.ShuffleRegionScheduler.String()
+	const desired = `{"ranges":[],"roles":["learner"]}`
+	const healthyRoles = "leader,follower,learner"
+	const fresh = "zz-review-snapshot-only"
+	liveGate := make(chan struct{})
+	snapshotGate := make(chan struct{})
+	liveReached := make(chan struct{})
+	snapshotReached := make(chan struct{})
+	var releaseLive, releaseSnapshot sync.Once
+	defer releaseLive.Do(func() { close(liveGate) })
+	defer releaseSnapshot.Do(func() { close(snapshotGate) })
+	var puts atomic.Int32
+	const countSchedulerConfigPut = "github.com/tikv/pd/pkg/mcs/scheduling/server/config/countSchedulerConfigPut"
+	re.NoError(failpoint.EnableCall(countSchedulerConfigPut, func() {
+		switch puts.Add(1) {
+		case 2:
+			close(liveReached)
+			<-liveGate
+		case 5:
+			close(snapshotReached)
+			<-snapshotGate
+		}
+	}))
+	t.Cleanup(func() { re.NoError(failpoint.Disable(countSchedulerConfigPut)) })
+	re.NoError(failpoint.Enable(schedulerConfigReloadFailpoint, "return(true)"))
+	var disableReload sync.Once
+	disable := func() { re.NoError(failpoint.Disable(schedulerConfigReloadFailpoint)) }
+	defer disableReload.Do(disable)
+	wait := func(ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(8 * time.Second):
+			t.Fatal("watcher did not reach controlled callback")
+		}
+	}
+	_, err := env.client.Txn(env.ctx).Then(
+		clientv3.OpPut(keypath.SchedulerConfigPath(shuffle), desired),
+		clientv3.OpPut(keypath.SchedulerConfigPath("zz-review-live-gate"), `{"ok":true}`),
+	).Commit()
+	re.NoError(err)
+	wait(liveReached)
+	value, err := env.storage.LoadSchedulerConfig(shuffle)
+	re.NoError(err)
+	re.Equal(desired, value)
+	re.Equal(healthyRoles, schedulerRoles(env.controller))
+	_, err = env.client.Delete(env.ctx, keypath.SchedulerConfigPath("zz-review-live-gate"))
+	re.NoError(err)
+	_, err = env.client.Txn(env.ctx).Then(
+		clientv3.OpPut(keypath.SchedulerConfigPath(fresh), `{"ok":true}`),
+		clientv3.OpPut(keypath.SchedulerConfigPath("zzz-review-snapshot-gate"), `{"ok":true}`),
+	).Commit()
+	re.NoError(err)
+	marker, err := env.client.Put(env.ctx, "/review-outside-watched-prefix", "marker")
+	re.NoError(err)
+	_, err = env.client.Compact(env.ctx, marker.Header.Revision, clientv3.WithCompactPhysical())
+	re.NoError(err)
+	releaseLive.Do(func() { close(liveGate) })
+	wait(snapshotReached)
+	re.True(env.hasConfig(fresh))
+	re.Equal(healthyRoles, schedulerRoles(env.controller))
+	_, err = env.client.Delete(env.ctx, keypath.SchedulerConfigPath(fresh))
+	re.NoError(err)
+	disableReload.Do(disable)
+	releaseSnapshot.Do(func() { close(snapshotGate) })
+	re.Eventually(func() bool {
+		return schedulerRoles(env.controller) == "learner" && !env.hasConfig("zz-review-live-gate")
+	}, 10*time.Second, 10*time.Millisecond)
+	_, err = env.client.Put(env.ctx, keypath.SchedulerConfigPath("zz-review-after"), `{"ok":true}`)
+	re.NoError(err)
+	re.Eventually(func() bool { return env.hasConfig("zz-review-after") }, 5*time.Second, 10*time.Millisecond)
+	resp, err := env.client.Get(env.ctx, keypath.SchedulerConfigPath(fresh))
+	re.NoError(err)
+	re.Empty(resp.Kvs)
+	re.False(env.hasConfig(fresh))
+}
+
 func TestTTLOverrideAcrossCompactedRetry(t *testing.T) {
 	for _, compact := range []bool{false, true} {
 		t.Run(fmt.Sprintf("compact_%t", compact), func(t *testing.T) {

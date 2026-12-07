@@ -440,6 +440,10 @@ type LoopWatcher struct {
 	preEventsFn func([]*clientv3.Event) error
 	// initialLoadSuccessFn is called after the initial load succeeds and before watching starts.
 	initialLoadSuccessFn func()
+	// initialLoadFn replaces the regular full load for every initial attempt,
+	// including the first. A consumer uses it when that attempt must reconcile
+	// an existing cache against the authoritative snapshot.
+	initialLoadFn func(context.Context) (int64, error)
 	// initialLoadRetryFn replaces the regular full load after the first initial
 	// load attempt fails. It lets consumers reconcile partially published state
 	// without changing the first-load fast path.
@@ -570,6 +574,9 @@ func (lw *LoopWatcher) initFromEtcd(ctx context.Context) int64 {
 			}
 		})
 		loadFn := lw.load
+		if lw.initialLoadFn != nil {
+			loadFn = lw.initialLoadFn
+		}
 		if i > 0 && lw.initialLoadRetryFn != nil {
 			loadFn = lw.initialLoadRetryFn
 		}
@@ -880,6 +887,14 @@ func (lw *LoopWatcher) load(ctx context.Context) (nextRevision int64, err error)
 			if consistentLoad && err == nil {
 				err = postErr
 			}
+			// putFn may already have published a key. Keep it reconcilable after
+			// post fails. Deletions stay tracked: post has not published them, so
+			// a consumer that stages the delete must retry it.
+			if lw.reconcileDeletedKeys {
+				for key := range snapshotKeys {
+					lw.loadedKeys[key] = struct{}{}
+				}
+			}
 			return
 		}
 		if preErr != nil || !lw.reconcileDeletedKeys {
@@ -1137,6 +1152,14 @@ func (lw *LoopWatcher) SetSnapshotCallbacks(before func(), after func(complete b
 // It must be called before StartWatchLoop.
 func (lw *LoopWatcher) SetInitialLoadSuccessFn(fn func()) {
 	lw.initialLoadSuccessFn = fn
+}
+
+// SetInitialLoadFn replaces the regular full load for every initial attempt,
+// including the first. The callback must return the next revision to watch.
+// SetInitialLoadRetryFn still replaces it after the first attempt fails.
+// It must be called before StartWatchLoop.
+func (lw *LoopWatcher) SetInitialLoadFn(fn func(context.Context) (int64, error)) {
+	lw.initialLoadFn = fn
 }
 
 // SetInitialLoadRetryFn sets a consumer-specific reconciliation callback for
