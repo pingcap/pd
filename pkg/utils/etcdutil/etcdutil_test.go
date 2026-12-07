@@ -1932,8 +1932,8 @@ func (suite *loopWatcherTestSuite) TestFailedSnapshotKeepsWrittenKeys() {
 
 func (suite *loopWatcherTestSuite) TestStagedCallbacksWaitForPost() {
 	for _, scenario := range []string{"live-delete", "snapshot-put"} {
-		suite.T().Run(scenario, func(t *testing.T) {
-			re := require.New(t)
+		suite.Run(scenario, func() {
+			re := suite.Require()
 			prefix := "TestStagedCallbacksWaitForPost/" + scenario + "/"
 			key := prefix + "key"
 			published := map[string]string{}

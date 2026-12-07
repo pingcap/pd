@@ -368,8 +368,9 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 			if err1 != nil {
 				// MemoryKV already has this value. Keep the callback successful
 				// so the key stays reconcilable, and let the batch retry the reload.
-				noteTransient(err1)
-				return nil
+				if err := noteTransient(err1); err != nil {
+					return nil
+				}
 			}
 		}
 		return nil

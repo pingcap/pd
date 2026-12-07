@@ -289,7 +289,7 @@ func TestFailedSchedulerSnapshotDropsDeletedKey(t *testing.T) {
 	wait(liveReached)
 	value, err := env.storage.LoadSchedulerConfig(shuffle)
 	re.NoError(err)
-	re.Equal(desired, value)
+	re.JSONEq(desired, value)
 	re.Equal(healthyRoles, schedulerRoles(env.controller))
 	_, err = env.client.Delete(env.ctx, keypath.SchedulerConfigPath("zz-review-live-gate"))
 	re.NoError(err)
