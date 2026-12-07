@@ -23,7 +23,10 @@ import (
 	"testing/synctest"
 	"time"
 
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -32,12 +35,67 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/pdpb"
+	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/client/clients/tso"
 	"github.com/tikv/pd/client/errs"
+	"github.com/tikv/pd/client/metrics"
 	"github.com/tikv/pd/client/opt"
 	sd "github.com/tikv/pd/client/servicediscovery"
 )
+
+func TestSyncTSORetryPolicy(t *testing.T) {
+	t.Run("intervals and attempt limit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := t.Context()
+			start := time.Now()
+			wantErr := status.Error(codes.FailedPrecondition, errs.MismatchCalleeIDErr)
+			var offsets []time.Duration
+			_, _, err := getTSWithRetry(ctx, maxTSORetryTimes, func(error) (int64, int64, error) {
+				offsets = append(offsets, time.Since(start))
+				return 0, 0, wantErr
+			})
+			require.ErrorIs(t, err, wantErr)
+			require.Len(t, offsets, 20)
+			require.Zero(t, offsets[0])
+			for i, offset := range offsets[1:] {
+				require.Equal(t, time.Duration(i)*100*time.Millisecond, offset)
+			}
+			require.Equal(t, 1900*time.Millisecond, time.Since(start), "sync also waits after the final failed attempt")
+		})
+	})
+
+	t.Run("cancellation during the final backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			attempts := 0
+			physical, logical, err := getTSWithRetry(ctx, 2, func(error) (int64, int64, error) {
+				attempts++
+				return 0, 0, errs.ErrClientTSOStreamClosed
+			})
+			require.Equal(t, 2, attempts)
+			require.Zero(t, physical)
+			require.Zero(t, logical)
+			wantErr := errs.ErrClientGetTSO.Wrap(context.DeadlineExceeded).GenWithStackByCause()
+			require.EqualError(t, err, wantErr.Error())
+		})
+	})
+}
+
+func readTSORetryHistogram(t *testing.T) *dto.Histogram {
+	t.Helper()
+	var snapshot dto.Metric
+	require.NoError(t, metrics.TSORetryCount.Write(&snapshot))
+	return snapshot.GetHistogram()
+}
+
+func requireTSORetrySample(t *testing.T, before *dto.Histogram, retries int) {
+	t.Helper()
+	after := readTSORetryHistogram(t)
+	require.Equal(t, uint64(1), after.GetSampleCount()-before.GetSampleCount())
+	require.Equal(t, float64(retries), after.GetSampleSum()-before.GetSampleSum())
+}
 
 func TestAsyncTSORetryBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -46,11 +104,13 @@ func TestAsyncTSORetryBackoff(t *testing.T) {
 		lastErr := status.Error(codes.Unknown, "not primary")
 		var intervals []time.Duration
 		lastAttempt := time.Now()
-		_, _, err := retryAsyncTSO(ctx, firstErr, func(requestCtx context.Context) (int64, int64, bool, error) {
+		before := readTSORetryHistogram(t)
+		_, _, err := retryAsyncTSO(ctx, firstErr, func(requestCtx context.Context, onDispatch func()) (int64, int64, bool, error) {
 			require.Equal(t, ctx, requestCtx)
 			now := time.Now()
 			intervals = append(intervals, now.Sub(lastAttempt))
 			lastAttempt = now
+			onDispatch()
 			return 0, 0, false, lastErr
 		})
 		require.ErrorIs(t, err, lastErr)
@@ -60,6 +120,7 @@ func TestAsyncTSORetryBackoff(t *testing.T) {
 			require.Equal(t, 100*time.Millisecond, interval)
 		}
 		require.Equal(t, lastAttempt, time.Now(), "do not wait after the last retry")
+		requireTSORetrySample(t, before, 15)
 	})
 }
 
@@ -72,15 +133,16 @@ func TestAsyncTSORetryStopsOnOtherErrors(t *testing.T) {
 			status.Error(codes.Canceled, "upstream canceled"),
 		} {
 			rounds := 0
-			_, _, err := retryAsyncTSO(t.Context(), wantErr, func(context.Context) (int64, int64, bool, error) {
+			_, _, err := retryAsyncTSO(t.Context(), wantErr, func(context.Context, func()) (int64, int64, bool, error) {
 				rounds++
 				return 0, 0, false, wantErr
 			})
 			require.ErrorIs(t, err, wantErr)
 			require.Zero(t, rounds)
 
-			_, _, err = retryAsyncTSO(t.Context(), errs.ErrClientTSOStreamClosed, func(context.Context) (int64, int64, bool, error) {
+			_, _, err = retryAsyncTSO(t.Context(), errs.ErrClientTSOStreamClosed, func(_ context.Context, onDispatch func()) (int64, int64, bool, error) {
 				rounds++
+				onDispatch()
 				return 0, 0, false, wantErr
 			})
 			require.ErrorIs(t, err, wantErr)
@@ -98,7 +160,7 @@ func TestAsyncTSORetryCancellation(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 				cancel()
 			}()
-			_, _, err := retryAsyncTSO(ctx, errs.ErrClientTSOStreamClosed, func(context.Context) (int64, int64, bool, error) {
+			_, _, err := retryAsyncTSO(ctx, errs.ErrClientTSOStreamClosed, func(context.Context, func()) (int64, int64, bool, error) {
 				t.Fatal("dispatched a retry after cancellation")
 				return 0, 0, false, nil
 			})
@@ -113,9 +175,46 @@ func TestAsyncTSORetryCancellation(t *testing.T) {
 			c := &innerClient{ctx: t.Context()}
 			c.Lock()
 			defer c.Unlock()
+			before := readTSORetryHistogram(t)
 			_, _, err := retryAsyncTSO(ctx, errs.ErrClientTSOStreamClosed, c.redispatchTSORequest)
 			require.ErrorIs(t, err, context.DeadlineExceeded)
+			after := readTSORetryHistogram(t)
+			require.Equal(t, before.GetSampleCount(), after.GetSampleCount())
 		})
+	})
+}
+
+func TestAsyncTSORetryObservability(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		core, logs := observer.New(zap.DebugLevel)
+		t.Cleanup(log.ReplaceGlobals(zap.New(core), nil))
+		firstErr := status.Error(codes.Unknown, "not leader")
+		secondErr := status.Error(codes.Unknown, "not primary")
+		before := readTSORetryHistogram(t)
+		round := 0
+		physical, logical, err := retryAsyncTSO(t.Context(), firstErr, func(_ context.Context, onDispatch func()) (int64, int64, bool, error) {
+			round++
+			switch round {
+			case 1, 3:
+				return 0, 0, true, nil
+			case 2:
+				onDispatch()
+				return 0, 0, true, secondErr
+			default:
+				onDispatch()
+				return 100, 1, false, nil
+			}
+		})
+		require.NoError(t, err)
+		require.Equal(t, int64(100), physical)
+		require.Equal(t, int64(1), logical)
+		requireTSORetrySample(t, before, 2)
+		entries := logs.FilterMessage("[pd] retry async tso request").All()
+		require.Len(t, entries, 2)
+		for i, previousErr := range []error{firstErr, secondErr} {
+			require.Equal(t, int64(i+1), entries[i].ContextMap()["retry-count"])
+			require.Equal(t, previousErr.Error(), entries[i].ContextMap()["error"])
+		}
 	})
 }
 
@@ -209,11 +308,13 @@ func TestGetTSAsyncRetriesFailedStream(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("the first request was not sent before Wait")
 			}
+			before := readTSORetryHistogram(t)
 			physical, logical, err := future.Wait()
 			require.NoError(t, err)
 			require.Equal(t, int64(100), physical)
 			require.Equal(t, int64(1), logical)
 			require.Equal(t, int32(2), server.requests.Load())
+			requireTSORetrySample(t, before, 1)
 		})
 	}
 }

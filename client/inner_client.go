@@ -462,7 +462,8 @@ func dispatchTSOAttempt(ctx context.Context, cli *tso.Cli, req *tso.Request) (*t
 
 // redispatchTSORequest dispatches and waits for one fresh request. It asks the
 // future to try again if the current TSO client is unavailable or replaced.
-func (c *innerClient) redispatchTSORequest(ctx context.Context) (physical, logical int64, tryAgain bool, err error) {
+// onDispatch is called only when a dispatch is about to be attempted.
+func (c *innerClient) redispatchTSORequest(ctx context.Context, onDispatch func()) (physical, logical int64, tryAgain bool, err error) {
 	if err := c.ctx.Err(); err != nil {
 		return 0, 0, false, errors.WithStack(err)
 	}
@@ -476,6 +477,7 @@ func (c *innerClient) redispatchTSORequest(ctx context.Context) (physical, logic
 		return 0, 0, true, nil
 	}
 	failpoint.InjectCall("beforeRedispatchTSORequest", ctx)
+	onDispatch()
 	req, dispatchRetryable, dispatchErr := dispatchTSOAttempt(ctx, cli, nil)
 	if dispatchErr != nil {
 		// Dispatch did not transfer completion ownership to the dispatcher.

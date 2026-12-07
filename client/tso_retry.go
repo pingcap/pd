@@ -16,12 +16,16 @@ package pd
 
 import (
 	"context"
+	"time"
+
+	"go.uber.org/zap"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/client/clients/tso"
 	"github.com/tikv/pd/client/errs"
-	"github.com/tikv/pd/client/pkg/retry"
+	"github.com/tikv/pd/client/metrics"
 	sd "github.com/tikv/pd/client/servicediscovery"
 )
 
@@ -47,44 +51,90 @@ func isTSOLeaderOrStreamError(err error) bool {
 	return errs.IsLeaderChange(err) || errs.ErrClientTSOStreamClosed.Equal(err)
 }
 
+// retryTSO continues after the first failure. nextDelay can stop the loop before
+// waiting; if it permits a final wait at the retry limit, no request is sent.
+func retryTSO(
+	ctx context.Context, firstErr error, maxRetries int,
+	nextDelay func(int, error) (time.Duration, bool),
+	attempt func(error) (int64, int64, error),
+) (physical, logical int64, retryCount int, canceled bool, err error) {
+	err = firstErr
+	var timer *time.Timer
+	for err != nil {
+		interval, wait := nextDelay(retryCount, err)
+		if !wait {
+			break
+		}
+		if timer == nil {
+			timer = time.NewTimer(interval)
+		} else {
+			timer.Reset(interval)
+		}
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return 0, 0, retryCount, true, ctx.Err()
+		case <-timer.C:
+		}
+		if retryCount == maxRetries {
+			break
+		}
+		retryCount++
+		physical, logical, err = attempt(err)
+	}
+	return
+}
+
 // retryAsyncTSO retries after the first failed completion. An unavailable or
 // replaced TSO client uses a round and preserves the previous completion error.
 func retryAsyncTSO(
 	ctx context.Context,
-	lastErr error,
-	redispatch func(context.Context) (int64, int64, bool, error),
-) (physical int64, logical int64, err error) {
-	backoff := retry.InitialBackoffer(sd.UpdateMemberBackOffBaseTime, sd.UpdateMemberMaxBackoffTime, 0)
-	attempts := 0 // includes the initial completion
-	backoff.SetRetryableChecker(func(err error) bool {
-		return attempts < 1+maxAsyncTSORetries && isTSOLeaderOrStreamError(err)
-	}, true)
-	err = backoff.Exec(ctx, func() error {
+	firstErr error,
+	redispatch func(context.Context, func()) (int64, int64, bool, error),
+) (physical, logical int64, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, errors.WithStack(err)
+	}
+	redispatches := 0
+	lastDispatchErr := firstErr
+	onDispatch := func() {
+		redispatches++
+		log.Debug("[pd] retry async tso request", zap.Int("retry-count", redispatches), zap.Error(lastDispatchErr))
+	}
+	delay := sd.UpdateMemberBackOffBaseTime
+	nextDelay := func(round int, err error) (time.Duration, bool) {
+		if round == maxAsyncTSORetries || !isTSOLeaderOrStreamError(err) {
+			return 0, false
+		}
+		interval := delay
+		delay = min(delay*2, sd.UpdateMemberMaxBackoffTime)
+		return interval, true
+	}
+	physical, logical, _, canceled, err := retryTSO(ctx, firstErr, maxAsyncTSORetries, nextDelay, func(previousErr error) (int64, int64, error) {
 		if err := ctx.Err(); err != nil {
-			return errors.WithStack(err)
+			return 0, 0, errors.WithStack(err)
 		}
-		attempts++
-		if attempts == 1 {
-			// Exec runs its first callback immediately. Feed it the first failure
-			// so it waits before dispatching the first retry.
-			return lastErr
-		}
-		var (
-			waitErr  error
-			tryAgain bool
-		)
-		physical, logical, tryAgain, waitErr = redispatch(ctx)
+		physical, logical, tryAgain, waitErr := redispatch(ctx, onDispatch)
 		if waitErr == nil && !tryAgain {
-			return nil
+			return physical, logical, nil
 		}
 		if err := ctx.Err(); err != nil {
-			return errors.WithStack(err)
+			return 0, 0, errors.WithStack(err)
+		}
+		// Keep the last actual error for logging, even when it cannot drive a retry.
+		if waitErr != nil {
+			lastDispatchErr = waitErr
 		}
 		if tryAgain {
-			return lastErr
+			waitErr = previousErr
 		}
-		lastErr = waitErr
-		return waitErr
+		return 0, 0, waitErr
 	})
-	return
+	if redispatches > 0 {
+		metrics.TSORetryCount.Observe(float64(redispatches))
+	}
+	if canceled {
+		err = errors.Trace(err)
+	}
+	return physical, logical, err
 }

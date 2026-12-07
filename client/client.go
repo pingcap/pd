@@ -569,7 +569,7 @@ func (c *client) GetLocalTSAsync(ctx context.Context, _ string) tso.TSFuture {
 }
 
 const (
-	// maxTSORetryTimes is the max retry times for TSO request.
+	// maxTSORetryTimes includes the first TSO attempt.
 	maxTSORetryTimes = 20
 	// retryInterval is the interval between two TSO requests.
 	retryInterval = 100 * time.Millisecond
@@ -577,43 +577,47 @@ const (
 
 // GetTS implements the TSOClient interface.
 func (c *client) GetTS(ctx context.Context) (physical int64, logical int64, err error) {
-	var retryCount int
 	maxRetries := maxTSORetryTimes
 	failpoint.Inject("mockMaxTSORetryTimes", func(val failpoint.Value) {
 		if newMax, ok := val.(int); ok {
 			maxRetries = newMax
 		}
 	})
+	return getTSWithRetry(ctx, maxRetries, func(error) (int64, int64, error) {
+		return c.dispatchTSORequest(ctx).Wait()
+	})
+}
 
-	for retryCount = range maxRetries {
-		resp := c.dispatchTSORequest(ctx)
-		physical, logical, err = resp.Wait()
-		// directly return if no error to avoid metrics recording
+func getTSWithRetry(ctx context.Context, maxAttempts int, attempt func(error) (int64, int64, error)) (physical, logical int64, err error) {
+	var retryCount int
+	if maxAttempts > 0 {
+		physical, logical, err = attempt(nil)
 		if err == nil {
-			return physical, logical, err
+			return
 		}
-
-		if !isRetryableGetTSError(err) {
-			break
+		var skipped, canceled bool
+		physical, logical, retryCount, canceled, err = retryTSO(ctx, err, maxAttempts-1,
+			func(round int, err error) (time.Duration, bool) {
+				if !isRetryableGetTSError(err) {
+					return 0, false
+				}
+				log.Debug("[pd] get tso failed, retrying", zap.Int("retry-count", round), zap.Error(err))
+				failpoint.Inject("skipRetry", func() {
+					skipped = true
+					failpoint.Return(0, false)
+				})
+				if round == 0 {
+					return 0, true
+				}
+				return retryInterval, true
+			},
+			attempt,
+		)
+		if canceled {
+			return 0, 0, errs.ErrClientGetTSO.Wrap(err).GenWithStackByCause()
 		}
-
-		log.Debug("[pd] get tso failed, retrying",
-			zap.Int("retry-count", retryCount),
-			zap.Error(err))
-		failpoint.Inject("skipRetry", func() {
-			failpoint.Return(physical, logical, err)
-		})
-
-		// If the leader changes or the callee ID mismatches, we need to retry.
-		// For the first time, we retry immediately to avoid impacting the latency.
-		var interval time.Duration
-		if retryCount != 0 {
-			interval = retryInterval
-		}
-		select {
-		case <-ctx.Done():
-			return 0, 0, errs.ErrClientGetTSO.Wrap(ctx.Err()).GenWithStackByCause()
-		case <-time.After(interval):
+		if skipped || err == nil {
+			return
 		}
 	}
 	failpoint.Inject("checkRetry", func(val failpoint.Value) {
