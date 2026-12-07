@@ -280,8 +280,7 @@ func (suite *serverTestSuite) TestSchedulingServiceFallback() {
 		}
 		return cluster.IsBackgroundJobsRunning()
 	})
-	// Keep an unreadable value in the snapshot to check recovery separately
-	// from the unparseable key that prevents the initial load.
+	// The recovered snapshot should still publish an unknown boundary for an unreadable value.
 	const id = 7009
 	path := keypath.KeyspaceMetaPath(id)
 	client := leaderServer.GetClient()
@@ -291,25 +290,20 @@ func (suite *serverTestSuite) TestSchedulingServiceFallback() {
 		_, err := client.Delete(suite.ctx, path)
 		re.NoError(err)
 	}()
-	invalidPath := keypath.KeyspaceMetaPrefix() + "invalid-id"
-	_, err = client.Put(suite.ctx, invalidPath, "\xff")
-	re.NoError(err)
-	defer func() {
-		_, err := client.Delete(suite.ctx, invalidPath)
-		re.NoError(err)
-	}()
-
-	tc.GetPrimaryServer().Close()
 	pdCluster := leaderServer.GetRaftCluster()
-	testutil.Eventually(re, func() bool {
-		return pdCluster.IsSchedulingControllerRunning()
-	})
 	idRange := &keyspace.IDRange{Start: id, End: id}
-	_, _, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, idRange, 1, true)
-	re.False(ready)
+	func() {
+		const failSnapshot = "github.com/tikv/pd/pkg/keyspace/failBoundarySnapshotLoad"
+		re.NoError(failpoint.Enable(failSnapshot, "return(true)"))
+		defer func() { re.NoError(failpoint.Disable(failSnapshot)) }()
 
-	_, err = client.Delete(suite.ctx, invalidPath)
-	re.NoError(err)
+		tc.GetPrimaryServer().Close()
+		testutil.Eventually(re, func() bool {
+			return pdCluster.IsSchedulingControllerRunning()
+		})
+		_, _, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, idRange, 1, true)
+		re.False(ready)
+	}()
 	testutil.Eventually(re, func() bool {
 		rawIDs, txnIDs, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, idRange, 1, true)
 		return ready && slices.Equal(rawIDs, []uint32{id}) && slices.Equal(txnIDs, []uint32{id})

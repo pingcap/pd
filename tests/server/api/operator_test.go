@@ -28,6 +28,7 @@ import (
 
 	"github.com/stretchr/testify/suite"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 
@@ -291,15 +292,20 @@ func (suite *operatorTestSuite) TestAdminMergeKeyspaceBoundaries() {
 			checkMergeError(pair[0], pair[1], "keyspace boundaries do not permit the merge")
 		}
 
+		invalidKey := keypath.KeyspaceMetaPrefix() + "invalid-id"
+		defer func() {
+			_, err := client.Delete(ctx, invalidKey)
+			re.NoError(err)
+		}()
 		func() {
-			// An unparseable key keeps the snapshot unavailable until it is removed.
-			invalidKey := keypath.KeyspaceMetaPrefix() + "invalid-id"
+			const failSnapshot = "github.com/tikv/pd/pkg/keyspace/failBoundarySnapshotLoad"
+			re.NoError(failpoint.Enable(failSnapshot, "return(true)"))
+			defer func() { re.NoError(failpoint.Disable(failSnapshot)) }()
+
+			// Trigger a reload and keep its snapshot unavailable. Leave the
+			// noncanonical key in etcd to check that it does not block recovery.
 			_, err := client.Put(ctx, invalidKey, "\xff")
 			re.NoError(err)
-			defer func() {
-				_, err := client.Delete(ctx, invalidKey)
-				re.NoError(err)
-			}()
 			testutil.Eventually(re, func() bool {
 				_, _, ready := finder.GetKeyspaceBoundaryIDs(nil, ids, 3, true)
 				return !ready

@@ -16,6 +16,7 @@ package keyspace
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/log"
 
@@ -57,31 +59,29 @@ func StartBoundaryWatcher(
 	ctx, cancel := context.WithCancel(ctx)
 	rw := &BoundaryWatcher{done: ctx.Done(), cancel: cancel, cache: cache}
 	prefix := keypath.KeyspaceMetaPrefix()
-	var (
-		staged   []boundaryRecord
-		batchErr error
-	)
-	stage := func(kv *mvccpb.KeyValue, deleted bool) error {
+	var staged []boundaryRecord
+	stage := func(kv *mvccpb.KeyValue, deleted bool) {
 		key := string(kv.Key)
-		keyspaceID, err := extractKeyspaceIDFromMetaKey(key, prefix)
+		id, err := strconv.ParseUint(strings.TrimPrefix(key, prefix), 10, 32)
 		if err != nil {
-			// Without a usable ID, metadata cannot verify any range.
-			batchErr = err
-			return err
+			log.Warn("ignoring noncanonical keyspace metadata key",
+				zap.String("watcher", name), zap.String("etcd-key", key), zap.Error(err))
+			return
 		}
+		keyspaceID := uint32(id)
 		// Out-of-range IDs cannot contribute a boundary. A PD creation
 		// attempt can write one before rolling its metadata back.
 		if keyspaceID > constant.MaxValidKeyspaceID {
-			return nil
+			return
 		}
 		if key != keypath.KeyspaceMetaPath(keyspaceID) {
 			log.Warn("ignoring noncanonical keyspace metadata key",
 				zap.String("watcher", name), zap.Uint32("keyspace-id", keyspaceID), zap.String("etcd-key", key))
-			return nil
+			return
 		}
 		if deleted {
 			staged = append(staged, boundaryRecord{id: keyspaceID, deleted: true})
-			return nil
+			return
 		}
 		meta, err := NewKeyspaceMeta(string(kv.Value))
 		if err == nil {
@@ -92,7 +92,7 @@ func StartBoundaryWatcher(
 			}
 			if _, hasID := meta.GetKeyspace().(*keyspacepb.KeyspaceMeta_Id); hasID && meta.GetId() == keyspaceID {
 				staged = append(staged, boundaryRecordFromMeta(meta))
-				return nil
+				return
 			}
 			err = fmt.Errorf("keyspace ID in meta does not match path: meta ID %d, path ID %d", meta.GetId(), keyspaceID)
 		}
@@ -100,24 +100,29 @@ func StartBoundaryWatcher(
 			zap.String("watcher", name), zap.Uint32("keyspace-id", keyspaceID),
 			zap.ByteString("etcd-key", kv.Key), zap.Error(err))
 		staged = append(staged, boundaryRecord{id: keyspaceID, mode: unknownRegionBound})
-		return nil
 	}
 	enqueueSuspectRanges := func(id uint32) {
 		bound := MakeRegionBound(id)
 		addSuspectRange(bound.RawLeftBound, bound.RawRightBound)
 		addSuspectRange(bound.TxnLeftBound, bound.TxnRightBound)
 	}
-	preEventsFn := func([]*clientv3.Event) error {
-		staged, batchErr = nil, nil
+	preEventsFn := func(events []*clientv3.Event) error {
+		staged = nil
+		failpoint.Inject("failBoundarySnapshotLoad", func() {
+			if len(events) == 0 {
+				failpoint.Return(errors.New("injected boundary snapshot load failure"))
+			}
+		})
 		return nil
 	}
-	postEventsFn := func([]*clientv3.Event) error {
-		if batchErr != nil {
-			cache.invalidate()
-			// Atomic load callbacks recover failed batches with the same
-			// snapshot retry and backoff used for compaction.
-			return batchErr
-		}
+	postEventsFn := func(events []*clientv3.Event) error {
+		failpoint.Inject("failBoundarySnapshotLoad", func() {
+			// A live event triggers a reload when testing an unavailable snapshot.
+			if len(events) != 0 {
+				cache.invalidate()
+				failpoint.Return(errors.New("injected boundary watch batch failure"))
+			}
+		})
 		if len(staged) != 0 {
 			for _, id := range cache.apply(staged) {
 				enqueueSuspectRanges(id)
@@ -132,8 +137,14 @@ func StartBoundaryWatcher(
 		name,
 		prefix,
 		preEventsFn,
-		func(kv *mvccpb.KeyValue) error { return stage(kv, false) },
-		func(kv *mvccpb.KeyValue) error { return stage(kv, true) },
+		func(kv *mvccpb.KeyValue) error {
+			stage(kv, false)
+			return nil
+		},
+		func(kv *mvccpb.KeyValue) error {
+			stage(kv, true)
+			return nil
+		},
 		postEventsFn,
 		true, /* withPrefix */
 	)
@@ -160,15 +171,6 @@ func StartBoundaryWatcher(
 	}
 	rw.watcher.StartWatchLoop()
 	return rw
-}
-
-func extractKeyspaceIDFromMetaKey(key, prefix string) (uint32, error) {
-	idStr := strings.TrimPrefix(key, prefix)
-	id, err := strconv.ParseUint(idStr, 10, 32)
-	if err != nil {
-		return 0, fmt.Errorf("parse keyspace id from key %q: %w", key, err)
-	}
-	return uint32(id), nil
 }
 
 // WaitLoad waits for the initial snapshot.

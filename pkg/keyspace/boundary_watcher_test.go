@@ -37,6 +37,7 @@ func TestBoundaryWatcherIgnoresNoncanonicalMetaKeys(t *testing.T) {
 
 	const id uint32 = 7
 	alias := keypath.KeyspaceMetaPrefix() + "7"
+	invalidPath := keypath.KeyspaceMetaPrefix() + "invalid-id"
 	putTxnMeta := func(id uint32) clientv3.Op {
 		t.Helper()
 		meta := &keyspacepb.KeyspaceMeta{
@@ -47,7 +48,7 @@ func TestBoundaryWatcherIgnoresNoncanonicalMetaKeys(t *testing.T) {
 		re.NoError(err)
 		return clientv3.OpPut(keypath.KeyspaceMetaPath(id), string(value))
 	}
-	_, err := client.Txn(t.Context()).Then(putTxnMeta(id), clientv3.OpPut(alias, "\xff")).Commit()
+	_, err := client.Txn(t.Context()).Then(putTxnMeta(id), clientv3.OpPut(alias, "\xff"), clientv3.OpPut(invalidPath, "\xff")).Commit()
 	re.NoError(err)
 
 	watcher := StartBoundaryWatcher(t.Context(), client, "test-boundary-watcher", &BoundaryCache{}, func(_, _ []byte) {}, false)
@@ -78,6 +79,8 @@ func TestBoundaryWatcherIgnoresNoncanonicalMetaKeys(t *testing.T) {
 	}
 	checkWatch(clientv3.OpPut(alias, "\xfe"), id+1, "alias PUT")
 	checkWatch(clientv3.OpDelete(alias), id+2, "alias DELETE")
+	checkWatch(clientv3.OpPut(invalidPath, "\xfe"), id+3, "unparseable path PUT")
+	checkWatch(clientv3.OpDelete(invalidPath), id+4, "unparseable path DELETE")
 }
 
 func TestCanceledBoundaryWatcherStopsSnapshotEnqueue(t *testing.T) {
