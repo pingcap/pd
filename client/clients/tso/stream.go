@@ -16,6 +16,7 @@ package tso
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
 	"io"
 	"math"
@@ -26,6 +27,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
@@ -387,9 +389,11 @@ func (s *tsoStream) recvLoop(ctx context.Context) {
 			req.callback(tsoRequestResult{}, req.reqKeyspaceGroupID, errors.WithStack(finishWithErr))
 		}
 
-		s.wg.Done()
 		s.ongoingRequests.Store(0)
 		s.ongoingRequestCountGauge.Set(0)
+		metrics.OngoingRequestCountGauge.DeleteLabelValues(s.streamID)
+		metrics.EstimateTSOLatencyGauge.DeleteLabelValues(s.streamID)
+		s.wg.Done()
 	}()
 
 	// For calculating the estimated RPC latency.
@@ -443,7 +447,9 @@ recvLoop:
 			if hasReq {
 				metrics.RequestFailedDurationTSO.Observe(latencySeconds)
 			}
-			if err == io.EOF || (ctx.Err() != nil && s.evicted.Load()) {
+			// `evicted` is set before the stream is canceled, but the transport may report the cancellation
+			// before `ctx` is canceled, so a cancellation error of an evicted stream also counts as closed.
+			if err == io.EOF || (s.evicted.Load() && (ctx.Err() != nil || isCanceledErr(err))) {
 				finishWithErr = errors.WithStack(errs.ErrClientTSOStreamClosed)
 			} else {
 				finishWithErr = errors.WithStack(err)
@@ -470,6 +476,10 @@ recvLoop:
 
 		s.ongoingRequestCountGauge.Set(float64(s.ongoingRequests.Add(-1)))
 	}
+}
+
+func isCanceledErr(err error) bool {
+	return goerrors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled
 }
 
 // markEvicted marks the stream as evicted by the connection manager. Call it before canceling the stream.

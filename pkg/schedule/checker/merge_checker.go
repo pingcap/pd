@@ -26,14 +26,16 @@ import (
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/keyspace"
+	keyspaceconstant "github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/schedule/config"
 	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/filter"
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/schedule/operator"
-	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/utils/logutil"
+	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 )
 
 const (
@@ -228,12 +230,8 @@ func (c *MergeChecker) checkTarget(region, adjacent *core.RegionInfo) bool {
 
 // AllowMerge reports whether regular scheduling can merge two regions.
 func AllowMerge(cluster sche.SharedCluster, region, adjacent *core.RegionInfo) bool {
-	var start, end []byte
-	if bytes.Equal(region.GetEndKey(), adjacent.GetStartKey()) && len(region.GetEndKey()) != 0 {
-		start, end = region.GetStartKey(), adjacent.GetEndKey()
-	} else if bytes.Equal(adjacent.GetEndKey(), region.GetStartKey()) && len(adjacent.GetEndKey()) != 0 {
-		start, end = adjacent.GetStartKey(), region.GetEndKey()
-	} else {
+	start, middle, end, ok := mergeKeyRange(region, adjacent)
+	if !ok {
 		return false
 	}
 
@@ -246,24 +244,11 @@ func AllowMerge(cluster sche.SharedCluster, region, adjacent *core.RegionInfo) b
 		}
 	}
 
-	// The interface probe is used here to get the rule manager and region
-	// labeler because AllowMerge is also used by the random merge scheduler,
-	// where it is not easy to get references to concrete objects.
-	// We can consider using dependency injection techniques to optimize in
-	// the future.
-
-	if cluster.GetSharedConfig().IsPlacementRulesEnabled() {
-		cl, ok := cluster.(interface{ GetRuleManager() *placement.RuleManager })
-		if !ok || len(cl.GetRuleManager().GetSplitKeys(start, end)) > 0 {
-			return false
-		}
+	l := cluster.GetRegionLabeler()
+	if !allowMergeAcrossBoundaries(cluster, l, start, middle, end) {
+		return false
 	}
-
-	if cl, ok := cluster.(interface{ GetRegionLabeler() *labeler.RegionLabeler }); ok {
-		l := cl.GetRegionLabeler()
-		if len(l.GetSplitKeys(start, end)) > 0 {
-			return false
-		}
+	if l != nil {
 		if l.GetRegionLabel(region, mergeOptionLabel) == mergeOptionValueDeny || l.GetRegionLabel(adjacent, mergeOptionLabel) == mergeOptionValueDeny {
 			return false
 		}
@@ -283,6 +268,88 @@ func AllowMerge(cluster sche.SharedCluster, region, adjacent *core.RegionInfo) b
 	default:
 		return isSameTableIdentity(region, adjacent)
 	}
+}
+
+func mergeKeyRange(region, adjacent *core.RegionInfo) (start, middle, end []byte, ok bool) {
+	if leftEnd := region.GetEndKey(); len(leftEnd) != 0 && bytes.Equal(leftEnd, adjacent.GetStartKey()) {
+		return region.GetStartKey(), leftEnd, adjacent.GetEndKey(), true
+	}
+	if leftEnd := adjacent.GetEndKey(); len(leftEnd) != 0 && bytes.Equal(leftEnd, region.GetStartKey()) {
+		return adjacent.GetStartKey(), leftEnd, region.GetEndKey(), true
+	}
+	return nil, nil, nil, false
+}
+
+// allowMergeAcrossBoundaries checks the hard limits shared by regular and affinity merges.
+func allowMergeAcrossBoundaries(cluster sche.SharedCluster, l *labeler.RegionLabeler, start, middle, end []byte) bool {
+	if cluster.GetSharedConfig().IsPlacementRulesEnabled() && len(cluster.GetRuleManager().GetSplitKeys(start, end)) > 0 {
+		return false
+	}
+	if l != nil && len(l.GetSplitKeys(start, end)) > 0 {
+		return false
+	}
+	if finder, ok := cluster.(keyspace.BoundaryFinder); ok && !keyspace.CanMergeAcrossMetadata(start, end, finder) {
+		return false
+	}
+	// Reclamation deletes keyspace labels as well as placement rules. In
+	// NextGen, each side must contain a complete keyspace when merging across
+	// keyspaces. Classic raw/txn keys can contain arbitrary APIv2-like bytes.
+	return !kerneltype.IsNextGen() || allowMergeKeyspace(start, middle, end)
+}
+
+// allowMergeKeyspace permits merges within a keyspace, or across keyspaces when
+// each side contains at least one complete keyspace. It does not depend on labels
+// or keyspace metadata, which can already be removed during reclamation.
+func allowMergeKeyspace(start, middle, end []byte) bool {
+	for _, mode := range codec.KeyspaceModes() {
+		first := codec.EncodeKeyspaceBoundary(mode, 0)
+		fence := codec.EncodeKeyspaceBoundary(mode, keyspaceconstant.MaxValidKeyspaceID+1)
+		if (len(end) > 0 && bytes.Compare(end, first[:]) <= 0) || bytes.Compare(start, fence[:]) >= 0 {
+			continue
+		}
+		if bytes.Compare(start, first[:]) < 0 || len(end) == 0 || bytes.Compare(end, fence[:]) > 0 {
+			return false
+		}
+		leftID := keyspaceBoundaryAtOrAfter(start, mode)
+		left := codec.EncodeKeyspaceBoundary(mode, leftID)
+		nextID := leftID
+		if bytes.Equal(start, left[:]) {
+			nextID++
+		}
+		next := codec.EncodeKeyspaceBoundary(mode, nextID)
+		if bytes.Compare(end, next[:]) <= 0 {
+			return true // The union stays within one keyspace.
+		}
+		rightID := keyspaceBoundaryAtOrAfter(middle, mode)
+		if leftID > keyspaceconstant.MaxValidKeyspaceID || rightID > keyspaceconstant.MaxValidKeyspaceID {
+			return false
+		}
+		leftEnd := codec.EncodeKeyspaceBoundary(mode, leftID+1)
+		rightEnd := codec.EncodeKeyspaceBoundary(mode, rightID+1)
+		return bytes.Compare(middle, leftEnd[:]) >= 0 && bytes.Compare(end, rightEnd[:]) >= 0
+	}
+	return true
+}
+
+// keyspaceBoundaryAtOrAfter finds the first canonical boundary >= key. The caller
+// guarantees key lies within the mode's range. Split keys can be short byte
+// strings rather than complete memcomparable keys.
+func keyspaceBoundaryAtOrAfter(key []byte, mode byte) uint32 {
+	if key[0] != mode {
+		return keyspaceconstant.MaxValidKeyspaceID + 1
+	}
+	var id uint32
+	for pos := 1; pos < codec.KeyspacePrefixLen; pos++ {
+		id <<= 8
+		if pos < len(key) {
+			id |= uint32(key[pos])
+		}
+	}
+	boundary := codec.EncodeKeyspaceBoundary(mode, id)
+	if bytes.Compare(key, boundary[:]) > 0 {
+		id++
+	}
+	return id
 }
 
 // isSameTableIdentity reports whether two regions belong to the same logical

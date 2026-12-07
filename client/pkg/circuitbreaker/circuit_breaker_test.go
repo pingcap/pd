@@ -71,6 +71,46 @@ func TestCircuitBreakerOpenState(t *testing.T) {
 	cb.advance(settings.ErrorRateWindow)
 	assertFastFail(cb, re)
 	re.Equal(StateOpen, cb.state.stateType)
+
+	// Reapplying an enabled setting must not reset an open circuit breaker.
+	cb.ChangeSettings(func(config *Settings) {
+		config.ErrorRateThresholdPct = settings.ErrorRateThresholdPct
+	})
+	assertFastFail(cb, re)
+}
+
+func TestCircuitBreakerDisableAndReenable(t *testing.T) {
+	for _, state := range []StateType{StateClosed, StateOpen, StateHalfOpen} {
+		t.Run(state.String(), func(t *testing.T) {
+			re := require.New(t)
+			cb := NewCircuitBreaker("test_cb", settings)
+			driveQPS(cb, minCountToOpen, Yes, re)
+			cb.advance(settings.ErrorRateWindow)
+			if state != StateClosed {
+				assertFastFail(cb, re)
+			}
+			if state == StateHalfOpen {
+				cb.advance(settings.CoolDownInterval)
+				driveQPS(cb, 1, Yes, re)
+			}
+			re.Equal(state, cb.state.stateType)
+
+			cb.ChangeSettings(func(config *Settings) {
+				config.ErrorRateThresholdPct = 0
+			})
+			// Disabled gRPC requests bypass Execute. Re-enabling must start a
+			// fresh window even without any calls to Execute while disabled.
+			cb.ChangeSettings(func(config *Settings) {
+				config.ErrorRateThresholdPct = settings.ErrorRateThresholdPct
+			})
+
+			assertSucceeds(cb, re)
+			re.Equal(StateClosed, cb.state.stateType)
+			cb.advance(settings.ErrorRateWindow)
+			assertSucceeds(cb, re)
+			re.Equal(StateClosed, cb.state.stateType)
+		})
+	}
 }
 
 func TestCircuitBreakerCloseStateNotEnoughQPS(t *testing.T) {

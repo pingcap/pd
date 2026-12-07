@@ -212,7 +212,7 @@ func (s *Server) updatePDMemberLoop() {
 					return true
 				}
 				cluster := s.GetCluster()
-				if cluster == nil || !cluster.SwitchPDLeader(pdpb.NewPDClient(cc)) {
+				if cluster == nil || !cluster.SwitchPDLeader(pdpb.NewPDClient(cc), ep.ClientURLs[0]) {
 					return false
 				}
 				if status.Leader != curLeader {
@@ -590,8 +590,11 @@ func (s *Server) startCluster(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// keyspaceWatcher is not started yet: nothing consumes cluster.GetKeyspaceCache()
-	// for merge/split decisions. A follow-up PR wires it up and starts it here.
+	keyspaceWatcher, err = keyspace_meta.NewWatcher(ctx, s.GetClient(),
+		cluster.GetCoordinator().GetCheckerController(), cluster.GetKeyspaceBoundaryCache())
+	if err != nil {
+		return err
+	}
 
 	cluster.SetRuntimeResources(metaWatcher, configWatcher, ruleWatcher, affinityWatcher, keyspaceWatcher)
 	// Set watchers to nil to avoid being closed in defer when cluster initialization is successful,
