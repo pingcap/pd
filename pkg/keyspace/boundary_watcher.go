@@ -62,7 +62,8 @@ func StartBoundaryWatcher(
 		batchErr error
 	)
 	stage := func(kv *mvccpb.KeyValue, deleted bool) error {
-		keyspaceID, err := extractKeyspaceIDFromMetaKey(string(kv.Key), prefix)
+		key := string(kv.Key)
+		keyspaceID, err := extractKeyspaceIDFromMetaKey(key, prefix)
 		if err != nil {
 			// Without a usable ID, metadata cannot verify any range.
 			batchErr = err
@@ -71,6 +72,11 @@ func StartBoundaryWatcher(
 		// Out-of-range IDs cannot contribute a boundary. A PD creation
 		// attempt can write one before rolling its metadata back.
 		if keyspaceID > constant.MaxValidKeyspaceID {
+			return nil
+		}
+		if key != keypath.KeyspaceMetaPath(keyspaceID) {
+			log.Warn("ignoring noncanonical keyspace metadata key",
+				zap.String("watcher", name), zap.Uint32("keyspace-id", keyspaceID), zap.String("etcd-key", key))
 			return nil
 		}
 		if deleted {

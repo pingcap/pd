@@ -370,7 +370,8 @@ func (suite *regionTestSuite) checkPatrol(cluster *pdTests.TestCluster) {
 		{Id: 11, StoreId: 2},
 		{Id: 12, StoreId: 3},
 	}))
-	pdTests.MustPutRegion(re, cluster, 3, 2, []byte(specialKey), []byte(""), core.SetPeers([]*metapb.Peer{
+	// Keep the legacy TiFlash merge below both API v2 keyspace ranges.
+	pdTests.MustPutRegion(re, cluster, 3, 2, []byte(specialKey), []byte("8"), core.SetPeers([]*metapb.Peer{
 		{Id: 13, StoreId: 1},
 		{Id: 14, StoreId: 2},
 		{Id: 15, StoreId: 3},

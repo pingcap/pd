@@ -18,13 +18,67 @@ import (
 	"context"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 
+	coreconstant "github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
+	"github.com/tikv/pd/pkg/utils/testutil"
 )
+
+func TestBoundaryWatcherIgnoresNoncanonicalMetaKeys(t *testing.T) {
+	re := require.New(t)
+	_, client, cleanup := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer cleanup()
+
+	const id uint32 = 7
+	alias := keypath.KeyspaceMetaPrefix() + "7"
+	putTxnMeta := func(id uint32) clientv3.Op {
+		t.Helper()
+		meta := &keyspacepb.KeyspaceMeta{
+			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id},
+			Config:   map[string]string{RegionBoundType: "txn"},
+		}
+		value, err := meta.Marshal()
+		re.NoError(err)
+		return clientv3.OpPut(keypath.KeyspaceMetaPath(id), string(value))
+	}
+	_, err := client.Txn(t.Context()).Then(putTxnMeta(id), clientv3.OpPut(alias, "\xff")).Commit()
+	re.NoError(err)
+
+	watcher := StartBoundaryWatcher(t.Context(), client, "test-boundary-watcher", &BoundaryCache{}, func(_, _ []byte) {}, false)
+	defer watcher.Close()
+	re.NoError(watcher.WaitLoad())
+
+	idRange := &IDRange{Start: id, End: id}
+	checkCanonical := func(phase string) {
+		t.Helper()
+		rawIDs, txnIDs, ready := watcher.Lookup(idRange, idRange, 1, coreconstant.Txn, true)
+		assert.True(t, ready, phase)
+		assert.Empty(t, rawIDs, phase)
+		assert.Equal(t, []uint32{id}, txnIDs, phase)
+	}
+	checkCanonical("initial snapshot")
+
+	checkWatch := func(op clientv3.Op, markerID uint32, phase string) {
+		t.Helper()
+		// The marker becomes visible only after the watcher applies the batch.
+		_, err := client.Txn(t.Context()).Then(op, putTxnMeta(markerID)).Commit()
+		re.NoError(err)
+		markerRange := &IDRange{Start: markerID, End: markerID}
+		testutil.Eventually(re, func() bool {
+			_, txnIDs, ready := watcher.Lookup(nil, markerRange, 1, coreconstant.Txn, false)
+			return ready && len(txnIDs) == 1
+		})
+		checkCanonical(phase)
+	}
+	checkWatch(clientv3.OpPut(alias, "\xfe"), id+1, "alias PUT")
+	checkWatch(clientv3.OpDelete(alias), id+2, "alias DELETE")
+}
 
 func TestCanceledBoundaryWatcherStopsSnapshotEnqueue(t *testing.T) {
 	_, client, cleanup := etcdutil.NewTestEtcdCluster(t, 1, nil)
