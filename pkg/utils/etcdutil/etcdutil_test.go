@@ -2029,6 +2029,73 @@ func (suite *loopWatcherTestSuite) TestStagedCallbacksWaitForPost() {
 	}
 }
 
+func (suite *loopWatcherTestSuite) TestEagerLivePutStaysReconciledWithoutReplay() {
+	re := suite.Require()
+	const prefix = "TestEagerLivePutStaysReconciledWithoutReplay/"
+	const key = prefix + "key"
+	local := map[string]string{}
+	failPost := false
+	var cancelAfterPost context.CancelFunc
+	watcher := NewLoopWatcher(
+		suite.ctx,
+		&sync.WaitGroup{},
+		suite.client,
+		"test",
+		prefix,
+		func([]*clientv3.Event) error { return nil },
+		func(kv *mvccpb.KeyValue) error {
+			local[string(kv.Key)] = string(kv.Value)
+			return nil
+		},
+		func(kv *mvccpb.KeyValue) error {
+			delete(local, string(kv.Key))
+			return nil
+		},
+		func([]*clientv3.Event) error {
+			if cancelAfterPost != nil {
+				cancelAfterPost()
+			}
+			if failPost {
+				return errors.New("post processing failed after eager publication")
+			}
+			return nil
+		},
+		true, /* withPrefix */
+	)
+	watcher.SetReconcileDeletedKeys()
+	watcher.SetPublishInCallbacks()
+
+	rev, err := watcher.load(suite.ctx)
+	re.NoError(err)
+
+	put, err := suite.client.Put(suite.ctx, key, "present")
+	re.NoError(err)
+	failPost = true
+	watchCtx, stopWatch := context.WithCancel(suite.ctx)
+	defer stopWatch()
+	cancelAfterPost = stopWatch
+	resume, err := watcher.watch(watchCtx, rev)
+	re.NoError(err)
+	re.Greater(resume, put.Header.Revision)
+	re.Equal("present", local[key])
+
+	_, err = suite.client.Delete(suite.ctx, key)
+	re.NoError(err)
+	marker, err := suite.client.Put(suite.ctx, "TestEagerLivePutStaysReconciledWithoutReplay-marker", "new")
+	re.NoError(err)
+	_, err = suite.client.Compact(suite.ctx, marker.Header.Revision, clientv3.WithCompactPhysical())
+	re.NoError(err)
+
+	failPost = false
+	retryCtx, stopRetry := context.WithCancel(suite.ctx)
+	defer stopRetry()
+	cancelAfterPost = stopRetry
+	nextRev, err := watcher.watch(retryCtx, resume)
+	re.NoError(err)
+	re.Greater(nextRev, marker.Header.Revision)
+	re.Empty(local)
+}
+
 func (suite *loopWatcherTestSuite) TestCustomCompactionReloadDoesNotEnableLivePostRetry() {
 	re := suite.Require()
 	ctx, cancel := context.WithCancel(suite.ctx)

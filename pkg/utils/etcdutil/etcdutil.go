@@ -767,15 +767,15 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 			if err := lw.postEventsFn(wresp.Events); err != nil {
 				log.Error("run post event failed in watch loop", zap.Error(err),
 					zap.Int64("revision", revision), zap.String("name", lw.name), zap.String("key", lw.key))
+				// Record a callback that already published before the watch advances
+				// or reloads, so a later snapshot can still reconcile it. Staged
+				// callbacks leave this unset and stay untracked until post succeeds.
+				if lw.publishInCallbacks {
+					lw.noteAppliedKeys(appliedEvents)
+				}
 				var reloadFn func(context.Context) (int64, error)
 				if lw.retryOnPostEventError {
 					if lw.compactionReloadFn == nil {
-						// The batch will be replayed. A consumer that already
-						// published inside the callback keeps those keys; a staged
-						// callback stays untracked until post succeeds.
-						if lw.publishInCallbacks {
-							lw.noteAppliedKeys(appliedEvents)
-						}
 						// Recreate the watch from the unadvanced revision so the
 						// consumer can apply the same event batch again.
 						return revision, err
@@ -1210,10 +1210,11 @@ func (lw *LoopWatcher) SetRetryOnPostEventError() {
 }
 
 // SetPublishInCallbacks records keys whose put or delete callbacks returned nil
-// even when postEventsFn fails. Enable it only when those callbacks have already
-// published to the consumer's store. Staged callbacks must leave it unset and
-// wait until post succeeds. It must be called before StartWatchLoop together
-// with SetReconcileDeletedKeys.
+// even when postEventsFn fails, including a live batch that then advances the
+// watch. Enable it only when those callbacks have already published to the
+// consumer's store. Staged callbacks must leave it unset and wait until post
+// succeeds. It must be called before StartWatchLoop together with
+// SetReconcileDeletedKeys. It does not require SetRetryOnPostEventError.
 func (lw *LoopWatcher) SetPublishInCallbacks() {
 	lw.publishInCallbacks = true
 }
