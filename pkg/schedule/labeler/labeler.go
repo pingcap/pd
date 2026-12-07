@@ -99,40 +99,44 @@ func (l *RegionLabeler) checkAndClearExpiredLabels() {
 	if l.ruleIndex.minExpire == nil || l.ruleIndex.minExpire.After(now) {
 		return
 	}
-	for id, rule := range l.ruleIndex.rules {
-		if rule.expireBefore(now) {
-			l.clearExpiredLabelsLocked(id, rule, now)
+	for key, rule := range l.ruleIndex.rules {
+		if !rule.expireBefore(now) {
+			continue
+		}
+		err := l.clearExpiredLabelsLocked(key, rule, now)
+		if err != nil {
+			log.Error("failed to save rule expired label rule", zap.String("rule-key", key), zap.Error(err))
 		}
 	}
 }
 
-func (l *RegionLabeler) clearExpiredLabelsLocked(id string, rule *LabelRule, now time.Time) {
-	lock := &l.ruleLocks[l.ruleLockIndex(id)]
+func (l *RegionLabeler) clearExpiredLabelsLocked(key string, rule *LabelRule, now time.Time) error {
+	lock := &l.ruleLocks[l.ruleLockIndex(key)]
 	// A writer may have already committed and be waiting to publish to the index.
 	if !lock.TryLock() {
-		return
+		return nil
 	}
 	defer lock.Unlock()
 
 	updated := *rule
 	if !updated.checkAndRemoveExpireLabels(now) {
-		return
+		return nil
 	}
 	err := l.storage.RunInTxn(l.ctx, func(txn kv.Txn) error {
 		if len(updated.Labels) == 0 {
-			return l.storage.DeleteRegionRule(txn, id)
+			return l.storage.DeleteRegionRule(txn, key)
 		}
-		return l.storage.SaveRegionRule(txn, id, &updated)
+		return l.storage.SaveRegionRule(txn, key, &updated)
 	})
 	if err != nil {
-		log.Error("failed to clear expired labels", zap.String("rule-key", id), zap.Error(err))
-		return
+		return err
 	}
 	if len(updated.Labels) == 0 {
-		l.ruleIndex.delete(id)
+		l.ruleIndex.delete(key)
 	} else {
 		l.ruleIndex.set(&updated)
 	}
+	return nil
 }
 
 func (l *RegionLabeler) ruleLockIndex(id string) int {
