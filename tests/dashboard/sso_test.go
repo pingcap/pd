@@ -20,13 +20,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 	"time"
 
@@ -38,14 +35,8 @@ import (
 func TestDashboardSSORSAKeyLimit(t *testing.T) {
 	small, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
-	// Use a fixed, test-only private key to avoid slow RSA-8192 key generation.
-	keyPEM, err := os.ReadFile("testdata/rsa8192-test-key.pem")
+	large, err := rsa.GenerateKey(rand.Reader, 8192)
 	require.NoError(t, err)
-	block, _ := pem.Decode(keyPEM)
-	require.NotNil(t, block)
-	large, err := x509.ParsePKCS1PrivateKey(block.Bytes)
-	require.NoError(t, err)
-	require.Equal(t, 8192, large.N.BitLen())
 
 	n := new(big.Int).Lsh(big.NewInt(1), 8192)
 	n.SetBit(n, 0, 1)
