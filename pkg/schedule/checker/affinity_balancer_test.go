@@ -323,11 +323,11 @@ func TestAffinityBalanceLeaderBudget(t *testing.T) {
 	p := balanceSearch{ctx: t.Context(), leaderBudget: maxLeaderFitBudget}
 	group := &balancePartition{target: affinity.Group{LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2}}, leaders: []uint64{2}}
 	p.groups = []*balancePartition{
-		{target: affinity.Group{LeaderStoreID: 1}, leaders: slices.Repeat([]uint64{1}, maxLeaderFitBudget)},
+		{target: affinity.Group{LeaderStoreID: 1}, leaders: slices.Repeat([]uint64{1}, maxLeaderPathBudget)},
 		group,
 	}
 	p.load.Leader = map[uint64]int{1: 2}
-	pathBudget := maxLeaderFitBudget
+	pathBudget := maxLeaderPathBudget
 	re.Equal(60_000, pathBudget)
 	re.False(p.augmentLeaderPath(&pathBudget, 0))
 	re.Zero(pathBudget)

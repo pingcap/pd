@@ -33,6 +33,7 @@ import (
 const (
 	maxFitBudget            = 350_000
 	maxLeaderFitBudget      = 60_000
+	maxLeaderPathBudget     = 60_000
 	maxSingleMovesPerSource = 24
 )
 
@@ -295,7 +296,7 @@ func (p *balanceSearch) balanceLeaders() {
 			candidates[leader] = struct{}{}
 		}
 	}
-	pathBudget := maxLeaderFitBudget
+	pathBudget := maxLeaderPathBudget
 	for pathBudget > 0 && p.ctx.Err() == nil {
 		minLoad, maxLoad := math.MaxInt, 0
 		for id := range candidates {
