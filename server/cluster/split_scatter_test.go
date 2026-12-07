@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/eraftpb"
@@ -311,6 +312,55 @@ func TestSchedulingCacheResetRetainsNewerRequest(t *testing.T) {
 	re.NoError(cluster.resetSchedulingCache(t.Context()))
 	re.False(cluster.IsSchedulingCacheResetPending())
 	re.Equal(3, forwarded)
+
+	// Resets made during fallback must also invalidate a retained remote cache
+	// when independent scheduling resumes.
+	cluster.UnsetServiceIndependent(constant.SchedulingServiceName)
+	cluster.ResetRegionCache()
+	cluster.ResetRegionCache()
+	re.False(cluster.IsSchedulingCacheResetPending())
+	re.NoError(cluster.resetSchedulingCache(t.Context()))
+	re.Equal(3, forwarded, "fallback must not request remote cache invalidation")
+	cluster.SetServiceIndependent(constant.SchedulingServiceName)
+	re.True(cluster.IsSchedulingCacheResetPending())
+	re.NoError(cluster.resetSchedulingCache(t.Context()))
+	re.False(cluster.IsSchedulingCacheResetPending())
+	re.Equal(4, forwarded, "one remote reset can acknowledge both fallback resets")
+}
+
+func TestRegionCacheRebuildDoesNotResetIndependentScheduling(t *testing.T) {
+	for _, independent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("independent_%t", independent), func(t *testing.T) {
+			re := require.New(t)
+			cluster, _ := newSplitScatterTestCluster(t)
+			cfg := *cluster.opt.GetPDServerConfig()
+			cfg.UseRegionStorage = false
+			cluster.opt.SetPDServerConfig(&cfg)
+			if independent {
+				cluster.SetServiceIndependent(constant.SchedulingServiceName)
+			}
+			re.NoError(cluster.storage.DeleteRegion(cluster.GetRegion(100).GetMeta()))
+			re.NoError(cluster.storage.SaveMeta(&metapb.Cluster{Id: 1}))
+			region := newSplitScatterRegion(200, nil, nil, 0)
+			re.NoError(cluster.storage.SaveRegion(region.GetMeta()))
+			cluster.SetResetSchedulingCacheFunc(func(context.Context) error {
+				t.Error("a local metadata rebuild must not reset the scheduling service")
+				return nil
+			})
+
+			loaded, err := cluster.loadClusterInfoWithConditions([]clientv3.Cmp{
+				clientv3.Compare(clientv3.CreateRevision("test-leader"), "=", 1),
+			})
+			re.NoError(err)
+			re.Same(cluster, loaded)
+			re.Nil(cluster.GetRegion(100), "the stale local cache must be cleared")
+			re.NotNil(cluster.GetRegion(region.GetID()), "persisted Regions must be loaded again")
+			re.False(cluster.IsPrepared())
+			cluster.SetServiceIndependent(constant.SchedulingServiceName)
+			re.False(cluster.IsSchedulingCacheResetPending())
+			re.NoError(cluster.resetSchedulingCache(t.Context()))
+		})
+	}
 }
 
 func TestUnsafeRecoveryResetsIndependentSchedulingCache(t *testing.T) {

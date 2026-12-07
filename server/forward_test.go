@@ -97,6 +97,14 @@ func TestForwardSchedulingHeartbeatWaitsForCacheReset(t *testing.T) {
 	fail = false
 	re.NoError(rc.ResetPreparedAndResetRegionCache(t.Context()))
 	re.Len(forward(), 1)
+
+	rc.UnsetServiceIndependent(constant.SchedulingServiceName)
+	rc.ResetRegionCache()
+	re.False(rc.IsSchedulingCacheResetPending())
+	rc.SetServiceIndependent(constant.SchedulingServiceName)
+	re.Empty(forward(), "a reset during fallback must pause remote responses on resumption")
+	re.NoError(rc.ResetPreparedAndResetRegionCache(t.Context()))
+	re.Len(forward(), 1)
 }
 
 type testSchedulingHeartbeatClient struct {

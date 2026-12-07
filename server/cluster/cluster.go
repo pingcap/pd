@@ -986,7 +986,8 @@ func (c *RaftCluster) loadClusterInfoWithConditions(conditions []clientv3.Cmp) (
 	if len(conditions) > 0 && !c.opt.IsUseRegionStorage() {
 		// Followers do not synchronize this backend. Rebuild from storage on
 		// each term, including cache mutations left by an interrupted load.
-		c.ResetRegionCache()
+		// This local rebuild does not invalidate the scheduling service's cache.
+		c.schedulingController.ResetRegionCache()
 	}
 	if err = storage.TryLoadRegionsOnceWithConditions(c.ctx, c.storage, c.CheckAndPutRegion, conditions...); err != nil {
 		return nil, err
@@ -3115,9 +3116,9 @@ func (c *RaftCluster) SetResetSchedulingCacheFunc(fn func(context.Context) error
 // outside the recovery lock, while scheduling responses remain halted.
 func (c *RaftCluster) ResetRegionCache() {
 	c.schedulingController.ResetRegionCache()
-	if c.IsServiceIndependent(constant.SchedulingServiceName) {
-		c.schedulingCacheResetVersion.Add(1)
-	}
+	// Retain resets made during fallback so a resumed scheduling service cannot
+	// reuse its old cache. Remote invalidation waits until it is independent.
+	c.schedulingCacheResetVersion.Add(1)
 }
 
 // ResetPreparedAndResetRegionCache atomically pauses local scheduling and
