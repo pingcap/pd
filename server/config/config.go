@@ -267,6 +267,7 @@ const (
 
 var (
 	defaultEnableTelemetry = false
+	defaultEnableLogSearch = true
 	defaultRuntimeServices = []string{}
 )
 
@@ -818,6 +819,7 @@ type DashboardConfig struct {
 	InternalProxy         bool   `toml:"internal-proxy" json:"internal-proxy"`
 	EnableTelemetry       bool   `toml:"enable-telemetry" json:"enable-telemetry"`
 	EnableExperimental    bool   `toml:"enable-experimental" json:"enable-experimental"`
+	EnableLogSearch       bool   `toml:"enable-log-search" json:"enable-log-search"`
 	DisableCustomPromAddr bool   `toml:"disable-custom-prom-addr" json:"disable-custom-prom-addr"`
 }
 
@@ -841,6 +843,9 @@ func (c *DashboardConfig) ToTiDBTLSConfig() (*tls.Config, error) {
 func (c *DashboardConfig) adjust(meta *configutil.ConfigMetaData) {
 	if !meta.IsDefined("enable-telemetry") {
 		c.EnableTelemetry = defaultEnableTelemetry
+	}
+	if !meta.IsDefined("enable-log-search") {
+		c.EnableLogSearch = defaultEnableLogSearch
 	}
 }
 

@@ -86,6 +86,70 @@ func (suite *dashboardTestSuite) TestDashboardProxy() {
 	suite.testDashboard(suite.Require(), true)
 }
 
+func (suite *dashboardTestSuite) TestDashboardLogSearchDisabled() {
+	if kerneltype.IsNextGen() {
+		suite.T().Skip("Skip flaky test")
+	}
+	re := suite.Require()
+	cluster, err := tests.NewTestCluster(suite.ctx, 3, func(conf *config.Config, _ string) {
+		conf.Dashboard.EnableLogSearch = false
+	})
+	re.NoError(err)
+	defer cluster.Destroy()
+	err = cluster.RunInitialServers()
+	re.NoError(err)
+
+	re.NotEmpty(cluster.WaitLeader())
+	servers := cluster.GetServers()
+	leader := cluster.GetLeaderServer()
+
+	// Wait until the Dashboard service is running on one of the servers.
+	// The Dashboard node is selected automatically, it is not necessarily
+	// the current leader.
+	var dashboardAddr string
+	testutil.Eventually(re, func() bool {
+		dashboardAddress := leader.GetServer().GetPersistOptions().GetDashboardAddress()
+		if dashboardAddress == "" || dashboardAddress == "auto" || dashboardAddress == "none" {
+			return false
+		}
+		for _, srv := range servers {
+			if srv.GetPersistOptions().GetDashboardAddress() != dashboardAddress {
+				return false
+			}
+		}
+		dashboardAddr = dashboardAddress
+		return true
+	})
+
+	// The Dashboard UI is still served while Log Search is disabled.
+	suite.checkRespCode(re, fmt.Sprintf("%s/dashboard/", dashboardAddr), http.StatusOK)
+	// Other Dashboard APIs keep requiring authentication.
+	suite.checkRespCode(re, fmt.Sprintf("%s/dashboard/api/keyvisual/heatmaps", dashboardAddr), http.StatusUnauthorized)
+
+	// The unauthenticated info endpoint reports the disabled switch.
+	testutil.Eventually(re, func() bool {
+		resp, err := suite.httpClient.Get(fmt.Sprintf("%s/dashboard/api/info/info", dashboardAddr))
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return false
+		}
+		var info struct {
+			EnableLogSearch bool `json:"enable_log_search"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&info)
+		return err == nil && !info.EnableLogSearch
+	})
+
+	// Every Log Search API is blocked with 403, including the
+	// unauthenticated download endpoint.
+	suite.checkRespCode(re, fmt.Sprintf("%s/dashboard/api/logs/download", dashboardAddr), http.StatusForbidden)
+	suite.checkRespCode(re, fmt.Sprintf("%s/dashboard/api/logs/download/acquire_token", dashboardAddr), http.StatusForbidden)
+	suite.checkRespCode(re, fmt.Sprintf("%s/dashboard/api/logs/taskgroups", dashboardAddr), http.StatusForbidden)
+}
+
 func (suite *dashboardTestSuite) checkRespCode(re *require.Assertions, url string, code int) {
 	testutil.Eventually(re, func() bool {
 		resp, err := suite.httpClient.Get(url)
