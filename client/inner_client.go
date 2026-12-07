@@ -17,6 +17,7 @@ package pd
 import (
 	"context"
 	"crypto/tls"
+	goerrors "errors"
 	"sync"
 	"time"
 
@@ -436,12 +437,7 @@ func (c *innerClient) dispatchTSORequestWithRetry(ctx context.Context) tso.TSFut
 			err = errs.ErrClientGetTSO.FastGenByArgs("tso client is nil")
 			continue
 		}
-		// Get a new request from the pool if it's not from the current pool.
-		if !req.IsFrom(tsoClient.GetRequestPool()) {
-			req = tsoClient.GetTSORequest(ctx)
-		}
-		retryable, err = tsoClient.DispatchRequest(req)
-		failpoint.InjectCall("afterDispatchTSORequest", ctx)
+		req, retryable, err = dispatchTSOAttempt(ctx, tsoClient, req)
 		if !retryable {
 			break
 		}
@@ -453,4 +449,49 @@ func (c *innerClient) dispatchTSORequestWithRetry(ctx context.Context) tso.TSFut
 		req.TryDone(err)
 	}
 	return req
+}
+
+func dispatchTSOAttempt(ctx context.Context, cli *tso.Cli, req *tso.Request) (*tso.Request, bool, error) {
+	if !req.IsFrom(cli.GetRequestPool()) {
+		req = cli.GetTSORequest(ctx)
+	}
+	retryable, err := cli.DispatchRequest(req)
+	failpoint.InjectCall("afterDispatchTSORequest", ctx)
+	return req, retryable, err
+}
+
+// redispatchTSORequest dispatches and waits for one fresh request. It asks the
+// future to try again if the current TSO client is unavailable or replaced.
+// onDispatch is called only when a dispatch is about to be attempted.
+func (c *innerClient) redispatchTSORequest(ctx context.Context, onDispatch func()) (physical, logical int64, tryAgain bool, err error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, 0, false, errors.WithStack(err)
+	}
+	// Mode switching holds the write lock during discovery and setup. Do not wait for it here.
+	if !c.TryRLock() {
+		return 0, 0, true, nil
+	}
+	cli := c.tsoClient
+	c.RUnlock()
+	if cli == nil {
+		return 0, 0, true, nil
+	}
+	failpoint.InjectCall("beforeRedispatchTSORequest", ctx)
+	onDispatch()
+	req, dispatchRetryable, dispatchErr := dispatchTSOAttempt(ctx, cli, nil)
+	if dispatchErr != nil {
+		// Dispatch did not transfer completion ownership to the dispatcher.
+		req.TryDone(dispatchErr)
+	}
+	physical, logical, err = req.Wait()
+	if err == nil {
+		return physical, logical, false, nil
+	}
+	// The attempt can be canceled by replacing this TSO client, before or after
+	// enqueueing. A cancellation from a still-active client is a terminal error.
+	replaced := cli.IsClosed() && (goerrors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled)
+	if closeErr := c.ctx.Err(); closeErr != nil {
+		return 0, 0, false, errors.WithStack(closeErr)
+	}
+	return 0, 0, dispatchRetryable || replaced, err
 }
