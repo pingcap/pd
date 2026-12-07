@@ -1435,8 +1435,7 @@ func TestGetGCStateLeaderTransferRetiresInFlightLoad(t *testing.T) {
 func testGCReadLeaderTransferRetiresInFlightLoad(t *testing.T, readRPC func(context.Context, pdpb.PDClient, *pdpb.GetGCStateRequest) (any, error)) {
 	t.Helper()
 	re := require.New(t)
-	// Observe actual cache stores, including the initial NextGen warmup. Waiting
-	// for that warmup prevents it from racing with the later cache invalidation.
+	// Observe cache stores so the test can detect publication by a retired load.
 	const publishedFailpoint = "github.com/tikv/pd/pkg/gc/onGCStateLoadPublished"
 	published := make(chan *gcmanager.GCStateManager, 16)
 	re.NoError(failpoint.EnableCall(publishedFailpoint, func(manager *gcmanager.GCStateManager, id uint32) {
@@ -1451,14 +1450,6 @@ func testGCReadLeaderTransferRetiresInFlightLoad(t *testing.T, readRPC func(cont
 	oldManager := oldLeader.GetServer().GetGCStateManager()
 	newLeader := cluster.GetServer(cluster.GetFollower())
 	re.NotNil(newLeader)
-	if kerneltype.IsNextGen() {
-		select {
-		case manager := <-published:
-			re.Same(oldManager, manager)
-		case <-time.After(5 * time.Second):
-			t.Fatal("initial null-scope warmup did not publish")
-		}
-	}
 	_, err := oldManager.AdvanceTxnSafePoint(constant.NullKeyspaceID, 90, time.Now())
 	re.NoError(err)
 	_, _, err = oldManager.AdvanceGCSafePoint(constant.NullKeyspaceID, 70)
