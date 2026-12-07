@@ -139,13 +139,13 @@ func (f *HotPeerCache) refreshReadMetadataForStores(storeIDs, extraIDs []uint64)
 // Invalidating a candidate can promote another unchecked peer, so continue
 // until the frontier contains only peers already checked by this refresh.
 // refreshed contains Regions already reconciled in the current batch. Newly
-// queried Regions are added so later threshold calculations reuse the same view.
+// queued IDs are marked before lookup to deduplicate dimensions, then populated
+// so later threshold calculations reuse the same view.
 func (f *HotPeerCache) refreshReadThresholds(storeID uint64, refreshed map[uint64]*core.RegionInfo) {
 	topN := f.peersOfStore[storeID]
 	if topN == nil {
 		return
 	}
-	var seen map[uint64]struct{}
 	for {
 		var regionIDs []uint64
 		for dim := range utils.DimLen {
@@ -154,22 +154,18 @@ func (f *HotPeerCache) refreshReadThresholds(storeID uint64, refreshed map[uint6
 				if _, ok := refreshed[regionID]; ok {
 					continue
 				}
-				if _, ok := seen[regionID]; !ok {
-					if seen == nil {
-						seen = make(map[uint64]struct{}, TopNN*utils.DimLen)
-					}
-					seen[regionID] = struct{}{}
-					regionIDs = append(regionIDs, regionID)
+				if refreshed == nil {
+					refreshed = make(map[uint64]*core.RegionInfo, TopNN*utils.DimLen)
 				}
+				refreshed[regionID] = nil
+				regionIDs = append(regionIDs, regionID)
 			}
 		}
 		if len(regionIDs) == 0 {
 			return
 		}
 		for i, region := range f.cluster.GetRegionsByIDs(regionIDs) {
-			if refreshed != nil {
-				refreshed[regionIDs[i]] = region
-			}
+			refreshed[regionIDs[i]] = region
 			stat := f.getOldHotPeerStat(regionIDs[i], storeID)
 			role := readRoleForRegion(stat.sampledLeader, stat.peerID, storeID, region)
 			if (stat.readRole == readRoleInvalid) != (role == readRoleInvalid) {
