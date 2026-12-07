@@ -321,24 +321,34 @@ func TestUnknownMetadataBoundaries(t *testing.T) {
 	finder := rawFallbackFinder{cache}
 	raw := func(id uint32) []byte { return MakeRegionBound(id).RawLeftBound }
 	txn := func(id uint32) []byte { return MakeRegionBound(id).TxnLeftBound }
+	checkMerge := func(start, end []byte, wantAllowed, wantReady bool) {
+		t.Helper()
+		allowed, ready := CanMergeAcrossMetadata(start, end, finder)
+		require.Equal(t, wantAllowed, allowed)
+		require.Equal(t, wantReady, ready)
+	}
 
 	keys, ready := MetadataSplitKeys(raw(3), txn(8), finder)
 	require.True(t, ready)
 	require.Equal(t, [][]byte{txn(6), txn(7)}, keys)
-	require.False(t, CanMergeAcrossMetadata(raw(3), raw(5), finder))
-	require.False(t, CanMergeAcrossMetadata(txn(3), txn(5), finder))
-	require.True(t, CanMergeAcrossMetadata(txn(4), txn(5), finder))
-	require.True(t, CanMergeAcrossMetadata(raw(6), raw(8), finder))
+	checkMerge(raw(3), raw(5), false, true)
+	checkMerge(txn(3), txn(5), false, true)
+	checkMerge(txn(4), txn(5), true, true)
+	checkMerge(raw(6), raw(8), true, true)
 
 	cache.apply([]boundaryRecord{{id: 4, mode: txnRegionBound}})
-	require.True(t, CanMergeAcrossMetadata(raw(3), raw(5), finder))
-	require.False(t, CanMergeAcrossMetadata(txn(3), txn(5), finder))
+	checkMerge(raw(3), raw(5), true, true)
+	checkMerge(txn(3), txn(5), false, true)
 	keys, ready = MetadataSplitKeys(txn(3), txn(5), finder)
 	require.True(t, ready)
 	require.Equal(t, [][]byte{txn(4)}, keys)
 
 	cache.apply([]boundaryRecord{{id: 4, mode: unknownRegionBound}, {id: 4, deleted: true}})
-	require.True(t, CanMergeAcrossMetadata(txn(3), txn(5), finder))
+	checkMerge(txn(3), txn(5), true, true)
+
+	cache.invalidate()
+	checkMerge(txn(3), txn(5), false, false)
+	checkMerge(txn(4), txn(5), true, true)
 }
 
 type rawFallbackFinder struct{ cache *BoundaryCache }

@@ -611,7 +611,11 @@ func (h *Handler) AddMergeRegionOperator(regionID uint64, targetID uint64) error
 	if len(middle) == 0 || !bytes.Equal(middle, right.GetStartKey()) {
 		return errs.ErrRegionNotAdjacent
 	}
-	if !checker.AllowMergeAcrossKeyspaceBoundaries(c, left.GetStartKey(), middle, right.GetEndKey()) {
+	allowed, ready := checker.AllowMergeAcrossKeyspaceBoundaries(c, left.GetStartKey(), middle, right.GetEndKey())
+	if !ready {
+		return errs.ErrMergeOperator.FastGenByArgs("keyspace boundary metadata is unavailable, retry later")
+	}
+	if !allowed {
 		return errs.ErrMergeOperator.FastGenByArgs("keyspace boundaries do not permit the merge")
 	}
 

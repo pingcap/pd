@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"sort"
 	"strconv"
@@ -279,12 +280,34 @@ func (suite *operatorTestSuite) TestAdminMergeKeyspaceBoundaries() {
 		mergeBody := func(source, target uint64) []byte {
 			return fmt.Appendf(nil, `{"name":"merge-region","source_region_id":%d,"target_region_id":%d}`, source, target)
 		}
-		for _, pair := range [][2]uint64{{100, 101}, {101, 100}, {102, 103}} {
-			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, mergeBody(pair[0], pair[1]),
-				testutil.StatusNotOK(re), testutil.StringContain(re, "keyspace boundaries do not permit the merge")))
+		checkMergeError := func(source, target uint64, message string) {
+			suite.T().Helper()
+			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, mergeBody(source, target),
+				testutil.Status(re, http.StatusInternalServerError),
+				testutil.StringContain(re, "[PD:schedule:ErrMergeOperator]"),
+				testutil.StringContain(re, message)))
 		}
-		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, mergeBody(104, 105), testutil.StatusOK(re)))
-		re.NoError(testutil.CheckDelete(tests.TestDialClient, url+"/104", testutil.StatusOK(re)))
+		for _, pair := range [][2]uint64{{100, 101}, {101, 100}, {102, 103}} {
+			checkMergeError(pair[0], pair[1], "keyspace boundaries do not permit the merge")
+		}
+
+		func() {
+			// An unparseable key keeps the snapshot unavailable until it is removed.
+			invalidKey := keypath.KeyspaceMetaPrefix() + "invalid-id"
+			_, err := client.Put(ctx, invalidKey, "\xff")
+			re.NoError(err)
+			defer func() {
+				_, err := client.Delete(ctx, invalidKey)
+				re.NoError(err)
+			}()
+			testutil.Eventually(re, func() bool {
+				_, _, ready := finder.GetKeyspaceBoundaryIDs(nil, ids, 3, true)
+				return !ready
+			})
+			checkMergeError(100, 101, "keyspace boundary metadata is unavailable, retry later")
+			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, mergeBody(104, 105), testutil.StatusOK(re)))
+			re.NoError(testutil.CheckDelete(tests.TestDialClient, url+"/104", testutil.StatusOK(re)))
+		}()
 
 		// Repairing the metadata as raw keeps its guard in raw mode only.
 		putMeta(unknownID, "raw")

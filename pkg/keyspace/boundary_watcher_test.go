@@ -104,3 +104,15 @@ func TestCanceledBoundaryWatcherStopsSnapshotEnqueue(t *testing.T) {
 	bounds := MakeRegionBound(1)
 	require.Equal(t, [][]byte{bounds.RawLeftBound, bounds.TxnLeftBound}, starts)
 }
+
+func TestBoundaryCacheReplaceCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	cache := &BoundaryCache{}
+	records := []boundaryRecord{{id: 1, mode: txnRegionBound}}
+	assert.False(t, cache.replace(ctx, records))
+
+	_, _, ready := cache.Lookup(nil, nil, 1, coreconstant.Txn, false)
+	assert.False(t, ready)
+}

@@ -56,13 +56,14 @@ func MetadataSplitKeys(start, end []byte, finder BoundaryFinder) ([][]byte, bool
 	return findMetadataSplitKeys(start, end, finder, boundaryLookupLimit, false)
 }
 
-// CanMergeAcrossMetadata reports whether metadata confirms there is no
-// keyspace boundary strictly inside [start, end).
-func CanMergeAcrossMetadata(start, end []byte, finder BoundaryFinder) bool {
+// CanMergeAcrossMetadata reports whether there is no keyspace boundary
+// strictly inside [start, end). If required metadata is unavailable, both
+// results are false.
+func CanMergeAcrossMetadata(start, end []byte, finder BoundaryFinder) (allowed, ready bool) {
 	// A tombstoned keyspace may still have data in TiKV. Keep the live
 	// neighbor's boundary so its region does not absorb that leftover data.
-	keys, ok := findMetadataSplitKeys(start, end, finder, 1, true)
-	return ok && len(keys) == 0
+	keys, ready := findMetadataSplitKeys(start, end, finder, 1, true)
+	return ready && len(keys) == 0, ready
 }
 
 func findMetadataSplitKeys(start, end []byte, finder BoundaryFinder, limit int, includeUnknown bool) ([][]byte, bool) {
