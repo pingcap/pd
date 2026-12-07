@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -279,7 +280,7 @@ func (suite *serverTestSuite) TestSchedulingServiceFallback() {
 		}
 		return cluster.IsBackgroundJobsRunning()
 	})
-	// A bad record prevents the initial boundary snapshot, but not PD fallback.
+	// Fallback can publish its initial snapshot even with an unreadable record.
 	const id = 7009
 	path := keypath.KeyspaceMetaPath(id)
 	client := leaderServer.GetClient()
@@ -295,8 +296,14 @@ func (suite *serverTestSuite) TestSchedulingServiceFallback() {
 		return pdCluster.IsSchedulingControllerRunning()
 	})
 	idRange := &keyspace.IDRange{Start: id, End: id}
-	_, _, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, nil, 1)
-	re.False(ready)
+	testutil.Eventually(re, func() bool {
+		rawIDs, txnIDs, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, idRange, 1, true)
+		return ready && slices.Equal(rawIDs, []uint32{id}) && slices.Equal(txnIDs, []uint32{id})
+	})
+	rawIDs, txnIDs, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, idRange, 1, false)
+	re.True(ready)
+	re.Empty(rawIDs)
+	re.Empty(txnIDs)
 	meta := &keyspacepb.KeyspaceMeta{
 		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id},
 		Name:     "fallback-metadata",
@@ -307,8 +314,8 @@ func (suite *serverTestSuite) TestSchedulingServiceFallback() {
 	_, err = client.Put(suite.ctx, path, string(value))
 	re.NoError(err)
 	testutil.Eventually(re, func() bool {
-		rawIDs, _, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, nil, 1)
-		return ready && len(rawIDs) == 1 && rawIDs[0] == id
+		rawIDs, txnIDs, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, idRange, 1, true)
+		return ready && slices.Equal(rawIDs, []uint32{id}) && len(txnIDs) == 0
 	})
 	tc1, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
 	re.NoError(err)
@@ -318,8 +325,8 @@ func (suite *serverTestSuite) TestSchedulingServiceFallback() {
 	testutil.Eventually(re, func() bool {
 		return !pdCluster.IsSchedulingControllerRunning()
 	})
-	rawIDs, _, ready := pdCluster.GetKeyspaceBoundaryIDs(idRange, nil, 1)
-	re.True(ready)
+	rawIDs, _, ready = pdCluster.GetKeyspaceBoundaryIDs(idRange, nil, 1, true)
+	re.False(ready)
 	re.Empty(rawIDs)
 	// Scheduling server is responsible for executing scheduling jobs again.
 	testutil.Eventually(re, func() bool {

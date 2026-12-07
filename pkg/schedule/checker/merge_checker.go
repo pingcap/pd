@@ -288,6 +288,12 @@ func allowMergeAcrossBoundaries(cluster sche.SharedCluster, l *labeler.RegionLab
 	if l != nil && len(l.GetSplitKeys(start, end)) > 0 {
 		return false
 	}
+	return AllowMergeAcrossKeyspaceBoundaries(cluster, start, middle, end)
+}
+
+// AllowMergeAcrossKeyspaceBoundaries checks whether merging adjacent ranges
+// [start, middle) and [middle, end) respects keyspace boundaries.
+func AllowMergeAcrossKeyspaceBoundaries(cluster sche.SharedCluster, start, middle, end []byte) bool {
 	if finder, ok := cluster.(keyspace.BoundaryFinder); ok && !keyspace.CanMergeAcrossMetadata(start, end, finder) {
 		return false
 	}

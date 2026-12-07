@@ -255,8 +255,8 @@ func (c *Cluster) GetKeyspaceBoundaryCache() *keyspace.BoundaryCache {
 }
 
 // GetKeyspaceBoundaryIDs looks up both boundary modes for standalone scheduling.
-func (c *Cluster) GetKeyspaceBoundaryIDs(raw, txn *keyspace.IDRange, limit int) (rawIDs, txnIDs []uint32, ready bool) {
-	return c.keyspaceCache.Lookup(raw, txn, limit, c.persistConfig.GetKeyspaceFallbackKeyType())
+func (c *Cluster) GetKeyspaceBoundaryIDs(raw, txn *keyspace.IDRange, limit int, includeUnknown bool) (rawIDs, txnIDs []uint32, ready bool) {
+	return c.keyspaceCache.Lookup(raw, txn, limit, c.persistConfig.GetKeyspaceFallbackKeyType(), includeUnknown)
 }
 
 // GetRegionSplitter returns the region splitter.

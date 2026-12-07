@@ -35,6 +35,7 @@ import (
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/schedule/checker"
 	"github.com/tikv/pd/pkg/schedule/labeler"
+	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
@@ -141,9 +142,12 @@ func (suite *keyspaceTestSuite) TestMetadataModeOnCreate() {
 func (suite *keyspaceTestSuite) checkEmbeddedLabelBoundaries(id uint32) {
 	re := suite.Require()
 	cluster := suite.server.GetRaftCluster()
+	ctx := suite.T().Context()
+	client := suite.server.GetEtcdClient()
 	start := keyspace.MakeRegionBound(id - 1).RawLeftBound
-	at := keyspace.MakeRegionBound(id).RawLeftBound
-	end := keyspace.MakeRegionBound(id + 2).RawLeftBound
+	bound := keyspace.MakeRegionBound(id)
+	at := bound.RawLeftBound
+	end := keyspace.MakeRegionBound(id + 3).RawLeftBound
 	region := func(id uint64, lo, hi []byte) *core.RegionInfo {
 		return core.NewRegionInfo(&metapb.Region{Id: id, StartKey: lo, EndKey: hi}, nil)
 	}
@@ -154,13 +158,38 @@ func (suite *keyspaceTestSuite) checkEmbeddedLabelBoundaries(id uint32) {
 
 	labelID := "keyspaces/" + strconv.FormatUint(uint64(id), endpoint.SpaceIDBase)
 	re.NoError(regionLabeler.DeleteLabelRule(labelID))
+
+	// A decodable value with a mismatched ID must not index that value's mode
+	// or prevent a nearby healthy keyspace from splitting.
+	badID := id + 2
+	badPath := keypath.KeyspaceMetaPath(badID)
+	meta := &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: badID + 1},
+		Config:   map[string]string{keyspace.RegionBoundType: "txn"},
+	}
+	value, err := meta.Marshal()
+	re.NoError(err)
+	_, err = client.Put(ctx, badPath, string(value))
+	re.NoError(err)
+	unknown := &keyspace.IDRange{Start: badID, End: badID}
+	testutil.Eventually(re, func() bool {
+		rawIDs, txnIDs, ready := cluster.GetKeyspaceBoundaryIDs(unknown, unknown, 1, true)
+		return ready && len(rawIDs) == 1 && len(txnIDs) == 1
+	})
 	testutil.Eventually(re, func() bool {
 		op := split.Check(region(1, start, end))
 		return op != nil && op.Desc() == "keyspace-split-region" &&
 			!checker.AllowMerge(cluster, region(1, start, at), region(2, at, end))
 	})
+	step, ok := split.Check(region(1, start, end)).Step(0).(operator.SplitRegion)
+	re.True(ok)
+	re.Equal([][]byte{bound.RawLeftBound, bound.RawRightBound}, step.SplitKeys)
 
-	_, err := suite.server.GetEtcdClient().Delete(suite.T().Context(), keypath.KeyspaceMetaPath(id))
+	_, err = client.Delete(ctx, keypath.KeyspaceMetaPath(id))
+	re.NoError(err)
+	testutil.Eventually(re, func() bool { return split.Check(region(1, start, end)) == nil })
+	re.False(checker.AllowMerge(cluster, region(1, start, at), region(2, at, end)))
+	_, err = client.Delete(ctx, badPath)
 	re.NoError(err)
 	testutil.Eventually(re, func() bool {
 		return split.Check(region(1, start, end)) == nil &&

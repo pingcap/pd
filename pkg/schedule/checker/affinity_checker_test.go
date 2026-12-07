@@ -30,7 +30,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/failpoint"
-	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
@@ -837,11 +836,14 @@ func TestAffinityCheckerMergePath(t *testing.T) {
 
 type affinityBoundaryCluster struct {
 	*mockcluster.Cluster
-	boundaries keyspace.BoundaryCache
+	txnBoundaryID *uint32
 }
 
-func (c *affinityBoundaryCluster) GetKeyspaceBoundaryIDs(raw, txn *keyspace.IDRange, limit int) (rawIDs, txnIDs []uint32, ready bool) {
-	return c.boundaries.Lookup(raw, txn, limit, constant.Txn)
+func (c *affinityBoundaryCluster) GetKeyspaceBoundaryIDs(_, txn *keyspace.IDRange, _ int, _ bool) (rawIDs, txnIDs []uint32, ready bool) {
+	if c.txnBoundaryID != nil && txn != nil && txn.Start <= *c.txnBoundaryID && *c.txnBoundaryID <= txn.End {
+		return nil, []uint32{*c.txnBoundaryID}, true
+	}
+	return nil, nil, true
 }
 
 func TestAffinityMergeRespectsKeyspaceMetadata(t *testing.T) {
@@ -884,12 +886,11 @@ func TestAffinityMergeRespectsKeyspaceMetadata(t *testing.T) {
 	re.True(aligned)
 
 	checker := newTestAffinityChecker(t.Context(), cluster, opt)
-	meta := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id + 1}}
-	cluster.boundaries.Replace([]*keyspacepb.KeyspaceMeta{meta})
+	boundaryID := uint32(id + 1)
+	cluster.txnBoundaryID = &boundaryID
 	re.Empty(checker.mergeCheck(source, groupState))
 
-	meta.State = keyspacepb.KeyspaceState_TOMBSTONE
-	cluster.boundaries.Apply([]*keyspacepb.KeyspaceMeta{meta})
+	cluster.txnBoundaryID = nil
 	ops := checker.mergeCheck(source, groupState)
 	re.Len(ops, 2)
 	re.Equal("affinity-merge-region", ops[0].Desc())

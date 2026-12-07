@@ -23,8 +23,10 @@ import (
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.uber.org/zap"
 
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
+	"github.com/pingcap/log"
 
 	coreconstant "github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/keyspace/constant"
@@ -56,48 +58,42 @@ func StartBoundaryWatcher(
 	rw := &BoundaryWatcher{done: ctx.Done(), cancel: cancel, cache: cache}
 	prefix := keypath.KeyspaceMetaPrefix()
 	var (
-		staged   []*keyspacepb.KeyspaceMeta
+		staged   []boundaryRecord
 		batchErr error
 	)
-	readEvent := func(kv *mvccpb.KeyValue, deleted bool) (*keyspacepb.KeyspaceMeta, error) {
+	stage := func(kv *mvccpb.KeyValue, deleted bool) error {
 		keyspaceID, err := extractKeyspaceIDFromMetaKey(string(kv.Key), prefix)
 		if err != nil {
-			return nil, err
+			// Without a usable ID, metadata cannot verify any range.
+			batchErr = err
+			return err
 		}
 		// Out-of-range IDs cannot contribute a boundary. A PD creation
 		// attempt can write one before rolling its metadata back.
 		if keyspaceID > constant.MaxValidKeyspaceID {
-			return nil, nil
+			return nil
 		}
 		if deleted {
-			return &keyspacepb.KeyspaceMeta{
-				Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: keyspaceID},
-				State:    keyspacepb.KeyspaceState_TOMBSTONE,
-			}, nil
+			staged = append(staged, boundaryRecord{id: keyspaceID, deleted: true})
+			return nil
 		}
 		meta, err := NewKeyspaceMeta(string(kv.Value))
-		if err != nil {
-			return nil, err
+		if err == nil {
+			// Before the oneof migration, proto3 omitted a zero ID, including
+			// for ordinary keyspaces in NextGen.
+			if meta.GetKeyspace() == nil && keyspaceID == 0 && meta.GetName() != "" {
+				meta.Keyspace = &keyspacepb.KeyspaceMeta_Id{Id: keyspaceID}
+			}
+			if _, hasID := meta.GetKeyspace().(*keyspacepb.KeyspaceMeta_Id); hasID && meta.GetId() == keyspaceID {
+				staged = append(staged, boundaryRecordFromMeta(meta))
+				return nil
+			}
+			err = fmt.Errorf("keyspace ID in meta does not match path: meta ID %d, path ID %d", meta.GetId(), keyspaceID)
 		}
-		// Before the oneof migration, proto3 omitted a zero ID, including
-		// for ordinary keyspaces in NextGen.
-		if meta.GetKeyspace() == nil && keyspaceID == 0 && meta.GetName() != "" {
-			meta.Keyspace = &keyspacepb.KeyspaceMeta_Id{Id: keyspaceID}
-		}
-		if _, hasID := meta.GetKeyspace().(*keyspacepb.KeyspaceMeta_Id); !hasID || meta.GetId() != keyspaceID {
-			return nil, fmt.Errorf("keyspace ID in meta does not match path: meta ID %d, path ID %d", meta.GetId(), keyspaceID)
-		}
-		return meta, nil
-	}
-	stage := func(kv *mvccpb.KeyValue, deleted bool) error {
-		meta, err := readEvent(kv, deleted)
-		if err != nil {
-			batchErr = err
-			return err
-		}
-		if meta != nil {
-			staged = append(staged, meta)
-		}
+		log.Warn("unreadable keyspace metadata, treating its boundary as unknown",
+			zap.String("watcher", name), zap.Uint32("keyspace-id", keyspaceID),
+			zap.ByteString("etcd-key", kv.Key), zap.Error(err))
+		staged = append(staged, boundaryRecord{id: keyspaceID, mode: unknownRegionBound})
 		return nil
 	}
 	enqueueSuspectRanges := func(id uint32) {
@@ -111,13 +107,13 @@ func StartBoundaryWatcher(
 	}
 	postEventsFn := func([]*clientv3.Event) error {
 		if batchErr != nil {
-			cache.Invalidate()
+			cache.invalidate()
 			// Atomic load callbacks recover failed batches with the same
 			// snapshot retry and backoff used for compaction.
 			return batchErr
 		}
 		if len(staged) != 0 {
-			for _, id := range cache.Apply(staged) {
+			for _, id := range cache.apply(staged) {
 				enqueueSuspectRanges(id)
 			}
 			staged = nil
@@ -136,12 +132,14 @@ func StartBoundaryWatcher(
 		true, /* withPrefix */
 	)
 	rw.watcher.SetSnapshotCallbacks(
-		cache.Invalidate,
+		cache.invalidate,
 		func(complete bool) {
 			if complete {
-				cache.Replace(staged)
-				for _, meta := range staged {
-					enqueueSuspectRanges(meta.GetId())
+				cache.replace(staged)
+				for _, record := range staged {
+					if !record.deleted && record.mode != unknownRegionBound {
+						enqueueSuspectRanges(record.id)
+					}
 				}
 			}
 			staged = nil
@@ -169,12 +167,12 @@ func (rw *BoundaryWatcher) WaitLoad() error {
 }
 
 // Lookup returns boundaries from the current snapshot while the watcher is active.
-func (rw *BoundaryWatcher) Lookup(raw, txn *IDRange, limit int, keyType coreconstant.KeyType) (rawIDs, txnIDs []uint32, ready bool) {
+func (rw *BoundaryWatcher) Lookup(raw, txn *IDRange, limit int, keyType coreconstant.KeyType, includeUnknown bool) (rawIDs, txnIDs []uint32, ready bool) {
 	select {
 	case <-rw.done:
 		return nil, nil, false
 	default:
-		return rw.cache.Lookup(raw, txn, limit, keyType)
+		return rw.cache.Lookup(raw, txn, limit, keyType, includeUnknown)
 	}
 }
 

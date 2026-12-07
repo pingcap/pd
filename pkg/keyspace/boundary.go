@@ -32,7 +32,9 @@ import (
 )
 
 const (
-	legacyRegionBound   = txnRegionBound + 1
+	legacyRegionBound = txnRegionBound + 1
+	// An unreadable record may have either mode. Only merge checks use it.
+	unknownRegionBound  = legacyRegionBound + 1
 	boundaryLookupLimit = 10
 )
 
@@ -42,15 +44,15 @@ type IDRange struct{ Start, End uint32 }
 // BoundaryFinder is an optional scheduling cluster capability.
 type BoundaryFinder interface {
 	// GetKeyspaceBoundaryIDs returns up to limit descending IDs per mode from
-	// one snapshot. A nil range skips that mode. ok is false when the metadata
-	// is unavailable and a merge cannot be verified.
-	GetKeyspaceBoundaryIDs(raw, txn *IDRange, limit int) (rawIDs, txnIDs []uint32, ok bool)
+	// one snapshot. A nil range skips that mode. For merge checks, unreadable
+	// IDs are included in both modes. ok is false when the snapshot is unavailable.
+	GetKeyspaceBoundaryIDs(raw, txn *IDRange, limit int, includeUnknown bool) (rawIDs, txnIDs []uint32, ok bool)
 }
 
 // MetadataSplitKeys returns metadata boundaries strictly inside [start, end).
 // A false result means the metadata is unavailable.
 func MetadataSplitKeys(start, end []byte, finder BoundaryFinder) ([][]byte, bool) {
-	return findMetadataSplitKeys(start, end, finder, boundaryLookupLimit)
+	return findMetadataSplitKeys(start, end, finder, boundaryLookupLimit, false)
 }
 
 // CanMergeAcrossMetadata reports whether metadata confirms there is no
@@ -58,11 +60,11 @@ func MetadataSplitKeys(start, end []byte, finder BoundaryFinder) ([][]byte, bool
 func CanMergeAcrossMetadata(start, end []byte, finder BoundaryFinder) bool {
 	// A tombstoned keyspace may still have data in TiKV. Keep the live
 	// neighbor's boundary so its region does not absorb that leftover data.
-	keys, ok := findMetadataSplitKeys(start, end, finder, 1)
+	keys, ok := findMetadataSplitKeys(start, end, finder, 1, true)
 	return ok && len(keys) == 0
 }
 
-func findMetadataSplitKeys(start, end []byte, finder BoundaryFinder, limit int) ([][]byte, bool) {
+func findMetadataSplitKeys(start, end []byte, finder BoundaryFinder, limit int, includeUnknown bool) ([][]byte, bool) {
 	if len(end) != 0 && bytes.Compare(start, end) >= 0 {
 		return nil, true
 	}
@@ -71,7 +73,7 @@ func findMetadataSplitKeys(start, end []byte, finder BoundaryFinder, limit int) 
 	if raw == nil && txn == nil {
 		return nil, true
 	}
-	rawIDs, txnIDs, ok := finder.GetKeyspaceBoundaryIDs(raw, txn, limit)
+	rawIDs, txnIDs, ok := finder.GetKeyspaceBoundaryIDs(raw, txn, limit, includeUnknown)
 	if !ok {
 		return nil, false
 	}
@@ -130,7 +132,7 @@ func resolveBoundaryID(key []byte, prefix byte) uint32 {
 	return uint32(next - 1)
 }
 
-// BoundaryCache indexes the live keyspaces from the scheduling metadata watch.
+// BoundaryCache indexes keyspace boundaries from the scheduling metadata watch.
 // Legacy IDs have their own tree so fallback changes do not require reindexing.
 type BoundaryCache struct {
 	mu    syncutil.RWMutex
@@ -139,50 +141,70 @@ type BoundaryCache struct {
 }
 
 type boundaryIndex struct {
-	modes [legacyRegionBound + 1]*btree.BTreeG[uint32]
+	modes [unknownRegionBound + 1]*btree.BTreeG[uint32]
 	byID  map[uint32]regionBoundType
 }
 
-// Invalidate makes boundary lookups unavailable until a full load succeeds.
-func (c *BoundaryCache) Invalidate() {
+// boundaryRecord holds only the metadata needed by scheduling. Unreadable
+// records retain the ID from the storage key and use unknownRegionBound.
+type boundaryRecord struct {
+	id      uint32
+	mode    regionBoundType
+	deleted bool
+}
+
+func boundaryRecordFromMeta(meta *keyspacepb.KeyspaceMeta) boundaryRecord {
+	mode := legacyRegionBound
+	if value, ok := meta.GetConfig()[RegionBoundType]; ok {
+		// Preserve the historical interpretation of explicit values.
+		mode = keyTypeStringToRegionBoundType(value)
+	}
+	return boundaryRecord{
+		id:      meta.GetId(),
+		mode:    mode,
+		deleted: meta.GetState() == keyspacepb.KeyspaceState_TOMBSTONE,
+	}
+}
+
+// invalidate makes boundary lookups unavailable until a full load succeeds.
+func (c *BoundaryCache) invalidate() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ready = false
 }
 
-// Replace installs a complete snapshot and makes boundary lookups available.
-func (c *BoundaryCache) Replace(metas []*keyspacepb.KeyspaceMeta) {
-	index := boundaryIndex{byID: make(map[uint32]regionBoundType, len(metas))}
-	for _, meta := range metas {
-		index.apply(meta)
+// replace installs a complete snapshot and makes boundary lookups available.
+func (c *BoundaryCache) replace(records []boundaryRecord) {
+	index := boundaryIndex{byID: make(map[uint32]regionBoundType, len(records))}
+	for _, record := range records {
+		index.apply(record)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.index, c.ready = index, true
 }
 
-// Apply updates the index atomically for one batch of watch events and returns
-// the IDs of events that changed a boundary. Deletes are represented by
-// tombstones, and events for the same ID are applied in order.
-func (c *BoundaryCache) Apply(metas []*keyspacepb.KeyspaceMeta) []uint32 {
+// apply updates the index atomically for one batch and returns the IDs whose
+// boundaries changed. Events for the same ID are applied in order.
+func (c *BoundaryCache) apply(records []boundaryRecord) []uint32 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.ready {
 		return nil
 	}
 	var changed []uint32
-	for _, meta := range metas {
-		if c.index.apply(meta) {
-			changed = append(changed, meta.GetId())
+	for _, record := range records {
+		if c.index.apply(record) {
+			changed = append(changed, record.id)
 		}
 	}
 	return changed
 }
 
-func (index *boundaryIndex) apply(meta *keyspacepb.KeyspaceMeta) bool {
-	id := meta.GetId()
+func (index *boundaryIndex) apply(record boundaryRecord) bool {
+	id := record.id
 	prev, exists := index.byID[id]
-	if meta.GetState() == keyspacepb.KeyspaceState_TOMBSTONE {
+	if record.deleted {
 		if !exists {
 			return false
 		}
@@ -190,11 +212,7 @@ func (index *boundaryIndex) apply(meta *keyspacepb.KeyspaceMeta) bool {
 		delete(index.byID, id)
 		return true
 	}
-	mode := legacyRegionBound
-	if value, ok := meta.GetConfig()[RegionBoundType]; ok {
-		// Preserve the historical interpretation of explicit values.
-		mode = keyTypeStringToRegionBoundType(value)
-	}
+	mode := record.mode
 	if exists {
 		if prev == mode {
 			return false
@@ -209,24 +227,32 @@ func (index *boundaryIndex) apply(meta *keyspacepb.KeyspaceMeta) bool {
 	return true
 }
 
-// Lookup returns the requested mode-specific IDs from the same snapshot.
-func (c *BoundaryCache) Lookup(raw, txn *IDRange, limit int, pdKeyType coreconstant.KeyType) (rawIDs, txnIDs []uint32, ready bool) {
+// Lookup returns mode-specific IDs from the same snapshot, optionally including
+// unreadable IDs as possible boundaries in both modes.
+func (c *BoundaryCache) Lookup(raw, txn *IDRange, limit int, pdKeyType coreconstant.KeyType, includeUnknown bool) (rawIDs, txnIDs []uint32, ready bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if !c.ready {
 		return nil, nil, false
 	}
 	fallback := keyTypeToRegionBoundType(pdKeyType)
-	return c.index.lookup(raw, limit, rawRegionBound, fallback), c.index.lookup(txn, limit, txnRegionBound, fallback), true
+	return c.index.lookup(raw, limit, rawRegionBound, fallback, includeUnknown),
+		c.index.lookup(txn, limit, txnRegionBound, fallback, includeUnknown), true
 }
 
-func (index *boundaryIndex) lookup(r *IDRange, limit int, mode, fallback regionBoundType) []uint32 {
+func (index *boundaryIndex) lookup(r *IDRange, limit int, mode, fallback regionBoundType, includeUnknown bool) []uint32 {
 	if r == nil {
 		return nil
 	}
 	ids := index.appendIDs(nil, r, limit, mode)
-	if mode == fallback && index.modes[legacyRegionBound] != nil {
+	explicitCount := len(ids)
+	if mode == fallback {
 		ids = index.appendIDs(ids, r, limit, legacyRegionBound)
+	}
+	if includeUnknown {
+		ids = index.appendIDs(ids, r, limit, unknownRegionBound)
+	}
+	if len(ids) > explicitCount && len(ids) > 1 {
 		slices.SortFunc(ids, func(a, b uint32) int { return cmp.Compare(b, a) })
 	}
 	if limit > 0 && len(ids) > limit {

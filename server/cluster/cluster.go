@@ -299,14 +299,14 @@ func (c *RaftCluster) GetSharedConfig() sc.SharedConfigProvider {
 }
 
 // GetKeyspaceBoundaryIDs looks up watched keyspace boundaries for embedded scheduling.
-func (c *RaftCluster) GetKeyspaceBoundaryIDs(raw, txn *keyspace.IDRange, limit int) (rawIDs, txnIDs []uint32, ready bool) {
+func (c *RaftCluster) GetKeyspaceBoundaryIDs(raw, txn *keyspace.IDRange, limit int, includeUnknown bool) (rawIDs, txnIDs []uint32, ready bool) {
 	if c.schedulingController != nil {
 		if watcher := c.boundaryWatcher.Load(); watcher != nil {
-			return watcher.Lookup(raw, txn, limit, c.GetSharedConfig().GetKeyType())
+			return watcher.Lookup(raw, txn, limit, c.GetSharedConfig().GetKeyType(), includeUnknown)
 		}
 	}
-	// No embedded scheduling jobs are using the keyspace metadata index.
-	return nil, nil, true
+	// A merge request can reach PD before its watcher starts or after it stops.
+	return nil, nil, false
 }
 
 // LoadClusterStatus loads the cluster status.

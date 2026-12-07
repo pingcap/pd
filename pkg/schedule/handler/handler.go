@@ -34,6 +34,7 @@ import (
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/schedule"
+	"github.com/tikv/pd/pkg/schedule/checker"
 	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/filter"
 	"github.com/tikv/pd/pkg/schedule/labeler"
@@ -602,10 +603,16 @@ func (h *Handler) AddMergeRegionOperator(regionID uint64, targetID uint64) error
 		return errs.ErrRegionAbnormalPeer.FastGenByArgs(targetID)
 	}
 
-	// for the case first region (start key is nil) with the last region (end key is nil) but not adjacent
-	if (!bytes.Equal(region.GetStartKey(), target.GetEndKey()) || len(region.GetStartKey()) == 0) &&
-		(!bytes.Equal(region.GetEndKey(), target.GetStartKey()) || len(region.GetEndKey()) == 0) {
+	left, right := region, target
+	if bytes.Compare(left.GetStartKey(), right.GetStartKey()) > 0 {
+		left, right = right, left
+	}
+	middle := left.GetEndKey()
+	if len(middle) == 0 || !bytes.Equal(middle, right.GetStartKey()) {
 		return errs.ErrRegionNotAdjacent
+	}
+	if !checker.AllowMergeAcrossKeyspaceBoundaries(c, left.GetStartKey(), middle, right.GetEndKey()) {
+		return errs.ErrMergeOperator.FastGenByArgs("keyspace boundaries do not permit the merge")
 	}
 
 	ops, err := operator.CreateMergeRegionOperator("admin-merge-region", c, region, target, operator.OpAdmin)
