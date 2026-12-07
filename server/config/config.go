@@ -220,7 +220,7 @@ const (
 	DefaultGCKeyspaceIndexLoadConcurrency = 4
 	maxGCKeyspaceIndexLoadConcurrency     = 16
 	// DefaultGCStateCacheWarmupConcurrency is the default GC state warmup concurrency.
-	DefaultGCStateCacheWarmupConcurrency = 4
+	DefaultGCStateCacheWarmupConcurrency = 0
 	maxGCStateCacheWarmupConcurrency     = 16
 
 	defaultEnableGRPCGateway   = false
@@ -567,7 +567,7 @@ type PDServerConfig struct {
 	BlockSafePointV1 bool `toml:"block-safe-point-v1" json:"block-safe-point-v1,string"`
 	// GCKeyspaceIndexLoadConcurrency limits metadata scans in each full-load attempt.
 	GCKeyspaceIndexLoadConcurrency int `toml:"gc-keyspace-index-load-concurrency" json:"gc-keyspace-index-load-concurrency"`
-	// GCStateCacheWarmupConcurrency limits GC state reads in each initial warmup campaign.
+	// GCStateCacheWarmupConcurrency limits concurrent GC state reads during initial warmup. Zero disables warmup.
 	GCStateCacheWarmupConcurrency int `toml:"gc-state-cache-warmup-concurrency" json:"gc-state-cache-warmup-concurrency"`
 }
 
@@ -686,8 +686,8 @@ func (c *PDServerConfig) validateGCConcurrency() error {
 	if c.GCKeyspaceIndexLoadConcurrency < 1 || c.GCKeyspaceIndexLoadConcurrency > maxGCKeyspaceIndexLoadConcurrency {
 		return errors.Errorf("gc-keyspace-index-load-concurrency must be between 1 and %d", maxGCKeyspaceIndexLoadConcurrency)
 	}
-	if c.GCStateCacheWarmupConcurrency < 1 || c.GCStateCacheWarmupConcurrency > maxGCStateCacheWarmupConcurrency {
-		return errors.Errorf("gc-state-cache-warmup-concurrency must be between 1 and %d", maxGCStateCacheWarmupConcurrency)
+	if c.GCStateCacheWarmupConcurrency < 0 || c.GCStateCacheWarmupConcurrency > maxGCStateCacheWarmupConcurrency {
+		return errors.Errorf("gc-state-cache-warmup-concurrency must be between 0 and %d", maxGCStateCacheWarmupConcurrency)
 	}
 	return nil
 }

@@ -53,7 +53,6 @@ func newGCMigrationFixture(t *testing.T, count int, beforeCutoff func(destinatio
 	t.Cleanup(closeSource)
 	opt := newGCStateManagerForTestOptions{
 		useEnabledKeyspaceIndex: true,
-		disableWarmupWorkers:    true,
 		etcdClientCfgModifier:   clientConfig,
 		metaServiceGroups:       map[string]string{"group1": strings.Join(source.Endpoints(), ",")},
 		beforeLeader: func(cli *clientv3.Client) {

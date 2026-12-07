@@ -94,7 +94,7 @@ func TestGCStateWarmupBookkeepingWhileLoaderWaitsForManager(t *testing.T) {
 	var unlocked sync.Once
 	unblock := func() { unlocked.Do(m.mu.Unlock) }
 	defer unblock()
-	w := newGCStateWarmup(m, m.activeGeneration.Load(), nil)
+	w := newGCStateWarmup(m, m.activeGeneration.Load(), nil, 4)
 	runGCWarmupTest(t, w)
 	gcWarmupWait(t, started)
 
@@ -159,7 +159,7 @@ func TestGCStateWarmupBatches(t *testing.T) {
 					}
 				}
 			}
-			w := newGCStateWarmup(m, m.activeGeneration.Load(), nil)
+			w := newGCStateWarmup(m, m.activeGeneration.Load(), nil, 4)
 			w.onPage(entries)
 			w.onInitialSnapshot(entries)
 			runGCWarmupTest(t, w)
@@ -225,7 +225,7 @@ func TestGCStateWarmupAcrossPages(t *testing.T) {
 		}))
 	}
 	m.gcStateCache.store(constant.NullKeyspaceID, gcStateCacheEntry{})
-	w := newGCStateWarmup(m, m.activeGeneration.Load(), nil)
+	w := newGCStateWarmup(m, m.activeGeneration.Load(), nil, 4)
 	w.onPage(entries[:256])
 	w.onPage(entries[256:])
 	runGCWarmupTest(t, w)
@@ -250,7 +250,7 @@ func TestGCStateWarmupDefersSnapshotReconciliation(t *testing.T) {
 		return invoke(ctx, method, req, reply, cc, opts...)
 	})
 	m.gcStateCache.store(constant.NullKeyspaceID, gcStateCacheEntry{})
-	w := newGCStateWarmup(m, m.activeGeneration.Load(), nil)
+	w := newGCStateWarmup(m, m.activeGeneration.Load(), nil, 4)
 	entries := gcWarmupEntries(100, 8)
 	w.onPage(entries[:2])
 	w.onPage(entries[2:4])
@@ -288,7 +288,7 @@ func TestGCStateWarmupStreamsPartialPage(t *testing.T) {
 		}
 		return invoke(ctx, method, req, reply, cc, opts...)
 	})
-	w := newGCStateWarmup(m, m.activeGeneration.Load(), nil)
+	w := newGCStateWarmup(m, m.activeGeneration.Load(), nil, 4)
 	runGCWarmupTest(t, w)
 	w.onPage(gcWarmupEntries(100, 1))
 	gcWarmupWait(t, read)
@@ -331,21 +331,10 @@ func TestGCStateWarmupConcurrencyAndForeground(t *testing.T) {
 				}
 				return invoke(ctx, method, req, reply, cc, opts...)
 			})
-			m.stopGCStateGeneration(m.activeGeneration.Load())
-			options := config.NewPersistOptions(&config.Config{PDServerCfg: m.cfg})
-			next := options.GetPDServerConfig().Clone()
-			next.GCStateCacheWarmupConcurrency = concurrency
-			options.SetPDServerConfig(next)
-			m.SetConfigGetter(options.GetPDServerConfig)
-			m.OnNodeBecomesLeader()
 			core, logs := observer.New(zap.InfoLevel)
 			restore := log.ReplaceGlobals(zap.New(core), nil)
 			defer restore()
-			w := newGCStateWarmup(m, m.activeGeneration.Load(), nil)
-			// Updating the setting after creation must not resize this campaign.
-			next = next.Clone()
-			next.GCStateCacheWarmupConcurrency = 8
-			options.SetPDServerConfig(next)
+			w := newGCStateWarmup(m, m.activeGeneration.Load(), nil, concurrency)
 			w.onPage(gcWarmupEntries(100, 256))
 			w.onInitialSnapshot(gcWarmupEntries(100, 256))
 			runGCWarmupTest(t, w)
@@ -394,7 +383,7 @@ func TestGCStateWarmupQueueReconciliation(t *testing.T) {
 	m := newGCStateLoaderManager(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		return invoke(ctx, method, req, reply, cc, opts...)
 	})
-	w := newGCStateWarmup(m, m.activeGeneration.Load(), nil)
+	w := newGCStateWarmup(m, m.activeGeneration.Load(), nil, 4)
 	entries := gcWarmupEntries(100, 1000)
 	hintsDone := make(chan struct{})
 	go func() {
@@ -431,7 +420,7 @@ func TestGCStateWarmupRetriesFailures(t *testing.T) {
 	})
 	t.Cleanup(func() { m.stopGCStateGeneration(m.activeGeneration.Load()); cancel(); clean() })
 	require.NoError(t, storage.Save(keypath.TxnSafePointPath(101), "broken"))
-	w := newGCStateWarmup(m, m.activeGeneration.Load(), nil)
+	w := newGCStateWarmup(m, m.activeGeneration.Load(), nil, 4)
 	w.onPage(gcWarmupEntries(100, 60))
 	w.onInitialSnapshot(gcWarmupEntries(100, 60))
 	started := time.Now()
@@ -470,7 +459,7 @@ func TestGCStateWarmupJoinedSuccessSurvivesInvalidation(t *testing.T) {
 		foreground <- err
 	}()
 	gcWarmupWait(t, entered)
-	w := newGCStateWarmup(m, m.activeGeneration.Load(), nil)
+	w := newGCStateWarmup(m, m.activeGeneration.Load(), nil, 4)
 	runGCWarmupTest(t, w)
 	w.onPage(gcWarmupEntries(100, 1))
 	require.Eventually(t, func() bool {
@@ -523,7 +512,7 @@ func TestGCStateWarmupInitialTargetsOnly(t *testing.T) {
 		return invoke(ctx, method, req, reply, cc, opts...)
 	})
 	index := newEnabledKeyspaceIndex(nil, "")
-	w := newGCStateWarmup(m, m.activeGeneration.Load(), index)
+	w := newGCStateWarmup(m, m.activeGeneration.Load(), index, 4)
 	runGCWarmupTest(t, w)
 	w.onPage(gcWarmupEntries(100, 1))
 	require.Eventually(t, func() bool {
@@ -614,7 +603,7 @@ func TestGCStateWarmupRuntime(t *testing.T) {
 	gcWarmupWait(t, generation.warmup.done)
 	require.Equal(t, 2, generation.warmup.concurrency)
 	next = next.Clone()
-	next.GCStateCacheWarmupConcurrency = 1
+	next.GCStateCacheWarmupConcurrency = 0
 	options.SetPDServerConfig(next)
 	require.Same(t, generation.warmup, m.activeGeneration.Load().warmup)
 	select {
@@ -625,6 +614,20 @@ func TestGCStateWarmupRuntime(t *testing.T) {
 	stop()
 	gcWarmupWait(t, generation.workDone)
 	enabled.Store(false)
+
+	stopWithoutWarmup := m.OnNodeBecomesLeader()
+	defer stopWithoutWarmup()
+	withoutWarmup := m.activeGeneration.Load()
+	require.Nil(t, withoutWarmup.warmup)
+	require.NoError(t, withoutWarmup.index.waitReady(ctx))
+	next = next.Clone()
+	next.GCStateCacheWarmupConcurrency = 1
+	options.SetPDServerConfig(next)
+	require.Same(t, withoutWarmup, m.activeGeneration.Load())
+	require.Nil(t, withoutWarmup.warmup)
+	stopWithoutWarmup()
+	gcWarmupWait(t, withoutWarmup.workDone)
+
 	newStop := m.OnNodeBecomesLeader()
 	defer newStop()
 	current := m.activeGeneration.Load()
@@ -634,6 +637,82 @@ func TestGCStateWarmupRuntime(t *testing.T) {
 	require.Same(t, current, m.activeGeneration.Load())
 	_, ok := m.gcStateCache.load(constant.NullKeyspaceID)
 	require.True(t, ok)
+}
+
+func TestGCStateWarmupDisabled(t *testing.T) {
+	metadataEntered := make(chan struct{})
+	releaseMetadata := make(chan struct{})
+	var holdMetadata atomic.Bool
+	var safePointReads atomic.Int64
+	m := newGCWarmupRuntimeTest(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if gcWarmupRead(req) != nil {
+			safePointReads.Add(1)
+		}
+		if txn, ok := req.(*etcdserverpb.TxnRequest); ok && len(txn.Success) > 0 &&
+			string(txn.Success[0].GetRequestRange().GetKey()) == keypath.KeyspaceMetaPrefix() && holdMetadata.Swap(false) {
+			close(metadataEntered)
+			select {
+			case <-releaseMetadata:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return invoke(ctx, method, req, reply, cc, opts...)
+	})
+	require.NoError(t, m.gcMetaStorage.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+		for _, id := range []uint32{constant.NullKeyspaceID, 2} {
+			if err := wb.SetTxnSafePoint(id, 90); err != nil {
+				return err
+			}
+			if err := wb.SetGCSafePoint(id, 70); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	holdMetadata.Store(true)
+	stop := m.OnNodeBecomesLeader()
+	defer stop()
+	generation := m.activeGeneration.Load()
+	require.Nil(t, generation.warmup)
+	gcWarmupWait(t, metadataEntered)
+	require.Zero(t, safePointReads.Load())
+
+	// Incremental watchers can receive live updates before the initial index load.
+	watcher, err := m.WatchGCStates(ctx, true)
+	require.NoError(t, err)
+	defer watcher.Close()
+	_, _, err = m.AdvanceGCSafePoint(2, 80)
+	require.NoError(t, err)
+	changes, err := watcher.RecvBatch(16)
+	require.NoError(t, err)
+	require.Len(t, changes, 1)
+	require.Equal(t, GCState{KeyspaceID: 2, IsKeyspaceLevel: true, TxnSafePoint: 90, GCSafePoint: 80}, mustUpsert(t, changes[0]))
+
+	close(releaseMetadata)
+	require.NoError(t, generation.index.waitReady(ctx))
+	require.Zero(t, safePointReads.Load())
+	unified, err := m.GetGCState(constant.NullKeyspaceID, true)
+	require.NoError(t, err)
+	require.Equal(t, GCState{KeyspaceID: constant.NullKeyspaceID, TxnSafePoint: 90, GCSafePoint: 70}, unified)
+	require.EqualValues(t, 1, safePointReads.Load())
+	states, err := m.GetAllKeyspacesGCStates(ctx, true)
+	require.NoError(t, err)
+	require.Equal(t, unified, states[constant.NullKeyspaceID])
+	require.Equal(t, mustUpsert(t, changes[0]), states[2])
+	require.NotContains(t, states, uint32(4), "disabled keyspaces must be excluded")
+
+	_, err = m.keyspaceManager.UpdateKeyspaceState("ks2", keyspacepb.KeyspaceState_DISABLED, time.Now().Unix())
+	require.NoError(t, err)
+	changes, err = watcher.RecvBatch(16)
+	require.NoError(t, err)
+	require.Equal(t, []GCStateChange{NewGCStateRemoved(2)}, changes)
+
+	stop()
+	gcWarmupWait(t, generation.workDone)
 }
 
 func TestGCStateWarmupCancellationWithWriterAndFullQueue(t *testing.T) {
@@ -655,6 +734,7 @@ func TestGCStateWarmupCancellationWithWriterAndFullQueue(t *testing.T) {
 		}
 		return invoke(ctx, method, req, reply, cc, opts...)
 	})
+	m.cfg.GCStateCacheWarmupConcurrency = 4
 	enabled.Store(true)
 	stop := m.OnNodeBecomesLeader()
 	generation := m.activeGeneration.Load()
@@ -738,7 +818,7 @@ func TestGCStateWarmupReloadDoesNotExpandTargets(t *testing.T) {
 		first = false
 		return &pauseBeforeWatch{Watcher: watcher, started: started, release: release}
 	}
-	w := newGCStateWarmup(m, m.activeGeneration.Load(), index)
+	w := newGCStateWarmup(m, m.activeGeneration.Load(), index, 4)
 	runGCWarmupTest(t, w)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	indexDone := make(chan struct{})
@@ -795,7 +875,7 @@ func TestGCStateWarmupBeforeMetadataFinalPage(t *testing.T) {
 		return invoke(ctx, method, req, reply, cc, opts...)
 	})
 	index := newEnabledKeyspaceIndex(intercepted, enabledKeyspaceTestPrefix)
-	w := newGCStateWarmup(m, m.activeGeneration.Load(), index)
+	w := newGCStateWarmup(m, m.activeGeneration.Load(), index, 4)
 	runGCWarmupTest(t, w)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -831,7 +911,7 @@ func TestGCStateWarmupRetiresObsoleteTarget(t *testing.T) {
 	})
 	index := newEnabledKeyspaceIndex(nil, "")
 	index.publish(context.Background(), map[uint32]enabledKeyspace{100: gcWarmupEntries(100, 1)[0]}, 1)
-	w := newGCStateWarmup(m, m.activeGeneration.Load(), index)
+	w := newGCStateWarmup(m, m.activeGeneration.Load(), index, 4)
 	w.onInitialSnapshot(gcWarmupEntries(100, 1))
 	runGCWarmupTest(t, w)
 	require.Eventually(t, func() bool {

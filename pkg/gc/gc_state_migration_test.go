@@ -58,6 +58,7 @@ func TestGCMigrationNativeReadCosts(t *testing.T) {
 	var cutoffReads, pairReads atomic.Int64
 	opt := newGCStateManagerForTestOptions{
 		useEnabledKeyspaceIndex: true,
+		warmupConcurrency:       4,
 		etcdClientCfgModifier: func(cfg *clientv3.Config) {
 			cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 				if r, ok := req.(*etcdserverpb.RangeRequest); ok && string(r.Key) == keypath.GCMigrationCutoffPath() {

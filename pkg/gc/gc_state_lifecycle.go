@@ -109,7 +109,9 @@ func (m *GCStateManager) OnNodeBecomesLeader() func() {
 		generation.index = newEnabledKeyspaceIndex(m.etcdClient, keypath.KeyspaceMetaPrefix())
 		generation.index.getLoadConcurrency = func() int { return m.getConfig().GCKeyspaceIndexLoadConcurrency }
 		generation.index.onRemoved = func(ids []uint32) { m.publishGCStateRemovals(generation, ids) }
-		generation.warmup = newGCStateWarmup(m, generation, generation.index)
+		if concurrency := m.getConfig().GCStateCacheWarmupConcurrency; concurrency > 0 {
+			generation.warmup = newGCStateWarmup(m, generation, generation.index, concurrency)
+		}
 	}
 	failpoint.InjectCall("beforeLeaderGCStateCacheReset")
 	m.gcStateCache.clearAll()
@@ -121,12 +123,14 @@ func (m *GCStateManager) OnNodeBecomesLeader() func() {
 	if generation.workDone != nil {
 		go func() {
 			defer close(generation.workDone)
-			go generation.warmup.run(generation.ctx)
-			generation.index.run(generation.ctx, enabledKeyspaceLoadHooks{
-				onPage:            generation.warmup.onPage,
-				onInitialSnapshot: generation.warmup.onInitialSnapshot,
-			})
-			<-generation.warmup.done
+			var hooks enabledKeyspaceLoadHooks
+			if warmup := generation.warmup; warmup != nil {
+				hooks.onPage = warmup.onPage
+				hooks.onInitialSnapshot = warmup.onInitialSnapshot
+				go warmup.run(generation.ctx)
+				defer func() { <-warmup.done }()
+			}
+			generation.index.run(generation.ctx, hooks)
 		}()
 	}
 	return func() { m.stopGCStateGeneration(generation) }

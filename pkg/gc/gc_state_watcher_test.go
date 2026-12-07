@@ -788,11 +788,7 @@ func TestGCStateWatcherRemovesDisabledKeyspace(t *testing.T) {
 	defer stop()
 	index := manager.generation.index
 	require.NoError(t, index.waitReady(ctx))
-	select {
-	case <-manager.generation.warmup.done:
-	case <-ctx.Done():
-		t.Fatal("initial warmup did not finish")
-	}
+	require.Nil(t, manager.generation.warmup)
 	w, err := manager.WatchGCStates(ctx, true)
 	require.NoError(t, err)
 	defer w.Close()

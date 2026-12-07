@@ -900,15 +900,15 @@ func TestGCConcurrencyConfig(t *testing.T) {
 	cfg := NewConfig()
 	require.NoError(t, cfg.Adjust(nil, false))
 	require.Equal(t, 4, cfg.PDServerCfg.GCKeyspaceIndexLoadConcurrency)
-	require.Equal(t, 4, cfg.PDServerCfg.GCStateCacheWarmupConcurrency)
-	for _, name := range []string{"gc-keyspace-index-load-concurrency", "gc-state-cache-warmup-concurrency"} {
+	require.Zero(t, cfg.PDServerCfg.GCStateCacheWarmupConcurrency)
+	for name, minValue := range map[string]int{"gc-keyspace-index-load-concurrency": 1, "gc-state-cache-warmup-concurrency": 0} {
 		for _, value := range []int{-1, 0, 1, 2, 4, 16, 17, 128, math.MaxInt} {
 			t.Run(fmt.Sprintf("%s/%d", name, value), func(t *testing.T) {
 				cfg := NewConfig()
 				meta, err := toml.Decode(fmt.Sprintf("[pd-server]\n%s = %d\n", name, value), cfg)
 				require.NoError(t, err)
 				err = cfg.Adjust(&meta, false)
-				if value < 1 || value > 16 {
+				if value < minValue || value > 16 {
 					require.ErrorContains(t, err, name)
 					return
 				}
@@ -926,7 +926,9 @@ func TestGCConcurrencyConfig(t *testing.T) {
 func TestGCConcurrencyConfigReload(t *testing.T) {
 	for _, values := range []map[string]int{
 		{},
+		{"gc-state-cache-warmup-concurrency": 0},
 		{"gc-keyspace-index-load-concurrency": 1, "gc-state-cache-warmup-concurrency": 2},
+		{"gc-state-cache-warmup-concurrency": 4},
 		{"gc-keyspace-index-load-concurrency": 16, "gc-state-cache-warmup-concurrency": 16},
 	} {
 		store := storage.NewStorageWithMemoryBackend()
@@ -938,8 +940,7 @@ func TestGCConcurrencyConfigReload(t *testing.T) {
 		require.NoError(t, err)
 		var fields map[string]any
 		require.NoError(t, json.Unmarshal(data, &fields))
-		for _, name := range []string{"gc-keyspace-index-load-concurrency", "gc-state-cache-warmup-concurrency"} {
-			want := 4
+		for name, want := range map[string]int{"gc-keyspace-index-load-concurrency": 4, "gc-state-cache-warmup-concurrency": 0} {
 			if value, ok := values[name]; ok {
 				want = value
 			}
@@ -949,8 +950,11 @@ func TestGCConcurrencyConfigReload(t *testing.T) {
 }
 
 func TestGCConcurrencyConfigReloadRejectsInvalid(t *testing.T) {
-	for _, name := range []string{"gc-keyspace-index-load-concurrency", "gc-state-cache-warmup-concurrency"} {
-		for _, value := range []int{-1, 0, 17, 128, math.MaxInt} {
+	for name, invalidValues := range map[string][]int{
+		"gc-keyspace-index-load-concurrency": {-1, 0, 17, 128, math.MaxInt},
+		"gc-state-cache-warmup-concurrency":  {-1, 17, 128, math.MaxInt},
+	} {
+		for _, value := range invalidValues {
 			t.Run(fmt.Sprintf("%s/%d", name, value), func(t *testing.T) {
 				store := storage.NewStorageWithMemoryBackend()
 				require.NoError(t, store.SaveConfig(map[string]any{
