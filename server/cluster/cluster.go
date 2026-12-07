@@ -580,8 +580,20 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 func (c *RaftCluster) runKeyspaceAssignmentPatrol(manager *keyspace.Manager) {
 	defer logutil.LogPanic()
 	defer c.wg.Done()
-	if err := manager.EnsureKeyspaceAssignmentPatrolled(c.ctx); err != nil && !errorspkg.Is(err, context.Canceled) {
-		log.Warn("failed to patrol keyspace assignments", zap.Error(err))
+	for delay := 200 * time.Millisecond; ; delay = min(2*delay, time.Second) {
+		err := manager.EnsureKeyspaceAssignmentPatrolled(c.ctx)
+		if err == nil || errorspkg.Is(err, context.Canceled) {
+			return
+		}
+		if !errorspkg.Is(err, errs.ErrKeyspaceGroupInSplit) && !errorspkg.Is(err, errs.ErrKeyspaceGroupInMerging) {
+			log.Warn("failed to patrol keyspace assignments", zap.Error(err))
+			return
+		}
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-time.After(delay):
+		}
 	}
 }
 

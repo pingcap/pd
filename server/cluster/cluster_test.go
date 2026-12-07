@@ -41,6 +41,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/eraftpb"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/log"
@@ -51,6 +52,8 @@ import (
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/id"
+	"github.com/tikv/pd/pkg/keyspace"
+	keyspaceconstant "github.com/tikv/pd/pkg/keyspace/constant"
 	mcsconstant "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/mock/mockhbstream"
@@ -71,6 +74,8 @@ import (
 	"github.com/tikv/pd/pkg/statistics"
 	"github.com/tikv/pd/pkg/statistics/utils"
 	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/logutil"
@@ -86,6 +91,36 @@ func TestMain(m *testing.M) {
 	// Pooled timers cannot cross synctest bubble boundaries.
 	deadlock.Opts.TimerPool = deadlock.TimerPoolDisabled
 	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
+}
+
+func TestRunKeyspaceAssignmentPatrol(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		store := storage.NewStorageWithMemoryBackend()
+		groups := keyspace.NewKeyspaceGroupManager(ctx, store, nil)
+		re.NoError(groups.Bootstrap(ctx))
+		manager := keyspace.NewKeyspaceManager(ctx, store, nil, nil, nil, groups, nil)
+		const source, orphan = uint32(1), uint32(111)
+		re.NoError(groups.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{{ID: source}}))
+		re.NoError(store.RunInTxn(ctx, func(txn kv.Txn) error {
+			return store.SaveKeyspaceMeta(txn, &keyspacepb.KeyspaceMeta{
+				Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: orphan}, Name: "orphan", State: keyspacepb.KeyspaceState_ENABLED,
+			})
+		}))
+		const target = keyspaceconstant.DefaultKeyspaceGroupID
+		re.NoError(groups.MergeKeyspaceGroups(target, []uint32{source}))
+		c := &RaftCluster{ctx: ctx}
+		c.wg.Add(1)
+		go c.runKeyspaceAssignmentPatrol(manager)
+		synctest.Wait()
+		re.NoError(groups.FinishMergeKeyspaceByID(target))
+		c.wg.Wait()
+		groupID, err := groups.GetGroupByKeyspaceID(orphan)
+		re.NoError(err)
+		re.Equal(target, groupID)
+	})
 }
 
 func TestStoreHeartbeat(t *testing.T) {

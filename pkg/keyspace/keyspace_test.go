@@ -954,6 +954,38 @@ func (suite *keyspaceTestSuite) TestUpdateKeyspaceState() {
 	}
 }
 
+func (suite *keyspaceTestSuite) TestUpdateKeyspaceStateAfterCommitTimeout() {
+	re, manager := suite.Require(), suite.manager
+	request := makeCreateKeyspaceRequests(1)[0]
+	meta, err := manager.CreateKeyspace(request)
+	re.NoError(err)
+	id := meta.GetId()
+	name, err := manager.GetEnabledKeyspaceNameByID(id)
+	re.NoError(err)
+	re.Equal(request.Name, name)
+
+	store := &keyspaceStorageWithCommitHook{KeyspaceStorage: manager.store}
+	manager.store = store
+	store.afterCommit = func() error {
+		// The name lookup commits first, followed by the state update.
+		store.afterCommit = func() error { return context.DeadlineExceeded }
+		return nil
+	}
+	updated, err := manager.UpdateKeyspaceState(request.Name, keyspacepb.KeyspaceState_DISABLED, request.CreateTime+1)
+	re.ErrorIs(err, context.DeadlineExceeded)
+	re.Nil(updated)
+	_, cached := manager.keyspaceNameLookup.Load(id)
+	re.False(cached)
+	_, cached = manager.cache.getKeyspaceByID(id)
+	re.False(cached)
+	state, err := manager.GetKeyspaceStateByID(id)
+	re.NoError(err)
+	re.Equal(keyspacepb.KeyspaceState_DISABLED, state)
+	name, err = manager.GetEnabledKeyspaceNameByID(id)
+	re.ErrorContains(err, "current state is DISABLED")
+	re.Empty(name)
+}
+
 type keyspaceStorageWithCommitHook struct {
 	endpoint.KeyspaceStorage
 	beforeCommit func() error
@@ -1245,6 +1277,10 @@ func (suite *keyspaceTestSuite) TestPatrolRepairsLegacyOrphan() {
 		}))
 	}
 	re.NoError(kgm.SplitKeyspaceGroupByID(source, target, []uint32{splitMember}))
+	start := manager.nextPatrolStartID
+	re.ErrorIs(manager.EnsureKeyspaceAssignmentPatrolled(suite.ctx), errs.ErrKeyspaceGroupInSplit)
+	re.False(manager.patrolled)
+	re.Equal(start, manager.nextPatrolStartID)
 	re.NoError(kgm.FinishSplitKeyspaceByID(target))
 	_, err := kgm.GetGroupByKeyspaceID(orphan)
 	re.ErrorIs(err, errs.ErrKeyspaceNotInAnyKeyspaceGroup)
@@ -1272,7 +1308,8 @@ func (suite *keyspaceTestSuite) TestPatrolRepairsLegacyOrphan() {
 	_, err = kgm.GetGroupByKeyspaceID(orphan)
 	re.ErrorIs(err, errs.ErrKeyspaceNotInAnyKeyspaceGroup)
 
-	re.NoError(manager.PatrolKeyspaceAssignment(0, 0))
+	re.NoError(manager.EnsureKeyspaceAssignmentPatrolled(suite.ctx))
+	re.True(manager.patrolled)
 	groupID, err = kgm.GetGroupByKeyspaceID(orphan)
 	re.NoError(err)
 	re.Equal(source, groupID)
@@ -1284,6 +1321,34 @@ func (suite *keyspaceTestSuite) TestPatrolRepairsLegacyOrphan() {
 		re.NoError(err)
 		re.Equal([]uint32{member}, group.Keyspaces)
 	}
+}
+
+func (suite *keyspaceTestSuite) TestPatrolRepairsLegacyOrphanAfterMerge() {
+	re, manager := suite.Require(), suite.manager
+	kgm := manager.kgm
+	const target, source, orphan = uint32(1), uint32(2), uint32(111)
+	re.NoError(kgm.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{
+		{ID: target, UserKind: endpoint.Standard.String()},
+		{ID: source, UserKind: endpoint.Standard.String()},
+	}))
+	re.NoError(manager.saveNewKeyspace(&keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: orphan},
+		Name:     "orphan",
+		State:    keyspacepb.KeyspaceState_ENABLED,
+		Config:   map[string]string{TSOKeyspaceGroupIDKey: "1", UserKindKey: endpoint.Standard.String()},
+	}))
+	re.NoError(kgm.MergeKeyspaceGroups(target, []uint32{source}))
+	start := manager.nextPatrolStartID
+	re.ErrorIs(manager.EnsureKeyspaceAssignmentPatrolled(suite.ctx), errs.ErrKeyspaceGroupInMerging)
+	re.False(manager.patrolled)
+	re.Equal(start, manager.nextPatrolStartID)
+
+	re.NoError(kgm.FinishMergeKeyspaceByID(target))
+	re.NoError(manager.EnsureKeyspaceAssignmentPatrolled(suite.ctx))
+	re.True(manager.patrolled)
+	groupID, err := kgm.GetGroupByKeyspaceID(orphan)
+	re.NoError(err)
+	re.Equal(target, groupID)
 }
 
 func (suite *keyspaceTestSuite) TestPatrolKeyspaceAssignmentInBatch() {

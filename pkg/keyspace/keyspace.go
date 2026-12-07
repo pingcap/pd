@@ -554,7 +554,7 @@ func (manager *Manager) enableKeyspaceAndAssignGroup(keyspace *keyspacepb.Keyspa
 
 func (manager *Manager) rollbackKeyspaceCreation(keyspace *keyspacepb.KeyspaceMeta, regionLabeler *labeler.RegionLabeler) {
 	id := keyspace.GetId()
-	removed, confirmedEnabled, err := manager.rollbackKeyspaceCreationLocked(keyspace)
+	removed, confirmedEnabled, err := manager.rollbackKeyspaceCreationMetadata(keyspace)
 	if err != nil && !removed && confirmedEnabled == nil {
 		log.Warn("[keyspace] failed to roll back keyspace creation",
 			zap.Uint32("keyspace-id", id),
@@ -588,7 +588,8 @@ func (manager *Manager) rollbackKeyspaceCreation(keyspace *keyspacepb.KeyspaceMe
 	}
 }
 
-func (manager *Manager) rollbackKeyspaceCreationLocked(keyspace *keyspacepb.KeyspaceMeta) (removed bool, confirmedEnabled *keyspacepb.KeyspaceMeta, err error) {
+// rollbackKeyspaceCreationMetadata holds the metadata lock only during metadata cleanup.
+func (manager *Manager) rollbackKeyspaceCreationMetadata(keyspace *keyspacepb.KeyspaceMeta) (removed bool, confirmedEnabled *keyspacepb.KeyspaceMeta, err error) {
 	id := keyspace.GetId()
 	manager.metaLock.Lock(id)
 	defer manager.metaLock.Unlock(id)
@@ -1295,6 +1296,7 @@ func (manager *Manager) persistKeyspaceState(
 		return nil, errors.Annotate(errs.ErrIllegalOperation, "keyspace creation is in progress")
 	}
 	var meta *keyspacepb.KeyspaceMeta
+	readyToCommit := false
 	err := manager.store.RunInTxn(manager.ctx, func(txn kv.Txn) (err error) {
 		meta, err = manager.store.LoadKeyspaceMeta(txn, id)
 		if err != nil {
@@ -1312,13 +1314,18 @@ func (manager *Manager) persistKeyspaceState(
 				return errs.ErrKeyspaceNotFound
 			}
 		}
-		return manager.saveKeyspaceState(txn, meta, newState, now)
+		err = manager.saveKeyspaceState(txn, meta, newState, now)
+		readyToCommit = err == nil
+		return err
 	})
-	if err == nil {
-		// A previous attempt may have committed without updating the cache.
-		manager.cacheKeyspaceState(meta)
+	if err != nil {
+		if readyToCommit && !goerrors.Is(err, errs.ErrEtcdTxnConflict) {
+			manager.evictKeyspacesFromCache([]uint32{id})
+		}
+		return nil, err
 	}
-	return meta, err
+	manager.cacheKeyspaceState(meta)
+	return meta, nil
 }
 
 // unassignKeyspaceFromMetaServiceGroup removes the keyspace's meta-service group
@@ -1825,7 +1832,7 @@ func (manager *Manager) repairOrphanKeyspaces(ctx context.Context, orphans []*ke
 				return err
 			}
 			group, err = kgm.updateKeyspaceForGroupTxn(txn, endpoint.StringUserKind(meta.Config[UserKindKey]), uint32(groupID), id, opAdd)
-			if goerrors.Is(err, errs.ErrKeyspaceGroupNotExists) || goerrors.Is(err, errs.ErrKeyspaceGroupInSplit) || goerrors.Is(err, errs.ErrKeyspaceGroupInMerging) {
+			if goerrors.Is(err, errs.ErrKeyspaceGroupNotExists) {
 				return nil
 			}
 			return err
