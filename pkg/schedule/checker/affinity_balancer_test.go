@@ -69,6 +69,10 @@ func (f *affinityBalanceTest) settle(t *testing.T) {
 	for _, group := range f.snapshot().Groups {
 		re.Equal(affinity.PhaseStable, group.Phase)
 	}
+	freshUntil := time.Now().Add(20 * time.Second)
+	for _, store := range f.GetStores() {
+		re.True(store.GetLastHeartbeatTS().After(freshUntil), "store %d lost its future heartbeat", store.GetID())
+	}
 }
 
 func (f *affinityBalanceTest) score() [2]int {
@@ -118,6 +122,7 @@ func TestAffinityBalanceConvergence(t *testing.T) {
 				for _, id := range []uint64{5, 6} {
 					f.AddRegionStore(id, 10)
 					f.SetStoreUp(id)
+					f.SetStoreLastHeartbeatInterval(id, -time.Hour)
 				}
 				re.True(f.step())
 				re.Equal([2]int{216, 24}, f.score())
