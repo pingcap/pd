@@ -3191,6 +3191,26 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerOnOfflineStore() {
 	re.ElementsMatch([]uint64{4, 5, 6}, storeIDsOf(region.GetPeers()))
 }
 
+// An orphan on a store without location labels must not tie with the orphan
+// in the target's zone. StoreInfo.CompareLocation treats an unset label as a
+// match, so the unlabeled orphan, listed first, would be chosen and the region
+// would keep two voters in the target's zone.
+func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerPrefersLabeledSameZoneOrphan() {
+	re := suite.Require()
+	suite.cluster.SetEnableUseJointConsensus(true)
+	// A warm voter in zone A (4), and hot voters on store 7, which has no zone
+	// label, and on store 2 in zone B. Store 6 is down, so the first warm voter
+	// to add goes to zone B (store 5).
+	suite.cluster.AddLabelsStore(7, 1, map[string]string{"tier": "hot"})
+	rule := suite.setupTierZoneCluster("zone", []string{"hot", "warm"}, 4, 7, 2)
+	suite.cluster.SetStoreDown(6)
+	suite.switchTierToWarm(rule)
+	region := suite.cluster.GetRegion(1)
+	re.Equal([]uint64{4, 7, 2}, storeIDsOf(region.GetPeers()))
+	removed := suite.assertSameZoneSwap(suite.rc.Check(region))
+	re.Equal(uint64(2), removed)
+}
+
 // An orphan on a disconnected store is not swapped: the region is unhealthy,
 // so the rule checker keeps the old add-then-remove behavior.
 func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerSkipsDisconnectedOrphan() {

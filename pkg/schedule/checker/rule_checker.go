@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -330,10 +331,7 @@ func (c *RuleChecker) replaceOrphanWithRulePeer(region *core.RegionInfo, fit *pl
 		if !core.IsVoter(p) || core.IsWitness(p) {
 			continue
 		}
-		shared := c.cluster.GetStore(p.GetStoreId()).CompareLocation(target, rf.Rule.LocationLabels)
-		if shared < 0 {
-			shared = len(rf.Rule.LocationLabels)
-		}
+		shared := sharedLocationLabels(c.cluster.GetStore(p.GetStoreId()), target, rf.Rule.LocationLabels)
 		if shared > bestShared {
 			orphan, bestShared = p, shared
 		}
@@ -350,6 +348,20 @@ func (c *RuleChecker) replaceOrphanWithRulePeer(region *core.RegionInfo, fit *pl
 	}
 	op.SetPriorityLevel(constant.High)
 	return op
+}
+
+// sharedLocationLabels returns how many of the leading location labels both
+// stores set to the same value. Unlike StoreInfo.CompareLocation, a label that
+// is unset on either store ends the match, so a store without location labels
+// never ranks as close to target as a store in target's failure domain.
+func sharedLocationLabels(s, target *core.StoreInfo, labels []string) int {
+	for i, key := range labels {
+		v1, v2 := s.GetLabelValue(key), target.GetLabelValue(key)
+		if v1 == "" || v2 == "" || !strings.EqualFold(v1, v2) {
+			return i
+		}
+	}
+	return len(labels)
 }
 
 // The peer's store may in Offline or Down, need to be replace.
