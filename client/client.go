@@ -158,7 +158,7 @@ var _ Client = (*client)(nil)
 // serviceModeKeeper is for service mode switching.
 // resourceManagerDiscovery is written under the mutex but may be read lock-free
 // from synchronous discovery callbacks that run while the write lock is held
-// (see innerClient.setServiceMode -> TSO Setup -> CheckMemberChanged ->
+// (see ResetTSOClient -> TSO Setup -> CheckMemberChanged ->
 // switchLeader -> onPDLeaderChanged), so it is stored as an atomic pointer.
 type serviceModeKeeper struct {
 	sync.RWMutex
@@ -431,7 +431,9 @@ func (c *client) Close() {
 func (c *client) ResetTSOClient() {
 	c.inner.Lock()
 	defer c.inner.Unlock()
-	c.inner.resetTSOClientLocked(c.inner.serviceMode)
+	if tsoClient, discovery := c.inner.newTSOClient(c.inner.serviceMode); tsoClient != nil {
+		c.inner.replaceTSOClientLocked(tsoClient, discovery)
+	}
 }
 
 // GetClusterID returns the ClusterID.
@@ -637,7 +639,10 @@ func (c *client) GetLocalTS(ctx context.Context, _ string) (physical int64, logi
 
 // GetMinTS implements the TSOClient interface.
 func (c *client) GetMinTS(ctx context.Context) (physical int64, logical int64, err error) {
-	if c.inner.serviceMode == pdpb.ServiceMode_UNKNOWN_SVC_MODE {
+	c.inner.RLock()
+	mode := c.inner.serviceMode
+	c.inner.RUnlock()
+	if mode == pdpb.ServiceMode_UNKNOWN_SVC_MODE {
 		return 0, 0, errs.ErrClientGetMinTSO.FastGenByArgs("unknown service mode")
 	}
 

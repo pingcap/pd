@@ -173,10 +173,10 @@ var (
 )
 
 type serviceClient struct {
-	url       string
-	conn      *grpc.ClientConn
-	isLeader  bool
-	leaderURL atomic.Pointer[string]
+	url          string
+	conn         *grpc.ClientConn
+	isLeader     bool
+	getLeaderURL func() string
 
 	networkFailure atomic.Bool
 }
@@ -185,24 +185,20 @@ type serviceClient struct {
 // because it is processed in `newServiceDiscovery`, and the url returned by etcd member owns the scheme.
 // When testing, the URL is also bound to have a scheme.
 func newPDServiceClient(url, leaderURL string, conn *grpc.ClientConn, isLeader bool) *serviceClient {
+	return newServiceClient(url, func() string { return leaderURL }, conn, isLeader)
+}
+
+func newServiceClient(url string, getLeaderURL func() string, conn *grpc.ClientConn, isLeader bool) *serviceClient {
 	cli := &serviceClient{
-		url:      url,
-		conn:     conn,
-		isLeader: isLeader,
+		url:          url,
+		conn:         conn,
+		isLeader:     isLeader,
+		getLeaderURL: getLeaderURL,
 	}
-	cli.leaderURL.Store(&leaderURL)
 	if conn == nil {
 		cli.networkFailure.Store(true)
 	}
 	return cli
-}
-
-func (c *serviceClient) setLeaderURL(url string) bool {
-	if *c.leaderURL.Load() == url {
-		return false
-	}
-	c.leaderURL.Store(&url)
-	return true
 }
 
 // GetURL implements ServiceClient.
@@ -219,7 +215,10 @@ func (c *serviceClient) BuildGRPCTargetContext(ctx context.Context, toLeader boo
 		return ctx
 	}
 	if toLeader {
-		return grpcutil.BuildForwardContext(ctx, *c.leaderURL.Load())
+		if leaderURL := c.getLeaderURL(); leaderURL != "" {
+			return grpcutil.BuildForwardContext(ctx, leaderURL)
+		}
+		return ctx
 	}
 	return grpcutil.BuildFollowerHandleContext(ctx)
 }
@@ -1041,7 +1040,7 @@ func (c *serviceDiscovery) switchLeader(url string) (bool, error) {
 	return true, err
 }
 
-func (c *serviceDiscovery) updateFollowers(members []*pdpb.Member, leaderID uint64, leaderURL string) (changed bool) {
+func (c *serviceDiscovery) updateFollowers(members []*pdpb.Member, leaderID uint64) (changed bool) {
 	followers := make(map[string]*serviceClient)
 	c.followers.Range(func(key, value any) bool {
 		followers[key.(string)] = value.(*serviceClient)
@@ -1058,22 +1057,20 @@ func (c *serviceDiscovery) updateFollowers(members []*pdpb.Member, leaderID uint
 				url := tlsutil.PickMatchedURL(member.GetClientUrls(), c.tlsCfg)
 				if client, ok := c.followers.Load(url); ok {
 					existing := client.(*serviceClient)
-					if existing.GetClientConn() != nil {
-						changed = existing.setLeaderURL(leaderURL) || changed
-					} else {
+					if existing.GetClientConn() == nil {
 						conn, err := c.GetOrCreateGRPCConn(url)
 						if err != nil || conn == nil {
 							log.Warn("[pd] failed to connect follower", zap.String("follower", url), errs.ZapError(err))
 							continue
 						}
-						c.followers.Store(url, newPDServiceClient(url, leaderURL, conn, false))
+						c.followers.Store(url, newServiceClient(url, c.getLeaderURL, conn, false))
 						changed = true
 					}
 					delete(followers, url)
 				} else {
 					changed = true
 					conn, err := c.GetOrCreateGRPCConn(url)
-					follower := newPDServiceClient(url, leaderURL, conn, false)
+					follower := newServiceClient(url, c.getLeaderURL, conn, false)
 					if err != nil || conn == nil {
 						log.Warn("[pd] failed to connect follower", zap.String("follower", url), errs.ZapError(err))
 					}
@@ -1096,7 +1093,7 @@ func (c *serviceDiscovery) updateServiceClient(members []*pdpb.Member, leader *p
 	// FIXME: How to safely compare leader sortedUrls? For now, only allows one client url.
 	leaderURL := tlsutil.PickMatchedURL(leader.GetClientUrls(), c.tlsCfg)
 	leaderChanged, err := c.switchLeader(leaderURL)
-	followerChanged := c.updateFollowers(members, leader.GetMemberId(), leaderURL)
+	followerChanged := c.updateFollowers(members, leader.GetMemberId())
 	// don't need to recreate balancer if no changes.
 	if !followerChanged && !leaderChanged {
 		return err

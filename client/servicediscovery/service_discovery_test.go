@@ -485,6 +485,11 @@ func TestUpdateServiceClientRefreshesFollowerForwarding(t *testing.T) {
 		{MemberId: 2, ClientUrls: []string{leaderBURL}},
 		{MemberId: 3, ClientUrls: []string{followerURL}},
 	}
+	var missingClient *serviceClient
+	re.Same(ctx, missingClient.BuildGRPCTargetContext(ctx, true))
+	followerWithoutLeader := newServiceClient(followerURL, discovery.getLeaderURL, nil, false)
+	re.Same(ctx, followerWithoutLeader.BuildGRPCTargetContext(ctx, true))
+
 	for _, member := range members {
 		addr := member.GetClientUrls()[0]
 		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -541,8 +546,44 @@ func TestUpdateServiceClientRefreshesFollowerForwarding(t *testing.T) {
 	assertForwardedHost(discovery.GetServiceClient(), leaderBURL)
 
 	leaderID := members[1].GetMemberId()
-	re.False(discovery.updateFollowers(members, leaderID, leaderBURL))
-	re.True(discovery.updateFollowers(members, leaderID, "http://pd-b:2380"))
+	re.False(discovery.updateFollowers(members, leaderID))
+
+	// Pause an A refresh after it has published A and before it updates C.
+	// B completes while that refresh is paused.
+	paused, resume := make(chan struct{}), make(chan struct{})
+	discovery.AddLeaderSwitchedCallback(func(url string) error {
+		if url == leaderAURL {
+			close(paused)
+			<-resume
+		}
+		return nil
+	})
+	done := make(chan error, 1)
+	go func() { done <- discovery.updateServiceClient(members, members[0]) }()
+	select {
+	case <-paused:
+	case <-time.After(5 * time.Second):
+		close(resume)
+		t.Fatal("A refresh did not reach the callback")
+	}
+	switched := make(chan error, 1)
+	go func() { switched <- discovery.updateServiceClient(members, members[1]) }()
+	select {
+	case err := <-switched:
+		close(resume)
+		re.NoError(err)
+	case <-time.After(5 * time.Second):
+		close(resume)
+		t.Fatal("B refresh could not complete while A's callback was paused")
+	}
+	select {
+	case err := <-done:
+		re.NoError(err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("A refresh did not complete after its callback resumed")
+	}
+	re.Equal(leaderBURL, discovery.GetServingURL())
+	assertForwardedHost(oldFollower, leaderBURL)
 }
 
 func TestGRPCDialOption(t *testing.T) {
