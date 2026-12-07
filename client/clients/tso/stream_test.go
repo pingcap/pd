@@ -21,6 +21,11 @@ import (
 	"testing"
 	"time"
 
+<<<<<<< HEAD
+=======
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+>>>>>>> fdb7f7a63f (client/metrics: initialize collectors once to fix init data races (#11718))
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/zap/zapcore"
@@ -286,6 +291,82 @@ func TestTSOStreamTestSuite(t *testing.T) {
 	suite.Run(t, new(testTSOStreamSuite))
 }
 
+<<<<<<< HEAD
+=======
+func TestTSOStreamMetricLabelsRemovedOnClose(t *testing.T) {
+	for _, receivedTSO := range []bool{false, true} {
+		name := "without response"
+		if receivedTSO {
+			name = "after response"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			inner := newMockTSOStreamImpl(ctx, resultModeManual)
+			stream := newTSOStream(ctx, mockStreamURL, inner)
+			t.Cleanup(func() {
+				cancel()
+				stream.WaitForClosed()
+			})
+
+			require.NotNil(t, findTSOStreamGauge(t, metrics.OngoingRequestCountGauge, stream.streamID))
+			if receivedTSO {
+				result := make(chan error, 1)
+				gaugeChecked := make(chan struct{})
+				require.NoError(t, stream.processRequests(1, 2, 3, 1, time.Now(),
+					func(_ tsoRequestResult, _ uint32, err error) {
+						result <- err
+						// Keep the callback open until the receiving caller has checked the gauge.
+						select {
+						case <-gaugeChecked:
+						case <-ctx.Done():
+						}
+					}))
+				ongoing := findTSOStreamGauge(t, metrics.OngoingRequestCountGauge, stream.streamID)
+				require.NotNil(t, ongoing)
+				require.InDelta(t, 1, ongoing.GetValue(), 0)
+				inner.returnResult(10, 1, 1)
+				select {
+				case err := <-result:
+					require.NoError(t, err)
+				case <-time.After(5 * time.Second):
+					t.Fatal("TSO response was not processed")
+				}
+				ongoing = findTSOStreamGauge(t, metrics.OngoingRequestCountGauge, stream.streamID)
+				require.NotNil(t, ongoing)
+				require.Zero(t, ongoing.GetValue())
+				close(gaugeChecked)
+				require.NotNil(t, findTSOStreamGauge(t, metrics.EstimateTSOLatencyGauge, stream.streamID))
+			}
+
+			inner.stop()
+			stream.WaitForClosed()
+			if receivedTSO {
+				require.Nil(t, findTSOStreamGauge(t, metrics.EstimateTSOLatencyGauge, stream.streamID))
+			}
+			require.Nil(t, findTSOStreamGauge(t, metrics.OngoingRequestCountGauge, stream.streamID))
+		})
+	}
+}
+
+func findTSOStreamGauge(t *testing.T, vector *prometheus.GaugeVec, streamID string) *dto.Gauge {
+	t.Helper()
+	registry := prometheus.NewRegistry()
+	require.NoError(t, registry.Register(vector))
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "stream" && label.GetValue() == streamID {
+					return metric.GetGauge()
+				}
+			}
+		}
+	}
+	return nil
+}
+
+>>>>>>> fdb7f7a63f (client/metrics: initialize collectors once to fix init data races (#11718))
 func (s *testTSOStreamSuite) noResult(ch <-chan callbackInvocation) {
 	select {
 	case res := <-ch:
@@ -638,4 +719,21 @@ func BenchmarkTSOStreamSendRecv(b *testing.B) {
 		<-resCh
 	}
 	b.StopTimer()
+}
+
+func TestCleanupMetricInitializationRace(t *testing.T) {
+	inner := newMockTSOStreamImpl(t.Context(), resultModeManual)
+	stream := newTSOStream(t.Context(), mockStreamURL, inner)
+	// Closing with a pending request records a failed TSO request duration.
+	require.NoError(t, stream.processRequests(1, 1, 1, 1, time.Now(),
+		func(tsoRequestResult, uint32, error) {}))
+
+	registered := make(chan struct{})
+	go func() {
+		defer close(registered)
+		metrics.InitAndRegisterMetrics(nil)
+	}()
+	inner.stop()
+	stream.WaitForClosed()
+	<-registered
 }
