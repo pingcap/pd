@@ -1633,19 +1633,8 @@ func (manager *Manager) patrolKeyspaceAssignmentLocked(ctx context.Context, star
 			zap.Uint32("next-start-id", nextStartID),
 		)
 	}()
-	// Build the membership set once. Looking up each keyspace by scanning all
-	// groups would make patrol quadratic in the number of keyspaces.
 	kgm := manager.kgm
-	members := make(map[uint32]struct{})
-	kgm.RLock()
-	for _, groups := range kgm.groups {
-		for _, group := range groups.GetAll() {
-			for _, id := range group.Keyspaces {
-				members[id] = struct{}{}
-			}
-		}
-	}
-	kgm.RUnlock()
+	var members map[uint32]struct{}
 	for moreToPatrol {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1702,6 +1691,16 @@ func (manager *Manager) patrolKeyspaceAssignmentLocked(ctx context.Context, star
 				}
 				patrolledKeyspaceCount++
 				if rawGroupID, configured := ks.Config[TSOKeyspaceGroupIDKey]; configured {
+					if members == nil {
+						members = make(map[uint32]struct{})
+						for _, groups := range kgm.groups {
+							for _, group := range groups.GetAll() {
+								for _, id := range group.Keyspaces {
+									members[id] = struct{}{}
+								}
+							}
+						}
+					}
 					_, member := members[ks.GetId()]
 					_, creating := manager.creatingKeyspaces.Load(ks.GetId())
 					if !member && !creating && rawGroupID != "" && ks.GetState() == keyspacepb.KeyspaceState_ENABLED {
