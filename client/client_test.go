@@ -232,6 +232,7 @@ type mockCompatibilityPDServer struct {
 	queryRegionOpenCount  atomic.Int32
 	queryRegionActive     atomic.Int32
 	queryRegionFrameCount atomic.Int32
+	queryRegionEOFCount   atomic.Int32
 }
 
 func startMockCompatibilityPDCluster(t *testing.T, supportedFlags ...bool) ([]*mockCompatibilityPDServer, func(leaderIdx int)) {
@@ -386,6 +387,7 @@ func (s *mockCompatibilityPDServer) QueryRegion(stream pdpb.PD_QueryRegionServer
 	for {
 		req, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
+			s.queryRegionEOFCount.Add(1)
 			return nil
 		}
 		if err != nil {
@@ -768,4 +770,75 @@ func TestQueryRegionInPlaceUpgradeRecovery(t *testing.T) {
 		res, callErr := cli.GetRegion(ctx, []byte("b"))
 		return callErr == nil && res.Meta.GetId() == 2 && srv.queryRegionFrameCount.Load() >= 1
 	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestQueryRegionFormerLeaderFollowerProbeAndSwitchBack(t *testing.T) {
+	re := require.New(t)
+	re.NoError(failpoint.Enable("github.com/tikv/pd/client/clients/router/fastUpdateConnectionInterval", "return(true)"))
+	t.Cleanup(func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/client/clients/router/fastUpdateConnectionInterval"))
+	})
+
+	ctx := t.Context()
+
+	// Default EnableFollowerHandle is false: formerLeader starts on an older PD version,
+	// newLeader is already upgraded.
+	servers, setLeader := startMockCompatibilityPDCluster(t, false, true)
+	formerLeader, newLeader := servers[0], servers[1]
+
+	cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{formerLeader.url, newLeader.url}, SecurityOption{})
+	re.NoError(err)
+	t.Cleanup(cli.Close)
+
+	// 1. Degrade on formerLeader so its URL is recorded in unsupportedPDURLs.
+	r, err := cli.GetRegion(ctx, []byte("b"))
+	re.NoError(err)
+	re.Equal(uint64(2), r.Meta.GetId())
+	re.Equal(int32(1), formerLeader.getRegionCount.Load())
+
+	// 2. Rolling upgrade step: transfer leadership to upgraded newLeader.
+	setLeader(1)
+	re.NoError(cli.GetServiceDiscovery().CheckMemberChanged())
+	re.Eventually(func() bool {
+		res, callErr := cli.GetRegion(ctx, []byte("b"))
+		return callErr == nil && res.Meta.GetId() == 2 && newLeader.queryRegionFrameCount.Load() >= 1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// 3. Upgrade formerLeader in-place while it is a follower (with EnableFollowerHandle=false).
+	// Background probing must clear its stale unsupported mark without opening a persistent
+	// follower stream.
+	formerLeader.queryRegionSupported.Store(true)
+	re.Eventually(func() bool {
+		return formerLeader.queryRegionEOFCount.Load() == 1
+	}, 2*time.Second, 10*time.Millisecond)
+	time.Sleep(150 * time.Millisecond)
+	re.Equal(int32(1), formerLeader.queryRegionEOFCount.Load())
+	re.Zero(formerLeader.queryRegionActive.Load())
+	re.Equal(int32(1), newLeader.queryRegionActive.Load())
+
+	// 4. Switch leadership back to formerLeader: stream routing must resume without any
+	// transient unary fallback or failure metrics.
+	unaryGetBefore := formerLeader.getRegionCount.Load()
+	unaryPrevBefore := formerLeader.getPrevRegionCount.Load()
+	unaryIDBefore := formerLeader.getRegionByIDCount.Load()
+	metricsBefore := snapshotQueryRegionFailMetrics(re)
+
+	setLeader(0)
+	re.NoError(cli.GetServiceDiscovery().CheckMemberChanged())
+
+	r, err = cli.GetRegion(ctx, []byte("b"))
+	re.NoError(err)
+	re.Equal(uint64(2), r.Meta.GetId())
+	r, err = cli.GetPrevRegion(ctx, []byte("m"))
+	re.NoError(err)
+	re.Equal(uint64(2), r.Meta.GetId())
+	r, err = cli.GetRegionByID(ctx, 2)
+	re.NoError(err)
+	re.Equal(uint64(2), r.Meta.GetId())
+
+	re.Equal(unaryGetBefore, formerLeader.getRegionCount.Load())
+	re.Equal(unaryPrevBefore, formerLeader.getPrevRegionCount.Load())
+	re.Equal(unaryIDBefore, formerLeader.getRegionByIDCount.Load())
+	re.Positive(formerLeader.queryRegionFrameCount.Load())
+	re.Equal(metricsBefore, snapshotQueryRegionFailMetrics(re))
 }

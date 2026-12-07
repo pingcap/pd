@@ -52,6 +52,7 @@ import (
 const (
 	// defaultMaxRouterRequestBatchSize is the default max size of the router request batch.
 	defaultMaxRouterRequestBatchSize = 10000
+	defaultRouterProbeInterval       = 3 * time.Second
 	defaultRouterProbeTimeout        = 3 * time.Second
 )
 
@@ -208,6 +209,9 @@ type Cli struct {
 	// for QueryRegion. A nil pointer uniquely represents the empty set; mutations
 	// use copy-on-write CompareAndSwap.
 	unsupportedPDURLs atomic.Pointer[urlSet]
+	// probeNotifyCh arms the fast probe backoff in connectionDaemon when a new
+	// unsupported PD URL is recorded.
+	probeNotifyCh chan struct{}
 }
 
 // NewClient returns a new router client.
@@ -225,6 +229,7 @@ func NewClient(
 		option:             option,
 		conCtxMgr:          cctx.NewManager[pdpb.PD_QueryRegionClient](),
 		updateConnectionCh: make(chan struct{}, 1),
+		probeNotifyCh:      make(chan struct{}, 1),
 		msConCtxMgr:        cctx.NewManager[routerpb.Router_QueryRegionClient](),
 		msDiscovery:        msDiscovery,
 		bo: retry.InitialBackoffer(
@@ -490,6 +495,12 @@ func (c *Cli) markUnsupported(url string) bool {
 		}
 		next[url] = struct{}{}
 		if c.unsupportedPDURLs.CompareAndSwap(old, &next) {
+			if c.probeNotifyCh != nil {
+				select {
+				case c.probeNotifyCh <- struct{}{}:
+				default:
+				}
+			}
 			return true
 		}
 	}
@@ -556,19 +567,14 @@ func (c *Cli) probeUnsupportedPD(ctx context.Context) {
 	leaderURL := c.getLeaderURL()
 	activeURLs := c.activePDURLs()
 	conns := c.getAllClientConns()
-	enableFollower := c.option != nil && c.option.GetEnableFollowerHandle()
 
 	for url := range *set {
 		if ctx.Err() != nil {
 			return
 		}
 		_, isActive := activeURLs[url]
-		if url != leaderURL && conns[url] == nil && len(activeURLs) > 0 && !isActive {
+		if url != leaderURL && len(activeURLs) > 0 && !isActive {
 			c.clearUnsupported(url)
-			continue
-		}
-		shouldProbe := url == leaderURL || (enableFollower && (len(activeURLs) == 0 || isActive))
-		if !shouldProbe {
 			continue
 		}
 		conn := conns[url]
@@ -627,27 +633,62 @@ func (c *Cli) connectionDaemon() {
 	failpoint.Inject("fastUpdateConnectionInterval", func() {
 		updateInterval = 50 * time.Millisecond
 	})
+	baseProbeInterval := min(defaultRouterProbeInterval, updateInterval)
+	var probeInterval time.Duration
 	updateTicker := time.NewTicker(updateInterval)
 	defer updateTicker.Stop()
 
+	syncTicker := func(resetBackoff, fromTick bool) {
+		if c.unsupportedPDURLs.Load() == nil {
+			if probeInterval != 0 {
+				probeInterval = 0
+				updateTicker.Reset(updateInterval)
+			}
+			return
+		}
+		next := probeInterval
+		if resetBackoff || probeInterval == 0 {
+			next = baseProbeInterval
+		} else if fromTick {
+			next = min(probeInterval*2, updateInterval)
+		}
+		if next != probeInterval || resetBackoff {
+			probeInterval = next
+			updateTicker.Reset(probeInterval)
+		}
+	}
+
 	log.Info("[router] connection daemon is started")
+	c.updateConnection(updaterCtx)
+	c.updateMsConnection(updaterCtx)
+	syncTicker(false, false)
 	for {
-		c.probeUnsupportedPD(updaterCtx)
-		c.updateConnection(updaterCtx)
-		c.updateMsConnection(updaterCtx)
+		var resetBackoff, fromTick bool
 		select {
 		case <-updaterCtx.Done():
 			log.Info("[router] connection daemon is exiting")
 			return
+		case <-c.probeNotifyCh:
+			if c.unsupportedPDURLs.Load() != nil {
+				probeInterval = baseProbeInterval
+				updateTicker.Reset(probeInterval)
+			}
+			continue
 		case <-c.option.EnableFollowerHandleCh:
 			enableFollowerHandle := c.option.GetEnableFollowerHandle()
 			log.Info("[router] follower handle status changed",
 				zap.Bool("enable", enableFollowerHandle))
+			resetBackoff = true
 		case <-updateTicker.C:
-			// Triggered periodically.
+			fromTick = true
 		case <-c.updateConnectionCh:
-			// Triggered by the leader/follower change.
+			resetBackoff = true
 		}
+
+		c.probeUnsupportedPD(updaterCtx)
+		c.updateConnection(updaterCtx)
+		c.updateMsConnection(updaterCtx)
+		syncTicker(resetBackoff, fromTick)
 	}
 }
 

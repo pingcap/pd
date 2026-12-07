@@ -19,7 +19,10 @@ import (
 	"errors"
 	"io"
 	"math"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -28,6 +31,7 @@ import (
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
@@ -707,4 +711,165 @@ func TestDispatcherLeaderRetryDrainsWithoutReBlacklisting(t *testing.T) {
 		t.Fatal("timed out waiting for leaderRetryCh unsupported drain")
 	}
 	re.Less(time.Since(start), 500*time.Millisecond)
+}
+
+type probeTestServiceDiscovery struct {
+	sd.ServiceDiscovery
+	urls            []string
+	clientConns     sync.Map
+	probeCount      atomic.Int32
+	connLookupCount atomic.Int32
+}
+
+func (*probeTestServiceDiscovery) GetServingURL() string {
+	return queryRegionTestLeaderURL
+}
+
+func (d *probeTestServiceDiscovery) GetServiceURLs() []string {
+	return d.urls
+}
+
+func (d *probeTestServiceDiscovery) GetAllServiceClients() []sd.ServiceClient {
+	d.probeCount.Add(1)
+	return nil
+}
+
+func (d *probeTestServiceDiscovery) GetClientConns() *sync.Map {
+	d.connLookupCount.Add(1)
+	return &d.clientConns
+}
+
+func TestProbeUnsupportedPDGCRetiredMemberWithRetainedConn(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	const retiredFollowerURL = "http://127.0.0.1:23799"
+
+	discovery := &probeTestServiceDiscovery{
+		ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
+	}
+	option := opt.NewOption()
+	option.Timeout = 50 * time.Millisecond
+	client := &Cli{
+		ctx:          ctx,
+		option:       option,
+		svcDiscovery: discovery,
+	}
+	client.leaderURL.Store(queryRegionTestLeaderURL)
+
+	// 1. Unknown active membership (len(activeURLs) == 0) must not prematurely GC entries.
+	re.True(client.markUnsupported(retiredFollowerURL))
+	client.probeUnsupportedPD(ctx)
+	re.False(client.supportsQueryRegion(retiredFollowerURL))
+
+	// 2. Current leaderURL must never be GC'd even if temporarily absent from activeURLs.
+	discovery.urls = []string{"http://127.0.0.1:23791"}
+	re.True(client.markUnsupported(queryRegionTestLeaderURL))
+	client.probeUnsupportedPD(ctx)
+	re.False(client.supportsQueryRegion(queryRegionTestLeaderURL))
+	re.True(client.clearUnsupported(queryRegionTestLeaderURL))
+
+	// 3. Retired member removed from active membership while its gRPC connection remains
+	// cached in clientConns (serviceDiscovery.updateFollowers behavior) must be GC'd so
+	// unsupportedPDURLs drains back to nil.
+	retiredConn, err := grpc.NewClient(
+		"passthrough:///retired-follower",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	re.NoError(err)
+	t.Cleanup(func() {
+		_ = retiredConn.Close()
+	})
+	discovery.clientConns.Store(retiredFollowerURL, retiredConn)
+	discovery.urls = []string{queryRegionTestLeaderURL}
+
+	re.True(client.markUnsupported(retiredFollowerURL))
+	re.NotNil(client.unsupportedPDURLs.Load())
+
+	client.probeUnsupportedPD(ctx)
+	re.True(client.supportsQueryRegion(retiredFollowerURL))
+	re.Nil(client.unsupportedPDURLs.Load())
+}
+
+func TestConnectionDaemonProbeBackoffAndArming(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		discovery := &probeTestServiceDiscovery{
+			ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
+			urls:             []string{queryRegionTestLeaderURL},
+		}
+		client := NewClient(ctx, discovery, nil, opt.NewOption())
+		defer func() {
+			client.Close()
+			cancel()
+			synctest.Wait()
+		}()
+
+		// 1. Startup performs initial connection setup without running probeUnsupportedPD.
+		synctest.Wait()
+		re.Zero(discovery.probeCount.Load())
+		re.Equal(int32(1), discovery.connLookupCount.Load())
+
+		// 2. Recording a newly unsupported URL arms the 3s timer without firing an immediate t=0 probe.
+		re.True(client.markUnsupported(queryRegionTestLeaderURL))
+		synctest.Wait()
+		re.Zero(discovery.probeCount.Load())
+
+		time.Sleep(defaultRouterProbeInterval - time.Nanosecond)
+		synctest.Wait()
+		re.Zero(discovery.probeCount.Load())
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		re.Equal(int32(1), discovery.probeCount.Load())
+
+		// 3. Subsequent ticks double 6s -> 12s -> 24s -> 48s -> 60s and remain capped at 60s.
+		expectedIntervals := []time.Duration{
+			6 * time.Second,
+			12 * time.Second,
+			24 * time.Second,
+			48 * time.Second,
+			sd.MemberUpdateInterval,
+			sd.MemberUpdateInterval,
+		}
+		expectedProbes := int32(1)
+		for _, interval := range expectedIntervals {
+			time.Sleep(interval - time.Nanosecond)
+			synctest.Wait()
+			re.Equal(expectedProbes, discovery.probeCount.Load())
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			expectedProbes++
+			re.Equal(expectedProbes, discovery.probeCount.Load())
+		}
+
+		// 4. Leader/member change triggers an immediate pass and resets backoff from 60s back to 3s.
+		client.scheduleUpdateConnection()
+		synctest.Wait()
+		expectedProbes++
+		re.Equal(expectedProbes, discovery.probeCount.Load())
+
+		time.Sleep(defaultRouterProbeInterval - time.Nanosecond)
+		synctest.Wait()
+		re.Equal(expectedProbes, discovery.probeCount.Load())
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		expectedProbes++
+		re.Equal(expectedProbes, discovery.probeCount.Load())
+
+		// 5. Once unsupportedPDURLs drains to nil, the next tick resets connectionDaemon back
+		// to the quiet 60s MemberUpdateInterval.
+		re.True(client.clearUnsupported(queryRegionTestLeaderURL))
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		re.Equal(expectedProbes, discovery.probeCount.Load())
+		lookupsAfterRecovery := discovery.connLookupCount.Load()
+
+		time.Sleep(sd.MemberUpdateInterval - time.Nanosecond)
+		synctest.Wait()
+		re.Equal(lookupsAfterRecovery, discovery.connLookupCount.Load())
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		re.Equal(lookupsAfterRecovery+1, discovery.connLookupCount.Load())
+		re.Equal(expectedProbes, discovery.probeCount.Load())
+	})
 }
