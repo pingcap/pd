@@ -1674,6 +1674,9 @@ func (s *GrpcServer) GetRegionByID(ctx context.Context, request *pdpb.GetRegionB
 
 // QueryRegion provides a stream processing of the region query.
 func (s *GrpcServer) QueryRegion(stream pdpb.PD_QueryRegionServer) error {
+	if s.IsClosed() || s.cluster == nil {
+		return ErrNotStarted
+	}
 	if s.GetServiceMiddlewarePersistOptions().IsGRPCRateLimitEnabled() {
 		fName := currentFunction()
 		limiter := s.GetGRPCRateLimiter()
@@ -1691,6 +1694,9 @@ func (s *GrpcServer) QueryRegion(stream pdpb.PD_QueryRegionServer) error {
 		}
 		if err != nil {
 			return errors.WithStack(err)
+		}
+		if s.IsClosed() || s.cluster == nil {
+			return ErrNotStarted
 		}
 
 		// TODO: add forwarding logic.
@@ -1717,7 +1723,7 @@ func (s *GrpcServer) QueryRegion(stream pdpb.PD_QueryRegionServer) error {
 			needBuckets = rc.GetStoreConfig().IsEnableRegionBucket() && request.GetNeedBuckets()
 		} else {
 			rc = s.cluster
-			if !rc.GetRegionSyncer().IsRunning() {
+			if rc == nil || rc.GetRegionSyncer() == nil || !rc.GetRegionSyncer().IsRunning() {
 				resp := &pdpb.QueryRegionResponse{
 					Header: regionNotFound(),
 				}
