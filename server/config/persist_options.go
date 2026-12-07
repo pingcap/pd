@@ -894,7 +894,7 @@ func (o *PersistOptions) Reload(storage endpoint.ConfigStorage) error {
 	if err != nil {
 		return err
 	}
-	if err := cfg.PDServerCfg.validateGCConcurrency(); err != nil {
+	if err := cfg.PDServerCfg.validateGCStateCacheWarmupConcurrency(); err != nil {
 		return err
 	}
 	adjustScheduleCfg(&cfg.Schedule)

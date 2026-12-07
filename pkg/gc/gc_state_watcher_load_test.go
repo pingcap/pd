@@ -45,6 +45,7 @@ func TestGCStateWatcherInitialLoadReportsRetiredGeneration(t *testing.T) {
 		}
 		return invoke(ctx, method, req, reply, cc, opts...)
 	})
+	m.cfg.GCStateCacheWarmupConcurrency = 1
 	stop := m.OnNodeBecomesLeader()
 	defer stop()
 	generation := m.activeGeneration.Load()

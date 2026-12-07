@@ -596,6 +596,8 @@ func watchGCStatesErrorToStatus(err error) error {
 		return status.Error(codes.ResourceExhausted, err.Error())
 	case errors.Is(err, errs.ErrNotLeader):
 		return errs.ErrNotLeader
+	case errors.Is(err, errs.ErrGCStateInitialLoadDisabled):
+		return errs.ErrGCStateInitialLoadDisabled
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return status.FromContextError(err).Err()
 	default:
@@ -974,6 +976,7 @@ func (s *GrpcServer) GetAllKeyspacesGCStates(ctx context.Context, request *pdpb.
 }
 
 // WatchGCStates streams effective GC state changes from this PD server.
+// On NextGen, loading initial states requires warmup to be enabled for the current leader term.
 func (s *GrpcServer) WatchGCStates(request *pdpb.WatchGCStatesRequest, stream pdpb.PD_WatchGCStatesServer) error {
 	done, err := s.rateLimitCheck()
 	if err != nil {

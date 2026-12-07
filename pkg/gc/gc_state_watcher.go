@@ -348,6 +348,11 @@ func (m *GCStateManager) registerGCStateWatcher(
 		watcher.cancel(errs.ErrNotLeader)
 		return nil, errs.ErrNotLeader
 	}
+	if !skipLoadingInitial && m.etcdClient != nil && generation.index == nil {
+		m.mu.Unlock()
+		watcher.cancel(errs.ErrGCStateInitialLoadDisabled)
+		return nil, errs.ErrGCStateInitialLoadDisabled
+	}
 	m.nextWatcherID++
 	watcher.manager = m
 	watcher.id = m.nextWatcherID

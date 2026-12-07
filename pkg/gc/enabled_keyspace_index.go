@@ -35,7 +35,6 @@ import (
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/grpcutil"
-	"github.com/tikv/pd/server/config"
 )
 
 const (
@@ -64,10 +63,10 @@ type enabledKeyspaceLoadHooks struct {
 // enabledKeyspaceIndex belongs to one leadership term. The published map and
 // its revision always describe one complete, successfully applied snapshot.
 type enabledKeyspaceIndex struct {
-	client             *clientv3.Client
-	prefix             string
-	watcherFactory     func(*clientv3.Client) clientv3.Watcher
-	getLoadConcurrency func() int
+	client          *clientv3.Client
+	prefix          string
+	watcherFactory  func(*clientv3.Client) clientv3.Watcher
+	loadConcurrency int
 	// onRemoved is set before run and persists after initial load hooks end.
 	// It runs outside mu and owns its slice of IDs removed by a watch batch.
 	onRemoved func([]uint32)
@@ -82,11 +81,11 @@ type enabledKeyspaceIndex struct {
 
 func newEnabledKeyspaceIndex(client *clientv3.Client, prefix string) *enabledKeyspaceIndex {
 	return &enabledKeyspaceIndex{
-		client:             client,
-		prefix:             prefix,
-		watcherFactory:     clientv3.NewWatcher,
-		getLoadConcurrency: func() int { return config.DefaultGCKeyspaceIndexLoadConcurrency },
-		changed:            make(chan struct{}),
+		client:          client,
+		prefix:          prefix,
+		watcherFactory:  clientv3.NewWatcher,
+		loadConcurrency: 4,
+		changed:         make(chan struct{}),
 	}
 }
 

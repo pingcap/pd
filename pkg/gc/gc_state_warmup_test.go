@@ -37,6 +37,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/log"
 
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/endpoint"
@@ -538,7 +539,7 @@ func TestGCStateWarmupInitialTargetsOnly(t *testing.T) {
 func newGCWarmupRuntimeTest(t *testing.T, intercept grpc.UnaryClientInterceptor) *GCStateManager {
 	t.Helper()
 	_, _, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{
-		useEnabledKeyspaceIndex: true,
+		useNextGenGC: true,
 		etcdClientCfgModifier: func(cfg *clientv3.Config) {
 			cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(intercept))
 		},
@@ -602,10 +603,12 @@ func TestGCStateWarmupRuntime(t *testing.T) {
 	close(releaseNull)
 	gcWarmupWait(t, generation.warmup.done)
 	require.Equal(t, 2, generation.warmup.concurrency)
+	require.Equal(t, 2, generation.index.loadConcurrency)
 	next = next.Clone()
 	next.GCStateCacheWarmupConcurrency = 0
 	options.SetPDServerConfig(next)
 	require.Same(t, generation.warmup, m.activeGeneration.Load().warmup)
+	require.Equal(t, 2, generation.index.loadConcurrency)
 	select {
 	case <-generation.workDone:
 		t.Fatal("metadata watch exited with campaign")
@@ -619,20 +622,22 @@ func TestGCStateWarmupRuntime(t *testing.T) {
 	defer stopWithoutWarmup()
 	withoutWarmup := m.activeGeneration.Load()
 	require.Nil(t, withoutWarmup.warmup)
-	require.NoError(t, withoutWarmup.index.waitReady(ctx))
+	require.Nil(t, withoutWarmup.index)
+	require.Nil(t, withoutWarmup.workDone)
 	next = next.Clone()
 	next.GCStateCacheWarmupConcurrency = 1
 	options.SetPDServerConfig(next)
 	require.Same(t, withoutWarmup, m.activeGeneration.Load())
 	require.Nil(t, withoutWarmup.warmup)
+	require.Nil(t, withoutWarmup.index)
 	stopWithoutWarmup()
-	gcWarmupWait(t, withoutWarmup.workDone)
 
 	newStop := m.OnNodeBecomesLeader()
 	defer newStop()
 	current := m.activeGeneration.Load()
 	gcWarmupWait(t, current.warmup.done)
 	require.Equal(t, 1, current.warmup.concurrency)
+	require.Equal(t, 1, current.index.loadConcurrency)
 	stop()
 	require.Same(t, current, m.activeGeneration.Load())
 	_, ok := m.gcStateCache.load(constant.NullKeyspaceID)
@@ -640,22 +645,14 @@ func TestGCStateWarmupRuntime(t *testing.T) {
 }
 
 func TestGCStateWarmupDisabled(t *testing.T) {
-	metadataEntered := make(chan struct{})
-	releaseMetadata := make(chan struct{})
-	var holdMetadata atomic.Bool
-	var safePointReads atomic.Int64
+	var metadataReads, safePointReads atomic.Int64
 	m := newGCWarmupRuntimeTest(t, func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		if gcWarmupRead(req) != nil {
 			safePointReads.Add(1)
 		}
 		if txn, ok := req.(*etcdserverpb.TxnRequest); ok && len(txn.Success) > 0 &&
-			string(txn.Success[0].GetRequestRange().GetKey()) == keypath.KeyspaceMetaPrefix() && holdMetadata.Swap(false) {
-			close(metadataEntered)
-			select {
-			case <-releaseMetadata:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+			string(txn.Success[0].GetRequestRange().GetKey()) == keypath.KeyspaceMetaPrefix() {
+			metadataReads.Add(1)
 		}
 		return invoke(ctx, method, req, reply, cc, opts...)
 	})
@@ -673,15 +670,17 @@ func TestGCStateWarmupDisabled(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	holdMetadata.Store(true)
 	stop := m.OnNodeBecomesLeader()
 	defer stop()
 	generation := m.activeGeneration.Load()
 	require.Nil(t, generation.warmup)
-	gcWarmupWait(t, metadataEntered)
+	require.Nil(t, generation.index)
+	require.Nil(t, generation.workDone)
+	require.Zero(t, metadataReads.Load())
 	require.Zero(t, safePointReads.Load())
 
-	// Incremental watchers can receive live updates before the initial index load.
+	_, err := m.WatchGCStates(ctx, false)
+	require.ErrorIs(t, err, errs.ErrGCStateInitialLoadDisabled)
 	watcher, err := m.WatchGCStates(ctx, true)
 	require.NoError(t, err)
 	defer watcher.Close()
@@ -692,8 +691,7 @@ func TestGCStateWarmupDisabled(t *testing.T) {
 	require.Len(t, changes, 1)
 	require.Equal(t, GCState{KeyspaceID: 2, IsKeyspaceLevel: true, TxnSafePoint: 90, GCSafePoint: 80}, mustUpsert(t, changes[0]))
 
-	close(releaseMetadata)
-	require.NoError(t, generation.index.waitReady(ctx))
+	require.Zero(t, metadataReads.Load())
 	require.Zero(t, safePointReads.Load())
 	unified, err := m.GetGCState(constant.NullKeyspaceID, true)
 	require.NoError(t, err)
@@ -707,12 +705,7 @@ func TestGCStateWarmupDisabled(t *testing.T) {
 
 	_, err = m.keyspaceManager.UpdateKeyspaceState("ks2", keyspacepb.KeyspaceState_DISABLED, time.Now().Unix())
 	require.NoError(t, err)
-	changes, err = watcher.RecvBatch(16)
-	require.NoError(t, err)
-	require.Equal(t, []GCStateChange{NewGCStateRemoved(2)}, changes)
-
-	stop()
-	gcWarmupWait(t, generation.workDone)
+	require.Empty(t, watcher.liveCh)
 }
 
 func TestGCStateWarmupCancellationWithWriterAndFullQueue(t *testing.T) {

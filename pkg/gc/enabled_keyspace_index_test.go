@@ -824,7 +824,7 @@ func TestEnabledKeyspaceIndexBoundsSparseRangeTasks(t *testing.T) {
 				return err
 			})
 			index := newEnabledKeyspaceIndex(intercepted, enabledKeyspaceTestPrefix)
-			index.getLoadConcurrency = func() int { return tc.concurrency }
+			index.loadConcurrency = tc.concurrency
 			entries, revision, err := index.load(ctx, nil)
 			require.NoError(t, err)
 			require.Len(t, entries, len(ids))
@@ -923,7 +923,7 @@ func TestEnabledKeyspaceIndexRollingWorkers(t *testing.T) {
 
 // Changes during the initial transaction apply only to the following attempt,
 // including when the same index is reused for retries or watch reconstruction.
-func TestEnabledKeyspaceIndexConcurrencySnapshot(t *testing.T) {
+func TestEnabledKeyspaceIndexLoadConcurrency(t *testing.T) {
 	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
 	t.Cleanup(clean)
 	putEnabledKeyspaceTestIDs(t, client, append(enabledKeyspaceTestIDs(256), constant.SystemKeyspaceID))
@@ -968,13 +968,8 @@ func TestEnabledKeyspaceIndexConcurrencySnapshot(t *testing.T) {
 		return invoke(ctx, method, req, reply, cc, opts...)
 	})
 	index := newEnabledKeyspaceIndex(intercepted, enabledKeyspaceTestPrefix)
-	var configured, configReads atomic.Int32
-	configured.Store(1)
-	index.getLoadConcurrency = func() int {
-		configReads.Add(1)
-		return int(configured.Load())
-	}
 	for n, concurrency := range []int{1, 2, 4} {
+		index.loadConcurrency = concurrency
 		attempt = &attemptState{
 			initial: make(chan struct{}), releaseInitial: make(chan struct{}),
 			ranges: make(chan struct{}, 32), releaseRanges: make(chan struct{}),
@@ -994,7 +989,6 @@ func TestEnabledKeyspaceIndexConcurrencySnapshot(t *testing.T) {
 			started := logs.FilterMessage("start loading GC keyspace index").All()
 			require.Len(t, started, n+1)
 			require.EqualValues(t, concurrency, started[n].ContextMap()["concurrency"])
-			configured.Store(int32(concurrency * 2))
 			close(attempt.releaseInitial)
 			for range concurrency {
 				gcWarmupWait(t, attempt.ranges)
@@ -1008,7 +1002,6 @@ func TestEnabledKeyspaceIndexConcurrencySnapshot(t *testing.T) {
 				t.Fatal("metadata load did not finish")
 			}
 			require.EqualValues(t, concurrency, attempt.peak.Load())
-			require.EqualValues(t, n+1, configReads.Load())
 			planned := logs.FilterMessage("planned GC keyspace index ranges").All()
 			require.Len(t, planned, n+1)
 			require.EqualValues(t, concurrency, planned[n].ContextMap()["concurrency"])

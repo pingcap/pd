@@ -104,7 +104,7 @@ type newGCStateManagerForTestOptions struct {
 	serverNodes             int
 	etcdServerCfgModifier   func(cfg *embed.Config)
 	etcdClientCfgModifier   etcdutil.CreateEtcdClientOpt
-	useEnabledKeyspaceIndex bool
+	useNextGenGC            bool
 	warmupConcurrency       int
 	beforeLeader            func(*clientv3.Client)
 	metaServiceGroups       map[string]string
@@ -228,7 +228,7 @@ func newGCStateManagerForTest(t testing.TB, opt newGCStateManagerForTestOptions)
 	}
 	var gcClient *clientv3.Client
 	var cutoff int64
-	if opt.useEnabledKeyspaceIndex {
+	if opt.useNextGenGC {
 		gcClient = client
 		cutoff, err = LoadMigrationCutoff(ctx, client)
 		re.NoError(err)
@@ -3749,7 +3749,7 @@ func TestLegacyGCModeWarmupAndIndexedWatch(t *testing.T) {
 	id := uint32(42)
 	_, _, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{
 		specifyInitialKeyspaces: []*keyspace.CreateKeyspaceByIDRequest{{ID: &id, Name: "legacy", Config: map[string]string{"safe_point_version": "v2"}}},
-		useEnabledKeyspaceIndex: true,
+		useNextGenGC:            true,
 		warmupConcurrency:       4,
 		beforeLeader: func(client *clientv3.Client) {
 			provider := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil).GetGCStateProvider()

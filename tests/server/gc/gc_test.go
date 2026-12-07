@@ -167,15 +167,16 @@ func makeKeyspaceScope(keyspaceID uint32) *pdpb.KeyspaceScope {
 	}
 }
 
-func newGCStateLeaderTransitionCluster(t *testing.T) (*tests.TestCluster, *pdpb.GetGCStateRequest, func()) {
+func newGCStateLeaderTransitionCluster(t *testing.T, opts ...tests.ConfigOption) (*tests.TestCluster, *pdpb.GetGCStateRequest, func()) {
 	re := require.New(t)
 	ctx, cancel := context.WithCancel(context.Background())
 
 	// These tests need two PDs so the request can target a concrete old leader
 	// while another node takes over leadership.
-	cluster, err := tests.NewTestCluster(ctx, 2, func(conf *config.Config, _ string) {
+	opts = append([]tests.ConfigOption{func(conf *config.Config, _ string) {
 		conf.Keyspace.WaitRegionSplit = false
-	})
+	}}, opts...)
+	cluster, err := tests.NewTestCluster(ctx, 2, opts...)
 	re.NoError(err)
 	re.NoError(cluster.RunInitialServers())
 	re.NotEmpty(cluster.WaitLeader())
@@ -319,13 +320,18 @@ func (p *watchGCStatesRegistrationPoint) disable(re *require.Assertions) {
 	})
 }
 
-func newWatchGCStatesCluster(t *testing.T, serverCount int, bootstrap bool) *tests.TestCluster {
+func withGCStateWarmup(conf *config.Config, _ string) {
+	conf.PDServerCfg.GCStateCacheWarmupConcurrency = 1
+}
+
+func newWatchGCStatesCluster(t *testing.T, serverCount int, bootstrap bool, opts ...tests.ConfigOption) *tests.TestCluster {
 	t.Helper()
 	re := require.New(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	cluster, err := tests.NewTestCluster(ctx, serverCount, func(conf *config.Config, _ string) {
+	opts = append([]tests.ConfigOption{func(conf *config.Config, _ string) {
 		conf.Keyspace.WaitRegionSplit = false
-	})
+	}}, opts...)
+	cluster, err := tests.NewTestCluster(ctx, serverCount, opts...)
 	re.NoError(err)
 	t.Cleanup(func() {
 		cancel()
@@ -1604,7 +1610,7 @@ func testGCReadLeaderTransferRetiresInFlightLoad(t *testing.T, readRPC func(cont
 
 func TestWatchGCStatesInitialAndSkipInitialRegistrationBoundary(t *testing.T) {
 	re := require.New(t)
-	cluster := newWatchGCStatesCluster(t, 1, true)
+	cluster := newWatchGCStatesCluster(t, 1, true, withGCStateWarmup)
 	leaderServer := cluster.GetLeaderServer()
 	re.NotNil(leaderServer)
 
@@ -1651,8 +1657,32 @@ func TestWatchGCStatesInitialAndSkipInitialRegistrationBoundary(t *testing.T) {
 	re.Empty(firstAfterRegistration.GetGcBarriers())
 }
 
+func TestWatchGCStatesWithoutWarmup(t *testing.T) {
+	if !kerneltype.IsNextGen() {
+		t.Skip("warmup configuration applies to NextGen")
+	}
+	re := require.New(t)
+	leader := newWatchGCStatesCluster(t, 1, true).GetLeaderServer()
+	client := newWatchGCStatesClient(t, leader.GetAddr())
+	header := testutil.NewRequestHeader(leader.GetClusterID())
+
+	initial, cancel := openWatchGCStates(t, client, header, false)
+	defer cancel()
+	_, err := initial.Recv()
+	re.Equal(codes.Unimplemented, status.Code(err))
+	re.ErrorContains(err, "set skip_loading_initial to true")
+
+	registration := enableWatchGCStatesRegistrationPoint(t)
+	incremental, _ := openWatchGCStates(t, client, header, true)
+	registration.wait(t)
+	registration.disable(re)
+	advanceWatchGCStatesTxnSafePoint(t, client, header, constant.NullKeyspaceID, 10)
+	state := recvWatchGCStateForKeyspace(t, incremental, constant.NullKeyspaceID)
+	re.Equal(uint64(10), state.GetTxnSafePoint())
+}
+
 func TestWatchGCStatesUsesIndexOnlyInNextGen(t *testing.T) {
-	cluster := newWatchGCStatesCluster(t, 1, true)
+	cluster := newWatchGCStatesCluster(t, 1, true, withGCStateWarmup)
 	leader := cluster.GetLeaderServer()
 	require.NotNil(t, leader)
 	const legacyIterator = "github.com/tikv/pd/pkg/gc/iterateAllKeyspacesGCStatesError"
@@ -1828,7 +1858,7 @@ func TestWatchGCStatesTerminatesOnLeaderTransferAndReinitializes(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			re := require.New(t)
-			cluster, req, cleanup := newGCStateLeaderTransitionCluster(t)
+			cluster, req, cleanup := newGCStateLeaderTransitionCluster(t, withGCStateWarmup)
 			t.Cleanup(cleanup)
 
 			oldLeader := cluster.GetLeader()
@@ -2077,7 +2107,7 @@ func openForwardedWatchGCStates(t *testing.T, client pdpb.PDClient, header *pdpb
 
 func TestWatchGCStatesForwarding(t *testing.T) {
 	re := require.New(t)
-	cluster := newWatchGCStatesCluster(t, 2, true)
+	cluster := newWatchGCStatesCluster(t, 2, true, withGCStateWarmup)
 	leader := cluster.GetLeaderServer()
 	follower := cluster.GetServer(cluster.GetFollower())
 	leaderClient := newWatchGCStatesClient(t, leader.GetAddr())
