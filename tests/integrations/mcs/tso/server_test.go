@@ -572,10 +572,14 @@ func TestForwardTSOUnexpectedToFollower3(t *testing.T) {
 	suite := NewPDServiceForward(re)
 	defer suite.ShutDown()
 	suite.checkForwardTSOUnexpectedToFollower(func() {
-		// Replace GetTS with GetTSAsync to avoid retry
-		resp := suite.pdClient.GetTSAsync(suite.ctx)
-		_, _, err := resp.Wait()
-		re.Error(err)
+		ctx, cancel := context.WithTimeout(suite.ctx, 5*time.Second)
+		defer cancel()
+		// The same future should recover after the follower rejects the forwarded request.
+		resp := suite.pdClient.GetTSAsync(ctx)
+		physical, logical, err := resp.Wait()
+		re.NoError(err)
+		re.Positive(physical)
+		re.Positive(logical)
 	})
 }
 
