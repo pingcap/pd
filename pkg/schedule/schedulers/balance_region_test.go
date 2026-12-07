@@ -30,6 +30,7 @@ import (
 	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
+	"github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/filter"
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/schedule/operator"
@@ -1359,6 +1360,124 @@ func TestBalanceRegionIdleRetryQuota(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type balanceRegionScoreConfig struct {
+	config.SchedulerConfigProvider
+	scoreCalls int
+}
+
+func (c *balanceRegionScoreConfig) GetRegionScoreFormulaVersion() string {
+	c.scoreCalls++
+	return c.SchedulerConfigProvider.GetRegionScoreFormulaVersion()
+}
+
+type balanceRegionScoreCluster struct {
+	*mockcluster.Cluster
+	scoreConfig *balanceRegionScoreConfig
+}
+
+func (c *balanceRegionScoreCluster) GetSchedulerConfig() config.SchedulerConfigProvider {
+	return c.scoreConfig
+}
+
+// TestBalanceRegionDistinctSizeScoreCost checks that extra sizes do not multiply idle source-target scans.
+func TestBalanceRegionDistinctSizeScoreCost(t *testing.T) {
+	for _, storeCount := range []uint64{20, 100} {
+		for _, scoreVersion := range []string{"v1", "v2"} {
+			t.Run(fmt.Sprintf("stores=%d/score=%s", storeCount, scoreVersion), func(t *testing.T) {
+				re := require.New(t)
+				const sizeCount = 20
+				measureScores := func(sizes []int64) int {
+					cancel, _, tc, oc := prepareSchedulersTest(false)
+					defer cancel()
+					tc.SetEnablePlacementRules(false)
+					tc.SetMaxReplicasWithLabel(false, 3)
+					tc.SetRegionScoreFormulaVersion(scoreVersion)
+					tc.SetTolerantSizeRatio(1)
+					for id := uint64(1); id <= storeCount; id++ {
+						tc.AddRegionStore(id, 0)
+					}
+					for id := range sizeCount * storeCount {
+						region := tc.AddLeaderRegion(id+1, id%storeCount+1, (id+1)%storeCount+1, (id+2)%storeCount+1)
+						size := sizes[id/storeCount%uint64(len(sizes))]
+						tc.PutRegion(region.Clone(core.SetApproximateSize(size), core.SetApproximateKeys(2000)))
+					}
+					for id := uint64(1); id <= storeCount; id++ {
+						tc.UpdateStoreStatus(id)
+						tc.PutStore(tc.GetStore(id).Clone(core.SetNewStoreStats(&pdpb.StoreStats{
+							Capacity: 100 * units.GiB, UsedSize: units.GiB, Available: 99 * units.GiB,
+						})))
+						re.Equal(tc.GetStoreRegionSize(1), tc.GetStoreRegionSize(id))
+					}
+					cluster := &balanceRegionScoreCluster{Cluster: tc, scoreConfig: &balanceRegionScoreConfig{SchedulerConfigProvider: tc.GetSchedulerConfig()}}
+					scheduler, err := CreateScheduler(types.BalanceRegionScheduler, oc, storage.NewStorageWithMemoryBackend(),
+						ConfigSliceDecoder(types.BalanceRegionScheduler, []string{"", ""}))
+					re.NoError(err)
+					for id := uint64(1); id <= storeCount; id++ {
+						scheduler.(*balanceRegionScheduler).limits[id] = 1
+					}
+					var maxCalls int
+					for range 3 {
+						cluster.scoreConfig.scoreCalls = 0
+						ops, _ := scheduler.Schedule(cluster, false)
+						re.Empty(ops)
+						maxCalls = max(maxCalls, cluster.scoreConfig.scoreCalls)
+					}
+					return maxCalls
+				}
+				uniformCalls := measureScores([]int64{96})
+				sizes := make([]int64, sizeCount)
+				for i := range sizes {
+					sizes[i] = int64(i + 2)
+				}
+				diverseCalls := measureScores(sizes)
+				// Each extra delta needs at most one target scan and one source
+				// score per store in this balanced fixture.
+				re.Positive(uniformCalls)
+				re.LessOrEqual(diverseCalls, uniformCalls+2*sizeCount*int(storeCount))
+				t.Logf("uniform scores: %d; diverse scores: %d", uniformCalls, diverseCalls)
+			})
+		}
+	}
+}
+
+// TestBalanceRegionScoreBoundsPreserveSourceOpportunity checks that a failed score check does not reject a later source.
+func TestBalanceRegionScoreBoundsPreserveSourceOpportunity(t *testing.T) {
+	for _, scoreVersion := range []string{"v1", "v2"} {
+		t.Run(scoreVersion, func(t *testing.T) {
+			re := require.New(t)
+			cancel, _, tc, oc := prepareSchedulersTest(false)
+			defer cancel()
+			tc.SetRegionScoreFormulaVersion(scoreVersion)
+			tc.SetTolerantSizeRatio(1)
+			for id, size := range []int64{100, 200, 100} {
+				storeID := uint64(id + 1)
+				tc.AddRegionStore(storeID, 1)
+				tc.UpdateStoreRegionSize(storeID, size)
+				tc.PutStore(tc.GetStore(storeID).Clone(core.SetNewStoreStats(&pdpb.StoreStats{
+					Capacity: 100 * units.GiB, UsedSize: units.GiB, Available: 99 * units.GiB,
+				})))
+			}
+			region := tc.AddLeaderRegion(1, 1, 2, 3).Clone(core.SetApproximateSize(10), core.SetApproximateKeys(2000))
+			tc.PutRegion(region)
+			solver := newSolver(plan.NewBalanceSchedulerPlan(), constant.NewScheduleKind(constant.RegionKind, constant.BySize), tc, oc.GetOpInfluence(tc.GetBasicCluster()))
+			solver.opInfluence.GetStoreInfluence(1).RegionSize = 200
+			conf := tc.GetSchedulerConfig()
+			// Incoming influence raises store 1's selection score but lowers its projected source score.
+			re.Greater(tc.GetStore(1).RegionScore(scoreVersion, conf.GetHighSpaceRatio(), conf.GetLowSpaceRatio(), 200),
+				tc.GetStore(2).RegionScore(scoreVersion, conf.GetHighSpaceRatio(), conf.GetLowSpaceRatio(), 0))
+			scheduler, err := CreateScheduler(types.BalanceRegionScheduler, oc, storage.NewStorageWithMemoryBackend(),
+				ConfigSliceDecoder(types.BalanceRegionScheduler, []string{"", ""}))
+			re.NoError(err)
+			sb := scheduler.(*balanceRegionScheduler)
+			minTargetScores := make(map[int64]float64)
+			solver.Source, solver.Region = tc.GetStore(1), region
+			re.False(sb.hasScoreImprovingTarget(solver, []*core.StoreInfo{tc.GetStore(2), tc.GetStore(3)}, nil, minTargetScores))
+			solver.Source = tc.GetStore(2)
+			re.True(sb.hasScoreImprovingTarget(solver, []*core.StoreInfo{tc.GetStore(3)}, nil, minTargetScores))
+		})
 	}
 }
 

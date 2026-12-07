@@ -15,6 +15,7 @@
 package schedulers
 
 import (
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -161,6 +162,9 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 		cluster.RandLeaderRegions,
 		cluster.RandLearnerRegions,
 	}
+	// Later sources have fewer targets, so a previous minimum remains a
+	// lower bound for the same delta throughout this scheduling call.
+	minTargetScores := make(map[int64]float64)
 	// sourcesStore is sorted by region score desc, so we pick the first store as source store.
 	for sourceIndex, solver.Source = range sourceStores {
 		retryLimit := s.getLimit(solver.Source)
@@ -206,7 +210,7 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 						delta := solver.getRegionScoreDelta()
 						balanceable, checked := balanceableDeltas[delta]
 						if !checked {
-							balanceable = s.hasScoreImprovingTarget(solver, sourceStores[sourceIndex+1:], faultTargetIDs)
+							balanceable = s.hasScoreImprovingTarget(solver, sourceStores[sourceIndex+1:], faultTargetIDs, minTargetScores)
 							balanceableDeltas[delta] = balanceable
 						}
 						if !balanceable {
@@ -247,7 +251,7 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 					// the replica filter will cache the last region fit and the select one will only pict the first one region that
 					// satisfy all the filters, so the region fit must belong the scheduled region.
 					solver.fit = replicaFilter.(*filter.RegionReplicatedFilter).GetFit()
-					op, retryRegion := s.transferPeer(solver, collector, sourceStores[sourceIndex+1:], faultTargetIDs)
+					op, retryRegion := s.transferPeer(solver, collector, sourceStores[sourceIndex+1:], faultTargetIDs, minTargetScores)
 					if op != nil {
 						s.resetLimit(solver.Source)
 						op.Counters = append(op.Counters, balanceRegionNewOpCounter)
@@ -276,7 +280,7 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 // transferPeer selects the best store to create a new peer to replace the old peer.
 // On failure, the boolean reports whether a region-specific restriction blocked
 // a move whose score could improve on a globally available target.
-func (s *balanceRegionScheduler) transferPeer(solver *solver, collector *plan.Collector, dstStores []*core.StoreInfo, faultTargetIDs map[uint64]struct{}) (*operator.Operator, bool) {
+func (s *balanceRegionScheduler) transferPeer(solver *solver, collector *plan.Collector, dstStores []*core.StoreInfo, faultTargetIDs map[uint64]struct{}, minTargetScores map[int64]float64) (*operator.Operator, bool) {
 	excludeTargets := solver.Region.GetStoreIDs()
 	for storeID := range faultTargetIDs {
 		excludeTargets[storeID] = struct{}{}
@@ -340,12 +344,17 @@ func (s *balanceRegionScheduler) transferPeer(solver *solver, collector *plan.Co
 	}
 
 	balanceRegionNoReplacementCounter.Inc()
-	return nil, s.hasScoreImprovingTarget(solver, dstStores, faultTargetIDs)
+	return nil, s.hasScoreImprovingTarget(solver, dstStores, faultTargetIDs, minTargetScores)
 }
 
 // hasScoreImprovingTarget checks the current candidate's scores without region-specific exclusions.
-func (s *balanceRegionScheduler) hasScoreImprovingTarget(solver *solver, dstStores []*core.StoreInfo, faultTargetIDs map[uint64]struct{}) bool {
+func (s *balanceRegionScheduler) hasScoreImprovingTarget(solver *solver, dstStores []*core.StoreInfo, faultTargetIDs map[uint64]struct{}, minTargetScores map[int64]float64) bool {
 	sourceScore := solver.sourceStoreScore(s.GetName())
+	delta := solver.getRegionScoreDelta()
+	if minScore, checked := minTargetScores[delta]; checked && sourceScore <= minScore {
+		return false
+	}
+	minScore := math.Inf(1)
 	for _, target := range dstStores {
 		if _, unavailable := faultTargetIDs[target.GetID()]; unavailable {
 			continue
@@ -355,6 +364,8 @@ func (s *balanceRegionScheduler) hasScoreImprovingTarget(solver *solver, dstStor
 		if sourceScore > targetScore {
 			return true
 		}
+		minScore = min(minScore, targetScore)
 	}
+	minTargetScores[delta] = minScore
 	return false
 }
