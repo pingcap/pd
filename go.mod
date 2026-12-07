@@ -269,4 +269,4 @@ require (
 // TODO: fix those flasky tests introduced by the behavior change of `Eventually` and `EventuallyWithT` assertions.
 replace github.com/stretchr/testify => github.com/stretchr/testify v1.10.0
 
-replace github.com/pingcap/tidb-dashboard => github.com/jiong-nba/tidb-dashboard v0.0.0-20261207072615-0e15c1ad0c7f
+replace github.com/pingcap/tidb-dashboard => github.com/jiong-nba/tidb-dashboard v0.0.0-20261207091037-adf487aae4b8

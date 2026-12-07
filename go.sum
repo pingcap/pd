@@ -390,8 +390,8 @@ github.com/jinzhu/now v1.1.2/go.mod h1:d3SSVoowX0Lcu0IBviAWJpolVfI5UJVZZ7cO71lE/
 github.com/jinzhu/now v1.1.4/go.mod h1:d3SSVoowX0Lcu0IBviAWJpolVfI5UJVZZ7cO71lE/z8=
 github.com/jinzhu/now v1.1.5 h1:/o9tlHleP7gOFmsnYNz3RGnqzefHA47wQpKrrdTIwXQ=
 github.com/jinzhu/now v1.1.5/go.mod h1:d3SSVoowX0Lcu0IBviAWJpolVfI5UJVZZ7cO71lE/z8=
-github.com/jiong-nba/tidb-dashboard v0.0.0-20261207072615-0e15c1ad0c7f h1:YVssHurBJPIBGee6zKvT9HPhnNwnqyQWtVcCsbGESW4=
-github.com/jiong-nba/tidb-dashboard v0.0.0-20261207072615-0e15c1ad0c7f/go.mod h1:szHT1SM5KgrNgQphMtpR+5lHYW4ER/waI31buUZtQco=
+github.com/jiong-nba/tidb-dashboard v0.0.0-20261207091037-adf487aae4b8 h1:XsriQSrxubTbyYsCxuoyqSZaJiFpWjjJ6ibUGa355uw=
+github.com/jiong-nba/tidb-dashboard v0.0.0-20261207091037-adf487aae4b8/go.mod h1:szHT1SM5KgrNgQphMtpR+5lHYW4ER/waI31buUZtQco=
 github.com/jmespath/go-jmespath v0.4.0 h1:BEgLn5cpjn8UN1mAw4NjwDrS35OdebyEtFe+9YPoQUg=
 github.com/jmespath/go-jmespath v0.4.0/go.mod h1:T8mJZnbsbmF+m6zOOFylbeCJqk5+pHWvzYPziyZiYoo=
 github.com/jmespath/go-jmespath/internal/testify v1.5.1 h1:shLQSRRSCCPj3f2gpwzGwWFoC7ycTf1rcQZHOlsJ6N8=
