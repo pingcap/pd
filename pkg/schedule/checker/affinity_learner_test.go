@@ -15,6 +15,7 @@
 package checker
 
 import (
+	"maps"
 	"slices"
 	"strconv"
 	"testing"
@@ -88,11 +89,14 @@ func applyLearnerOperator(t *testing.T, tc *mockcluster.Cluster, op *operator.Op
 		if step == nil {
 			re.True(op.IsEnd())
 			tc.PutRegion(region)
-			for id := range original.GetStoreIDs() {
+			stores := original.GetStoreIDs()
+			maps.Copy(stores, region.GetStoreIDs())
+			for id := range stores {
+				futureHeartbeat := tc.GetStore(id).GetLastHeartbeatTS().After(time.Now())
 				tc.UpdateStoreStatus(id)
-			}
-			for id := range region.GetStoreIDs() {
-				tc.UpdateStoreStatus(id)
+				if futureHeartbeat {
+					tc.SetStoreLastHeartbeatInterval(id, -time.Hour)
+				}
 			}
 			return region
 		}

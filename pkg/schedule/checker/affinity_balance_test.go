@@ -144,12 +144,17 @@ func (f *affinityBalanceTest) seed(table string, firstRegion uint64, leaders ...
 
 func (f *affinityBalanceTest) seedRegions(table string, firstRegion uint64, regions int, voters []uint64, leaders ...uint64) []string {
 	f.tb.Helper()
+	return f.seedPartitions(table, 1, firstRegion, regions, voters, leaders...)
+}
+
+func (f *affinityBalanceTest) seedPartitions(table string, firstPartition int, firstRegion uint64, regions int, voters []uint64, leaders ...uint64) []string {
+	f.tb.Helper()
 	re := require.New(f.tb)
 	ids := make([]string, len(leaders))
 	changes := make([]affinity.GroupKeyRanges, len(leaders))
 	keyAt := func(g, r int) string { return balanceTestKey(fmt.Sprintf("%s-%04d-%05d", table, g, r)) }
 	for i := range leaders {
-		ids[i] = balanceTestGroupID(fmt.Sprintf("_tidb_pt_%s_p%d", table, i+1))
+		ids[i] = balanceTestGroupID(fmt.Sprintf("_tidb_pt_%s_p%d", table, firstPartition+i))
 		changes[i] = affinity.GroupKeyRanges{
 			GroupID:   ids[i],
 			KeyRanges: []keyutil.KeyRange{{StartKey: []byte(keyAt(i, 0)), EndKey: []byte(keyAt(i+1, 0))}},

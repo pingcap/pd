@@ -19,6 +19,7 @@ import (
 	"context"
 	"math"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -60,6 +61,8 @@ type AffinityChecker struct {
 	affinityManager  *affinity.Manager
 	conf             config.CheckerConfigProvider
 	recentMergeCache *cache.TTLUint64
+
+	balanceScanOffset atomic.Uint64
 
 	// splitMu protects split attempts, reservations, and the FIFO wait queue.
 	splitMu syncutil.Mutex

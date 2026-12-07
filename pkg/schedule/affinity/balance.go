@@ -131,12 +131,29 @@ func (m *Manager) GetBalanceVersion(tableID TableID) (uint64, bool) {
 func (m *Manager) IsBalanceTableEligible(tableID TableID) bool {
 	m.RLock()
 	defer m.RUnlock()
-	table := m.balanceTables[tableID]
+	return m.isBalanceTableEligibleLocked(m.balanceTables[tableID])
+}
+
+// GetEligibleBalanceTables returns the versions of partitioned tables with
+// multiple groups and at least one group whose target can be balanced.
+func (m *Manager) GetEligibleBalanceTables() map[TableID]uint64 {
+	m.RLock()
+	defer m.RUnlock()
+	tables := make(map[TableID]uint64)
+	for id, table := range m.balanceTables {
+		if m.isBalanceTableEligibleLocked(table) {
+			tables[id] = table.version
+		}
+	}
+	return tables
+}
+
+func (m *Manager) isBalanceTableEligibleLocked(table *balanceTable) bool {
 	if table == nil || len(table.groups) <= 1 {
 		return false
 	}
 	for id := range table.groups {
-		if group := m.groups[id]; group != nil && !group.BalancePolicy.IsFixed() {
+		if !m.groups[id].BalancePolicy.IsFixed() {
 			return true
 		}
 	}
