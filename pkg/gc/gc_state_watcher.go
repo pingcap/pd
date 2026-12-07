@@ -320,12 +320,14 @@ func (m *GCStateManager) registerGCStateWatcher(
 	skipLoadingInitial bool,
 	cfg gcStateWatchConfig,
 ) (*GCStateWatcher, error) {
-	watcher := newGCStateWatcher(ctx, cfg, skipLoadingInitial)
 	generation := m.activeGeneration.Load()
 	if generation == nil {
-		watcher.cancel(errs.ErrNotLeader)
 		return nil, errs.ErrNotLeader
 	}
+	if !skipLoadingInitial && m.etcdClient != nil && generation.index == nil {
+		return nil, errs.ErrGCStateInitialLoadDisabled
+	}
+	watcher := newGCStateWatcher(ctx, cfg, skipLoadingInitial)
 	if !skipLoadingInitial {
 		if index := generation.index; index != nil {
 			failpoint.InjectCall("watchGCStatesBeforeCacheReady")
@@ -347,11 +349,6 @@ func (m *GCStateManager) registerGCStateWatcher(
 		m.mu.Unlock()
 		watcher.cancel(errs.ErrNotLeader)
 		return nil, errs.ErrNotLeader
-	}
-	if !skipLoadingInitial && m.etcdClient != nil && generation.index == nil {
-		m.mu.Unlock()
-		watcher.cancel(errs.ErrGCStateInitialLoadDisabled)
-		return nil, errs.ErrGCStateInitialLoadDisabled
 	}
 	m.nextWatcherID++
 	watcher.manager = m

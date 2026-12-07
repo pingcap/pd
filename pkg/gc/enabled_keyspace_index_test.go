@@ -921,8 +921,8 @@ func TestEnabledKeyspaceIndexRollingWorkers(t *testing.T) {
 	require.Zero(t, active.Load())
 }
 
-// Changes during the initial transaction apply only to the following attempt,
-// including when the same index is reused for retries or watch reconstruction.
+// TestEnabledKeyspaceIndexLoadConcurrency verifies that each load respects the
+// concurrency configured on the index.
 func TestEnabledKeyspaceIndexLoadConcurrency(t *testing.T) {
 	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
 	t.Cleanup(clean)
