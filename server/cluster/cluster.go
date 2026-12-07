@@ -548,6 +548,9 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 		return errs.ErrNotLeader
 	}
 	checkSchedulingStart := time.Now()
+	// A new leader cannot inherit the previous leader's pending invalidation.
+	// Reset the independent cache once before serving scheduling responses.
+	c.schedulingCacheResetVersion.Add(1)
 	c.checkSchedulingService()
 	checkSchedulingDuration := time.Since(checkSchedulingStart)
 	log.Info("check scheduling service completed", zap.Duration("cost", checkSchedulingDuration))

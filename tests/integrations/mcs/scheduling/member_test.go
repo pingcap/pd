@@ -15,11 +15,20 @@
 package scheduling
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/pingcap/kvproto/pkg/metapb"
+
+	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/tests"
@@ -86,4 +95,78 @@ func TestAllocIDAfterFirstPDMemberStops(t *testing.T) {
 		id, _, err := cluster.AllocID(1)
 		return err == nil && id > before
 	}, testutil.WithWaitFor(15*time.Second))
+}
+
+func TestSchedulingCacheResetAfterPDLeaderChange(t *testing.T) {
+	re := require.New(t)
+	pd, err := tests.NewTestClusterWithKeyspaceGroup(t.Context(), 3)
+	re.NoError(err)
+	t.Cleanup(pd.Destroy)
+	re.NoError(pd.RunInitialServers())
+	leaderName := pd.WaitLeader()
+	re.NotEmpty(leaderName)
+	leader := pd.GetServer(leaderName)
+	re.NoError(leader.BootstrapCluster())
+	tc, err := tests.NewTestSchedulingCluster(t.Context(), 1, pd)
+	re.NoError(err)
+	t.Cleanup(tc.Destroy)
+	primary := tc.WaitForPrimaryServing(re)
+	pd.SetSchedulingCluster(tc)
+	rc := leader.GetRaftCluster()
+	testutil.Eventually(re, func() bool {
+		return rc.IsServiceIndependent(constant.SchedulingServiceName) && !rc.IsSchedulingCacheResetPending()
+	})
+	testutil.Eventually(re, func() bool { return len(primary.GetClient().Endpoints()) > 1 })
+
+	target, err := url.Parse(primary.GetAddr())
+	re.NoError(err)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	var allowReset atomic.Bool
+	var attempts atomic.Int32
+	resetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		if !allowReset.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(resetServer.Close)
+	for _, server := range pd.GetServers() {
+		backend := server.GetServer()
+		testutil.Eventually(re, func() bool {
+			addr, ok := backend.GetServicePrimaryAddr(t.Context(), constant.SchedulingServiceName)
+			return ok && addr == primary.GetAddr()
+		})
+		backend.SetServicePrimaryAddr(constant.SchedulingServiceName, resetServer.URL)
+	}
+	remote := primary.GetCluster()
+	region := core.NewRegionInfo(&metapb.Region{Id: 42}, nil)
+	remote.PutRegion(region)
+	remote.SetPrepared()
+	re.Error(rc.ResetPreparedAndResetRegionCache(t.Context()))
+	re.Positive(attempts.Load(), "the remote reset must have been attempted")
+	re.True(rc.IsSchedulingCacheResetPending())
+	re.True(remote.IsPrepared())
+	re.NotNil(remote.GetRegion(region.GetID()))
+
+	re.NoError(leader.Stop())
+	re.NotEmpty(pd.WaitLeaderChange(leaderName))
+	newLeader := pd.GetLeaderServer()
+	rc = newLeader.GetRaftCluster()
+	re.True(rc.IsSchedulingCacheResetPending(), "a new PD leader must invalidate a surviving scheduling cache")
+	re.Same(remote, primary.GetCluster(), "the scheduling primary must survive the PD leader change")
+	re.True(remote.IsPrepared())
+	re.NotNil(remote.GetRegion(region.GetID()))
+	allowReset.Store(true)
+	testutil.Eventually(re, func() bool { return !rc.IsSchedulingCacheResetPending() })
+	re.False(remote.IsPrepared())
+	re.Nil(remote.GetRegion(region.GetID()))
+
+	remote.PutRegion(region)
+	remote.SetPrepared()
+	re.NoError(rc.Start(newLeader.GetServer(), false))
+	re.False(rc.IsSchedulingCacheResetPending(), "starting an already running cluster must not request another reset")
+	re.True(remote.IsPrepared())
+	re.NotNil(remote.GetRegion(region.GetID()))
 }

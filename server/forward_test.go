@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -46,6 +47,7 @@ func TestForwardSchedulingHeartbeatChangeSplit(t *testing.T) {
 			re := require.New(t)
 			rc := cluster.NewRaftCluster(t.Context(), nil, core.NewBasicCluster(), storage.NewStorageWithMemoryBackend(), nil, nil, nil, nil)
 			re.NoError(rc.InitCluster(nil, config.NewPersistOptions(config.NewConfig()), nil, nil))
+			rc.SetServiceIndependent(constant.SchedulingServiceName)
 			response := &schedulingpb.RegionHeartbeatResponse{
 				Header:      &schedulingpb.ResponseHeader{ClusterId: 1},
 				RegionId:    2,
@@ -101,18 +103,52 @@ func TestForwardSchedulingHeartbeatWaitsForCacheReset(t *testing.T) {
 	rc.UnsetServiceIndependent(constant.SchedulingServiceName)
 	rc.ResetRegionCache()
 	re.False(rc.IsSchedulingCacheResetPending())
+	re.Empty(forward(), "fallback must suppress responses from the independent scheduling service")
 	rc.SetServiceIndependent(constant.SchedulingServiceName)
 	re.Empty(forward(), "a reset during fallback must pause remote responses on resumption")
 	re.NoError(rc.ResetPreparedAndResetRegionCache(t.Context()))
 	re.Len(forward(), 1)
 }
 
+func TestForwardSchedulingHeartbeatStopsDuringFallback(t *testing.T) {
+	re := require.New(t)
+	rc := cluster.NewRaftCluster(t.Context(), nil, core.NewBasicCluster(), storage.NewStorageWithMemoryBackend(), nil, nil, nil, nil)
+	re.NoError(rc.InitCluster(nil, config.NewPersistOptions(config.NewConfig()), nil, nil))
+	rc.SetServiceIndependent(constant.SchedulingServiceName)
+	started := make(chan struct{})
+	responses := make(chan *schedulingpb.RegionHeartbeatResponse)
+	notifyStarted := sync.OnceFunc(func() { close(started) })
+	source := &testSchedulingHeartbeatClient{recv: func() (*schedulingpb.RegionHeartbeatResponse, error) {
+		notifyStarted()
+		response, ok := <-responses
+		if !ok {
+			return nil, io.EOF
+		}
+		return response, nil
+	}}
+	destination := &testPDHeartbeatServer{}
+	errCh := make(chan error, 1)
+	go forwardRegionHeartbeatToScheduling(rc, source, &heartbeatServer{stream: destination}, errCh)
+	<-started
+	rc.UnsetServiceIndependent(constant.SchedulingServiceName)
+	rc.ResetRegionCache()
+	responses <- &schedulingpb.RegionHeartbeatResponse{RegionId: 2}
+	close(responses)
+	re.ErrorIs(<-errCh, io.EOF)
+	re.Empty(destination.responses)
+	re.False(rc.IsSchedulingHalted(), "local fallback scheduling must remain available")
+}
+
 type testSchedulingHeartbeatClient struct {
 	schedulingpb.Scheduling_RegionHeartbeatClient
 	response *schedulingpb.RegionHeartbeatResponse
+	recv     func() (*schedulingpb.RegionHeartbeatResponse, error)
 }
 
 func (s *testSchedulingHeartbeatClient) Recv() (*schedulingpb.RegionHeartbeatResponse, error) {
+	if s.recv != nil {
+		return s.recv()
+	}
 	if s.response == nil {
 		return nil, io.EOF
 	}
