@@ -121,7 +121,15 @@ func (sc *schedulingController) initCoordinator(ctx context.Context, cluster sch
 
 func (sc *schedulingController) initCoordinatorLocked(ctx context.Context, cluster sche.ClusterInformer, hbstreams *hbstream.HeartbeatStreams) {
 	sc.ctx, sc.cancel = context.WithCancel(ctx)
-	sc.coordinator = schedule.NewCoordinator(sc.ctx, cluster, hbstreams)
+	coordinator := schedule.NewCoordinator(sc.ctx, cluster, hbstreams)
+	if sc.coordinator != nil {
+		sc.coordinator.GetPrepareChecker().RunWithPreparedState(func(_ bool, afterReset bool) {
+			if afterReset {
+				coordinator.GetPrepareChecker().ResetPrepared()
+			}
+		})
+	}
+	sc.coordinator = coordinator
 }
 
 // runCoordinator runs the main scheduling loop.

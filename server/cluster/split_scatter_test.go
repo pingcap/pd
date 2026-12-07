@@ -491,6 +491,74 @@ func TestSchedulingCacheResetDoesNotDelayTSOChecks(t *testing.T) {
 }
 
 func TestResetRegionCacheResetsPrepared(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		reset        bool
+		complete     bool
+		disconnected bool
+		prepared     bool
+		wantReady    bool
+	}{
+		{name: "ordinary range hole", wantReady: true},
+		{name: "reset range hole", reset: true},
+		{name: "ordinary disconnected store", complete: true, disconnected: true},
+		{name: "reset disconnected store", reset: true, complete: true, disconnected: true, wantReady: true},
+		{name: "prepared reset disconnected store", reset: true, complete: true, disconnected: true, prepared: true, wantReady: true},
+	} {
+		t.Run("fallback/"+tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				re := require.New(t)
+				cluster, _ := newSplitScatterTestCluster(t)
+				previous := cluster.GetCoordinator()
+				cluster.SetServiceIndependent(constant.SchedulingServiceName)
+				re.False(cluster.IsSchedulingControllerRunning())
+				cluster.RemoveRegion(cluster.GetRegion(100))
+				reported := uint32(1)
+				if tc.complete {
+					reported = 2
+				}
+				for _, id := range []uint64{1, 2, 3} {
+					re.NoError(cluster.setStore(cluster.GetStore(id).Clone(core.SetStoreStats(&pdpb.StoreStats{RegionCount: reported}))))
+				}
+				state, heartbeat := metapb.NodeState_Removing, time.Now()
+				if tc.disconnected {
+					state, heartbeat = metapb.NodeState_Serving, heartbeat.Add(-time.Hour)
+				}
+				cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: 4, NodeState: state},
+					core.SetLastHeartbeatTS(heartbeat), core.SetStoreStats(&pdpb.StoreStats{RegionCount: reported})))
+				first := newSplitScatterRegion(100, nil, []byte("m"), 0)
+				second := newSplitScatterRegionWithStores(101, []byte("m"), nil, 0, 1, 2, 3, 4)
+				if tc.reset {
+					cluster.ResetRegionCache()
+					re.False(previous.GetPrepareChecker().IsPrepared())
+				}
+				if tc.prepared {
+					re.NoError(cluster.putRegion(first))
+					re.NoError(cluster.putRegion(second))
+					cluster.UpdateAllStoreStatus()
+					re.True(previous.ShouldRun())
+				}
+				cluster.startSchedulingJobs(cluster, previous.GetHeartbeatStreams())
+				t.Cleanup(func() { cluster.stopSchedulingJobs() })
+				cluster.UnsetServiceIndependent(constant.SchedulingServiceName)
+				coordinator := cluster.GetCoordinator()
+				re.NotSame(previous, coordinator)
+				re.True(cluster.IsSchedulingControllerRunning())
+				re.NoError(cluster.putRegion(first))
+				if tc.complete {
+					re.NoError(cluster.putRegion(second))
+				}
+				cluster.UpdateAllStoreStatus()
+				re.Equal(!tc.complete, cluster.HasRangeHoles())
+				re.Equal(tc.wantReady, coordinator.ShouldRun())
+				if tc.reset && !tc.complete {
+					re.NoError(cluster.putRegion(second))
+					cluster.UpdateAllStoreStatus()
+					re.True(coordinator.ShouldRun(), "fallback must resume after recollecting the missing range")
+				}
+			})
+		})
+	}
 	t.Run("before coordinator initialization", func(t *testing.T) {
 		sc := &schedulingController{BasicCluster: core.NewBasicCluster()}
 		sc.PutRegion(core.NewTestRegionInfo(1, 1, nil, nil))
