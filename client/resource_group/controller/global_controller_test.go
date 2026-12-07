@@ -690,13 +690,7 @@ func TestGetResourceGroupRuntimeState(t *testing.T) {
 					},
 				},
 			}
-			gc, err := newGroupCostController(
-				group,
-				DefaultRUConfig(),
-				make(chan notifyMsg),
-				make(chan *groupCostController),
-				newRequestSourceMetricsState(group.Name),
-			)
+			gc, err := newGroupCostController(group, DefaultRUConfig(), make(chan notifyMsg), make(chan *groupCostController))
 			re.NoError(err)
 
 			controller := &ResourceGroupsController{}

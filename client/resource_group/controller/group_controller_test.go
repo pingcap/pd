@@ -73,7 +73,7 @@ func createTestGroupCostController(re *require.Assertions) *groupCostController 
 	}
 	ch1 := make(chan notifyMsg)
 	ch2 := make(chan *groupCostController)
-	gc, err := newGroupCostController(group, DefaultRUConfig(), ch1, ch2, newRequestSourceMetricsState(group.Name))
+	gc, err := newGroupCostController(group, DefaultRUConfig(), ch1, ch2)
 	re.NoError(err)
 	return gc
 }
@@ -951,7 +951,7 @@ func TestDeletePagingLabelsResetsSeries(t *testing.T) {
 	// Use a name no other test reuses so we measure only our own series.
 	name := "test-paging-cleanup-rg"
 
-	gmc := initMetrics(name, name, newRequestSourceMetricsState(name))
+	gmc := initMetrics(name, name)
 	// Push a sample through every paging counter / histogram so each label
 	// series actually exists in the underlying Vec.
 	gmc.observePagingRequest(100)
@@ -1212,7 +1212,7 @@ func TestAcquireTokensSignalAwareWait(t *testing.T) {
 		cfg := DefaultRUConfig()
 		cfg.WaitRetryInterval = 5 * time.Second
 		cfg.WaitRetryTimes = 3
-		gc, err := newGroupCostController(group, cfg, notifyCh, make(chan *groupCostController, 1), newRequestSourceMetricsState(group.Name))
+		gc, err := newGroupCostController(group, cfg, notifyCh, make(chan *groupCostController, 1))
 		re.NoError(err)
 
 		// Set fillRate=0 so reservation always fails with InfDuration,
