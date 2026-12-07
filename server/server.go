@@ -176,6 +176,8 @@ type Server struct {
 	storage storage.Storage
 	// safepoint manager
 	gcSafePointManager *gc.SafePointManager
+	// serializes SetExternalTS.
+	externalTSMu sync.Mutex
 	// keyspace manager
 	keyspaceManager *keyspace.Manager
 	// safe point V2 manager
@@ -1352,7 +1354,18 @@ func (s *Server) SetPDServerConfig(cfg config.PDServerConfig) error {
 		return err
 	}
 
+	// Keeps SetExternalTS from re-creating the external ts safepoint after it is removed.
+	s.externalTSMu.Lock()
+	defer s.externalTSMu.Unlock()
 	old := s.persistOptions.GetPDServerConfig()
+	if old.ExternalTSGCSafePointTTL.Duration > 0 && cfg.ExternalTSGCSafePointTTL.Duration == 0 {
+		failpoint.Inject("externalTSRemoveGCSafePointFail", func() {
+			failpoint.Return(errors.New("injected external ts service GC safepoint removal failure"))
+		})
+		if err := s.storage.RemoveServiceGCSafePoint(ExternalTSServiceSafePointID); err != nil {
+			return errors.Annotate(err, "failed to remove external ts service GC safepoint")
+		}
+	}
 	s.persistOptions.SetPDServerConfig(&cfg)
 	if err := s.persistOptions.Persist(s.storage); err != nil {
 		s.persistOptions.SetPDServerConfig(old)
@@ -1783,6 +1796,7 @@ func (s *Server) campaignLeader() {
 		return
 	}
 
+	s.removeDisabledExternalTSServiceGCSafePoint()
 	if err := s.persistOptions.LoadTTLFromEtcd(s.ctx, s.client); err != nil {
 		log.Error("failed to load persistOptions from etcd", errs.ZapError(err))
 		return
@@ -2155,14 +2169,97 @@ func (s *Server) SetExternalTS(externalTS, globalTS uint64) error {
 	if c == nil {
 		return errs.ErrNotBootstrapped.FastGenByArgs()
 	}
+	// Concurrent setters must not move external ts backwards or leave the hold above it.
+	s.externalTSMu.Lock()
+	defer s.externalTSMu.Unlock()
 	currentExternalTS := c.GetExternalTS()
 	if tsoutil.CompareTimestampUint64(externalTS, currentExternalTS) != 1 {
 		desc := "the external timestamp should be larger than current external timestamp"
 		log.Error(desc, zap.Uint64("request", externalTS), zap.Uint64("current", currentExternalTS))
 		return errors.New(desc)
 	}
-
+	err := s.setExternalTSServiceGCSafePoint(currentExternalTS, externalTS, globalTS)
+	if err != nil {
+		return err
+	}
 	return c.SetExternalTS(externalTS)
+}
+
+// ExternalTSServiceSafePointID is the ID of the service GC safepoint set for the external
+// timestamp.
+const ExternalTSServiceSafePointID = "external_ts"
+
+// setExternalTSServiceGCSafePoint sets a service GC safepoint at or below newExternalTS
+// that expires after external-ts-gc-safepoint-ttl. Nothing renews it, so a frozen
+// external ts stays readable for at least the TTL. The caller must not advance external
+// ts if it fails.
+func (s *Server) setExternalTSServiceGCSafePoint(
+	currentExternalTS, newExternalTS, globalTS uint64,
+) error {
+	ttl := s.persistOptions.GetPDServerConfig().ExternalTSGCSafePointTTL.Duration
+	if ttl <= 0 {
+		return nil
+	}
+	now, _ := tsoutil.ParseTS(globalTS)
+	// Hold at the current external ts so a failed persist of the new one still leaves the
+	// hold at what readers see. Use the new one if the current one is unset or GC'd.
+	var minSafePoint uint64
+	for _, safePoint := range []uint64{currentExternalTS, newExternalTS} {
+		if safePoint == 0 {
+			continue
+		}
+		minServiceSafePoint, updated, err := s.gcSafePointManager.UpdateServiceGCSafePoint(
+			ExternalTSServiceSafePointID, safePoint, int64(ttl/time.Second), now)
+		failpoint.Inject("externalTSServiceGCSafePointFail", func() {
+			err = errors.New("injected external ts service GC safepoint failure")
+		})
+		if err != nil {
+			log.Error("failed to set service GC safepoint for external timestamp, not advancing it",
+				zap.Uint64("safepoint", safePoint), zap.Uint64("new-external-ts", newExternalTS),
+				zap.Duration("ttl", ttl), errs.ZapError(err))
+			return errors.Annotate(err, "failed to set service GC safepoint for external timestamp")
+		}
+		if updated {
+			return nil
+		}
+		// With a positive TTL, UpdateServiceGCSafePoint only declines without an error
+		// when the safepoint is below the min service safepoint.
+		minSafePoint = minServiceSafePoint.SafePoint
+	}
+	desc := "failed to set service GC safepoint for external timestamp: " +
+		"it is below the min service GC safepoint"
+	log.Error(desc, zap.Uint64("new-external-ts", newExternalTS),
+		zap.Uint64("min-service-safepoint", minSafePoint))
+	return errors.New(desc)
+}
+
+// removeDisabledExternalTSServiceGCSafePoint removes an external ts service GC safepoint
+// left behind while external-ts-gc-safepoint-ttl is 0, e.g. by a leader that saved the
+// change but stopped before removing it.
+func (s *Server) removeDisabledExternalTSServiceGCSafePoint() {
+	if s.persistOptions.GetPDServerConfig().ExternalTSGCSafePointTTL.Duration > 0 {
+		return
+	}
+	s.externalTSMu.Lock()
+	defer s.externalTSMu.Unlock()
+	ssps, err := s.storage.LoadAllServiceGCSafePoints()
+	if err != nil {
+		log.Error("failed to load service GC safepoints", errs.ZapError(err))
+		return
+	}
+	for _, ssp := range ssps {
+		if ssp.ServiceID != ExternalTSServiceSafePointID {
+			continue
+		}
+		if err := s.storage.RemoveServiceGCSafePoint(ExternalTSServiceSafePointID); err != nil {
+			log.Error("failed to remove disabled external ts service GC safepoint",
+				errs.ZapError(err))
+			return
+		}
+		log.Info("removed disabled external ts service GC safepoint",
+			zap.Uint64("safepoint", ssp.SafePoint))
+		return
+	}
 }
 
 // IsLocalTSOEnabled returns if the local TSO is enabled.
