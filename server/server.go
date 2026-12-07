@@ -1358,6 +1358,14 @@ func (s *Server) SetPDServerConfig(cfg config.PDServerConfig) error {
 	s.externalTSMu.Lock()
 	defer s.externalTSMu.Unlock()
 	old := s.persistOptions.GetPDServerConfig()
+	if old.ExternalTSGCSafePointTTL.Duration > 0 && cfg.ExternalTSGCSafePointTTL.Duration == 0 {
+		failpoint.Inject("externalTSRemoveGCSafePointFail", func() {
+			failpoint.Return(errors.New("injected external ts service GC safepoint removal failure"))
+		})
+		if err := s.storage.RemoveServiceGCSafePoint(ExternalTSServiceSafePointID); err != nil {
+			return errors.Annotate(err, "failed to remove external ts service GC safepoint")
+		}
+	}
 	s.persistOptions.SetPDServerConfig(&cfg)
 	if err := s.persistOptions.Persist(s.storage); err != nil {
 		s.persistOptions.SetPDServerConfig(old)
@@ -1368,16 +1376,6 @@ func (s *Server) SetPDServerConfig(cfg config.PDServerConfig) error {
 		return err
 	}
 	log.Info("PD server config is updated", zap.Reflect("new", cfg), zap.Reflect("old", old))
-	if old.ExternalTSGCSafePointTTL.Duration > 0 && cfg.ExternalTSGCSafePointTTL.Duration == 0 {
-		// Release GC now rather than when the safepoint expires.
-		if err := s.storage.RemoveServiceGCSafePoint(ExternalTSServiceSafePointID); err != nil {
-			log.Error("failed to remove external ts service GC safepoint after disabling it",
-				errs.ZapError(err))
-			return errors.Annotate(err,
-				"external-ts-gc-safepoint-ttl is disabled but its service GC safepoint was not removed")
-		}
-		log.Info("removed external ts service GC safepoint after disabling it")
-	}
 	return nil
 }
 

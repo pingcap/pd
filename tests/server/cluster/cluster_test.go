@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -1987,6 +1988,82 @@ func TestExternalTimestampGCSafePoint(t *testing.T) {
 	re.False(found)
 }
 
+func TestExternalTimestampGCSafePointDisableRetry(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tc, leaderServer, client := newExternalTSTestCluster(ctx, re, func(conf *config.Config, _ string) {
+		conf.PDServerCfg.ExternalTSGCSafePointTTL = typeutil.NewDuration(time.Hour)
+	})
+	defer tc.Destroy()
+	h := newExternalTSTestHelper(ctx, re, leaderServer, client)
+	ts := h.nextTS()
+	h.mustSet(ts)
+	h.requireHold(ts)
+
+	const removeFP = "github.com/tikv/pd/server/externalTSRemoveGCSafePointFail"
+	re.NoError(failpoint.Enable(removeFP, "return(true)"))
+	defer func() { re.NoError(failpoint.Disable(removeFP)) }()
+	url := leaderServer.GetAddr() + "/pd/api/v1/config"
+	data := []byte(`{"pd-server.external-ts-gc-safepoint-ttl":"0s"}`)
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, data, testutil.Status(re, http.StatusBadRequest)))
+	re.Equal(time.Hour, h.svr.GetPDServerConfig().ExternalTSGCSafePointTTL.Duration)
+	saved := config.NewConfig()
+	found, err := h.svr.GetStorage().LoadConfig(saved)
+	re.NoError(err)
+	re.True(found)
+	re.Equal(time.Hour, saved.PDServerCfg.ExternalTSGCSafePointTTL.Duration)
+	h.requireHold(ts)
+
+	re.NoError(failpoint.Disable(removeFP))
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, data, testutil.StatusOK(re)))
+	re.Zero(h.svr.GetPDServerConfig().ExternalTSGCSafePointTTL.Duration)
+	_, _, found = h.hold()
+	re.False(found)
+
+	const persistFP = "github.com/tikv/pd/server/config/persistFail"
+	re.NoError(failpoint.Enable(persistFP, "return(true)"))
+	defer func() { re.NoError(failpoint.Disable(persistFP)) }()
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, data, testutil.StatusOK(re)))
+}
+
+func TestExternalTimestampGCSafePointDisablePersistFailure(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tc, leaderServer, client := newExternalTSTestCluster(ctx, re, func(conf *config.Config, _ string) {
+		conf.PDServerCfg.ExternalTSGCSafePointTTL = typeutil.NewDuration(time.Hour)
+	})
+	defer tc.Destroy()
+	h := newExternalTSTestHelper(ctx, re, leaderServer, client)
+	ts := h.nextTS()
+	h.mustSet(ts)
+	h.requireHold(ts)
+
+	const persistFP = "github.com/tikv/pd/server/config/persistFail"
+	re.NoError(failpoint.Enable(persistFP, "return(true)"))
+	defer func() { re.NoError(failpoint.Disable(persistFP)) }()
+	cfg := h.svr.GetPDServerConfig()
+	cfg.ExternalTSGCSafePointTTL = typeutil.NewDuration(0)
+	re.Error(h.svr.SetPDServerConfig(*cfg))
+	re.Equal(time.Hour, h.svr.GetPDServerConfig().ExternalTSGCSafePointTTL.Duration)
+	_, _, found := h.hold()
+	re.False(found)
+	re.NoError(failpoint.Disable(persistFP))
+
+	nextTS := h.nextTS()
+	h.mustSet(nextTS)
+	h.requireHold(ts)
+
+	re.NoError(failpoint.Enable(persistFP, "return(true)"))
+	re.Error(h.svr.SetPDServerConfig(*cfg))
+	re.NoError(failpoint.Disable(persistFP))
+	h.advanceGCWorker(nextTS + 1)
+	newTS := h.nextTS()
+	h.mustSet(newTS)
+	h.requireHold(newTS)
+}
+
 func TestExternalTimestampGCSafePointRemovedOnLeaderStartWhenDisabled(t *testing.T) {
 	re := require.New(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2001,8 +2078,7 @@ func TestExternalTimestampGCSafePointRemovedOnLeaderStartWhenDisabled(t *testing
 	h.mustSet(ts)
 	h.requireHold(ts)
 
-	// Disable the TTL without going through SetPDServerConfig, as if the leader stopped
-	// after saving the change but before removing the hold.
+	// Simulate a disabled configuration with a stale hold.
 	opts := leaderServer.GetPersistOptions()
 	cfg := opts.GetPDServerConfig().Clone()
 	cfg.ExternalTSGCSafePointTTL = typeutil.NewDuration(0)
