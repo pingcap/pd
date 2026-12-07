@@ -304,7 +304,7 @@ func (f *HotPeerCache) checkPeerFlowForRegion(region *hotRegionInfo, peerStoreID
 				continue
 			}
 			regionStats := f.kind.RegionStats()
-			thresholds := f.calcHotThresholds(storeID)
+			thresholds := f.calcHotThresholdsWithMetadata(storeID, metadata)
 			isHot := slice.AnyOf(regionStats, func(i int) bool {
 				return deltaLoads[regionStats[i]]/float64(interval) >= thresholds[i]
 			})
@@ -343,7 +343,7 @@ func (f *HotPeerCache) checkPeerFlowForRegion(region *hotRegionInfo, peerStoreID
 			stats = append(stats, f.updateNewHotPeerStat(newItem, deltaLoads, time.Duration(interval)*time.Second))
 			continue
 		}
-		stats = append(stats, f.updateHotPeerStat(region, newItem, oldItem, deltaLoads, time.Duration(interval)*time.Second, source))
+		stats = append(stats, f.updateHotPeerStat(region, newItem, oldItem, deltaLoads, time.Duration(interval)*time.Second, source, metadata))
 	}
 	return stats
 }
@@ -367,6 +367,7 @@ func checkColdPeerForReportedRegions[T any](f *HotPeerCache, storeID uint64, rep
 	if !ok {
 		return
 	}
+	var metadata map[uint64]*core.RegionInfo
 	if f.managedRead {
 		var missing []uint64
 		for regionID := range previousHotStat {
@@ -379,7 +380,7 @@ func checkColdPeerForReportedRegions[T any](f *HotPeerCache, storeID uint64, rep
 		}
 		// Cold samples must validate every affected peer, including peers
 		// outside the threshold frontier, before renewing sample history.
-		f.refreshReadMetadataForStores([]uint64{storeID}, missing)
+		metadata = f.refreshReadMetadataForStores([]uint64{storeID}, missing)
 	}
 	// Check if the original hot regions are still reported by the store heartbeat.
 	for regionID := range previousHotStat {
@@ -405,12 +406,12 @@ func checkColdPeerForReportedRegions[T any](f *HotPeerCache, storeID uint64, rep
 				stores:        oldItem.stores,
 			}
 			deltaLoads := make([]float64, utils.RegionStatCount)
-			thresholds := f.calcHotThresholds(storeID)
+			thresholds := f.calcHotThresholdsWithMetadata(storeID, metadata)
 			source := utils.Direct
 			for dim, kind := range f.kind.RegionStats() {
 				deltaLoads[kind] = thresholds[dim] * float64(interval)
 			}
-			stat := f.updateHotPeerStat(nil, newItem, oldItem, deltaLoads, time.Duration(interval)*time.Second, source)
+			stat := f.updateHotPeerStat(nil, newItem, oldItem, deltaLoads, time.Duration(interval)*time.Second, source, metadata)
 			if stat != nil {
 				ret = append(ret, stat)
 			}
@@ -439,13 +440,17 @@ func (f *HotPeerCache) getOldHotPeerStat(regionID, storeID uint64) *HotPeerStat 
 }
 
 func (f *HotPeerCache) calcHotThresholds(storeID uint64) []float64 {
+	return f.calcHotThresholdsWithMetadata(storeID, nil)
+}
+
+func (f *HotPeerCache) calcHotThresholdsWithMetadata(storeID uint64, metadata map[uint64]*core.RegionInfo) []float64 {
 	// check whether the thresholds is updated recently
 	t, ok := f.thresholdsOfStore[storeID]
 	if ok && time.Since(t.updatedTime) <= ThresholdsUpdateInterval {
 		return t.rates
 	}
 	if f.managedRead {
-		f.refreshReadThresholds(storeID, nil)
+		f.refreshReadThresholds(storeID, metadata)
 	}
 	// if no exist, or the thresholds is outdated, we need to update it.
 	if !ok {
@@ -577,7 +582,7 @@ func (f *HotPeerCache) getHotPeerStat(regionID, storeID uint64) *HotPeerStat {
 	return nil
 }
 
-func (f *HotPeerCache) updateHotPeerStat(region *hotRegionInfo, newItem, oldItem *HotPeerStat, deltaLoads []float64, interval time.Duration, source utils.SourceKind) *HotPeerStat {
+func (f *HotPeerCache) updateHotPeerStat(region *hotRegionInfo, newItem, oldItem *HotPeerStat, deltaLoads []float64, interval time.Duration, source utils.SourceKind, metadata map[uint64]*core.RegionInfo) *HotPeerStat {
 	regionStats := f.kind.RegionStats()
 
 	if source == utils.Inherit {
@@ -622,7 +627,7 @@ func (f *HotPeerCache) updateHotPeerStat(region *hotRegionInfo, newItem, oldItem
 		if newItem.inCold {
 			coldItem(newItem, oldItem)
 		} else {
-			thresholds := f.calcHotThresholds(newItem.StoreID)
+			thresholds := f.calcHotThresholdsWithMetadata(newItem.StoreID, metadata)
 			if f.isOldColdPeer(oldItem, newItem.StoreID) {
 				if newItem.isHot(thresholds) {
 					initItem(newItem, f.kind.DefaultAntiCount())

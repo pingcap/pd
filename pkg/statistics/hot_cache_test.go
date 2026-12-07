@@ -712,13 +712,15 @@ func TestReadInvalidPeerThresholdsMatchRemoval(t *testing.T) {
 	for _, testCase := range []struct {
 		validCount int
 		overlap    bool
+		standalone bool
 	}{
-		{TopNN - 1, false},
-		{TopNN, false},
-		{TopNN + 7, false},
-		{TopNN + 7, true},
+		{TopNN - 1, false, false},
+		{TopNN, false, false},
+		{TopNN + 7, false, false},
+		{TopNN + 7, true, false},
+		{TopNN + 7, false, true},
 	} {
-		t.Run(fmt.Sprintf("valid-%d/overlap-%t", testCase.validCount, testCase.overlap), func(t *testing.T) {
+		t.Run(fmt.Sprintf("valid-%d/overlap-%t/standalone-%t", testCase.validCount, testCase.overlap, testCase.standalone), func(t *testing.T) {
 			re := require.New(t)
 			validCount := testCase.validCount
 			cluster := core.NewBasicCluster()
@@ -775,9 +777,16 @@ func TestReadInvalidPeerThresholdsMatchRemoval(t *testing.T) {
 				// batch; candidates promoted behind it still need validation.
 				samples = append(samples, NewReadPeerSample(removed[len(removed)-1], make([]float64, utils.RegionStatCount)))
 			}
-			re.True(cache.CheckReadPeersAsync(1, samples, utils.StoreHeartBeatReportInterval))
+			if !testCase.standalone {
+				re.True(cache.CheckReadPeersAsync(1, samples, utils.StoreHeartBeatReportInterval))
+			}
 			result := make(chan []float64, 1)
 			re.True(cache.CheckReadAsync(func(owner *HotPeerCache) {
+				if testCase.standalone {
+					// An independent threshold rebuild must validate current roots
+					// even when no sample batch has refreshed metadata.
+					owner.thresholdsOfStore[1].updatedTime = time.Time{}
+				}
 				result <- append([]float64(nil), owner.calcHotThresholds(1)...)
 			}))
 			re.Equal(want, <-result, "retained invalid descriptors must have the same threshold effect as removal")

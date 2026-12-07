@@ -589,7 +589,7 @@ func testMetrics(ctx context.Context, re *require.Assertions, interval, byteRate
 			if oldItem == nil {
 				item = cache.updateNewHotPeerStat(newItem, loads, time.Duration(interval)*time.Second)
 			} else {
-				item = cache.updateHotPeerStat(nil, newItem, oldItem, loads, time.Duration(interval)*time.Second, utils.Direct)
+				item = cache.updateHotPeerStat(nil, newItem, oldItem, loads, time.Duration(interval)*time.Second, utils.Direct, nil)
 			}
 			cache.UpdateStat(item)
 		}
