@@ -128,8 +128,9 @@ func TestCloseWaitsForTSOConnectionsBeforeClosingDiscovery(t *testing.T) {
 
 type recoveringTSOServer struct {
 	tsopb.UnimplementedTSOServer
-	ready atomic.Bool
-	url   string
+	ready   atomic.Bool
+	logical atomic.Int64
+	url     string
 }
 
 func (s *recoveringTSOServer) FindGroupByKeyspaceID(context.Context, *tsopb.FindGroupByKeyspaceIDRequest) (*tsopb.FindGroupByKeyspaceIDResponse, error) {
@@ -143,14 +144,18 @@ func (s *recoveringTSOServer) FindGroupByKeyspaceID(context.Context, *tsopb.Find
 	}}, nil
 }
 
-func (*recoveringTSOServer) Tso(stream tsopb.TSO_TsoServer) error {
+func (s *recoveringTSOServer) Tso(stream tsopb.TSO_TsoServer) error {
 	for {
 		req, err := stream.Recv()
 		if err != nil {
 			return err
 		}
 		if err := stream.Send(&tsopb.TsoResponse{
-			Count: req.GetCount(), Timestamp: &pdpb.Timestamp{Physical: 100, Logical: int64(req.GetCount())},
+			Count: req.GetCount(),
+			Timestamp: &pdpb.Timestamp{
+				Physical: 100,
+				Logical:  s.logical.Add(int64(req.GetCount())),
+			},
 		}); err != nil {
 			return err
 		}
