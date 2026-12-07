@@ -17,18 +17,25 @@ package router
 import (
 	"context"
 	"errors"
+	"io"
 	"math"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/routerpb"
 
+	"github.com/tikv/pd/client/errs"
+	"github.com/tikv/pd/client/metrics"
 	"github.com/tikv/pd/client/opt"
 	"github.com/tikv/pd/client/pkg/batch"
 	cctx "github.com/tikv/pd/client/pkg/connectionctx"
@@ -542,4 +549,162 @@ func TestDispatcherIsolatesLeaderRetryBatch(t *testing.T) {
 	re.Equal([]uint64{2}, leaderStream.requests[0].GetIds())
 	re.Len(routerStream.requests, 1)
 	re.Equal([]uint64{3}, routerStream.requests[0].GetIds())
+}
+
+func TestProcessRequestsSendEOFStatusExtractionAndMetrics(t *testing.T) {
+	sampleCount := func(re *require.Assertions, obs prometheus.Observer) uint64 {
+		m := &dto.Metric{}
+		re.NoError(obs.(prometheus.Metric).Write(m))
+		return m.GetHistogram().GetSampleCount()
+	}
+
+	t.Run("unimplemented status after Send EOF skips failed metric", func(t *testing.T) {
+		re := require.New(t)
+		req := newTestRequest(context.Background())
+		req.id = 1
+		unimpErr := status.Error(codes.Unimplemented, "unknown method QueryRegion for service pdpb.PD")
+		stream := &queryRegionTestStream{
+			sendErr: io.EOF,
+			recvErr: unimpErr,
+		}
+		client := newQueryRegionTestClient(t, []*Request{req})
+		before := sampleCount(re, metrics.RequestFailedDurationQueryRegion)
+
+		retryRequests, err := client.processRequestsInner(stream.Send, stream.Recv, false, false)
+		re.ErrorIs(err, unimpErr)
+		re.Empty(retryRequests)
+		re.Equal(before, sampleCount(re, metrics.RequestFailedDurationQueryRegion))
+	})
+
+	t.Run("non-unimplemented status after Send EOF records failed metric", func(t *testing.T) {
+		re := require.New(t)
+		req := newTestRequest(context.Background())
+		req.id = 1
+		unavailErr := status.Error(codes.Unavailable, "transport closing")
+		stream := &queryRegionTestStream{
+			sendErr: io.EOF,
+			recvErr: unavailErr,
+		}
+		client := newQueryRegionTestClient(t, []*Request{req})
+		before := sampleCount(re, metrics.RequestFailedDurationQueryRegion)
+
+		retryRequests, err := client.processRequestsInner(stream.Send, stream.Recv, false, false)
+		re.ErrorIs(err, unavailErr)
+		re.Empty(retryRequests)
+		re.Equal(before+1, sampleCount(re, metrics.RequestFailedDurationQueryRegion))
+	})
+
+	t.Run("nil Recv error after Send EOF preserves io.EOF", func(t *testing.T) {
+		re := require.New(t)
+		req := newTestRequest(context.Background())
+		req.id = 1
+		stream := &queryRegionTestStream{
+			sendErr:  io.EOF,
+			response: &pdpb.QueryRegionResponse{Header: &pdpb.ResponseHeader{}},
+		}
+		client := newQueryRegionTestClient(t, []*Request{req})
+		before := sampleCount(re, metrics.RequestFailedDurationQueryRegion)
+
+		retryRequests, err := client.processRequestsInner(stream.Send, stream.Recv, false, false)
+		re.ErrorIs(err, io.EOF)
+		re.Empty(retryRequests)
+		re.Equal(before+1, sampleCount(re, metrics.RequestFailedDurationQueryRegion))
+	})
+}
+
+func TestDispatcherLeaderRetryDrainsWithoutReBlacklisting(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// 1. Deterministic interleaving: synthetic fast-drain from sendToPD followed by
+	// concurrent clearUnsupported(leaderURL) before handleProcessRequestError must
+	// not re-blacklist the recovered leader.
+	req := newTestRequest(ctx)
+	req.id = 9
+	drainClient := newQueryRegionTestClient(t, []*Request{req})
+	drainClient.ctx = ctx
+	drainClient.conCtxMgr = cctx.NewManager[pdpb.PD_QueryRegionClient]()
+	drainClient.msConCtxMgr = cctx.NewManager[routerpb.Router_QueryRegionClient]()
+	drainClient.leaderURL.Store(queryRegionTestLeaderURL)
+	re.True(drainClient.markUnsupported(queryRegionTestLeaderURL))
+	re.False(drainClient.available())
+
+	processFn, streamURL, retry := drainClient.sendToPD(ctx, true)
+	re.False(retry)
+	re.Empty(streamURL)
+
+	// Simulate connectionDaemon probing and clearing unsupported state concurrently.
+	re.True(drainClient.clearUnsupported(queryRegionTestLeaderURL))
+	re.True(drainClient.available())
+
+	_, err := processFn()
+	re.True(errs.IsUnimplemented(err))
+	re.True(drainClient.handleProcessRequestError(ctx, streamURL, false, err))
+	re.True(drainClient.available())
+	re.False(drainClient.isUnsupported(queryRegionTestLeaderURL))
+	re.True(errs.IsUnimplemented(<-req.done))
+
+	// 2. Follower cache miss routed to leaderRetryCh immediately completes with
+	// Unimplemented when the leader is marked unsupported, without waiting for timeout.
+	option := opt.NewOption()
+	option.Timeout = 3 * time.Second
+	option.SetEnableFollowerHandle(true)
+	client := &Cli{
+		ctx:             ctx,
+		cancel:          cancel,
+		option:          option,
+		svcDiscovery:    sd.NewMockServiceDiscovery(nil, nil),
+		conCtxMgr:       cctx.NewManager[pdpb.PD_QueryRegionClient](),
+		msConCtxMgr:     cctx.NewManager[routerpb.Router_QueryRegionClient](),
+		requestCh:       make(chan *Request, 2),
+		batchController: batch.NewController[*Request](2, requestFinisher(nil, nil), nil),
+	}
+	client.leaderURL.Store(queryRegionTestLeaderURL)
+
+	followerHit := newTestRequest(ctx, opt.WithAllowFollowerHandle())
+	followerHit.id = 1
+	followerMiss := newTestRequest(ctx, opt.WithAllowFollowerHandle())
+	followerMiss.id = 2
+
+	followerStream := &queryRegionTestStream{
+		response: &pdpb.QueryRegionResponse{
+			Header: &pdpb.ResponseHeader{},
+			RegionsById: map[uint64]*pdpb.RegionResponse{
+				1: newMockRegionResponse(1),
+				2: nil,
+			},
+		},
+		beforeRecv: func() {
+			re.True(client.markUnsupported(queryRegionTestLeaderURL))
+		},
+	}
+	followerCtx, followerCancel := context.WithCancel(ctx)
+	re.True(client.conCtxMgr.Store(followerCtx, followerCancel, "follower", followerStream))
+
+	client.requestCh <- followerHit
+	client.requestCh <- followerMiss
+	client.wg.Add(1)
+	go client.dispatcher()
+	t.Cleanup(func() {
+		cancel()
+		client.wg.Wait()
+		client.conCtxMgr.ReleaseAll()
+	})
+
+	start := time.Now()
+	select {
+	case doneErr := <-followerHit.done:
+		re.NoError(doneErr)
+		re.Equal(uint64(1), followerHit.region.Meta.GetId())
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for follower cache hit")
+	}
+	select {
+	case doneErr := <-followerMiss.done:
+		re.True(errs.IsUnimplemented(doneErr))
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for leaderRetryCh unsupported drain")
+	}
+	re.Less(time.Since(start), 500*time.Millisecond)
 }

@@ -173,8 +173,12 @@ type serviceModeKeeper struct {
 func (k *serviceModeKeeper) close() {
 	k.Lock()
 	defer k.Unlock()
-	// Stop TSO connection updates before closing the discovery's connections.
+	// Stop TSO and router connection updates before closing the discovery's connections.
 	k.tsoClient.Close()
+	if k.routerClient != nil {
+		k.routerClient.Close()
+		k.routerClient = nil
+	}
 	if k.tsoSvcDiscovery != nil {
 		k.tsoSvcDiscovery.Close()
 		k.tsoSvcDiscovery = nil
@@ -748,7 +752,10 @@ func (c *client) GetRegion(ctx context.Context, key []byte, opts ...opt.GetRegio
 	defer cancel()
 
 	if routerClient := c.getRouterClient(); routerClient != nil {
-		return routerClient.GetRegion(ctx, key, opts...)
+		region, err := routerClient.GetRegion(ctx, key, opts...)
+		if !errs.IsUnimplemented(err) {
+			return region, err
+		}
 	}
 	option := &opt.GetRegionOp{}
 	for _, opt := range opts {
@@ -800,7 +807,10 @@ func (c *client) GetPrevRegion(ctx context.Context, key []byte, opts ...opt.GetR
 	defer cancel()
 
 	if routerClient := c.getRouterClient(); routerClient != nil {
-		return routerClient.GetPrevRegion(ctx, key, opts...)
+		region, err := routerClient.GetPrevRegion(ctx, key, opts...)
+		if !errs.IsUnimplemented(err) {
+			return region, err
+		}
 	}
 
 	option := &opt.GetRegionOp{}
@@ -851,7 +861,10 @@ func (c *client) GetRegionByID(ctx context.Context, regionID uint64, opts ...opt
 	defer cancel()
 
 	if routerClient := c.getRouterClient(); routerClient != nil {
-		return routerClient.GetRegionByID(ctx, regionID, opts...)
+		region, err := routerClient.GetRegionByID(ctx, regionID, opts...)
+		if !errs.IsUnimplemented(err) {
+			return region, err
+		}
 	}
 
 	option := &opt.GetRegionOp{}

@@ -22,6 +22,7 @@ import (
 
 	"github.com/pingcap/errors"
 
+	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/metrics"
 	"github.com/tikv/pd/client/opt"
 )
@@ -68,6 +69,9 @@ func (req *Request) wait() (*Region, error) {
 		defer trace.StartRegion(req.requestCtx, "pdclient.regionReqDone").End()
 		now := time.Now()
 		if err != nil {
+			if errs.IsUnimplemented(err) {
+				return nil, err
+			}
 			metrics.CmdFailedDurationQueryRegionWait.Observe(now.Sub(start).Seconds())
 			metrics.CmdFailedDurationQueryRegion.Observe(now.Sub(req.start).Seconds())
 			return nil, errors.WithStack(err)
@@ -84,6 +88,9 @@ func (req *Request) wait() (*Region, error) {
 
 // GetRegion implements the Client interface.
 func (c *Cli) GetRegion(ctx context.Context, key []byte, opts ...opt.GetRegionOption) (*Region, error) {
+	if !c.available() {
+		return nil, errQueryRegionUnimplemented
+	}
 	req := c.newRequest(ctx, opts...)
 	// handle nil key as empty key
 	if key == nil {
@@ -97,6 +104,9 @@ func (c *Cli) GetRegion(ctx context.Context, key []byte, opts ...opt.GetRegionOp
 
 // GetPrevRegion implements the Client interface.
 func (c *Cli) GetPrevRegion(ctx context.Context, key []byte, opts ...opt.GetRegionOption) (*Region, error) {
+	if !c.available() {
+		return nil, errQueryRegionUnimplemented
+	}
 	req := c.newRequest(ctx, opts...)
 	// handle nil key as empty key
 	if key == nil {
@@ -110,6 +120,9 @@ func (c *Cli) GetPrevRegion(ctx context.Context, key []byte, opts ...opt.GetRegi
 
 // GetRegionByID implements the Client interface.
 func (c *Cli) GetRegionByID(ctx context.Context, regionID uint64, opts ...opt.GetRegionOption) (*Region, error) {
+	if !c.available() {
+		return nil, errQueryRegionUnimplemented
+	}
 	req := c.newRequest(ctx, opts...)
 	req.id = regionID
 
