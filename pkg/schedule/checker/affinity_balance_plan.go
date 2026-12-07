@@ -18,6 +18,8 @@ import (
 	"cmp"
 	"context"
 	"maps"
+	"math"
+	"math/bits"
 	"slices"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
@@ -57,6 +59,7 @@ type balanceSearch struct {
 	retry        bool
 	budget       int
 	leaderBudget int
+	scanOffset   uint64
 	storeAction  func(balanceStoreAction) balanceStatus
 }
 
@@ -66,6 +69,7 @@ func (c *AffinityChecker) planBalanceTargets(ctx context.Context, snapshot *affi
 		load:        affinity.BalanceCounts{Voter: make(map[uint64]int), Leader: make(map[uint64]int)},
 		global:      affinity.BalanceCounts{Voter: maps.Clone(snapshot.Counts.Voter), Leader: maps.Clone(snapshot.Counts.Leader)},
 		storeAction: c.balanceStoreActionChecker(),
+		scanOffset:  c.balanceScanOffset.Load(),
 	}
 	// Fixed and unready groups contribute to the load. Only the load from other
 	// tables is used to break ties.
@@ -108,7 +112,11 @@ func (c *AffinityChecker) planBalanceTargets(ctx context.Context, snapshot *affi
 			targets = append(targets, &group.target)
 		}
 	}
-	return targets, p.retry || p.budget <= 0 || p.leaderBudget <= 0
+	retry = p.retry || p.budget <= 0
+	if retry {
+		c.balanceScanOffset.Add(1)
+	}
+	return targets, retry
 }
 
 func (p *balanceSearch) available() bool {
@@ -131,12 +139,27 @@ func sortBalanceStores(stores []uint64, table, global map[uint64]int) {
 	})
 }
 
+// balanceScanStart spreads retry starts across the slice, even when retries
+// from other tables advance the shared offset between this table's rounds.
+func balanceScanStart(offset uint64, size int) int {
+	const stride = 0x9e3779b97f4a7c15 // 2^64 times the fractional part of the golden ratio.
+	start, _ := bits.Mul64(offset*stride, uint64(size))
+	return int(start)
+}
+
 func (p *balanceSearch) smoothVoters() bool {
+	if len(p.stores) == 0 {
+		return false
+	}
 	sortBalanceStores(p.stores, p.load.Voter, p.global.Voter)
+	minLoad := p.load.Voter[p.stores[0]]
 	sources := make(map[uint64][]*balancePartition)
 	var ids []uint64
 	for _, group := range p.groups {
 		for _, id := range group.target.VoterStoreIDs {
+			if p.load.Voter[id]-minLoad < 2 {
+				continue
+			}
 			if _, ok := sources[id]; !ok {
 				ids = append(ids, id)
 			}
@@ -144,24 +167,24 @@ func (p *balanceSearch) smoothVoters() bool {
 		}
 	}
 	sortBalanceStores(ids, p.load.Voter, p.global.Voter)
-	// Reserve fit checks for other sources when placement pins this source.
-	maxUnproductiveChecks := max(maxFitBudget/max(len(ids), 2), 32_000)
-	for _, source := range slices.Backward(ids) {
+	deferred := false
+	for i, source := range slices.Backward(ids) {
+		// Reserve fit checks for the remaining sources until this one moves a voter.
+		reserve := p.budget - max(p.budget/(i+1), 1)
 		moved := 0
-		startBudget := p.budget
+		partitions := sources[source]
+		start := balanceScanStart(p.scanOffset, len(partitions))
 	groups:
-		for _, group := range sources[source] {
+		for j := range partitions {
 			if !p.available() {
 				return moved > 0
 			}
-			if moved == 0 && startBudget-p.budget >= maxUnproductiveChecks {
+			if p.load.Voter[source]-p.load.Voter[p.stores[0]] < 2 || p.budget <= reserve {
 				break
 			}
-			if len(p.stores) == 0 || p.load.Voter[source]-p.load.Voter[p.stores[0]] < 2 {
-				break
-			}
+			group := partitions[(start+j)%len(partitions)]
 			for _, dest := range p.candidateStores(group) {
-				if moved == 0 && startBudget-p.budget >= maxUnproductiveChecks {
+				if p.budget <= reserve {
 					break groups
 				}
 				if p.load.Voter[source]-p.load.Voter[dest] < 2 {
@@ -170,8 +193,9 @@ func (p *balanceSearch) smoothVoters() bool {
 				if !p.available() {
 					return moved > 0
 				}
-				if p.moveVoter(group, source, dest) {
+				if p.moveVoter(group, source, dest, reserve) {
 					// Reuse the source's group list before ranking sources again.
+					reserve = 0
 					moved++
 					if moved == maxSingleMovesPerSource {
 						return true
@@ -184,7 +208,9 @@ func (p *balanceSearch) smoothVoters() bool {
 		if moved > 0 {
 			return true
 		}
+		deferred = deferred || reserve > 0 && p.budget == reserve
 	}
+	p.retry = p.retry || deferred
 	return false
 }
 
@@ -209,7 +235,9 @@ func (p *balanceSearch) candidateStores(group *balancePartition) []uint64 {
 	return candidates
 }
 
-func (p *balanceSearch) moveVoter(group *balancePartition, source, dest uint64) bool {
+func (p *balanceSearch) moveVoter(group *balancePartition, source, dest uint64, reserve int) bool {
+	budget := p.budget - reserve
+	defer func() { p.budget = budget + reserve }()
 	voters := slices.Clone(group.target.VoterStoreIDs)
 	voters[slices.Index(voters, source)] = dest
 	leaders := slices.Clone(voters)
@@ -221,11 +249,11 @@ func (p *balanceSearch) moveVoter(group *balancePartition, source, dest uint64) 
 	target := group.target
 	target.VoterStoreIDs = voters
 	for _, leader := range leaders {
-		if !p.available() {
+		if budget <= 0 || p.ctx.Err() != nil {
 			return false
 		}
 		target.LeaderStoreID = leader
-		if !p.valid(group, &target, &p.budget) {
+		if !p.valid(group, &target, &budget) {
 			continue
 		}
 		p.load.Voter[source]--
@@ -261,34 +289,51 @@ func (p *balanceSearch) valid(group *balancePartition, target *affinity.Group, b
 
 func (p *balanceSearch) balanceLeaders() {
 	p.leaderBudget = maxLeaderFitBudget
-enumerate:
+	candidates := make(map[uint64]struct{})
 	for _, group := range p.groups {
 		for _, leader := range group.target.VoterStoreIDs {
-			if !p.leaderAvailable() {
-				break enumerate
-			}
-			if leader != group.target.LeaderStoreID {
-				target := group.target
-				target.LeaderStoreID = leader
-				if !p.valid(group, &target, &p.leaderBudget) {
-					continue
-				}
-			}
-			group.leaders = append(group.leaders, leader)
+			candidates[leader] = struct{}{}
 		}
 	}
 	pathBudget := maxLeaderFitBudget
 	for pathBudget > 0 && p.ctx.Err() == nil {
-		if !p.augmentLeaderPath(&pathBudget) {
+		minLoad, maxLoad := math.MaxInt, 0
+		for id := range candidates {
+			minLoad = min(minLoad, p.load.Leader[id])
+			maxLoad = max(maxLoad, p.load.Leader[id])
+		}
+		if maxLoad-minLoad < 2 || !p.augmentLeaderPath(&pathBudget, minLoad) {
 			break
 		}
 	}
-	p.retry = p.retry || pathBudget == 0
+	p.retry = p.retry || pathBudget == 0 || p.leaderBudget == 0
+}
+
+func (p *balanceSearch) leaderCandidates(group *balancePartition) []uint64 {
+	if group.leaders == nil {
+		// Keep the current leader so visiting even a pinned group uses path budget.
+		group.leaders = []uint64{group.target.LeaderStoreID}
+		target := group.target
+		for _, leader := range target.VoterStoreIDs {
+			if !p.leaderAvailable() {
+				break
+			}
+			if leader == group.target.LeaderStoreID {
+				continue
+			}
+			target.LeaderStoreID = leader
+			if p.valid(group, &target, &p.leaderBudget) {
+				group.leaders = append(group.leaders, leader)
+			}
+		}
+	}
+	sortBalanceStores(group.leaders, p.load.Leader, p.global.Leader)
+	return group.leaders
 }
 
 // augmentLeaderPath finds a shortest chain of legal transfers. Intermediate
 // stores gain and lose one leader each, so only the endpoint loads change.
-func (p *balanceSearch) augmentLeaderPath(pathBudget *int) bool {
+func (p *balanceSearch) augmentLeaderPath(pathBudget *int, minLoad int) bool {
 	edges := make(map[uint64][]*balancePartition)
 	var sources []uint64
 	for _, group := range p.groups {
@@ -297,12 +342,14 @@ func (p *balanceSearch) augmentLeaderPath(pathBudget *int) bool {
 			sources = append(sources, from)
 		}
 		edges[from] = append(edges[from], group)
-		sortBalanceStores(group.leaders, p.load.Leader, p.global.Leader)
 	}
 	sortBalanceStores(sources, p.load.Leader, p.global.Leader)
 	// A later source has no greater load than the source that first reached it.
 	visited := make(map[uint64]struct{})
 	for _, source := range slices.Backward(sources) {
+		if p.load.Leader[source]-minLoad < 2 {
+			break
+		}
 		if _, seen := visited[source]; seen {
 			continue
 		}
@@ -310,8 +357,14 @@ func (p *balanceSearch) augmentLeaderPath(pathBudget *int) bool {
 		queue := []uint64{source}
 		prev := map[uint64]*balancePartition{source: nil}
 		for i := 0; i < len(queue); i++ {
-			for _, group := range edges[queue[i]] {
-				for _, dest := range group.leaders {
+			partitions := edges[queue[i]]
+			start := balanceScanStart(p.scanOffset, len(partitions))
+			for j := range partitions {
+				group := partitions[(start+j)%len(partitions)]
+				if *pathBudget == 0 || p.ctx.Err() != nil || group.leaders == nil && p.leaderBudget == 0 {
+					return false
+				}
+				for _, dest := range p.leaderCandidates(group) {
 					if *pathBudget <= 0 || p.ctx.Err() != nil {
 						return false
 					}

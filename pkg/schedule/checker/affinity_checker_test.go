@@ -2510,6 +2510,35 @@ func TestAffinityTargetStoreConditions(t *testing.T) {
 	}
 }
 
+func TestAffinityPreparingVoterTarget(t *testing.T) {
+	re := require.New(t)
+	f := newAffinityBalanceTest(t, 4)
+	id := f.seed("100", 1, 1)[0]
+	f.policy(affinity.BalancePolicyAuto, id)
+	_, err := f.affinityManager.UpdateAffinityGroupPeers(id, 1, []uint64{1, 2, 4})
+	re.NoError(err)
+	region, group := f.GetRegion(1), f.affinityManager.GetAffinityGroupState(id)
+	re.True(group.AffinitySchedulingAllowed)
+	f.PutStore(f.GetStore(4).Clone(core.SetNodeState(metapb.NodeState_Preparing)))
+
+	re.Equal(balanceAllowed, f.balanceStoreActionStatus(4, false, false))
+	status, specialUseOnly := f.affinityTargetStoreStatus(region, group)
+	re.Equal(balanceAllowed, status)
+	re.False(specialUseOnly)
+	re.Len(f.Check(region), 1)
+
+	f.blockStore(4, "special use")
+	re.True(f.GetStore(4).IsPreparing())
+	re.Equal(balanceTemporarilyBlocked, f.balanceStoreActionStatus(4, false, false))
+	status, specialUseOnly = f.affinityTargetStoreStatus(region, group)
+	re.Equal(balanceTemporarilyBlocked, status)
+	re.False(specialUseOnly)
+	before := promtestutil.ToFloat64(affinityCheckerTargetStoreBlockedCounter)
+	re.Empty(f.Check(region))
+	re.Equal(before+1, promtestutil.ToFloat64(affinityCheckerTargetStoreBlockedCounter))
+	re.Equal(group, f.affinityManager.GetAffinityGroupState(id))
+}
+
 func TestAffinityCheckConvergesDifferentLeadersOnSameVoters(t *testing.T) {
 	re := require.New(t)
 	f := newAffinityBalanceTestWithFastStoreScan(t, 4, "a", "b", "a", "c")

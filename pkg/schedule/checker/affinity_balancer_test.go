@@ -316,7 +316,7 @@ func TestAffinityBalanceLeaderBudget(t *testing.T) {
 	// The improving edge is just beyond the path budget.
 	re := require.New(t)
 	p := balanceSearch{ctx: t.Context(), leaderBudget: maxLeaderFitBudget}
-	group := &balancePartition{target: affinity.Group{LeaderStoreID: 1}, leaders: []uint64{2}}
+	group := &balancePartition{target: affinity.Group{LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2}}, leaders: []uint64{2}}
 	p.groups = []*balancePartition{
 		{target: affinity.Group{LeaderStoreID: 1}, leaders: slices.Repeat([]uint64{1}, maxLeaderFitBudget)},
 		group,
@@ -324,8 +324,10 @@ func TestAffinityBalanceLeaderBudget(t *testing.T) {
 	p.load.Leader = map[uint64]int{1: 2}
 	pathBudget := maxLeaderFitBudget
 	re.Equal(60_000, pathBudget)
-	re.False(p.augmentLeaderPath(&pathBudget))
+	re.False(p.augmentLeaderPath(&pathBudget, 0))
 	re.Zero(pathBudget)
+	p.balanceLeaders()
+	re.True(p.retry)
 	re.Equal(maxLeaderFitBudget, p.leaderBudget)
 	re.Equal(uint64(1), group.target.LeaderStoreID)
 
@@ -339,11 +341,11 @@ func TestAffinityBalanceLeaderBudget(t *testing.T) {
 			{target: affinity.Group{LeaderStoreID: 3}, leaders: []uint64{4}},
 		}
 		pathBudget := 3
-		re.True(p.augmentLeaderPath(&pathBudget))
+		re.True(p.augmentLeaderPath(&pathBudget, 0))
 		re.Equal(map[uint64]int{1: 3, 2: 3, 3: 1, 4: 1}, p.load.Leader)
 		re.Equal(uint64(4), p.groups[2].target.LeaderStoreID)
 	})
-	t.Run("8192 seven-voter partitions", func(t *testing.T) {
+	t.Run("8192 seven-voter partitions with suffix skew", func(t *testing.T) {
 		re := require.New(t)
 		f := newAffinityBalanceTestWithFastStoreScan(t, 7)
 		rule := f.ruleManager.GetRule(placement.DefaultGroupID, placement.DefaultRuleID)
@@ -351,16 +353,100 @@ func TestAffinityBalanceLeaderBudget(t *testing.T) {
 		f.setRules(rule)
 		voters := []uint64{1, 2, 3, 4, 5, 6, 7}
 		leaders := slices.Repeat([]uint64{1}, 8192)
-		// Keep the same enumeration cost with only a few improving paths.
-		for i := len(voters); i < len(leaders); i++ {
-			leaders[i] = voters[i%len(voters)]
+		for i := range leaders[:5000] {
+			leaders[i] = voters[1+i%6]
 		}
-		ids := f.seedRegions("100", 1, 1, voters, leaders...)
+		ids := f.seedPartitions("100", 200000, 1, 2, voters, leaders...)
+		// Change the second Region's peer order so each group has two fits.
+		for i := range leaders {
+			region := f.GetRegion(uint64(2*i + 2))
+			peers := region.GetPeers()
+			ids := make([]uint64, len(peers))
+			for j := range ids {
+				ids[j] = peers[len(peers)-1-j].GetId()
+			}
+			f.PutRegion(region.Clone(core.WithNewPeerIDs(ids...), core.WithReplaceLeaderStore(leaders[i])))
+		}
 		f.waitForStoreScan(ids[0])
-		before := f.affinityManager.GetBalanceCounts().Leader[1]
-		re.True(f.step())
-		re.Less(f.affinityManager.GetBalanceCounts().Leader[1], before)
+		snapshot := f.snapshot()
+		re.Equal(3192, snapshot.Counts.Leader[1])
+		for _, group := range snapshot.Groups {
+			fits, status := f.balanceRegionFits(t.Context(), group, snapshot.Ranges[group.ID])
+			re.Equal(balanceAllowed, status)
+			re.Len(fits, 2)
+		}
+		targets, retry := f.planBalanceTargets(t.Context(), snapshot)
+		re.False(retry)
+		re.NotEmpty(targets)
+		for _, target := range targets {
+			original := snapshot.Group(target.ID)
+			re.Equal(voters, target.VoterStoreIDs)
+			snapshot.Counts.Leader[original.LeaderStoreID]--
+			snapshot.Counts.Leader[target.LeaderStoreID]++
+		}
+		for _, id := range voters {
+			re.GreaterOrEqual(snapshot.Counts.Leader[id], 1170)
+			re.LessOrEqual(snapshot.Counts.Leader[id], 1171)
+		}
 	})
+	t.Run("8192 nine-voter partitions with pinned prefix", func(t *testing.T) {
+		re := require.New(t)
+		f := newAffinityBalanceTestWithFastStoreScan(t, 9)
+		f.SetStoreLabel(1, map[string]string{"region": "east"})
+		rule := f.ruleManager.GetRule(placement.DefaultGroupID, placement.DefaultRuleID)
+		rule.Count = 9
+		f.setRules(rule)
+		voters := []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9}
+		ids := f.seedPartitions("100", 200000, 1, 1, voters, slices.Repeat([]uint64{1}, 8192)...)
+		last := balanceTestGroupID(balanceTestTable + "_p208191")
+		end := hex.EncodeToString(f.GetRegion(8192).GetStartKey())
+		f.setRules(
+			&placement.Rule{ID: "east-leader", Index: 1, Override: true, EndKeyHex: end, Role: placement.Leader, Count: 1,
+				LabelConstraints: []placement.LabelConstraint{{Key: "region", Op: placement.In, Values: []string{"east"}}}},
+			&placement.Rule{ID: "voters", Index: 2, EndKeyHex: end, Role: placement.Voter, Count: 8},
+		)
+		f.waitForStoreScan(ids[0])
+		snapshot := f.snapshot()
+		re.Len(snapshot.Groups, 8192)
+		re.Equal(last, snapshot.Groups[8191].ID)
+		re.Equal(8192, snapshot.Counts.Leader[1])
+		re.Zero(snapshot.Counts.Leader[2])
+		targets, retry := f.planBalanceTargets(t.Context(), snapshot)
+		re.True(retry)
+		re.Empty(targets)
+		re.True(f.step())
+		re.Equal(uint64(2), f.snapshot().Group(last).LeaderStoreID)
+		re.Equal(map[uint64]int{1: 8191, 2: 1}, f.affinityManager.GetBalanceCounts().Leader)
+	})
+}
+
+func TestAffinityBalanceVoterBudget(t *testing.T) {
+	re := require.New(t)
+	f := newAffinityBalanceTest(t, 3)
+	f.SetStoreLabel(1, map[string]string{"region": "primary"})
+	f.setRules(
+		&placement.Rule{ID: "leader", Index: 1, Override: true, Role: placement.Leader, Count: 1,
+			LabelConstraints: []placement.LabelConstraint{{Key: "region", Op: placement.In, Values: []string{"primary"}}}},
+		&placement.Rule{ID: "voter", Index: 2, Role: placement.Voter, Count: 1},
+	)
+	region := f.MockRegionInfo(1, 1, []uint64{2}, nil, nil)
+	fit := f.ruleManager.FitRegionWithoutCache(f.Cluster, region)
+	re.True(fit.IsSatisfied())
+	group := affinity.Group{LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2}}
+	partition := &balancePartition{
+		original: &affinity.GroupState{Group: group}, target: group,
+		regions: []balanceRegionFit{{region: region, fit: fit}},
+	}
+	p := balanceSearch{
+		checker: f.AffinityChecker, ctx: t.Context(), budget: 2,
+		load:   affinity.BalanceCounts{Voter: map[uint64]int{1: 4, 2: 3}, Leader: map[uint64]int{1: 4}},
+		stores: []uint64{1, 2, 3}, groups: []*balancePartition{partition},
+		storeAction: f.balanceStoreActionChecker(),
+	}
+	// Store 1 cannot move. Its share leaves one check for store 2.
+	re.True(p.smoothVoters())
+	re.Equal([]uint64{1, 3}, partition.target.VoterStoreIDs)
+	re.Zero(p.budget)
 }
 
 func TestAffinityBalanceSQLPlacement(t *testing.T) {

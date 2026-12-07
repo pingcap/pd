@@ -167,7 +167,7 @@ func (c *AffinityChecker) affinityStoreActionStatus(id uint64, leader, source bo
 }
 
 // checkBalanceStoreAction classifies a store for a proposed affinity move.
-func (c *AffinityChecker) checkBalanceStoreAction(storeID uint64, leader, source, checkPeerLimit bool) (balanceStatus, bool) {
+func (c *AffinityChecker) checkBalanceStoreAction(storeID uint64, leader, source, forBalancePlan bool) (balanceStatus, bool) {
 	store := c.cluster.GetStore(storeID)
 	if store == nil || (!source && (!store.IsUp() || !store.IsTiKV())) {
 		return balanceRejected, false
@@ -185,7 +185,7 @@ func (c *AffinityChecker) checkBalanceStoreAction(storeID uint64, leader, source
 		result := state.Target(cfg, store)
 		// Operator admission handles AddPeer limits for Region execution.
 		// Check pressure explicitly when the filter stops at that limit.
-		if !checkPeerLimit && result.StatusCode == plan.StatusStoreAddLimitThrottled {
+		if !forBalancePlan && result.StatusCode == plan.StatusStoreAddLimitThrottled {
 			return uint64(store.GetSendingSnapCount()) <= cfg.GetMaxSnapshotCount() &&
 				uint64(store.GetReceivingSnapCount()) <= cfg.GetMaxSnapshotCount() &&
 				(cfg.GetMaxPendingPeerCount() == 0 || store.GetPendingPeerCount() <= int(cfg.GetMaxPendingPeerCount()))
@@ -193,17 +193,18 @@ func (c *AffinityChecker) checkBalanceStoreAction(storeID uint64, leader, source
 		return result.IsOK()
 	}
 	specialUse := newVoter && !filter.NewSpecialUseFilter(c.Name()).Target(cfg, store).IsOK()
+	preparingSpecialUse := specialUse && store.IsPreparing()
 	if allowed() {
-		if !checkPeerLimit || !specialUse {
-			return balanceAllowed, specialUse
-		}
-		if store.IsPreparing() {
+		if preparingSpecialUse {
 			return balanceTemporarilyBlocked, false
+		}
+		if !forBalancePlan || !specialUse {
+			return balanceAllowed, specialUse
 		}
 		return balanceRejected, true
 	}
 	state.AllowTemporaryStates = true
-	if (!specialUse || (checkPeerLimit && store.IsPreparing())) && allowed() {
+	if (!specialUse || preparingSpecialUse) && allowed() {
 		return balanceTemporarilyBlocked, false
 	}
 	return balanceRejected, false
