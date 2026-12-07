@@ -14,7 +14,12 @@
 
 package metrics
 
-import "github.com/prometheus/client_golang/prometheus"
+import (
+	"maps"
+	"sync"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
 
 const (
 	namespace              = "resource_manager_client"
@@ -30,6 +35,8 @@ const (
 	typeLabel      = "type"
 	directionLabel = "direction"
 )
+
+var registerOnce sync.Once
 
 var (
 	// ResourceGroupStatusGauge comments placeholder
@@ -358,8 +365,10 @@ func initMetrics(constLabels prometheus.Labels) {
 		}, []string{newResourceGroupNameLabel})
 }
 
-// InitAndRegisterMetrics initializes and register metrics.
+// InitAndRegisterMetrics registers the process-wide resource group metrics once
+// using the constant labels from the first call.
 func InitAndRegisterMetrics(constLabels prometheus.Labels) {
+<<<<<<< HEAD
 	initMetrics(constLabels)
 	prometheus.MustRegister(ResourceGroupStatusGauge)
 	prometheus.MustRegister(SuccessfulRequestDuration)
@@ -388,4 +397,33 @@ func InitAndRegisterMetrics(constLabels prometheus.Labels) {
 	prometheus.MustRegister(PagingPrechargeBytesCounter)
 	prometheus.MustRegister(PagingActualBytesCounter)
 	prometheus.MustRegister(PagingPredictionResidualBytes)
+=======
+	registerOnce.Do(func() {
+		if _, ok := constLabels["le"]; ok {
+			panic(`"le" is not allowed as label name in histograms`)
+		}
+		reg := prometheus.DefaultRegisterer
+		if len(constLabels) > 0 {
+			reg = prometheus.WrapRegistererWith(maps.Clone(constLabels), reg)
+		}
+		reg.MustRegister(
+			ResourceGroupStatusGauge,
+			SuccessfulRequestDuration,
+			FailedRequestCounter,
+			FailedLimitReserveDuration,
+			GroupRunningKVRequestCounter,
+			RequestRetryCounter,
+			TokenRequestDuration,
+			ResourceGroupTokenRequestCounter,
+			LowTokenRequestNotifyCounter,
+			TokenConsumedHistogram,
+			RequestSourceRUCounter,
+			CopReadPrechargeCounter,
+			CopReadNoPrechargeCounter,
+			PagingPrechargeBytesCounter,
+			PagingActualBytesCounter,
+			PagingPredictionResidualBytes,
+		)
+	})
+>>>>>>> fdb7f7a63f (client/metrics: initialize collectors once to fix init data races (#11718))
 }
