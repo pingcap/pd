@@ -137,12 +137,26 @@ func TestCloseWaitsForTSOConnectionsBeforeClosingDiscovery(t *testing.T) {
 
 type recoveringTSOServer struct {
 	tsopb.UnimplementedTSOServer
-	ready   atomic.Bool
-	logical atomic.Int64
-	url     string
+	ready     atomic.Bool
+	logical   atomic.Int64
+	url       string
+	findGroup atomic.Pointer[findGroupPause]
 }
 
-func (s *recoveringTSOServer) FindGroupByKeyspaceID(context.Context, *tsopb.FindGroupByKeyspaceIDRequest) (*tsopb.FindGroupByKeyspaceIDResponse, error) {
+type findGroupPause struct {
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (s *recoveringTSOServer) FindGroupByKeyspaceID(ctx context.Context, _ *tsopb.FindGroupByKeyspaceIDRequest) (*tsopb.FindGroupByKeyspaceIDResponse, error) {
+	if pause := s.findGroup.Swap(nil); pause != nil {
+		close(pause.started)
+		select {
+		case <-pause.resume:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if !s.ready.Load() {
 		return &tsopb.FindGroupByKeyspaceIDResponse{Header: &tsopb.ResponseHeader{
 			Error: &tsopb.Error{Message: "TSO temporarily unavailable"},
@@ -173,8 +187,10 @@ func (s *recoveringTSOServer) Tso(stream tsopb.TSO_TsoServer) error {
 
 type apiModeMembersServer struct {
 	testMembersServer
-	tsoURL string
-	pdMode atomic.Bool
+	tsoURL           string
+	pdMode           atomic.Bool
+	minTSUnavailable atomic.Bool
+	logical          atomic.Int64
 }
 
 func (s *apiModeMembersServer) GetMembers(ctx context.Context, req *pdpb.GetMembersRequest) (*pdpb.GetMembersResponse, error) {
@@ -193,7 +209,34 @@ func (s *apiModeMembersServer) GetClusterInfo(context.Context, *pdpb.GetClusterI
 	}, nil
 }
 
-func newServiceModeTestClient(t *testing.T, opts ...opt.ClientOption) (Client, *apiModeMembersServer, *recoveringTSOServer) {
+func (s *apiModeMembersServer) GetMinTS(context.Context, *pdpb.GetMinTSRequest) (*pdpb.GetMinTSResponse, error) {
+	if s.minTSUnavailable.Load() {
+		return &pdpb.GetMinTSResponse{Header: &pdpb.ResponseHeader{
+			Error: &pdpb.Error{Message: "TSO group unavailable"},
+		}}, nil
+	}
+	return &pdpb.GetMinTSResponse{Timestamp: &pdpb.Timestamp{Physical: 90}}, nil
+}
+
+func (s *apiModeMembersServer) Tso(stream pdpb.PD_TsoServer) error {
+	for {
+		req, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		if err := stream.Send(&pdpb.TsoResponse{
+			Count: req.GetCount(),
+			Timestamp: &pdpb.Timestamp{
+				Physical: 100,
+				Logical:  s.logical.Add(int64(req.GetCount())),
+			},
+		}); err != nil {
+			return err
+		}
+	}
+}
+
+func newServiceModeTestClient(t *testing.T, startInPDMode bool, opts ...opt.ClientOption) (Client, *apiModeMembersServer, *recoveringTSOServer) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -203,6 +246,7 @@ func newServiceModeTestClient(t *testing.T, opts ...opt.ClientOption) (Client, *
 	tsoServer := &recoveringTSOServer{url: url}
 	tsopb.RegisterTSOServer(server, tsoServer)
 	pdServer := &apiModeMembersServer{tsoURL: url}
+	pdServer.pdMode.Store(startInPDMode)
 	pdServer.leader.Store(&pdpb.Member{MemberId: 1, ClientUrls: []string{url}})
 	pdpb.RegisterPDServer(server, pdServer)
 	go func() { _ = server.Serve(listener) }()
@@ -215,9 +259,12 @@ func newServiceModeTestClient(t *testing.T, opts ...opt.ClientOption) (Client, *
 }
 
 func TestInitialTSODiscoveryRetriesWhileAPIServiceModePersists(t *testing.T) {
-	cli, pdServer, tsoServer := newServiceModeTestClient(t)
+	cli, pdServer, tsoServer := newServiceModeTestClient(t, false)
 	_, _, err := cli.GetTS(t.Context())
 	require.ErrorContains(t, err, "tso client is nil")
+	physical, _, err := cli.GetMinTS(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 90, physical)
 	inner := cli.(*client).inner
 	rm := inner.getResourceManagerDiscovery()
 	require.NotNil(t, rm)
@@ -243,11 +290,14 @@ func TestInitialTSODiscoveryRetriesWhileAPIServiceModePersists(t *testing.T) {
 }
 
 func TestTSOProxyKeepsClientAcrossServiceModes(t *testing.T) {
-	cli, pdServer, _ := newServiceModeTestClient(t, opt.WithTSOServerProxyOption(true))
+	cli, pdServer, _ := newServiceModeTestClient(t, false, opt.WithTSOServerProxyOption(true))
 	inner := cli.(*client).inner
 	proxy := inner.getTSOClient()
 	require.NotNil(t, proxy)
 	require.Equal(t, tsoProviderPD, inner.getTSOProvider())
+	physical, _, err := cli.GetMinTS(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 90, physical)
 	require.NotNil(t, inner.getResourceManagerDiscovery())
 
 	pdServer.pdMode.Store(true)
@@ -261,6 +311,68 @@ func TestTSOProxyKeepsClientAcrossServiceModes(t *testing.T) {
 		return inner.getResourceManagerDiscovery() != nil
 	}, 8*time.Second, 100*time.Millisecond)
 	require.Same(t, proxy, inner.getTSOClient())
+}
+
+func TestGetMinTSDuringPDToAPISwitch(t *testing.T) {
+	cli, pdServer, tsoServer := newServiceModeTestClient(t, true)
+	inner := cli.(*client).inner
+	classic := inner.getTSOClient()
+	require.NotNil(t, classic)
+	physical, _, err := cli.GetMinTS(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 100, physical)
+
+	startSwitch := func() (resume func(), done <-chan struct{}) {
+		t.Helper()
+		pause := &findGroupPause{started: make(chan struct{}), resume: make(chan struct{})}
+		tsoServer.findGroup.Store(pause)
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+		}()
+		resume = sync.OnceFunc(func() { close(pause.resume) })
+		t.Cleanup(func() {
+			resume()
+			<-finished
+		})
+		select {
+		case <-pause.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("TSO discovery did not start")
+		}
+		return resume, finished
+	}
+
+	pdServer.pdMode.Store(false)
+	resume, done := startSwitch()
+	physical, _, err = cli.GetMinTS(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 90, physical)
+	require.Same(t, classic, inner.getTSOClient())
+
+	resume()
+	<-done
+	require.Same(t, classic, inner.getTSOClient())
+	physical, _, err = cli.GetMinTS(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 90, physical)
+
+	pdServer.minTSUnavailable.Store(true)
+	_, _, err = cli.GetMinTS(t.Context())
+	require.ErrorContains(t, err, "TSO group unavailable")
+
+	tsoServer.ready.Store(true)
+	resume, done = startSwitch()
+	pdServer.pdMode.Store(true)
+	inner.setServiceMode(pdpb.ServiceMode_PD_SVC_MODE)
+	resume()
+	<-done
+	require.Same(t, classic, inner.getTSOClient())
+	require.Nil(t, inner.getResourceManagerDiscovery())
+	physical, _, err = cli.GetMinTS(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 100, physical)
 }
 
 func TestClientMetricsRegistration(t *testing.T) {

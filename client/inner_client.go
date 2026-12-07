@@ -147,32 +147,43 @@ func (c *innerClient) disableRouterClient() {
 }
 
 func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
+	if newMode != pdpb.ServiceMode_PD_SVC_MODE && newMode != pdpb.ServiceMode_API_SVC_MODE {
+		return
+	}
 	c.Lock()
+	if c.serviceMode != newMode {
+		c.serviceMode = newMode
+		log.Info("[pd] service mode changed", zap.String("new-mode", newMode.String()))
+	}
 	c.resetResourceManagerDiscoveryLocked(newMode)
-	if newMode == c.serviceMode {
+	matches := c.hasMatchingTSOClientLocked(newMode)
+	c.Unlock()
+	if matches {
+		return
+	}
+
+	// Discovery can retry for several minutes. Leave the current clients usable until it succeeds.
+	newTSOCli, newTSOSvcDiscovery := c.newTSOClient(newMode)
+	if newTSOCli == nil {
+		return
+	}
+	c.Lock()
+	if c.ctx.Err() == nil && c.serviceMode == newMode && !c.hasMatchingTSOClientLocked(newMode) {
+		c.replaceTSOClientLocked(newTSOCli, newTSOSvcDiscovery)
 		c.Unlock()
 		return
 	}
-	keepProxy := c.option.UseTSOServerProxy && c.tsoClient != nil &&
-		(newMode == pdpb.ServiceMode_PD_SVC_MODE || newMode == pdpb.ServiceMode_API_SVC_MODE)
 	c.Unlock()
 
-	// Discovery can retry for several minutes. Leave the current clients usable until it succeeds.
-	var newTSOCli *tso.Cli
-	var newTSOSvcDiscovery sd.ServiceDiscovery
-	if !keepProxy {
-		newTSOCli, newTSOSvcDiscovery = c.newTSOClient(newMode)
-		if newTSOCli == nil {
-			return
-		}
+	newTSOCli.Close()
+	if newTSOSvcDiscovery != nil {
+		newTSOSvcDiscovery.Close()
 	}
-	c.Lock()
-	if newTSOCli != nil {
-		c.replaceTSOClientLocked(newTSOCli, newTSOSvcDiscovery)
-	}
-	c.serviceMode = newMode
-	c.Unlock()
-	log.Info("[pd] service mode changed", zap.String("new-mode", newMode.String()))
+}
+
+func (c *innerClient) hasMatchingTSOClientLocked(mode pdpb.ServiceMode) bool {
+	wantDirectTSO := mode == pdpb.ServiceMode_API_SVC_MODE && !c.option.UseTSOServerProxy
+	return c.tsoClient != nil && (c.tsoSvcDiscovery != nil) == wantDirectTSO
 }
 
 func (c *innerClient) newTSOClient(mode pdpb.ServiceMode) (*tso.Cli, sd.ServiceDiscovery) {
@@ -489,7 +500,8 @@ func (c *innerClient) redispatchTSORequest(ctx context.Context, onDispatch func(
 	if err := c.ctx.Err(); err != nil {
 		return 0, 0, false, errors.WithStack(err)
 	}
-	// Mode switching holds the write lock during discovery and setup. Do not wait for it here.
+	// Mode switches discover and set up TSO clients outside the write lock.
+	// Retry if the lock is busy, for example during replacement or ResetTSOClient.
 	if !c.TryRLock() {
 		return 0, 0, true, nil
 	}

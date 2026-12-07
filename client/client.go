@@ -162,7 +162,7 @@ var _ Client = (*client)(nil)
 // switchLeader -> onPDLeaderChanged), so it is stored as an atomic pointer.
 type serviceModeKeeper struct {
 	sync.RWMutex
-	serviceMode              pdpb.ServiceMode
+	serviceMode              pdpb.ServiceMode // Latest mode reported by PD.
 	tsoClient                *tso.Cli
 	tsoSvcDiscovery          sd.ServiceDiscovery
 	routerClient             *router.Cli
@@ -653,21 +653,20 @@ func (c *client) GetLocalTS(ctx context.Context, _ string) (physical int64, logi
 func (c *client) GetMinTS(ctx context.Context) (physical int64, logical int64, err error) {
 	c.inner.RLock()
 	mode := c.inner.serviceMode
+	useClassicTSO := mode == pdpb.ServiceMode_PD_SVC_MODE && c.inner.hasMatchingTSOClientLocked(mode)
 	c.inner.RUnlock()
 	if mode == pdpb.ServiceMode_UNKNOWN_SVC_MODE {
 		return 0, 0, errs.ErrClientGetMinTSO.FastGenByArgs("unknown service mode")
 	}
 
-	// Handle compatibility issue in case of PD doesn't support GetMinTS API.
-	if c.inner.getTSOProvider() == tsoProviderPD {
-		// If the service mode is switched to API during GetTS() call, which happens during migration,
-		// returning the default timeline should be fine.
+	// In classic mode, the PD TSO client serves the only timeline.
+	if useClassicTSO {
 		return c.GetTS(ctx)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, c.inner.option.Timeout)
 	defer cancel()
-	// Call GetMinTS API to get the minimal TS from the API leader.
+	// The PD leader resolves the minimum across groups in API mode.
 	protoClient, ctx := c.getClientAndContext(ctx)
 	if protoClient == nil {
 		return 0, 0, errs.ErrClientGetProtoClient
