@@ -452,29 +452,23 @@ func (c *Cli) getAllMsClientConns() map[string]*grpc.ClientConn {
 	return conns
 }
 
-func (c *Cli) isUnsupported(url string) bool {
+func (c *Cli) supportsQueryRegion(url string) bool {
 	if len(url) == 0 {
-		return false
+		return true
 	}
 	set := c.unsupportedPDURLs.Load()
 	if set == nil {
-		return false
+		return true
 	}
-	_, unsupported := (*set)[url]
-	return unsupported
+	_, ok := (*set)[url]
+	return !ok
 }
 
 func (c *Cli) available() bool {
-	set := c.unsupportedPDURLs.Load()
-	if set == nil {
+	if c.unsupportedPDURLs.Load() == nil {
 		return true
 	}
-	leaderURL := c.getLeaderURL()
-	if len(leaderURL) == 0 {
-		return true
-	}
-	_, unsupported := (*set)[leaderURL]
-	return !unsupported
+	return c.supportsQueryRegion(c.getLeaderURL())
 }
 
 func (c *Cli) markUnsupported(url string) bool {
@@ -711,7 +705,7 @@ func (c *Cli) updateConnection(ctx context.Context) {
 	cc, url := c.getLeaderClientConn()
 	if cc == nil || len(url) == 0 {
 		log.Warn("[router] got an invalid leader client connection", zap.String("url", url))
-	} else if c.isUnsupported(url) {
+	} else if !c.supportsQueryRegion(url) {
 		c.conCtxMgr.ReleaseAll()
 		return
 	} else if c.conCtxMgr.Exist(url) {
@@ -742,7 +736,7 @@ func (c *Cli) updateConnection(ctx context.Context) {
 					c.conCtxMgr.ReleaseAll()
 					return
 				}
-				if c.isUnsupported(url) {
+				if !c.supportsQueryRegion(url) {
 					c.conCtxMgr.Release(url)
 				} else {
 					log.Info("[router] successfully established the leader router stream connection", zap.String("url", url))
@@ -766,7 +760,7 @@ func (c *Cli) updateConnection(ctx context.Context) {
 				c.conCtxMgr.ReleaseAll()
 				return
 			}
-			if c.isUnsupported(url) {
+			if !c.supportsQueryRegion(url) {
 				c.conCtxMgr.Release(url)
 				continue
 			}
@@ -805,7 +799,7 @@ func (c *Cli) updateConnection(ctx context.Context) {
 					c.conCtxMgr.ReleaseAll()
 					return
 				}
-				if c.isUnsupported(url) {
+				if !c.supportsQueryRegion(url) {
 					c.conCtxMgr.Release(url)
 					continue
 				}
@@ -817,7 +811,7 @@ func (c *Cli) updateConnection(ctx context.Context) {
 		}
 		// Remove the stale follower router stream connections.
 		c.conCtxMgr.GC(func(url string) bool {
-			if c.isUnsupported(url) {
+			if !c.supportsQueryRegion(url) {
 				return true
 			}
 			if _, ok := conns[url]; !ok {

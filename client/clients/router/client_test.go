@@ -642,7 +642,7 @@ func TestDispatcherLeaderRetryDrainsWithoutReBlacklisting(t *testing.T) {
 	re.True(errs.IsUnimplemented(err))
 	re.True(drainClient.handleProcessRequestError(ctx, streamURL, false, err))
 	re.True(drainClient.available())
-	re.False(drainClient.isUnsupported(queryRegionTestLeaderURL))
+	re.True(drainClient.supportsQueryRegion(queryRegionTestLeaderURL))
 	re.True(errs.IsUnimplemented(<-req.done))
 
 	// 2. Follower cache miss routed to leaderRetryCh immediately completes with
