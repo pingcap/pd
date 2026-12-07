@@ -16,16 +16,19 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/docker/go-units"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
@@ -38,11 +41,13 @@ import (
 	"github.com/tikv/pd/pkg/schedule/affinity"
 	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 	"github.com/tikv/pd/server/apiv2/handlers"
+	"github.com/tikv/pd/server/apiv2/middlewares"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
 )
@@ -544,26 +549,20 @@ func (suite *affinityHandlerTestSuite) TestAffinityFirstRegionWins() {
 		// Add a store to the cluster.
 		mustPutHealthyStore(re, cluster, &metapb.Store{Id: 1, State: metapb.StoreState_Up, NodeState: metapb.NodeState_Serving})
 
-		// Fake a healthy region that matches store 1.
-		region := core.NewRegionInfo(
-			&metapb.Region{
-				Id:       100,
-				StartKey: kr.StartKey,
-				EndKey:   kr.EndKey,
-				Peers:    []*metapb.Peer{{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter}},
-			},
-			&metapb.Peer{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
-		)
+		region := tests.MustPutRegion(re, cluster, 100, 1, kr.StartKey, kr.EndKey)
+		defer func() {
+			// The other suite tests reuse this cluster and may use the same range.
+			url := fmt.Sprintf("%s/pd/api/v1/admin/storage/region/%d", serverAddr, region.GetID())
+			re.NoError(testutil.CheckDelete(tests.TestDialClient, url, testutil.StatusOK(re)))
+		}()
 
-		// Fetch group via API to ensure effect and peers are set.
-		// Retry until group schedule is observed.
+		// Observe the first region and wait for its cached placement to stabilize the group.
 		var state *affinity.GroupState
 		testutil.Eventually(re, func() bool {
 			group := manager.GetAffinityGroupState("first-win")
 			if group == nil {
 				return false
 			}
-			// we need to call ObserveAvailableRegion and GetAndCacheRegionAffinityGroupState to update the group
 			manager.ObserveAvailableRegion(region, group)
 			state, _ = manager.GetAndCacheRegionAffinityGroupState(region)
 			return state != nil && state.Phase == affinity.PhaseStable
@@ -1817,6 +1816,17 @@ func (suite *affinityHandlerTestSuite) TestAffinityGroupTargets() {
 		want := pinned.Group
 		want.LeaderStoreID, want.VoterStoreIDs = 2, []uint64{1, 2, 3}
 		re.Equal(want, mustGetAffinityGroup(re, serverAddr, "targets").Group)
+		client := cluster.GetEtcdClient()
+		ctx := suite.T().Context()
+		stored, err := client.Get(ctx, keypath.AffinityGroupPath("targets"))
+		re.NoError(err)
+		re.Len(stored.Kvs, 1)
+		re.Positive(result.WrittenRevisions["targets"])
+		re.LessOrEqual(result.WrittenRevisions["targets"], stored.Kvs[0].ModRevision)
+
+		result = writeTarget(target)
+		re.Equal([]string{"targets"}, result.WrittenGroupIDs)
+		re.Equal(stored.Kvs[0].ModRevision, result.WrittenRevisions["targets"])
 
 		const scopedID = "_tidb_ks42_t_1001"
 		lower := codec.EncodeKeyspaceBoundary(codec.TxnKeyspaceModePrefix, 42)
@@ -1842,5 +1852,34 @@ func (suite *affinityHandlerTestSuite) TestAffinityGroupTargets() {
 		re.Equal(want, mustGetAffinityGroup(re, serverAddr, "targets").Group)
 
 		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, endpoint, []byte(`{}`), testutil.Status(re, http.StatusBadRequest)))
+
+		data, err := json.Marshal(affinity.GroupTargetsRequest{Targets: []affinity.GroupTarget{
+			{Expected: want, LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}},
+			{Expected: expected, LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}},
+		}})
+		re.NoError(err)
+		for _, wantWritten := range [][]string{nil, {"targets"}} {
+			ctx, cancel := context.WithCancel(suite.T().Context())
+			if len(wantWritten) == 0 {
+				cancel()
+			} else {
+				const fp = "github.com/tikv/pd/pkg/schedule/affinity/afterAffinityTargetWritten"
+				re.NoError(failpoint.EnableCall(fp, cancel))
+				defer func() { re.NoError(failpoint.Disable(fp)) }()
+			}
+			response := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(response)
+			c.Request = httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(data)).WithContext(ctx)
+			c.Set(middlewares.ServerContextKey, cluster.GetLeaderServer().GetServer())
+			handlers.UpdateAffinityGroupTargets(c)
+			cancel()
+			re.Equal(http.StatusInternalServerError, response.Code)
+			var result affinity.GroupTargetsResponse
+			re.NoError(json.Unmarshal(response.Body.Bytes(), &result))
+			re.Contains(result.Error, "context canceled")
+			re.ElementsMatch(wantWritten, result.WrittenGroupIDs)
+			re.Len(result.WrittenRevisions, len(wantWritten))
+			re.Equal(expected, mustGetAffinityGroup(re, serverAddr, scopedID).Group)
+		}
 	})
 }

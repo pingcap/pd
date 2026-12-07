@@ -18,10 +18,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -180,6 +182,67 @@ func syncFullRegionsForTest(ctx context.Context, syncer *RegionSyncer, syncStrea
 	syncStream.sendMu.Lock()
 	defer syncStream.sendMu.Unlock()
 	return syncer.syncFullRegionsLocked(ctx, "pd-follower", syncStream, syncStartIndex)
+}
+
+func TestSyncFullRegionsReleasesSentSnapshotRegions(t *testing.T) {
+	re := require.New(t)
+	syncer, bc := newTestRegionSyncer(t)
+	syncer.history.resetWithIndex(10)
+	refs := func() map[uint64]weak.Pointer[core.RegionInfo] {
+		refs := make(map[uint64]weak.Pointer[core.RegionInfo])
+		for i := range maxSyncRegionBatchSize + 1 {
+			id := uint64(i + 1)
+			region := newTestSyncRegion(id, id*10+1)
+			bc.PutRegion(region)
+			refs[id] = weak.Make(region)
+		}
+		return refs
+	}()
+
+	sentIDs := make(chan []uint64, 1)
+	blocked := make(chan struct{})
+	resume := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	stream := &testServerStream{}
+	stream.onSend = func(resp *pdpb.SyncRegionResponse) {
+		switch resp.GetStartIndex() {
+		case 0:
+			ids := make([]uint64, 0, len(resp.GetRegions()))
+			for _, meta := range resp.GetRegions() {
+				id := meta.GetId()
+				ids = append(ids, id)
+				bc.PutRegion(newTestSyncRegion(id, id*10+2))
+			}
+			sentIDs <- ids
+		case maxSyncRegionBatchSize:
+			close(blocked)
+			<-resume
+		}
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- syncFullRegionsForTest(context.Background(), syncer, newRegionSyncStream(stream, 10), 10)
+	}()
+	defer func() {
+		unblock()
+		re.NoError(<-done)
+	}()
+	testutil.Eventually(re, func() bool {
+		select {
+		case <-blocked:
+			return true
+		default:
+			return false
+		}
+	})
+	ids := <-sentIDs
+	re.Len(ids, maxSyncRegionBatchSize)
+	runtime.GC()
+	for _, id := range ids {
+		re.Nil(refs[id].Value(), "sent snapshot region %d must be released while the next send is blocked", id)
+		re.Equal(id*10+2, bc.GetRegion(id).GetLeader().GetId())
+	}
+	runtime.KeepAlive(syncer)
 }
 
 func TestSyncFullRegionsKeepsLiveRecordsAppendedDuringCatchUp(t *testing.T) {

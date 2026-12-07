@@ -300,9 +300,10 @@ func (s *GrpcServer) GetMinTS(
 	if s.IsServiceIndependent(constant.TSOServiceName) {
 		minTS, err = s.GetMinTSFromTSOService()
 	} else {
+		var ts pdpb.Timestamp
 		start := time.Now()
-		ts, internalErr := s.tsoAllocator.GenerateTSO(ctx, 1)
-		if internalErr == nil {
+		ts, err = s.tsoAllocator.GenerateTSO(ctx, 1)
+		if err == nil {
 			tsoHandleDuration.Observe(time.Since(start).Seconds())
 		}
 		minTS = &ts
@@ -1603,6 +1604,9 @@ func (s *GrpcServer) GetRegionByID(ctx context.Context, request *pdpb.GetRegionB
 
 // QueryRegion provides a stream processing of the region query.
 func (s *GrpcServer) QueryRegion(stream pdpb.PD_QueryRegionServer) error {
+	if s.IsClosed() || s.cluster == nil {
+		return errs.ErrNotStarted
+	}
 	done, err := s.rateLimitCheck()
 	if err != nil {
 		return err
@@ -1617,6 +1621,9 @@ func (s *GrpcServer) QueryRegion(stream pdpb.PD_QueryRegionServer) error {
 		}
 		if err != nil {
 			return errors.WithStack(err)
+		}
+		if s.IsClosed() || s.cluster == nil {
+			return errs.ErrNotStarted
 		}
 
 		// TODO: add forwarding logic.
@@ -1639,7 +1646,7 @@ func (s *GrpcServer) QueryRegion(stream pdpb.PD_QueryRegionServer) error {
 			}
 		} else {
 			rc = s.cluster
-			if !rc.GetRegionSyncer().IsRunning() {
+			if rc == nil || rc.GetRegionSyncer() == nil || !rc.GetRegionSyncer().IsRunning() {
 				resp := &pdpb.QueryRegionResponse{
 					Header: grpcutil.RegionNotFound(),
 				}

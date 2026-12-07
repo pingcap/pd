@@ -132,12 +132,17 @@ func (cb *CircuitBreaker) IsEnabled() bool {
 }
 
 // ChangeSettings changes the CircuitBreaker settings.
-// The changes will be reflected only in the next evaluation window.
+// Enabling or disabling the circuit breaker resets it to the closed state
+// and starts a new evaluation window.
 func (cb *CircuitBreaker) ChangeSettings(apply func(config *Settings)) {
 	cb.Lock()
 	defer cb.Unlock()
 
+	wasEnabled := cb.config.ErrorRateThresholdPct > 0
 	apply(cb.config)
+	if wasEnabled != (cb.config.ErrorRateThresholdPct > 0) {
+		cb.state = cb.newState(time.Now(), StateClosed)
+	}
 	log.Debug("circuit breaker settings changed", zap.Any("config", cb.config))
 }
 

@@ -30,6 +30,7 @@ import (
 	"go.etcd.io/etcd/server/v3/embed"
 	"go.uber.org/goleak"
 	"go.uber.org/zap"
+	"google.golang.org/grpc"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
@@ -69,6 +70,143 @@ func TestLoadLargeRules(t *testing.T) {
 	runWatcherLoadLabelRule(ctx, re, client, fixture.checkerController)
 }
 
+func TestRegionLabelWatcherEvictsExpiredRule(t *testing.T) {
+	re := require.New(t)
+	ctx, client, clean := prepare(t, false)
+	defer clean()
+
+	fixture := newRuleWatcherTestFixture(ctx, t)
+	regionLabeler := fixture.cluster.GetRegionLabeler()
+	watchCtx, cancel := context.WithCancel(ctx)
+	rw := &Watcher{
+		ctx:                   watchCtx,
+		cancel:                cancel,
+		regionLabelPathPrefix: keypath.RegionLabelPathPrefix(),
+		etcdClient:            client,
+		checkerController:     fixture.checkerController,
+		regionLabeler:         regionLabeler,
+	}
+	defer rw.Close()
+
+	putRule := func(id, start, end, startAt string) {
+		rule := &labeler.LabelRule{
+			ID:       id,
+			Labels:   []labeler.RegionLabel{{Key: "schedule", Value: "deny", TTL: "1h", StartAt: startAt}},
+			RuleType: labeler.KeyRange,
+			Data:     labeler.MakeKeyRanges(start, end),
+		}
+		value, err := json.Marshal(rule)
+		re.NoError(err)
+		_, err = client.Put(ctx, keypath.RegionLabelKeyPath(id), string(value))
+		re.NoError(err)
+	}
+	now := time.Now().Format(time.UnixDate)
+	expired := time.Now().Add(-2 * time.Hour).Format(time.UnixDate)
+	// The expired rule sorts before the valid rules in the initial snapshot.
+	putRule("already-expired", "01", "02", expired)
+	putRule("affinity_group_extra", "03", "04", now)
+	putRule("updated", "05", "06", now)
+	re.NoError(rw.initializeRegionLabelWatcher())
+	re.Nil(regionLabeler.GetLabelRule("already-expired"))
+	re.NotNil(regionLabeler.GetLabelRule("affinity_group_extra"))
+	re.NotNil(regionLabeler.GetLabelRule("updated"))
+
+	putRule("updated", "05", "06", expired)
+	testutil.Eventually(re, func() bool {
+		return regionLabeler.GetLabelRule("updated") == nil
+	})
+	re.Empty(regionLabeler.GetSplitKeys([]byte{0x04}, []byte{0x07}))
+	re.NotNil(regionLabeler.GetLabelRule("affinity_group_extra"))
+	for _, id := range []string{"already-expired", "updated"} {
+		resp, err := client.Get(ctx, keypath.RegionLabelKeyPath(id))
+		re.NoError(err)
+		re.Len(resp.Kvs, 1)
+	}
+}
+
+func TestRegionLabelWatcherRechecksExpiredIndexedRanges(t *testing.T) {
+	const ruleID = "cached-ttl"
+	oldRange := [2][]byte{{0x12}, {0x56}}
+	narrowRange := [2][]byte{{0x23}, {0x45}}
+	for _, event := range []string{"delete", "expired-put", "narrower-put"} {
+		t.Run(event, func(t *testing.T) {
+			re := require.New(t)
+			ctx, client, clean := prepare(t, false)
+			defer clean()
+
+			fixture := newRuleWatcherTestFixture(ctx, t)
+			regionLabeler, err := labeler.NewRegionLabeler(ctx, fixture.storage, time.Hour)
+			re.NoError(err)
+			watcherCtx, cancel := context.WithCancel(ctx)
+			rw := &Watcher{
+				ctx:                   watcherCtx,
+				cancel:                cancel,
+				regionLabelPathPrefix: keypath.RegionLabelPathPrefix(),
+				etcdClient:            client,
+				checkerController:     fixture.checkerController,
+				regionLabeler:         regionLabeler,
+			}
+			defer rw.Close()
+
+			rule := &labeler.LabelRule{
+				ID:       ruleID,
+				Labels:   []labeler.RegionLabel{{Key: "zone", Value: "test"}},
+				RuleType: labeler.KeyRange,
+				Data:     labeler.MakeKeyRanges("12", "56"),
+			}
+			ruleKey := keypath.RegionLabelKeyPath(ruleID)
+			putRule := func(rule *labeler.LabelRule) {
+				value, err := json.Marshal(rule)
+				re.NoError(err)
+				_, err = client.Put(ctx, ruleKey, string(value))
+				re.NoError(err)
+			}
+			putRule(rule)
+			re.NoError(rw.initializeRegionLabelWatcher())
+			fixture.checkerController.ClearSuspectKeyRanges()
+
+			rule.Labels[0].TTL = "1s"
+			value, err := json.Marshal(rule)
+			re.NoError(err)
+			cachedRule, err := labeler.NewLabelRuleFromJSON(value)
+			re.NoError(err)
+			regionLabeler.Lock()
+			_, err = regionLabeler.SetLabelRuleLocked(cachedRule)
+			regionLabeler.Unlock()
+			re.NoError(err)
+			testutil.Eventually(re, func() bool { return regionLabeler.GetLabelRule(ruleID) == nil })
+			re.Equal(oldRange[:], regionLabeler.GetSplitKeys(nil, nil))
+
+			wantRanges := [][2][]byte{oldRange}
+			var wantSplits [][]byte
+			switch event {
+			case "delete":
+				resp, err := client.Delete(ctx, ruleKey)
+				re.NoError(err)
+				re.EqualValues(1, resp.Deleted)
+			case "expired-put":
+				putRule(cachedRule)
+			case "narrower-put":
+				rule.Labels[0].TTL = ""
+				rule.Data = labeler.MakeKeyRanges("23", "45")
+				putRule(rule)
+				wantRanges = append(wantRanges, narrowRange)
+				wantSplits = narrowRange[:]
+			}
+
+			var gotRanges [][2][]byte
+			testutil.Eventually(re, func() bool {
+				for keyRange, ok := fixture.checkerController.PopOneSuspectKeyRange(); ok; keyRange, ok = fixture.checkerController.PopOneSuspectKeyRange() {
+					gotRanges = append(gotRanges, keyRange)
+				}
+				return len(gotRanges) >= len(wantRanges)
+			})
+			re.ElementsMatch(wantRanges, gotRanges)
+			re.ElementsMatch(wantSplits, regionLabeler.GetSplitKeys(nil, nil))
+		})
+	}
+}
+
 func TestRegionLabelWatcherReloadsAfterCompaction(t *testing.T) {
 	re := require.New(t)
 	ctx, client, clean := prepare(t, false)
@@ -78,22 +216,36 @@ func TestRegionLabelWatcherReloadsAfterCompaction(t *testing.T) {
 	regionLabeler, err := labeler.NewRegionLabeler(ctx, fixture.storage, time.Hour)
 	re.NoError(err)
 
+	watchStarted := make(chan struct{})
+	allowWatch := make(chan struct{})
+	notifyWatchStarted := sync.OnceFunc(func() { close(watchStarted) })
+	gateWatch := func(ctx context.Context, desc *grpc.StreamDesc, conn *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+		notifyWatchStarted()
+		select {
+		case <-allowWatch:
+			return streamer(ctx, desc, conn, method, opts...)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	watchClient, err := clientv3.New(clientv3.Config{
+		Endpoints:   client.Endpoints(),
+		DialTimeout: etcdutil.DefaultRequestTimeout,
+		DialOptions: []grpc.DialOption{grpc.WithChainStreamInterceptor(gateWatch)},
+	})
+	re.NoError(err)
+	defer func() { re.NoError(watchClient.Close()) }()
+
 	watcherCtx, cancel := context.WithCancel(ctx)
 	rw := &Watcher{
 		ctx:                   watcherCtx,
 		cancel:                cancel,
 		regionLabelPathPrefix: keypath.RegionLabelPathPrefix(),
-		etcdClient:            client,
+		etcdClient:            watchClient,
 		checkerController:     fixture.checkerController,
 		regionLabeler:         regionLabeler,
 	}
-	failpointEnabled := false
-	defer func() {
-		if failpointEnabled {
-			_ = failpoint.Disable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock")
-		}
-		rw.Close()
-	}()
+	defer rw.Close()
 
 	makeRule := func(id string, ranges ...string) *labeler.LabelRule {
 		return &labeler.LabelRule{
@@ -111,28 +263,53 @@ func TestRegionLabelWatcherReloadsAfterCompaction(t *testing.T) {
 	}
 	keepRule := makeRule("compaction-keep", "1234", "5678")
 	deleteRule := makeRule("compaction-delete", "9abc", "def0")
+	expireRule := makeRule("compaction-expire", "def0", "ffff")
 	putRule(keepRule)
 	putRule(deleteRule)
+	putRule(expireRule)
+	logFile := testutil.InitTempFileLogger(t, "info")
 	re.NoError(rw.initializeRegionLabelWatcher())
-	re.Len(regionLabeler.GetAllLabelRules(), 2)
+	re.Len(regionLabeler.GetAllLabelRules(), 3)
 
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock", "return(true)"))
-	failpointEnabled = true
+	select {
+	case <-watchStarted:
+	case <-time.After(etcdutil.DefaultRequestTimeout):
+		t.Fatal("region label watch RPC did not start")
+	}
 
 	updatedKeepRule := makeRule(keepRule.ID, "1234", "5678", "9abc", "def0")
 	putRule(updatedKeepRule)
+	expireRule.Labels[0].TTL = "1h"
+	expireRule.Labels[0].StartAt = time.Now().Add(-2 * time.Hour).Format(time.UnixDate)
+	putRule(expireRule)
 	deleteResp, err := client.Delete(ctx, keypath.RegionLabelKeyPath(deleteRule.ID))
 	re.NoError(err)
 	_, err = client.Compact(ctx, deleteResp.Header.Revision)
 	re.NoError(err)
+	close(allowWatch)
 
 	testutil.Eventually(re, func() bool {
-		rw.labelWatcher.ForceLoad()
 		updated := regionLabeler.GetLabelRule(keepRule.ID)
-		return updated != nil && len(updated.GetKeyRanges()) == 2 && regionLabeler.GetLabelRule(deleteRule.ID) == nil
+		return updated != nil && len(updated.GetKeyRanges()) == 2 &&
+			regionLabeler.GetLabelRule(deleteRule.ID) == nil && regionLabeler.GetLabelRule(expireRule.ID) == nil
+	}, testutil.WithWaitFor(2*etcdutil.WatchChTimeoutDuration))
+	contents, err := os.ReadFile(logFile)
+	re.NoError(err)
+	compactionLogged := false
+	for line := range strings.SplitSeq(string(contents), "\n") {
+		if strings.Contains(line, "required revision has been compacted, reload from etcd in watch loop") &&
+			strings.Contains(line, "scheduling-region-label-watcher") {
+			compactionLogged = true
+			break
+		}
+	}
+	re.True(compactionLogged, "the region label watcher must take the compaction reload branch")
+
+	liveRule := makeRule("compaction-live", "4321", "8765")
+	putRule(liveRule)
+	testutil.Eventually(re, func() bool {
+		return regionLabeler.GetLabelRule(liveRule.ID) != nil
 	})
-	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/utils/etcdutil/watchChanBlock"))
-	failpointEnabled = false
 }
 
 func TestRegionLabelWatcherClearsAffinityCache(t *testing.T) {

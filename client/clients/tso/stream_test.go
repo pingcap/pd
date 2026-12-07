@@ -23,9 +23,12 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/zap/zapcore"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/log"
@@ -296,6 +299,9 @@ func TestTSOStreamTestSuite(t *testing.T) {
 		{"TestTSOStreamBrokenWithEOFWithPendingReq", (*testTSOStreamSuite).testTSOStreamBrokenWithEOFWithPendingReq},
 		{"TestTSOStreamCanceledWithPendingReq", (*testTSOStreamSuite).testTSOStreamCanceledWithPendingReq},
 		{"TestTSOStreamFIFO", (*testTSOStreamSuite).testTSOStreamFIFO},
+		{"TestTSOStreamEvictedWithPendingReq", (*testTSOStreamSuite).testTSOStreamEvictedWithPendingReq},
+		{"TestTSOStreamEvictedWithGRPCCanceled", (*testTSOStreamSuite).testTSOStreamEvictedWithGRPCCanceled},
+		{"TestTSOStreamEvictedWithOtherErr", (*testTSOStreamSuite).testTSOStreamEvictedWithOtherErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -325,11 +331,22 @@ func TestTSOStreamMetricLabelsRemovedOnClose(t *testing.T) {
 				stream.WaitForClosed()
 			})
 
-			require.True(t, hasTSOStreamMetric(t, metrics.OngoingRequestCountGauge, stream.streamID))
+			require.NotNil(t, findTSOStreamGauge(t, metrics.OngoingRequestCountGauge, stream.streamID))
 			if receivedTSO {
 				result := make(chan error, 1)
+				gaugeChecked := make(chan struct{})
 				require.NoError(t, stream.processRequests(1, 2, 3, 1, time.Now(),
-					func(_ tsoRequestResult, _ uint32, err error) { result <- err }))
+					func(_ tsoRequestResult, _ uint32, err error) {
+						result <- err
+						// Keep the callback open until the receiving caller has checked the gauge.
+						select {
+						case <-gaugeChecked:
+						case <-ctx.Done():
+						}
+					}))
+				ongoing := findTSOStreamGauge(t, metrics.OngoingRequestCountGauge, stream.streamID)
+				require.NotNil(t, ongoing)
+				require.InDelta(t, 1, ongoing.GetValue(), 0)
 				inner.returnResult(10, 1, 1)
 				select {
 				case err := <-result:
@@ -337,20 +354,24 @@ func TestTSOStreamMetricLabelsRemovedOnClose(t *testing.T) {
 				case <-time.After(5 * time.Second):
 					t.Fatal("TSO response was not processed")
 				}
-				require.True(t, hasTSOStreamMetric(t, metrics.EstimateTSOLatencyGauge, stream.streamID))
+				ongoing = findTSOStreamGauge(t, metrics.OngoingRequestCountGauge, stream.streamID)
+				require.NotNil(t, ongoing)
+				require.Zero(t, ongoing.GetValue())
+				close(gaugeChecked)
+				require.NotNil(t, findTSOStreamGauge(t, metrics.EstimateTSOLatencyGauge, stream.streamID))
 			}
 
 			inner.stop()
 			stream.WaitForClosed()
 			if receivedTSO {
-				require.False(t, hasTSOStreamMetric(t, metrics.EstimateTSOLatencyGauge, stream.streamID))
+				require.Nil(t, findTSOStreamGauge(t, metrics.EstimateTSOLatencyGauge, stream.streamID))
 			}
-			require.False(t, hasTSOStreamMetric(t, metrics.OngoingRequestCountGauge, stream.streamID))
+			require.Nil(t, findTSOStreamGauge(t, metrics.OngoingRequestCountGauge, stream.streamID))
 		})
 	}
 }
 
-func hasTSOStreamMetric(t *testing.T, vector *prometheus.GaugeVec, streamID string) bool {
+func findTSOStreamGauge(t *testing.T, vector *prometheus.GaugeVec, streamID string) *dto.Gauge {
 	t.Helper()
 	registry := prometheus.NewRegistry()
 	require.NoError(t, registry.Register(vector))
@@ -360,12 +381,12 @@ func hasTSOStreamMetric(t *testing.T, vector *prometheus.GaugeVec, streamID stri
 		for _, metric := range family.GetMetric() {
 			for _, label := range metric.GetLabel() {
 				if label.GetName() == "stream" && label.GetValue() == streamID {
-					return true
+					return metric.GetGauge()
 				}
 			}
 		}
 	}
-	return false
+	return nil
 }
 
 func (s *testTSOStreamSuite) noResult(ch <-chan callbackInvocation) {
@@ -492,6 +513,46 @@ func (s *testTSOStreamSuite) testTSOStreamBrokenWithEOFWithPendingReq() {
 
 func (s *testTSOStreamSuite) testTSOStreamCanceledWithPendingReq() {
 	s.testTSOStreamBrokenImpl(context.Canceled, 5)
+}
+
+// The transport can report the cancellation of an evicted stream before the receive loop's own
+// context is canceled. The pending requests must still fail with a retryable error.
+func (s *testTSOStreamSuite) testTSOStreamEvictedWithPendingReq() {
+	ch := s.mustProcessRequestWithResultCh(1)
+	s.noResult(ch)
+
+	s.stream.markEvicted()
+	s.inner.breakStream(context.Canceled)
+	s.stream.WaitForClosed()
+
+	res := s.getResult(ch)
+	s.re.ErrorIs(res.err, errs.ErrClientTSOStreamClosed)
+}
+
+func (s *testTSOStreamSuite) testTSOStreamEvictedWithGRPCCanceled() {
+	ch := s.mustProcessRequestWithResultCh(1)
+	s.noResult(ch)
+
+	s.stream.markEvicted()
+	s.inner.breakStream(status.Error(codes.Canceled, "context canceled"))
+	s.stream.WaitForClosed()
+
+	res := s.getResult(ch)
+	s.re.ErrorIs(res.err, errs.ErrClientTSOStreamClosed)
+}
+
+func (s *testTSOStreamSuite) testTSOStreamEvictedWithOtherErr() {
+	ch := s.mustProcessRequestWithResultCh(1)
+	s.noResult(ch)
+
+	// An error the server returned before the eviction is not a cancellation, so it is kept.
+	s.stream.markEvicted()
+	s.inner.breakStream(status.Error(codes.FailedPrecondition, "mismatch cluster id"))
+	s.stream.WaitForClosed()
+
+	res := s.getResult(ch)
+	s.re.NotErrorIs(res.err, errs.ErrClientTSOStreamClosed)
+	s.re.Equal(codes.FailedPrecondition, status.Code(errors.Cause(res.err)))
 }
 
 func (s *testTSOStreamSuite) testTSOStreamFIFO() {
@@ -723,4 +784,21 @@ func BenchmarkTSOStreamSendRecv(b *testing.B) {
 		<-resCh
 	}
 	b.StopTimer()
+}
+
+func TestCleanupMetricInitializationRace(t *testing.T) {
+	inner := newMockTSOStreamImpl(t.Context(), resultModeManual)
+	stream := newTSOStream(t.Context(), mockStreamURL, inner)
+	// Closing with a pending request records a failed TSO request duration.
+	require.NoError(t, stream.processRequests(1, 1, 1, 1, time.Now(),
+		func(tsoRequestResult, uint32, error) {}))
+
+	registered := make(chan struct{})
+	go func() {
+		defer close(registered)
+		metrics.InitAndRegisterMetrics(nil)
+	}()
+	inner.stop()
+	stream.WaitForClosed()
+	<-registered
 }

@@ -19,7 +19,9 @@ import (
 	"encoding/hex"
 	"os"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -61,6 +63,102 @@ func TestDefault(t *testing.T) {
 	re.Empty(rules[0].EndKey)
 	re.Equal(Voter, rules[0].Role)
 	re.Equal([]string{"zone", "rack", "host"}, rules[0].LocationLabels)
+}
+
+type replicaCountTxnStorage struct {
+	endpoint.RuleStorage
+	beforeCommit func() error
+}
+
+func (s *replicaCountTxnStorage) RunInTxn(ctx context.Context, run func(kv.Txn) error) error {
+	return s.RuleStorage.RunInTxn(ctx, func(txn kv.Txn) error {
+		if err := run(txn); err != nil {
+			return err
+		}
+		if s.beforeCommit != nil {
+			return s.beforeCommit()
+		}
+		return nil
+	})
+}
+
+func TestRegionReplicaCounts(t *testing.T) {
+	re := require.New(t)
+	store := &replicaCountTxnStorage{RuleStorage: endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)}
+	manager := NewRuleManager(t.Context(), store, nil, mockconfig.NewTestOptions())
+	region := core.NewRegionInfo(&metapb.Region{}, nil)
+	assertCounts := func(replicas, voters int, available bool) {
+		t.Helper()
+		gotReplicas, gotVoters, gotAvailable := manager.GetRegionReplicaCounts(region)
+		re.Equal(replicas, gotReplicas)
+		re.Equal(voters, gotVoters)
+		re.Equal(available, gotAvailable)
+	}
+	re.False(manager.IsInitialized())
+	assertCounts(0, 0, false)
+	rule := &Rule{GroupID: DefaultGroupID, ID: DefaultRuleID, Role: Voter, Count: 3}
+	re.NoError(manager.SetRule(rule))
+	re.False(manager.IsInitialized())
+	assertCounts(0, 0, false)
+	re.NoError(manager.Initialize(3, nil, "", true))
+	re.True(manager.IsInitialized())
+	assertCounts(0, 0, false)
+	re.NoError(manager.SetRule(rule))
+	assertCounts(3, 3, true)
+	re.NoError(manager.SetRule(&Rule{GroupID: DefaultGroupID, ID: "learner", Role: Learner, Count: 1}))
+	assertCounts(4, 3, true)
+
+	boundary := &Rule{GroupID: DefaultGroupID, ID: "left", Index: 1, Override: true, EndKeyHex: "6d", Role: Voter, Count: 2}
+	re.NoError(manager.SetRule(boundary))
+	assertCounts(0, 0, false)
+	left := region.Clone(core.WithEndKey([]byte("m")))
+	replicas, voters, available := manager.GetRegionReplicaCounts(left)
+	re.Equal(2, replicas)
+	re.Equal(2, voters)
+	re.True(available)
+	re.NoError(manager.DeleteRule(DefaultGroupID, "left"))
+	assertCounts(4, 3, true)
+
+	rule = manager.GetRule(DefaultGroupID, DefaultRuleID)
+	rule.Count = 4
+	store.beforeCommit = func() error { return context.Canceled }
+	re.ErrorIs(manager.SetRule(rule), context.Canceled)
+	assertCounts(4, 3, true)
+
+	staged, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	store.beforeCommit = func() error {
+		close(staged)
+		<-release
+		return nil
+	}
+	var workers sync.WaitGroup
+	done := make(chan error, 1)
+	workers.Go(func() { done <- manager.SetRule(rule) })
+	t.Cleanup(func() {
+		unblock()
+		workers.Wait()
+	})
+	select {
+	case <-staged:
+	case <-time.After(5 * time.Second):
+		t.Fatal("rule update did not stage its write")
+	}
+	read := make(chan struct{})
+	workers.Go(func() {
+		// Readers must see the last committed counts while persistence is blocked.
+		if replicas, voters, available := manager.GetRegionReplicaCounts(region); replicas == 4 && voters == 3 && available && manager.IsInitialized() {
+			close(read)
+		}
+	})
+	select {
+	case <-read:
+	case <-time.After(5 * time.Second):
+		t.Fatal("replica-count read waited for or exposed an uncommitted rule update")
+	}
+	unblock()
+	re.NoError(<-done)
+	assertCounts(5, 4, true)
 }
 
 func TestDefault2(t *testing.T) {
@@ -817,4 +915,22 @@ func TestRuleManagerLoadRulesLogRedact(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRuleManagerRevision(t *testing.T) {
+	re := require.New(t)
+	_, manager := newTestManager(t, false)
+	revision := manager.GetRevision()
+	rule := manager.GetRule(DefaultGroupID, DefaultRuleID)
+	rule.Count++
+	re.NoError(manager.SetRule(rule))
+	re.Greater(manager.GetRevision(), revision)
+	revision = manager.GetRevision()
+	re.NoError(manager.SetRuleGroup(&RuleGroup{ID: DefaultGroupID, Index: 1}))
+	re.Greater(manager.GetRevision(), revision)
+	revision = manager.GetRevision()
+	re.NoError(manager.DeleteRule("tiflash", "missing"))
+	re.Equal(revision, manager.GetRevision(), "a no-op delete keeps the revision")
+	re.Error(manager.DeleteRule(DefaultGroupID, DefaultRuleID))
+	re.Equal(revision, manager.GetRevision(), "a failed update keeps the revision")
 }

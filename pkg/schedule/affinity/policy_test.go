@@ -298,7 +298,7 @@ func TestObserveAvailableRegionIgnoresRecreatedGroup(t *testing.T) {
 	ranges := createGroupForTest(re, manager, groupID, 1)
 	original, err := manager.UpdateAffinityGroupPeers(groupID, 1, []uint64{1, 2, 4})
 	re.NoError(err)
-	expired, ok := manager.ExpireAffinityGroupIf(original)
+	expired, ok := manager.ExpireAffinityGroupIf(original, false)
 	re.True(ok)
 	re.True(expired.RegularSchedulingAllowed)
 
