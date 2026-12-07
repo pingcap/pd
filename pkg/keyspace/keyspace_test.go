@@ -365,7 +365,7 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceNoIDLeak() {
 	byID := &CreateKeyspaceByIDRequest{ID: &id10, Name: "test_different", CreateTime: now, Config: maps.Clone(config)}
 	for range 3 {
 		_, err := manager.CreateKeyspaceByID(byID)
-		re.ErrorIs(err, errs.ErrKeyspaceExists)
+		re.ErrorIs(err, errs.ErrKeyspaceIDExists)
 		re.Equal(config, byID.Config)
 	}
 

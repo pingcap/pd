@@ -210,7 +210,7 @@ func (manager *Manager) Bootstrap() error {
 			}
 			keyspace, err := manager.CreateKeyspace(req)
 			// Ignore the keyspaceExists error for the same reason as saving default keyspace.
-			if err != nil && err != errs.ErrKeyspaceExists {
+			if err != nil && err != errs.ErrKeyspaceExists && err != errs.ErrKeyspaceIDExists {
 				log.Error("[keyspace] failed to create pre-alloc keyspace", zap.String("keyspaceName", keyspaceName), zap.Error(err))
 				return
 			}
@@ -249,7 +249,7 @@ func (manager *Manager) initReserveKeyspace(id uint32, name string) error {
 	err = manager.saveNewKeyspace(meta)
 	// It's possible that default/system keyspace already exists in the storage (e.g. PD restart/recover),
 	// so we ignore the keyspaceExists error.
-	if err != nil && err != errs.ErrKeyspaceExists {
+	if err != nil && err != errs.ErrKeyspaceExists && err != errs.ErrKeyspaceIDExists {
 		return err
 	}
 	return manager.kgm.UpdateKeyspaceForGroup(endpoint.Basic, config[TSOKeyspaceGroupIDKey], meta.GetId(), opAdd)
@@ -290,14 +290,6 @@ func (manager *Manager) CreateKeyspace(request *CreateKeyspaceRequest) (*keyspac
 	if err != nil {
 		return nil, err
 	}
-	// Allocate new keyspaceID.
-	newID, err := manager.allocID()
-	if err != nil {
-		return nil, err
-	}
-	tracer.SetKeyspace(newID, request.Name)
-	tracer.OnAllocateIDFinished()
-
 	request.Config = setDefaultGCManagementType(request.Config)
 	delete(request.Config, MetaServiceGroupAddressesKey)
 	delete(request.Config, MetaServiceGroupIDKey)
@@ -318,19 +310,55 @@ func (manager *Manager) CreateKeyspace(request *CreateKeyspaceRequest) (*keyspac
 
 	tracer.OnGetConfigFinished()
 
-	// Create a disabled keyspace meta for tikv-server to get the config on keyspace split.
-	keyspace := &keyspacepb.KeyspaceMeta{
-		Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: newID},
-		Name:           request.Name,
-		State:          keyspacepb.KeyspaceState_DISABLED,
-		CreatedAt:      request.CreateTime,
-		StateChangedAt: request.CreateTime,
-		Config:         request.Config,
-	}
 	// Assign a meta-service group (if any exist) and save the keyspace atomically
 	// with respect to group deletion. The assignment is reflected in request.Config.
 	assignToMetaServiceGroup := manager.mgm != nil && len(manager.mgm.GetGroups()) > 0
-	if err = manager.assignGroupAndSaveKeyspace(assignToMetaServiceGroup, keyspace); err != nil {
+
+	// Allocate a keyspace ID and save the keyspace. The ID allocator is unaware of
+	// IDs reserved via CreateKeyspaceByID, so a freshly allocated ID can collide with
+	// an existing one; retry with the next ID in that case so a caller never gets a
+	// conflict for a name it has not used yet.
+	const maxIDAllocationRetries = 3
+	var (
+		newID    uint32
+		keyspace *keyspacepb.KeyspaceMeta
+	)
+	for attempt := 0; attempt < maxIDAllocationRetries; attempt++ {
+		newID, err = manager.allocID()
+		if err != nil {
+			return nil, err
+		}
+		tracer.SetKeyspace(newID, request.Name)
+		tracer.OnAllocateIDFinished()
+
+		// Create a disabled keyspace meta for tikv-server to get the config on keyspace split.
+		keyspace = &keyspacepb.KeyspaceMeta{
+			Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: newID},
+			Name:           request.Name,
+			State:          keyspacepb.KeyspaceState_DISABLED,
+			CreatedAt:      request.CreateTime,
+			StateChangedAt: request.CreateTime,
+			Config:         request.Config,
+		}
+		err = manager.assignGroupAndSaveKeyspace(assignToMetaServiceGroup, keyspace)
+		if err == nil {
+			break
+		}
+		if !goerrors.Is(err, errs.ErrKeyspaceIDExists) {
+			log.Warn("[create-keyspace] failed to save keyspace before split",
+				zap.Uint32("keyspace-id", keyspace.GetId()),
+				zap.String("keyspace-name", keyspace.GetName()),
+				zap.Error(err),
+			)
+			return nil, err
+		}
+		log.Warn("[create-keyspace] allocated keyspace ID collides with an existing ID, retrying",
+			zap.Uint32("keyspace-id", newID),
+			zap.String("keyspace-name", request.Name),
+			zap.Error(err),
+		)
+	}
+	if err != nil {
 		log.Warn("[create-keyspace] failed to save keyspace before split",
 			zap.Uint32("keyspace-id", keyspace.GetId()),
 			zap.String("keyspace-name", keyspace.GetName()),
@@ -432,7 +460,7 @@ func (manager *Manager) CreateKeyspaceByID(request *CreateKeyspaceByIDRequest) (
 			return err
 		}
 		if loadedMeta != nil {
-			return errs.ErrKeyspaceExists
+			return errs.ErrKeyspaceIDExists
 		}
 		return nil
 	})
@@ -550,7 +578,7 @@ func (manager *Manager) saveNewKeyspace(keyspace *keyspacepb.KeyspaceMeta) error
 			return err
 		}
 		if loadedMeta != nil {
-			return errs.ErrKeyspaceExists
+			return errs.ErrKeyspaceIDExists
 		}
 		return manager.store.SaveKeyspaceMeta(txn, keyspace)
 	})

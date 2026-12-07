@@ -686,6 +686,11 @@ error = '''
 keyspace group with empty keyspace
 '''
 
+["PD:keyspace:ErrKeyspaceIDExists"]
+error = '''
+keyspace ID already exists
+'''
+
 ["PD:keyspace:ErrKeyspaceLegacyGCConfigUnsupported"]
 error = '''
 safe_point_version is no longer supported in write requests
