@@ -475,6 +475,10 @@ type LoopWatcher struct {
 	// past unapplied data. It uses compactionReloadFn when available; otherwise,
 	// it recreates the watch from the unchanged revision to replay the batch.
 	retryOnPostEventError bool
+	// publishInCallbacks records keys after put or delete returns nil, even when
+	// postEventsFn fails. Only consumers that have already published that change
+	// may enable it. Staged callbacks stay untracked until post succeeds.
+	publishInCallbacks bool
 	// updateClientCh is used to update the etcd client.
 	// It's only used for testing.
 	updateClientCh chan *clientv3.Client
@@ -766,10 +770,12 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 				var reloadFn func(context.Context) (int64, error)
 				if lw.retryOnPostEventError {
 					if lw.compactionReloadFn == nil {
-						// The batch will be replayed, and a compaction before that
-						// replay only deletes keys recorded here. Keep the ones
-						// whose callbacks already published.
-						lw.noteAppliedKeys(appliedEvents)
+						// The batch will be replayed. A consumer that already
+						// published inside the callback keeps those keys; a staged
+						// callback stays untracked until post succeeds.
+						if lw.publishInCallbacks {
+							lw.noteAppliedKeys(appliedEvents)
+						}
 						// Recreate the watch from the unadvanced revision so the
 						// consumer can apply the same event batch again.
 						return revision, err
@@ -887,12 +893,15 @@ func (lw *LoopWatcher) load(ctx context.Context) (nextRevision int64, err error)
 			if consistentLoad && err == nil {
 				err = postErr
 			}
-			// putFn may already have published a key. Keep it reconcilable after
-			// post fails. Deletions stay tracked: post has not published them, so
-			// a consumer that stages the delete must retry it.
-			if lw.reconcileDeletedKeys {
+			// Staged callbacks publish only when post succeeds, so a failed post
+			// leaves loadedKeys unchanged. Consumers that already wrote inside
+			// the callback keep those keys reconcilable, including deletions.
+			if lw.publishInCallbacks && lw.reconcileDeletedKeys {
 				for key := range snapshotKeys {
 					lw.loadedKeys[key] = struct{}{}
+				}
+				for _, key := range reconciledDeletedKeys {
+					delete(lw.loadedKeys, key)
 				}
 			}
 			return
@@ -1198,6 +1207,15 @@ func (lw *LoopWatcher) SetCompactionReloadFn(fn func(context.Context) (int64, er
 // by SetAtomicLoadCallbacks.
 func (lw *LoopWatcher) SetRetryOnPostEventError() {
 	lw.retryOnPostEventError = true
+}
+
+// SetPublishInCallbacks records keys whose put or delete callbacks returned nil
+// even when postEventsFn fails. Enable it only when those callbacks have already
+// published to the consumer's store. Staged callbacks must leave it unset and
+// wait until post succeeds. It must be called before StartWatchLoop together
+// with SetReconcileDeletedKeys.
+func (lw *LoopWatcher) SetPublishInCallbacks() {
+	lw.publishInCallbacks = true
 }
 
 // noteAppliedKeys records callbacks that already returned nil. appliedEvents is

@@ -401,6 +401,8 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 	)
 	cw.schedulerConfigWatcher.SetReconcileDeletedKeys()
 	cw.schedulerConfigWatcher.SetRetryOnPostEventError()
+	// Save and remove have already changed MemoryKV when the callback returns nil.
+	cw.schedulerConfigWatcher.SetPublishInCallbacks()
 	cw.schedulerConfigWatcher.StartWatchLoop()
 	return cw.schedulerConfigWatcher.WaitLoad()
 }
