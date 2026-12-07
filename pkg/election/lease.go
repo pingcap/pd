@@ -39,6 +39,10 @@ const (
 	slowRequestTime    = etcdutil.DefaultSlowRequestTime
 )
 
+// leaseMonoBase anchors monotonic-clock comparisons for Lease.IsExpired without
+// boxing time.Time through atomic.Value on every TSO request.
+var leaseMonoBase = time.Now()
+
 // Lease is used as the low-level mechanism for campaigning and renewing elected leadership.
 // The way to gain and maintain leadership is to update and keep the lease alive continuously.
 type Lease struct {
@@ -51,8 +55,9 @@ type Lease struct {
 	lease  clientv3.Lease
 	id     atomic.Value // store as clientv3.LeaseID
 	// leaseTimeout and expireTime are used to control the lease's lifetime
-	leaseTimeout time.Duration
-	expireTime   atomic.Value
+	leaseTimeout   time.Duration
+	expireTime     atomic.Value
+	expireMonoNano atomic.Int64 // monotonic nanoseconds since leaseMonoBase; <=0 means unset/expired
 	// closed guards Close against being run more than once. A leadership can be
 	// resigned concurrently from more than one path (e.g. a transfer API call and the
 	// election loop stepping down), and a lease is single-use, so the second Close
@@ -129,7 +134,7 @@ func (l *Lease) Grant(leaseTimeout int64) error {
 		zap.String("purpose", l.purpose))
 	l.setID(leaseResp.ID)
 	l.leaseTimeout = time.Duration(leaseTimeout) * time.Second
-	l.expireTime.Store(start.Add(time.Duration(leaseResp.TTL) * time.Second))
+	l.storeExpireTime(start.Add(time.Duration(leaseResp.TTL) * time.Second))
 	localTTLRemaining.register(l)
 	// A lease may be re-granted after being closed; clear the close guard so the
 	// next Close revokes this new grant.
@@ -148,7 +153,7 @@ func (l *Lease) Close() error {
 	}
 	localTTLRemaining.unregister(l)
 	// Reset expire time.
-	l.expireTime.Store(typeutil.ZeroTime)
+	l.storeExpireTime(typeutil.ZeroTime)
 	failpoint.InjectCall("beforeRevokeLease", l)
 	// Everything below here talks to etcd or logs, so it can block for an
 	// unbounded time when the volume holding the data directory stops completing
@@ -187,9 +192,28 @@ func (l *Lease) GetTimeoutSeconds() int64 {
 	return int64(l.leaseTimeout / time.Second)
 }
 
+func (l *Lease) storeExpireTime(t time.Time) {
+	l.expireTime.Store(t)
+	if t.IsZero() {
+		l.expireMonoNano.Store(0)
+		return
+	}
+	if d := int64(t.Sub(leaseMonoBase)); d > 0 {
+		l.expireMonoNano.Store(d)
+	} else {
+		l.expireMonoNano.Store(0)
+	}
+}
+
 // IsExpired checks if the lease is expired. If it returns true,
 // the current leader/primary should step down and try to re-elect again.
 func (l *Lease) IsExpired() bool {
+	if l == nil {
+		return true
+	}
+	if exp := l.expireMonoNano.Load(); exp > 0 {
+		return int64(time.Since(leaseMonoBase)) > exp
+	}
 	return time.Now().After(l.loadExpireTime())
 }
 
@@ -243,7 +267,7 @@ func (l *Lease) KeepAlive(ctx context.Context) {
 					l.metrics.contextCanceled.Inc()
 					return
 				default:
-					l.expireTime.Store(t)
+					l.storeExpireTime(t)
 				}
 			}
 			timer.Reset(l.leaseTimeout)

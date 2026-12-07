@@ -58,6 +58,18 @@ type tsoObject struct {
 	logical  int64
 }
 
+// tsoSlot is an immutable-physical slot with an atomically incremented logical counter.
+// Wait-free TSO allocation reads currentSlot and uses atomic.AddInt64(&slot.logical, count),
+// avoiding mutex contention on the hot path while preserving strict linearizability.
+// Padding isolates the write-heavy logical counter onto its own cache line so read-only
+// physicalMs stays shared in L1 caches across cores.
+type tsoSlot struct {
+	physical   time.Time
+	physicalMs int64
+	_          [64]byte
+	logical    int64 // accessed via sync/atomic
+}
+
 // timestampOracle is used to maintain the logic of TSO.
 type timestampOracle struct {
 	keyspaceGroupID uint32
@@ -67,8 +79,10 @@ type timestampOracle struct {
 	saveInterval           time.Duration
 	updatePhysicalInterval time.Duration
 	maxResetTSGap          func() time.Duration
-	// tso info stored in the memory
+	// tsoMux serializes rare physical-time writers (setTSOPhysical, resetUserTimestamp, resetTimestamp).
 	tsoMux *tsoObject
+	// currentSlot holds the active lock-free allocation slot; nil when uninitialized or reset.
+	currentSlot atomic.Pointer[tsoSlot]
 	// last timestamp window stored in etcd
 	lastSavedTime atomic.Value // stored as time.Time
 
@@ -108,6 +122,44 @@ func mustOverflowed() setTSOCondition {
 	}
 }
 
+// Pre-allocated condition slices avoid per-tick/per-overflow slice & closure allocations.
+var (
+	condMustInitialized            = []setTSOCondition{mustInitialized()}
+	condMustInitializedAndOverflow = []setTSOCondition{mustInitialized(), mustOverflowed()}
+)
+
+// loadOrInitSlot returns the active lock-free slot, lazily publishing one if a test
+// initialized tsoMux.physical directly without going through setTSOPhysical.
+func (t *timestampOracle) loadOrInitSlot() *tsoSlot {
+	if slot := t.currentSlot.Load(); slot != nil {
+		return slot
+	}
+	t.tsoMux.Lock()
+	defer t.tsoMux.Unlock()
+	if slot := t.currentSlot.Load(); slot != nil {
+		return slot
+	}
+	if t.tsoMux.physical.Equal(typeutil.ZeroTime) {
+		return nil
+	}
+	slot := &tsoSlot{
+		physical:   t.tsoMux.physical,
+		physicalMs: t.tsoMux.physical.UnixNano() / int64(time.Millisecond),
+		logical:    t.tsoMux.logical,
+	}
+	t.currentSlot.Store(slot)
+	return slot
+}
+
+// syncSlotLogicalLocked synchronizes t.tsoMux.logical from the active slot. Caller must hold t.tsoMux.Lock().
+func (t *timestampOracle) syncSlotLogicalLocked() *tsoSlot {
+	slot := t.currentSlot.Load()
+	if slot != nil {
+		t.tsoMux.logical = atomic.LoadInt64(&slot.logical)
+	}
+	return slot
+}
+
 // setTSOPhysical sets the TSO's physical part with the given time.
 // It returns true if the TSO's logical part is overflowed, the caller should wait for the next physical tick.
 // It must satisfy all the following conditions before updating physical time.
@@ -115,6 +167,7 @@ func mustOverflowed() setTSOCondition {
 func (t *timestampOracle) setTSOPhysical(next time.Time, conditions ...setTSOCondition) bool {
 	t.tsoMux.Lock()
 	defer t.tsoMux.Unlock()
+	t.syncSlotLogicalLocked()
 	// check all conditions before updating physical time, if any condition is not met,
 	// skip updating physical time and return whether the logical part is overflowed.
 	for _, condition := range conditions {
@@ -126,33 +179,48 @@ func (t *timestampOracle) setTSOPhysical(next time.Time, conditions ...setTSOCon
 	if typeutil.SubTSOPhysicalByWallClock(next, t.tsoMux.physical) > 0 {
 		t.tsoMux.physical = next
 		t.tsoMux.logical = 0
+		t.currentSlot.Store(&tsoSlot{
+			physical:   next,
+			physicalMs: next.UnixNano() / int64(time.Millisecond),
+		})
 		t.metrics.saveEvent.Inc()
 	}
 	return overflowedLogical(t.tsoMux.logical)
 }
 
 func (t *timestampOracle) getTSO() (time.Time, int64) {
-	t.tsoMux.RLock()
-	defer t.tsoMux.RUnlock()
-	if t.tsoMux.physical.Equal(typeutil.ZeroTime) {
-		return typeutil.ZeroTime, 0
+	slot := t.currentSlot.Load()
+	if slot == nil {
+		slot = t.loadOrInitSlot()
+		if slot == nil {
+			return typeutil.ZeroTime, 0
+		}
 	}
-	return t.tsoMux.physical, t.tsoMux.logical
+	return slot.physical, atomic.LoadInt64(&slot.logical)
 }
 
-// generateTSO will add the TSO's logical part with the given count and returns the new TSO result.
-func (t *timestampOracle) generateTSO(ctx context.Context, count int64) (physical int64, logical int64) {
-	defer trace.StartRegion(ctx, "timestampOracle.generateTSO").End()
-	t.tsoMux.Lock()
-	defer t.tsoMux.Unlock()
-	if t.tsoMux.physical.Equal(typeutil.ZeroTime) {
-		return 0, 0
+// generateTSO will add the TSO's logical part with the given count and returns the new TSO result
+// together with the slot that served it.
+func (t *timestampOracle) generateTSO(ctx context.Context, count int64) (physical int64, logical int64, slot *tsoSlot) {
+	if trace.IsEnabled() {
+		defer trace.StartRegion(ctx, "timestampOracle.generateTSO").End()
 	}
-	physical = t.tsoMux.physical.UnixNano() / int64(time.Millisecond)
-	failpoint.InjectCall("beforeGenerateTSO", physical, &t.tsoMux.logical, count)
-	t.tsoMux.logical += count
-	logical = t.tsoMux.logical
-	return physical, logical
+	slot = t.currentSlot.Load()
+	if slot == nil {
+		slot = t.loadOrInitSlot()
+		if slot == nil {
+			return 0, 0, nil
+		}
+	}
+	physical = slot.physicalMs
+	fpBefore := atomic.LoadInt64(&slot.logical)
+	fpLogical := fpBefore
+	failpoint.InjectCall("beforeGenerateTSO", physical, &fpLogical, count)
+	if fpLogical != fpBefore {
+		atomic.StoreInt64(&slot.logical, fpLogical)
+	}
+	logical = atomic.AddInt64(&slot.logical, count)
+	return physical, logical, slot
 }
 
 func (t *timestampOracle) getLastSavedTime() time.Time {
@@ -241,9 +309,10 @@ func (t *timestampOracle) syncTimestamp() error {
 // 1. When the SyncTimestamp has not been called yet.
 // 2. When the ResetUserTimestamp has been called already.
 func (t *timestampOracle) isInitialized() bool {
-	t.tsoMux.RLock()
-	defer t.tsoMux.RUnlock()
-	return t.tsoMux.physical != typeutil.ZeroTime
+	if t.currentSlot.Load() != nil {
+		return true
+	}
+	return t.loadOrInitSlot() != nil
 }
 
 // resetUserTimestamp update the TSO in memory with specified TSO by an atomically way.
@@ -256,6 +325,7 @@ func (t *timestampOracle) resetUserTimestamp(tso uint64, ignoreSmaller, skipUppe
 		t.metrics.errLeaseResetTSEvent.Inc()
 		return errs.ErrResetUserTimestamp.FastGenByArgs(errs.NotLeaderErr)
 	}
+	curSlot := t.syncSlotLogicalLocked()
 	var (
 		nextPhysical, nextLogical = tsoutil.ParseTS(tso)
 		logicalDifference         = int64(nextLogical) - t.tsoMux.logical
@@ -303,8 +373,32 @@ func (t *timestampOracle) resetUserTimestamp(tso uint64, ignoreSmaller, skipUppe
 		)
 	}
 	// save into memory only if nextPhysical or nextLogical is greater.
-	t.tsoMux.physical = nextPhysical
-	t.tsoMux.logical = int64(nextLogical)
+	if physicalDifference == 0 && curSlot != nil {
+		// Advance logical in place via CAS so no in-flight allocation on curSlot can collide.
+		targetLogical := int64(nextLogical)
+		for {
+			cur := atomic.LoadInt64(&curSlot.logical)
+			if targetLogical <= cur {
+				t.metrics.errResetSmallLogicalTSEvent.Inc()
+				if ignoreSmaller {
+					return nil
+				}
+				return errs.ErrResetUserTimestamp.FastGenByArgs("the specified counter is smaller than now")
+			}
+			if atomic.CompareAndSwapInt64(&curSlot.logical, cur, targetLogical) {
+				break
+			}
+		}
+		t.tsoMux.logical = targetLogical
+	} else {
+		t.tsoMux.physical = nextPhysical
+		t.tsoMux.logical = int64(nextLogical)
+		t.currentSlot.Store(&tsoSlot{
+			physical:   nextPhysical,
+			physicalMs: nextPhysical.UnixNano() / int64(time.Millisecond),
+			logical:    int64(nextLogical),
+		})
+	}
 	t.metrics.resetTSOOKEvent.Inc()
 	return nil
 }
@@ -420,9 +514,9 @@ func (t *timestampOracle) updateTimestamp(purpose updatePurpose) (bool, error) {
 	// If it's an IntervalUpdate, we don't need to check logical overflow, just update physical time directly.
 	// Otherwise, the caller met logical overflow, so it will allocate physical time to alloc more timestamp in concurrent.
 	// So we need to check logical overflow before updating physical time to avoid allocating too much physical time due to logical overflow.
-	conditions := []setTSOCondition{mustInitialized()}
+	conditions := condMustInitialized
 	if purpose != intervalUpdate {
-		conditions = append(conditions, mustOverflowed())
+		conditions = condMustInitializedAndOverflow
 	}
 	return t.setTSOPhysical(next, conditions...), nil
 }
@@ -430,15 +524,19 @@ func (t *timestampOracle) updateTimestamp(purpose updatePurpose) (bool, error) {
 var maxRetryCount = 10
 
 func (t *timestampOracle) getTS(ctx context.Context, count uint32) (pdpb.Timestamp, error) {
-	defer trace.StartRegion(ctx, "timestampOracle.getTS").End()
+	if trace.IsEnabled() {
+		defer trace.StartRegion(ctx, "timestampOracle.getTS").End()
+	}
 	var resp pdpb.Timestamp
 	if err := tsoutil.ValidateTSOCount(uint64(count)); err != nil {
 		return resp, err
 	}
 	for i := range maxRetryCount {
-		currentPhysical, _ := t.getTSO()
-		if currentPhysical.Equal(typeutil.ZeroTime) {
-			// If it's leader, maybe SyncTimestamp hasn't completed yet
+		// Get a new TSO result with the given count (lock-free hot path).
+		var slot *tsoSlot
+		resp.Physical, resp.Logical, slot = t.generateTSO(ctx, int64(count))
+		if resp.Physical == 0 {
+			// If it's leader, maybe SyncTimestamp hasn't completed yet.
 			if t.member.IsServing() {
 				time.Sleep(200 * time.Millisecond)
 				continue
@@ -446,25 +544,27 @@ func (t *timestampOracle) getTS(ctx context.Context, count uint32) (pdpb.Timesta
 			t.metrics.notLeaderAnymoreEvent.Inc()
 			return pdpb.Timestamp{}, errs.ErrGenerateTimestamp.FastGenByArgs("timestamp in memory isn't initialized")
 		}
-		// Get a new TSO result with the given count
-		resp.Physical, resp.Logical = t.generateTSO(ctx, int64(count))
-		if resp.GetPhysical() == 0 {
-			return pdpb.Timestamp{}, errs.ErrGenerateTimestamp.FastGenByArgs("timestamp in memory has been reset")
-		}
-		if overflowedLogical(resp.GetLogical()) {
+		if overflowedLogical(resp.Logical) {
 			failpoint.InjectCall("onLogicalOverflow", count)
-			log.Warn("logical part outside of max logical interval, please check ntp time, or adjust config item `tso-update-physical-interval`",
-				logutil.CondUint32("keyspace-group-id", t.keyspaceGroupID, t.keyspaceGroupID > 0),
-				zap.Reflect("response", resp),
-				zap.Int("retry-count", i), errs.ZapError(errs.ErrLogicOverflow))
 			t.metrics.logicalOverflowEvent.Inc()
-			if overflowed, err := t.updateTimestamp(overflowUpdate); err != nil {
+			// Fast path: if another goroutine already advanced the active slot (or reset it),
+			// retry immediately without redundant updateTimestamp lock contention or log spam.
+			if t.currentSlot.Load() != slot {
+				continue
+			}
+			overflowed, err := t.updateTimestamp(overflowUpdate)
+			if err != nil {
 				log.Warn("update timestamp failed",
 					logutil.CondUint32("keyspace-group-id", t.keyspaceGroupID, t.keyspaceGroupID > 0),
 					zap.Bool("overflowed", overflowed),
 					zap.Error(err))
 				time.Sleep(t.updatePhysicalInterval)
 			} else if overflowed {
+				log.Warn("logical part outside of max logical interval, please check ntp time, or adjust config item `tso-update-physical-interval`",
+					logutil.CondUint32("keyspace-group-id", t.keyspaceGroupID, t.keyspaceGroupID > 0),
+					zap.Int64("physical", resp.Physical),
+					zap.Int64("logical", resp.Logical),
+					zap.Int("retry-count", i), errs.ZapError(errs.ErrLogicOverflow))
 				time.Sleep(t.updatePhysicalInterval)
 			}
 			continue
@@ -483,6 +583,11 @@ func (t *timestampOracle) resetTimestamp() {
 	t.tsoMux.Lock()
 	defer t.tsoMux.Unlock()
 	log.Info("reset the timestamp in memory", logutil.CondUint32("keyspace-group-id", t.keyspaceGroupID, t.keyspaceGroupID > 0))
+	if old := t.currentSlot.Swap(nil); old != nil {
+		// Seal the retired slot so any concurrent allocation still holding old
+		// observes overflowedLogical and retries against the reset state.
+		atomic.AddInt64(&old.logical, maxLogical)
+	}
 	t.tsoMux.physical = typeutil.ZeroTime
 	t.tsoMux.logical = 0
 	t.lastSavedTime.Store(typeutil.ZeroTime)
