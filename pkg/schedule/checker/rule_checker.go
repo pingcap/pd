@@ -36,6 +36,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/utils/syncutil"
+	"github.com/tikv/pd/pkg/versioninfo"
 )
 
 const maxPendingListLen = 100000
@@ -263,12 +264,92 @@ func (c *RuleChecker) addRulePeerWithOptions(region *core.RegionInfo, fit *place
 		return nil, errs.ErrNoStoreToAdd
 	}
 	peer := &metapb.Peer{StoreId: store, Role: rf.Rule.Role.MetaPeerRole(), IsWitness: isWitness}
+	if op := c.replaceOrphanWithRulePeer(region, fit, rf, peer); op != nil {
+		ruleCheckerReplaceOrphanWithRulePeerCounter.Inc()
+		return op, nil
+	}
 	op, err := operator.CreateAddPeerOperator("add-rule-peer", c.cluster, region, peer, operator.OpReplica)
 	if err != nil {
 		return nil, err
 	}
 	op.SetPriorityLevel(constant.High)
 	return op, nil
+}
+
+// replaceOrphanWithRulePeer tries to add newPeer for rf and remove an orphan
+// voter in one joint consensus change. Adding the voter first and removing the
+// orphan in a later remove-orphan-peer operator passes through a configuration
+// with an extra voter, which can leave a majority of the voters in one failure
+// domain. For example, when a rule's label constraint changes, the new voter
+// usually lands in the same zone as the orphan voter it replaces, and losing
+// that zone would lose the quorum. A joint change only needs a quorum in the
+// current and in the final configuration, and the region passes through both
+// of them with add-then-remove as well, so it is never less available.
+// See https://github.com/tikv/pd/issues/11790.
+//
+// The swap only removes an orphan that fixOrphanPeers would remove anyway once
+// rf is satisfied: every other rule must already be satisfied, and no peer of
+// the region may be down, pending or on a disconnected store. Otherwise orphan
+// peers are kept as extra replicas (see fixOrphanPeers), so it returns nil and
+// the caller falls back to adding the peer. It also returns nil when joint
+// consensus is unavailable, because without it no order of single changes
+// avoids both the extra voter and a two-voter configuration, or when the new
+// peer is a learner or a witness, or when there is no orphan voter.
+func (c *RuleChecker) replaceOrphanWithRulePeer(region *core.RegionInfo, fit *placement.RegionFit, rf *placement.RuleFit, newPeer *metapb.Peer) *operator.Operator {
+	if len(fit.OrphanPeers) == 0 || !core.IsVoter(newPeer) || core.IsWitness(newPeer) {
+		return nil
+	}
+	cfg := c.cluster.GetSharedConfig()
+	if !cfg.IsUseJointConsensus() || !versioninfo.IsFeatureSupported(cfg.GetClusterVersion(), versioninfo.ConfChangeV2) {
+		return nil
+	}
+	if len(region.GetDownPeers()) > 0 || len(region.GetPendingPeers()) > 0 {
+		return nil
+	}
+	for _, p := range region.GetPeers() {
+		if s := c.cluster.GetStore(p.GetStoreId()); s == nil || s.IsDisconnected() {
+			return nil
+		}
+	}
+	for _, other := range fit.RuleFits {
+		if other != rf && !other.IsSatisfied() {
+			return nil
+		}
+	}
+	target := c.cluster.GetStore(newPeer.GetStoreId())
+	if target == nil {
+		return nil
+	}
+	// Prefer the orphan voter that shares the most location labels with the
+	// new peer, which is the one whose failure domain would otherwise get an
+	// extra voter. Any orphan voter is safe to swap, because the joint change
+	// only goes through configurations that add-then-remove also goes through.
+	var orphan *metapb.Peer
+	bestShared := -1
+	for _, p := range fit.OrphanPeers {
+		if !core.IsVoter(p) || core.IsWitness(p) {
+			continue
+		}
+		shared := c.cluster.GetStore(p.GetStoreId()).CompareLocation(target, rf.Rule.LocationLabels)
+		if shared < 0 {
+			shared = len(rf.Rule.LocationLabels)
+		}
+		if shared > bestShared {
+			orphan, bestShared = p, shared
+		}
+	}
+	if orphan == nil {
+		return nil
+	}
+	op, err := operator.CreateMovePeerOperator("replace-orphan-rule-peer", c.cluster, region, operator.OpReplica, orphan.GetStoreId(), newPeer)
+	if err != nil {
+		log.Debug("fail to replace orphan peer with rule peer, fall back to add rule peer",
+			zap.Uint64("region-id", region.GetID()), zap.Uint64("orphan-store-id", orphan.GetStoreId()),
+			zap.Uint64("target-store-id", newPeer.GetStoreId()), errs.ZapError(err))
+		return nil
+	}
+	op.SetPriorityLevel(constant.High)
+	return op
 }
 
 // The peer's store may in Offline or Down, need to be replace.

@@ -278,6 +278,7 @@ var (
 	ruleCheckerSkipRemoveOrphanPeerCounter        = ruleCheckerCounterWithEvent("skip-remove-orphan-peer")
 	ruleCheckerRemoveOrphanPeerCounter            = ruleCheckerCounterWithEvent("remove-orphan-peer")
 	ruleCheckerReplaceOrphanPeerCounter           = ruleCheckerCounterWithEvent("replace-orphan-peer")
+	ruleCheckerReplaceOrphanWithRulePeerCounter   = ruleCheckerCounterWithEvent("replace-orphan-with-rule-peer")
 	ruleCheckerReplaceOrphanPeerNoFitCounter      = ruleCheckerCounterWithEvent("replace-orphan-peer-no-fit")
 
 	jointCheckCounter                 = jointStateCheckerCounterWithEvent("check")
