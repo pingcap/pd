@@ -257,6 +257,29 @@ func TestAskBatchSplitRejectsAffinityAutoSplit(t *testing.T) {
 	re.Contains(resp.GetHeader().GetError().GetMessage(), "cannot split affinity region")
 }
 
+func TestPrepareRegionCountFollowsPDLeader(t *testing.T) {
+	re := require.New(t)
+	oldLeader := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"count":7}`)
+	}))
+	t.Cleanup(oldLeader.Close)
+	cluster := &Cluster{ctx: t.Context(), httpClient: oldLeader.Client(), backendAddress: oldLeader.URL}
+	count, err := cluster.GetPrepareRegionCount()
+	re.NoError(err)
+	re.Equal(7, count)
+
+	newLeader := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"count":11}`)
+	}))
+	t.Cleanup(newLeader.Close)
+	cluster.SwitchPDLeader(nil, oldLeader.URL)
+	oldLeader.Close()
+	cluster.SwitchPDLeader(nil, newLeader.URL)
+	count, err = cluster.GetPrepareRegionCount()
+	re.NoError(err)
+	re.Equal(11, count)
+}
+
 func TestRegionHeartbeatsDoNotWaitForPrepareCount(t *testing.T) {
 	re := require.New(t)
 	_, cluster, _ := newTestSchedulingServiceForSplit(t, false)

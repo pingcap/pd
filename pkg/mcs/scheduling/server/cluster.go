@@ -724,10 +724,10 @@ func (c *Cluster) GetPrepareRegionCount() (int, error) {
 }
 
 func (c *Cluster) getPrepareRegionCountFromPD() (int, error) {
-	backendAddresses := strings.Split(c.backendAddress, ",")
-	var backendAddress string
-	if len(backendAddresses) >= 1 {
-		backendAddress = backendAddresses[0]
+	backendAddress, err := c.getPDLeaderURL()
+	if err != nil {
+		// Keep the bootstrap endpoint available before membership is discovered.
+		backendAddress = strings.Split(c.backendAddress, ",")[0]
 	}
 
 	url := fmt.Sprintf("%s/pd/api/v1/regions/count", backendAddress)

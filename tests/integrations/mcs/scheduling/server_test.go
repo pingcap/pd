@@ -803,6 +803,15 @@ func (suite *serverTestSuite) TestForwardReportBuckets() {
 
 func (suite *serverTestSuite) TestStoreLimit() {
 	re := suite.Require()
+	// Keep automatic operators from consuming the tokens measured below.
+	options := suite.pdLeader.GetPersistOptions()
+	wasHalted := options.IsSchedulingHalted()
+	options.SetHaltScheduling(true, "test")
+	persistConfig(re, suite.pdLeader)
+	defer func() {
+		options.SetHaltScheduling(wasHalted, "test")
+		persistConfig(re, suite.pdLeader)
+	}()
 	tc, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
 	re.NoError(err)
 	defer tc.Destroy()
@@ -810,6 +819,7 @@ func (suite *serverTestSuite) TestStoreLimit() {
 	// Additional wait to ensure config watcher is ready
 	waitForConfigWatcherReady(re, tc)
 
+	tc.GetPrimaryServer().GetCluster().SetPrepared()
 	oc := tc.GetPrimaryServer().GetCluster().GetCoordinator().GetOperatorController()
 	leaderServer := suite.pdLeader.GetServer()
 	conf := leaderServer.GetReplicationConfig().Clone()
@@ -1199,6 +1209,12 @@ func (suite *serverTestSuite) TestPrepareChecker() {
 			ApproximateSize: 10 * units.MiB,
 			ApproximateKeys: 100,
 		}
+		if i == 1 {
+			regionReq.Region.StartKey = nil
+		}
+		if i == 100 {
+			regionReq.Region.EndKey = nil
+		}
 		err = stream.Send(regionReq)
 		re.NoError(err)
 	}
@@ -1256,6 +1272,9 @@ func (suite *serverTestSuite) TestPrepareChecker() {
 			ApproximateSize: 10 * units.MiB,
 			ApproximateKeys: 100,
 		}
+		if i == 1 {
+			regionReq.Region.StartKey = nil
+		}
 		err = stream.Send(regionReq)
 		re.NoError(err)
 	}
@@ -1279,7 +1298,6 @@ func (suite *serverTestSuite) TestPrepareChecker() {
 			Id:       100,
 			Peers:    peers,
 			StartKey: []byte("k100"),
-			EndKey:   []byte("k101"),
 		},
 		Leader:          leaderPeer,
 		ApproximateSize: 10 * units.MiB,

@@ -15,6 +15,7 @@
 package scheduling
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/schedule/affinity"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
@@ -62,12 +64,20 @@ func TestAffinityFirstWinPersistence(t *testing.T) {
 			if i == 1 {
 				// Learn the other etcd endpoints before stopping the tracked PD leader.
 				testutil.Eventually(re, func() bool { return len(primary.GetClient().Endpoints()) > 1 })
+				regions := cluster.GetRegions()
 				oldLeaderName := leader.GetServer().Name()
 				re.NoError(leader.Stop())
 				newLeaderName := pd.WaitLeaderChange(oldLeaderName)
 				re.NotEmpty(newLeaderName)
 				re.NotEqual(oldLeaderName, newLeaderName)
 				leader = pd.GetServer(newLeaderName)
+				testutil.Eventually(re, func() bool {
+					rc := leader.GetRaftCluster()
+					return rc.IsServiceIndependent(constant.SchedulingServiceName) && !rc.IsSchedulingCacheResetPending()
+				})
+				for _, region := range regions {
+					tests.MustPutRegionInfo(re, pd, region)
+				}
 			}
 			for storeID := uint64(1); storeID <= 3; storeID++ {
 				tests.MustHandleStoreHeartbeat(re, pd, &pdpb.StoreHeartbeatRequest{
@@ -87,7 +97,20 @@ func TestAffinityFirstWinPersistence(t *testing.T) {
 			tests.MustPutRegionInfo(re, pd, core.NewRegionInfo(&metapb.Region{
 				Id: uint64(100 + i), StartKey: keyRange.StartKey, EndKey: keyRange.EndKey, Peers: peers,
 				RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
-			}, peers[i], core.SetApproximateSize(1), core.SetApproximateKeys(1)))
+			}, peers[i], core.SetApproximateSize(1), core.SetApproximateKeys(1), core.SetSource(core.Heartbeat)))
+			// Recollection after a reset requires coverage outside the affinity group too.
+			for j, hole := range cluster.GetRangeHoles() {
+				start, err := hex.DecodeString(hole[0])
+				re.NoError(err)
+				end, err := hex.DecodeString(hole[1])
+				re.NoError(err)
+				tests.MustPutRegionInfo(re, pd, core.NewRegionInfo(&metapb.Region{
+					Id: uint64(200 + i*10 + j), StartKey: start, EndKey: end, Peers: peers,
+					RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+				}, peers[0], core.SetApproximateSize(1), core.SetApproximateKeys(1), core.SetSource(core.Heartbeat)))
+			}
+			cluster.UpdateAllStoreStatus()
+			testutil.Eventually(re, cluster.GetCoordinator().ShouldRun)
 			testutil.Eventually(re, func() bool {
 				value, err := leader.GetServer().GetStorage().LoadAffinityGroup(id)
 				re.NoError(err)

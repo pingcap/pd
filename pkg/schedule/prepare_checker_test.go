@@ -277,6 +277,7 @@ func TestPrepareCheckerRequiresAllRegions(t *testing.T) {
 			cluster.PutStore(core.NewStoreInfo(
 				&metapb.Store{Id: 1, NodeState: metapb.NodeState_Serving},
 				core.SetStoreStats(&pdpb.StoreStats{RegionCount: uint32(tc.storeReported)}),
+				core.SetLastHeartbeatTS(time.Now()),
 			))
 			for i := range tc.cached {
 				source := core.Storage

@@ -126,9 +126,10 @@ func (tc *TestSchedulingCluster) WaitForPrimaryServing(re *require.Assertions) *
 		return false
 	}, testutil.WithWaitFor(10*time.Second), testutil.WithTickInterval(50*time.Millisecond))
 	testutil.Eventually(re, func() bool {
-		return tc.pd.GetLeaderServer().GetRaftCluster().IsServiceIndependent(constant.SchedulingServiceName)
+		cluster := tc.pd.GetLeaderServer().GetRaftCluster()
+		return cluster.IsServiceIndependent(constant.SchedulingServiceName) && !cluster.IsSchedulingCacheResetPending()
 	})
-	// send a heartbeat immediately to make prepare checker pass
+	// Seed heartbeats after the initial cache invalidation has completed.
 	grpcPDClient, conn := testutil.MustNewGrpcClient(re, tc.pd.GetLeaderServer().GetServer().GetAddr())
 	defer conn.Close()
 	stream, err := grpcPDClient.RegionHeartbeat(tc.ctx)
