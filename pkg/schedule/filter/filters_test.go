@@ -15,7 +15,9 @@
 package filter
 
 import (
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -546,6 +548,56 @@ func TestPlacementGuard(t *testing.T) {
 	testCluster.SetEnablePlacementRules(true)
 	re.IsType(newRuleFitFilter("", testCluster.GetBasicCluster(), testCluster.GetRuleManager(), region, nil, 1),
 		NewPlacementSafeguard("", testCluster.GetSharedConfig(), testCluster.GetBasicCluster(), testCluster.GetRuleManager(), region, store, nil))
+}
+
+func TestPlacementSafeguardWithPartialProfiles(t *testing.T) {
+	labels := []string{"zone", "rack", "host"}
+	distinct := []string{"//1", "/1/2", "2//2"}
+	for zone := 3; zone <= 16; zone++ {
+		distinct = append(distinct, strconv.Itoa(zone)+"//3")
+	}
+	distinct = append(distinct, "1/1/")
+	for _, tc := range []struct {
+		name      string
+		locations []string
+		target    string
+		want      plan.StatusCode
+	}{
+		{"17 voters with duplicates", append(slices.Repeat([]string{"//1"}, 14), "/1/2", "2//2", "1/1/"), "1/1/1", plan.StatusOK},
+		{"18 distinct partial profiles", distinct, "1/1/1", plan.StatusOK},
+		{"changed host reduces guaranteed groups", []string{"//1", "//2", "/1/1", "/2/1"}, "/2/2", plan.StatusStoreNotMatchRule},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := mockconfig.NewTestOptions()
+			opt.SetPlacementRuleEnabled(false)
+			cluster := mockcluster.NewCluster(t.Context(), opt)
+			count := len(tc.locations)
+			cluster.SetMaxReplicas(count)
+			cluster.SetLocationLabels(labels)
+			cluster.SetIsolationLevel("host")
+			cluster.SetEnablePlacementRules(true)
+
+			followers := make([]uint64, count-1)
+			for i, location := range append(slices.Clone(tc.locations), tc.target) {
+				id := uint64(i + 1)
+				values := make(map[string]string, len(labels))
+				for j, value := range strings.Split(location, "/") {
+					values[labels[j]] = value
+				}
+				cluster.AddLabelsStore(id, 1, values)
+				if i > 0 && i < count {
+					followers[i-1] = id
+				}
+			}
+			region := cluster.MockRegionInfo(1, 1, followers, nil, &metapb.RegionEpoch{})
+			basic, rules := cluster.GetBasicCluster(), cluster.GetRuleManager()
+			fit := rules.FitRegion(basic, region)
+			require.True(t, fit.IsSatisfied())
+			safeguard := NewPlacementSafeguard("balance-region", cluster.GetSharedConfig(), basic, rules,
+				region, cluster.GetStore(uint64(count)), fit)
+			require.Equal(t, tc.want, safeguard.Target(cluster.GetSharedConfig(), cluster.GetStore(uint64(count+1))).StatusCode)
+		})
+	}
 }
 
 func TestSpecialUseFilter(t *testing.T) {

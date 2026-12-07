@@ -420,6 +420,42 @@ func TestIsolationReplaceWithPartialProfiles(t *testing.T) {
 	}
 }
 
+func TestIsolationReplacePreservesKnownLabels(t *testing.T) {
+	labels := []string{"zone", "rack", "host"}
+	distinct := []string{"//1", "/1/2", "2//2"}
+	for zone := 3; zone <= 16; zone++ {
+		distinct = append(distinct, fmt.Sprintf("%d//3", zone))
+	}
+	distinct = append(distinct, "1/1/")
+	for _, tc := range []struct {
+		name                      string
+		locations                 []string
+		target                    string
+		beforeGroups, afterGroups int
+		allowed                   bool
+	}{
+		{"17 voters with duplicates", append(slices.Repeat([]string{"//1"}, 14), "/1/2", "2//2", "1/1/"), "1/1/1", 3, 2, true},
+		{"18 distinct partial profiles", distinct, "1/1/1", 17, 16, true},
+		{"changed host reduces guaranteed groups", []string{"//1", "//2", "/1/1", "/2/1"}, "/2/2", 3, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			count := len(tc.locations)
+			stores := storesWithLocations(labels, append(slices.Clone(tc.locations), tc.target)...)
+			srcID, target := uint64(count), stores[count]
+			rule := &Rule{Role: Voter, Count: count, LocationLabels: labels, IsolationLevel: "host"}
+			fit := fitRegion(stores, mockRegion(count, 0), []*Rule{rule}, false)
+			require.True(t, fit.IsSatisfied())
+			rf := fit.RuleFits[0]
+			score, after := isolationStoreScore(srcID, target, rf.Stores, labels, len(labels), count)
+			require.GreaterOrEqual(t, score, rf.IsolationScore)
+			require.LessOrEqual(t, after.collidingPairs, rf.isolation.collidingPairs)
+			require.Equal(t, tc.beforeGroups, rf.isolation.distinctGroups)
+			require.Equal(t, tc.afterGroups, after.distinctGroups)
+			require.Equal(t, tc.allowed, fit.Replace(srcID, target))
+		})
+	}
+}
+
 func TestRequiredIsolationGroupsWithMissingLabels(t *testing.T) {
 	labels := []string{"zone", "rack", "host"}
 	for _, tc := range []struct {

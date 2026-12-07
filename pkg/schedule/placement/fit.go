@@ -70,8 +70,13 @@ func (f *RegionFit) Replace(srcStoreID uint64, dstStore *core.StoreInfo) bool {
 	}
 
 	prefix, _ := fit.Rule.isolationPrefix()
-	score, isolation := isolationStoreScore(srcStoreID, dstStore, fit.Stores, fit.Rule.LocationLabels, len(prefix), fit.Rule.Count)
-	return isolation.preserves(fit.isolation) && score >= fit.IsolationScore
+	ruleCount := fit.Rule.Count
+	if preservesKnownIsolationLabels(getStoreByID(fit.Stores, srcStoreID), dstStore, prefix) {
+		ruleCount = 0
+	}
+	score, isolation := isolationStoreScore(srcStoreID, dstStore, fit.Stores, fit.Rule.LocationLabels, len(prefix), ruleCount)
+	return score >= fit.IsolationScore && isolation.collidingPairs <= fit.isolation.collidingPairs &&
+		(ruleCount == 0 || isolation.distinctGroups >= fit.isolation.distinctGroups)
 }
 
 func (f *RegionFit) getRuleFitByStoreID(storeID uint64) *RuleFit {
@@ -788,26 +793,27 @@ func isolationStoreScore(srcStoreID uint64, dstStore *core.StoreInfo, stores []*
 
 const maxExactIsolationProfiles = 16
 
+func preservesKnownIsolationLabels(src, dst *core.StoreInfo, labels []string) bool {
+	for _, label := range labels {
+		if v := src.GetLabelValue(label); v != "" && !strings.EqualFold(v, dst.GetLabelValue(label)) {
+			return false
+		}
+	}
+	return len(labels) > 0
+}
+
 // countIsolationGroups counts groups of compatible partial profiles.
 func countIsolationGroups(stores []*core.StoreInfo, labels []string, at func(*core.StoreInfo) *core.StoreInfo, exact bool) int {
-	includes := func(store, other *core.StoreInfo) bool {
-		for _, label := range labels {
-			if v := other.GetLabelValue(label); v != "" && !strings.EqualFold(v, store.GetLabelValue(label)) {
-				return false
-			}
-		}
-		return true
-	}
 	// A more specific profile also covers its subsets.
 	var profileBuf [maxExactIsolationProfiles]*core.StoreInfo
 	profiles := profileBuf[:0]
 	for _, raw := range stores {
 		store := at(raw)
 		if countKnownLabels(store, labels) == 0 ||
-			slices.ContainsFunc(profiles, func(other *core.StoreInfo) bool { return includes(other, store) }) {
+			slices.ContainsFunc(profiles, func(other *core.StoreInfo) bool { return preservesKnownIsolationLabels(store, other, labels) }) {
 			continue
 		}
-		profiles = slices.DeleteFunc(profiles, func(other *core.StoreInfo) bool { return includes(store, other) })
+		profiles = slices.DeleteFunc(profiles, func(other *core.StoreInfo) bool { return preservesKnownIsolationLabels(other, store, labels) })
 		profiles = append(profiles, store)
 	}
 	if len(profiles) == 0 {
