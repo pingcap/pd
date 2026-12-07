@@ -725,13 +725,14 @@ func (*probeTestServiceDiscovery) GetServingURL() string {
 	return queryRegionTestLeaderURL
 }
 
-func (d *probeTestServiceDiscovery) GetServiceURLs() []string {
-	return d.urls
-}
-
 func (d *probeTestServiceDiscovery) GetAllServiceClients() []sd.ServiceClient {
 	d.probeCount.Add(1)
-	return nil
+	if len(d.urls) == 0 {
+		return nil
+	}
+	mock := sd.NewMockServiceDiscovery(d.urls, nil)
+	_ = mock.Init()
+	return mock.GetAllServiceClients()
 }
 
 func (d *probeTestServiceDiscovery) GetClientConns() *sync.Map {
@@ -753,6 +754,7 @@ func TestProbeUnsupportedPDGCRetiredMemberWithRetainedConn(t *testing.T) {
 		ctx:          ctx,
 		option:       option,
 		svcDiscovery: discovery,
+		conCtxMgr:    cctx.NewManager[pdpb.PD_QueryRegionClient](),
 	}
 	client.leaderURL.Store(queryRegionTestLeaderURL)
 
@@ -788,6 +790,15 @@ func TestProbeUnsupportedPDGCRetiredMemberWithRetainedConn(t *testing.T) {
 	client.probeUnsupportedPD(ctx)
 	re.True(client.supportsQueryRegion(retiredFollowerURL))
 	re.Nil(client.unsupportedPDURLs.Load())
+
+	// 4. With follower handle enabled, updateConnection must not re-enroll the retired
+	// follower from the retained clientConns entry and must evict any stale stream for it.
+	option.SetEnableFollowerHandle(true)
+	staleCtx, staleCancel := context.WithCancel(ctx)
+	re.True(client.conCtxMgr.Store(staleCtx, staleCancel, retiredFollowerURL, &queryRegionTestStream{}))
+	client.updateConnection(ctx)
+	re.False(client.conCtxMgr.Exist(retiredFollowerURL))
+	re.ErrorIs(staleCtx.Err(), context.Canceled)
 }
 
 func TestConnectionDaemonProbeBackoffAndArming(t *testing.T) {
@@ -871,5 +882,137 @@ func TestConnectionDaemonProbeBackoffAndArming(t *testing.T) {
 		synctest.Wait()
 		re.Equal(lookupsAfterRecovery+1, discovery.connLookupCount.Load())
 		re.Equal(expectedProbes, discovery.probeCount.Load())
+	})
+}
+
+type contextBoundTestStream struct {
+	grpc.ClientStream
+	ctx      context.Context
+	response *pdpb.QueryRegionResponse
+}
+
+func (s *contextBoundTestStream) Send(*pdpb.QueryRegionRequest) error {
+	if err := s.ctx.Err(); err != nil {
+		return status.FromContextError(err).Err()
+	}
+	return nil
+}
+
+func (s *contextBoundTestStream) Recv() (*pdpb.QueryRegionResponse, error) {
+	if err := s.ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	return s.response, nil
+}
+
+func TestStaleUnsupportedCleanupAndRapidFlapFallback(t *testing.T) {
+	t.Run("stale unsupported cleanup preserves newly switched leader stream", func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+		req := newTestRequest(ctx)
+		req.id = 1
+
+		c := newQueryRegionTestClient(t, []*Request{req})
+		c.ctx = ctx
+		c.option = opt.NewOption()
+		c.conCtxMgr = cctx.NewManager[pdpb.PD_QueryRegionClient]()
+		c.msConCtxMgr = cctx.NewManager[routerpb.Router_QueryRegionClient]()
+		c.leaderURL.Store("old")
+		re.True(c.markUnsupported("old"))
+		re.False(c.available())
+
+		// Discovery switches to a supported leader and registers/selects its stream
+		// before an earlier updateConnection pass runs releaseUnsupportedStreams.
+		c.leaderURL.Store("new")
+		streamCtx, storeCancel, _ := c.newPDStreamContext(ctx, "new")
+		stream := &contextBoundTestStream{
+			ctx: streamCtx,
+			response: &pdpb.QueryRegionResponse{
+				Header:      &pdpb.ResponseHeader{},
+				RegionsById: map[uint64]*pdpb.RegionResponse{1: newMockRegionResponse(1)},
+			},
+		}
+		re.True(c.conCtxMgr.Store(streamCtx, storeCancel, "new", stream))
+		t.Cleanup(c.conCtxMgr.ReleaseAll)
+
+		process, url, retry := c.sendToPD(ctx, false)
+		re.False(retry)
+		re.Equal("new", url)
+		re.NotNil(process)
+
+		// Resumed stale cleanup must not cancel the newly switched supported leader stream.
+		c.releaseUnsupportedStreams()
+		re.True(c.conCtxMgr.Exist("new"))
+		re.NoError(streamCtx.Err())
+
+		retryReqs, err := process()
+		re.NoError(err)
+		re.Empty(retryReqs)
+		re.NoError(<-req.done)
+		re.Equal(uint64(1), req.region.Meta.GetId())
+	})
+
+	t.Run("rapid leader flap B to A to B preserves compatibility fallback cause", func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+		req := newTestRequest(ctx)
+		req.id = 1
+
+		c := newQueryRegionTestClient(t, []*Request{req})
+		c.ctx = ctx
+		c.option = opt.NewOption()
+		c.conCtxMgr = cctx.NewManager[pdpb.PD_QueryRegionClient]()
+		c.msConCtxMgr = cctx.NewManager[routerpb.Router_QueryRegionClient]()
+		c.leaderURL.Store("new")
+		re.True(c.markUnsupported("old"))
+
+		streamCtx, storeCancel, _ := c.newPDStreamContext(ctx, "new")
+		re.True(c.conCtxMgr.Store(streamCtx, storeCancel, "new", &contextBoundTestStream{ctx: streamCtx}))
+
+		process, url, retry := c.sendToPD(ctx, false)
+		re.False(retry)
+		re.Equal("new", url)
+
+		// Leader switches to unsupported "old", evicting "new"'s stream for compatibility,
+		// and switches back to "new" before the batch observes the canceled stream error.
+		c.leaderURL.Store("old")
+		c.releaseUnsupportedStreams()
+		c.leaderURL.Store("new")
+		re.True(c.available())
+
+		_, err := process()
+		re.True(errs.IsUnimplemented(err))
+		re.True(c.handleProcessRequestError(ctx, url, false, err))
+		re.True(errs.IsUnimplemented(<-req.done))
+		re.True(c.supportsQueryRegion("new"))
+	})
+
+	t.Run("non-compatibility stream eviction preserves cancellation error", func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+		req := newTestRequest(ctx, opt.WithAllowFollowerHandle())
+		req.id = 1
+
+		c := newQueryRegionTestClient(t, []*Request{req})
+		c.ctx = ctx
+		c.option = opt.NewOption()
+		c.option.SetEnableFollowerHandle(true)
+		c.conCtxMgr = cctx.NewManager[pdpb.PD_QueryRegionClient]()
+		c.msConCtxMgr = cctx.NewManager[routerpb.Router_QueryRegionClient]()
+		c.leaderURL.Store("leader")
+
+		streamCtx, storeCancel, _ := c.newPDStreamContext(ctx, "follower")
+		re.True(c.conCtxMgr.Store(streamCtx, storeCancel, "follower", &contextBoundTestStream{ctx: streamCtx}))
+
+		process, url, retry := c.sendToPD(ctx, false)
+		re.False(retry)
+		re.Equal("follower", url)
+
+		// Ordinary stream release while cluster and node both support QueryRegion must not
+		// masquerade as Unimplemented.
+		c.conCtxMgr.Release("follower")
+		_, err := process()
+		re.Equal(codes.Canceled, status.Code(err))
+		re.False(errs.IsUnimplemented(err))
 	})
 }
