@@ -531,18 +531,97 @@ func TestGetMembersSharedRPCTimeout(t *testing.T) {
 	})
 }
 
+func TestDiscoveryMixedRPCTimeouts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(*serviceDiscovery, context.Context, string, time.Duration) (uint64, error)
+	}{
+		{"GetMembers", func(cli *serviceDiscovery, ctx context.Context, url string, timeout time.Duration) (uint64, error) {
+			resp, err := cli.getMembers(ctx, url, timeout)
+			return resp.GetHeader().GetClusterId(), err
+		}},
+		{"GetClusterInfo", func(cli *serviceDiscovery, ctx context.Context, url string, timeout time.Duration) (uint64, error) {
+			resp, err := cli.getClusterInfo(ctx, url, timeout)
+			return resp.GetHeader().GetClusterId(), err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls atomic.Int32
+				const slowRPC = 1500 * time.Millisecond
+				conn := newDiscoveryTestConn(t, func(ctx context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+					calls.Add(1)
+					select {
+					case <-time.After(slowRPC):
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					header := &pdpb.ResponseHeader{ClusterId: 42}
+					if tc.name == "GetMembers" {
+						return &pdpb.GetMembersResponse{Header: header}, nil
+					}
+					return &pdpb.GetClusterInfoResponse{Header: header}, nil
+				})
+				cli := &serviceDiscovery{ctx: t.Context(), option: opt.NewOption()}
+				const endpoint = "http://discovery-test"
+				cli.clientConns.Store(endpoint, conn)
+
+				start := time.Now()
+				shortErr := make(chan error, 1)
+				go func() {
+					_, err := tc.call(cli, t.Context(), endpoint, UpdateMemberTimeout)
+					shortErr <- err
+				}()
+				synctest.Wait()
+				require.EqualValues(t, 1, calls.Load())
+
+				var clusterID uint64
+				longErr := make(chan error, 1)
+				go func() {
+					var err error
+					clusterID, err = tc.call(cli, t.Context(), endpoint, cli.option.Timeout)
+					longErr <- err
+				}()
+				synctest.Wait()
+				require.ErrorContains(t, <-shortErr, context.DeadlineExceeded.Error())
+				require.Equal(t, UpdateMemberTimeout, time.Since(start))
+				require.NoError(t, <-longErr)
+				require.Equal(t, slowRPC, time.Since(start))
+				require.EqualValues(t, 42, clusterID)
+				require.EqualValues(t, 2, calls.Load())
+			})
+		})
+	}
+}
+
 func TestCheckLeaderHealthTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var calls atomic.Int32
 		conn := newDiscoveryTestConn(t, func(ctx context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
-			calls.Add(1)
-			<-ctx.Done()
-			return nil, ctx.Err()
+			if calls.Add(1) == 1 {
+				select {
+				case <-time.After(400 * time.Millisecond):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return &healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_SERVING}, nil
 		})
-		cli := &serviceDiscovery{option: opt.NewOption()}
+		cli := &serviceDiscovery{
+			option: opt.NewOption(),
+			apiCandidateNodes: [apiKindCount]*serviceBalancer{
+				newServiceBalancer(emptyErrorFn), newServiceBalancer(regionAPIErrorFn),
+			},
+		}
 		cli.option.Timeout = 5 * time.Second
-		leader := newPDServiceClient("http://discovery-test", "http://discovery-test", conn, true)
+		cli.option.EnableForwarding = true
+		leader := newPDServiceClient("http://leader", "http://leader", conn, true)
+		follower := newPDServiceClient("http://follower", "http://leader", conn, false)
 		cli.leader.Store(leader)
+		for _, balancer := range cli.apiCandidateNodes {
+			balancer.set([]ServiceClient{leader, follower})
+		}
+		require.Equal(t, leader.GetURL(), cli.GetServiceClient().GetURL())
 
 		start := time.Now()
 		cli.checkLeaderHealth(t.Context())
@@ -550,6 +629,12 @@ func TestCheckLeaderHealthTimeout(t *testing.T) {
 		require.Equal(t, MemberHealthCheckInterval/3, time.Since(start))
 		require.False(t, leader.Available())
 		require.Equal(t, int32(1), calls.Load())
+		require.Equal(t, follower.GetURL(), cli.GetServiceClient().GetURL())
+		require.Equal(t, follower.GetURL(), cli.GetServiceClientByKind(UniversalAPIKind).GetURL())
+
+		cli.checkLeaderHealth(t.Context())
+		require.True(t, leader.Available())
+		require.Equal(t, leader.GetURL(), cli.GetServiceClient().GetURL())
 	})
 }
 

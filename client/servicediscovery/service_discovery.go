@@ -931,7 +931,8 @@ func (c *serviceDiscovery) getClusterInfo(ctx context.Context, url string, timeo
 	}
 	start := time.Now()
 	defer func() { metrics.InternalCmdDurationGetClusterInfo.Observe(time.Since(start).Seconds()) }()
-	key := "GetClusterInfo-" + url
+	// Only share an RPC with callers that use the same timeout budget.
+	key := "GetClusterInfo-" + url + ":" + timeout.String()
 	r := c.flight.DoChan(key, func() (any, error) {
 		// The shared RPC can outlive any one caller's wait.
 		rpcCtx, rpcCancel := context.WithTimeout(c.ctx, timeout)
@@ -970,7 +971,8 @@ func (c *serviceDiscovery) getMembers(ctx context.Context, url string, timeout t
 	}
 	start := time.Now()
 	defer func() { metrics.InternalCmdDurationGetMembers.Observe(time.Since(start).Seconds()) }()
-	key := "GetMembers-" + url
+	// A short membership retry needs its own RPC budget even if a longer call is still running.
+	key := "GetMembers-" + url + ":" + timeout.String()
 	r := c.flight.DoChan(key, func() (any, error) {
 		rpcCtx, rpcCancel := context.WithTimeout(c.ctx, timeout)
 		defer rpcCancel()
