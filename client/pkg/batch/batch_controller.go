@@ -22,7 +22,10 @@ import (
 )
 
 // Starting from a low value is necessary because we need to make sure it will be converged to (current_batch_size - 4).
-const defaultBestBatchSize = 8
+const (
+	defaultBestBatchSize      = 8
+	initialBatchSliceCapacity = 128
+)
 
 // FinisherFunc is used to finish a request, it accepts the index of the request in the batch, the request itself and an error.
 type FinisherFunc[T any] func(int, T, error)
@@ -46,10 +49,11 @@ type Controller[T any] struct {
 
 // NewController creates a new batch controller.
 func NewController[T any](maxBatchSize int, finisher FinisherFunc[T], bestBatchObserver prometheus.Histogram) *Controller[T] {
+	initCap := min(maxBatchSize+1, initialBatchSliceCapacity)
 	return &Controller[T]{
 		maxBatchSize:          maxBatchSize,
 		bestBatchSize:         defaultBestBatchSize,
-		collectedRequests:     make([]T, maxBatchSize+1),
+		collectedRequests:     make([]T, 0, initCap),
 		collectedRequestCount: 0,
 		finisher:              finisher,
 		bestBatchObserver:     bestBatchObserver,
@@ -81,6 +85,7 @@ func (bc *Controller[T]) FetchPendingRequests(ctx context.Context, requestCh <-c
 	// Wait until BOTH the first request and the token have arrived.
 	// TODO: `bc.collectedRequestCount` should never be non-empty here. Consider do assertion here.
 	bc.collectedRequestCount = 0
+	bc.collectedRequests = bc.collectedRequests[:0]
 	for {
 		// If the batch size reaches the maxBatchSize limit but the token haven't arrived yet, don't receive more
 		// requests, and return when token is ready.
@@ -102,7 +107,7 @@ func (bc *Controller[T]) FetchPendingRequests(ctx context.Context, requestCh <-c
 				return ctx.Err()
 			case req := <-requestCh:
 				// Start to batch when the first request arrives.
-				bc.pushRequest(req)
+				bc.PushRequest(req)
 				// A request arrives but the token is not ready yet. Continue waiting, and also allowing collecting the next
 				// request if it arrives.
 				continue
@@ -118,7 +123,7 @@ func (bc *Controller[T]) FetchPendingRequests(ctx context.Context, requestCh <-c
 			case <-ctx.Done():
 				return ctx.Err()
 			case firstRequest := <-requestCh:
-				bc.pushRequest(firstRequest)
+				bc.PushRequest(firstRequest)
 			}
 		}
 
@@ -133,7 +138,7 @@ fetchPendingRequestsLoop:
 	for bc.collectedRequestCount < bc.maxBatchSize {
 		select {
 		case req := <-requestCh:
-			bc.pushRequest(req)
+			bc.PushRequest(req)
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
@@ -155,7 +160,7 @@ fetchPendingRequestsLoop:
 		for bc.collectedRequestCount < bc.bestBatchSize {
 			select {
 			case req := <-requestCh:
-				bc.pushRequest(req)
+				bc.PushRequest(req)
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-after.C:
@@ -170,7 +175,7 @@ fetchPendingRequestsLoop:
 	for bc.collectedRequestCount < bc.maxBatchSize {
 		select {
 		case req := <-requestCh:
-			bc.pushRequest(req)
+			bc.PushRequest(req)
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
@@ -189,7 +194,7 @@ batchingLoop:
 		case <-ctx.Done():
 			return ctx.Err()
 		case req := <-requestCh:
-			bc.pushRequest(req)
+			bc.PushRequest(req)
 		case <-timer.C:
 			break batchingLoop
 		}
@@ -202,7 +207,7 @@ nonWaitingBatchLoop:
 		case <-ctx.Done():
 			return ctx.Err()
 		case req := <-requestCh:
-			bc.pushRequest(req)
+			bc.PushRequest(req)
 		default:
 			break nonWaitingBatchLoop
 		}
@@ -211,9 +216,32 @@ nonWaitingBatchLoop:
 	return nil
 }
 
-func (bc *Controller[T]) pushRequest(req T) {
-	bc.collectedRequests[bc.collectedRequestCount] = req
+// PushRequest appends a request to the current batch.
+func (bc *Controller[T]) PushRequest(req T) {
+	bc.collectedRequests = append(bc.collectedRequests, req)
 	bc.collectedRequestCount++
+}
+
+// MaxBatchSize returns the configured max batch size.
+func (bc *Controller[T]) MaxBatchSize() int {
+	return bc.maxBatchSize
+}
+
+// BestBatchSize returns the current dynamic best batch size.
+func (bc *Controller[T]) BestBatchSize() int {
+	return bc.bestBatchSize
+}
+
+// SetExtraBatchingStartTime records when extra batching started.
+func (bc *Controller[T]) SetExtraBatchingStartTime(t time.Time) {
+	bc.extraBatchingStartTime = t
+}
+
+// Reset clears references in the collected batch slice and resets the count to zero.
+func (bc *Controller[T]) Reset() {
+	clear(bc.collectedRequests[:bc.collectedRequestCount])
+	bc.collectedRequests = bc.collectedRequests[:0]
+	bc.collectedRequestCount = 0
 }
 
 // IterCollectedRequests iterates the collected requests and calls the given function for each request.
@@ -261,8 +289,8 @@ func (bc *Controller[T]) FinishCollectedRequests(finisher FinisherFunc[T], err e
 			finisher(i, bc.collectedRequests[i], err)
 		}
 	}
-	// Prevent the finished requests from being processed again.
-	bc.collectedRequestCount = 0
+	// Clear references so GC doesn't scan stale pointers, and reset the count.
+	bc.Reset()
 }
 
 // GetExtraBatchingStartTime returns the extra batching start time.

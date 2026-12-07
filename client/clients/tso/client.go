@@ -75,6 +75,7 @@ type Client interface {
 type Cli struct {
 	ctx    context.Context
 	cancel context.CancelFunc
+	closed atomic.Bool
 	wg     sync.WaitGroup
 	option *opt.Option
 
@@ -160,6 +161,7 @@ func (c *Cli) Close() {
 	}
 	log.Info("[tso] closing tso client")
 
+	c.closed.Store(true)
 	c.cancel()
 	c.wg.Wait()
 
@@ -606,7 +608,8 @@ func (c *Cli) tryCreateTSODispatcher() {
 // A non-nil error means the caller must complete the request. A nil error means
 // push or the dispatcher owns completion, including cancellation and shutdown.
 func (c *Cli) DispatchRequest(request *Request) (bool, error) {
-	if c.getDispatcher() == nil {
+	dispatcher := c.getDispatcher()
+	if dispatcher == nil {
 		err := errs.ErrClientGetTSO.FastGenByArgs("tso dispatcher is not ready")
 		log.Warn("[tso] dispatch tso request error", errs.ZapError(err))
 		c.svcDiscovery.ScheduleCheckMemberChanged()
@@ -614,23 +617,29 @@ func (c *Cli) DispatchRequest(request *Request) (bool, error) {
 		return true, err
 	}
 
-	defer trace.StartRegion(request.requestCtx, "pdclient.tsoReqEnqueue").End()
-	select {
-	case <-request.requestCtx.Done():
-		// Caller cancelled the request, no need to retry.
-		return false, request.requestCtx.Err()
-	case <-request.clientCtx.Done():
-		// Client is closed, no need to retry.
-		return false, request.clientCtx.Err()
-	case <-c.ctx.Done():
+	if trace.IsEnabled() {
+		defer trace.StartRegion(request.requestCtx, "pdclient.tsoReqEnqueue").End()
+	}
+	if request.requestCtx.Done() != nil {
+		if err := request.requestCtx.Err(); err != nil {
+			// Caller cancelled the request, no need to retry.
+			return false, err
+		}
+	}
+	if request.clientCtx.Done() != nil {
+		if err := request.clientCtx.Err(); err != nil {
+			// Client is closed, no need to retry.
+			return false, err
+		}
+	}
+	if c.closed.Load() || c.ctx.Err() != nil {
 		// tsoClient is closed due to the service mode switch, which is retryable.
 		return true, c.ctx.Err()
-	default:
-		// This failpoint will increase the possibility that the request is sent to a closed dispatcher.
-		failpoint.Inject("delayDispatchTSORequest", func() {
-			time.Sleep(time.Second)
-		})
-		c.getDispatcher().push(request)
 	}
+	// This failpoint will increase the possibility that the request is sent to a closed dispatcher.
+	failpoint.Inject("delayDispatchTSORequest", func() {
+		time.Sleep(time.Second)
+	})
+	dispatcher.push(request)
 	return false, nil
 }

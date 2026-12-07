@@ -18,6 +18,7 @@ import (
 	"context"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 )
 
 // ConnectionCtx wraps the stream connection with its context info.
@@ -34,6 +35,9 @@ type ConnectionCtx[T any] struct {
 type Manager[T any] struct {
 	sync.RWMutex
 	connectionCtxs map[string]*ConnectionCtx[T]
+	// snapshot holds an immutable slice copy of connectionCtxs values so RandomlyPick
+	// is lock-free and O(1) on the TSO hot path.
+	snapshot atomic.Pointer[[]*ConnectionCtx[T]]
 	// onEvict is called with the stream of a connection context right before the context is
 	// canceled because GC, CleanAllAndStore or an overwriting Store evicts it.
 	onEvict func(T)
@@ -82,9 +86,22 @@ func (c *Manager[T]) Store(ctx context.Context, cancel context.CancelFunc, url s
 	return true
 }
 
+func (c *Manager[T]) refreshSnapshotLocked() {
+	if len(c.connectionCtxs) == 0 {
+		c.snapshot.Store(nil)
+		return
+	}
+	snap := make([]*ConnectionCtx[T], 0, len(c.connectionCtxs))
+	for _, cc := range c.connectionCtxs {
+		snap = append(snap, cc)
+	}
+	c.snapshot.Store(&snap)
+}
+
 func (c *Manager[T]) storeLocked(ctx context.Context, cancel context.CancelFunc, url string, stream T) {
 	c.evictLocked(url)
 	c.connectionCtxs[url] = &ConnectionCtx[T]{ctx, cancel, url, stream}
+	c.refreshSnapshotLocked()
 }
 
 // CleanAllAndStore is used to store the connection context exclusively. It will evict
@@ -162,23 +179,25 @@ func (c *Manager[T]) releaseLocked(url string) {
 	}
 	cc.Cancel()
 	delete(c.connectionCtxs, url)
+	c.refreshSnapshotLocked()
 }
 
 // RandomlyPick picks a connection context from the connection context map randomly.
-// It uses the reservoir sampling algorithm to randomly pick one connection context.
+// It uses a lock-free immutable snapshot for O(1) selection on the hot path.
 func (c *Manager[T]) RandomlyPick() *ConnectionCtx[T] {
-	c.RLock()
-	defer c.RUnlock()
-	idx := 0
-	var connectionCtx *ConnectionCtx[T]
-	for _, cc := range c.connectionCtxs {
-		j := rand.IntN(idx + 1)
-		if j < 1 {
-			connectionCtx = cc
-		}
-		idx++
+	snapPtr := c.snapshot.Load()
+	if snapPtr == nil {
+		return nil
 	}
-	return connectionCtx
+	snap := *snapPtr
+	n := len(snap)
+	if n == 0 {
+		return nil
+	}
+	if n == 1 {
+		return snap[0]
+	}
+	return snap[rand.IntN(n)]
 }
 
 // GetConnectionCtx is used to get a connection context from the connection context map by the given URL.

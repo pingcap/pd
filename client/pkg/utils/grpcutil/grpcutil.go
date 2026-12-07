@@ -145,6 +145,14 @@ func GetClientConn(ctx context.Context, addr string, tlsCfg *tls.Config, do ...g
 		},
 	})
 
+	// Prepend transport defaults so caller-supplied dial options can still override them.
+	baseOpts := []grpc.DialOption{
+		grpc.WithInitialWindowSize(1 << 20),
+		grpc.WithInitialConnWindowSize(4 << 20),
+		grpc.WithReadBufferSize(64 << 10),
+		grpc.WithWriteBufferSize(64 << 10),
+	}
+	do = append(baseOpts, do...)
 	do = append(do, opt, retryOpt, cbOpt, backoffOpts)
 	// TODO: use grpc.NewClient instead of grpc.DialContext.
 	//nolint:staticcheck

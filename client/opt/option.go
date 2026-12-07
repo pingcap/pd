@@ -53,8 +53,6 @@ const (
 	// EnableRouterClient is the router client option.
 	// It is stored as bool.
 	EnableRouterClient
-
-	dynamicOptionCount
 )
 
 // Option is the configurable option for the PD client.
@@ -70,8 +68,12 @@ type Option struct {
 	InitMetrics       bool
 	Backoffer         *retry.Backoffer
 
-	// Dynamic options.
-	dynamicOptions [dynamicOptionCount]atomic.Value
+	// Dynamic options (typed atomics avoid atomic.Value boxing/type-assertion on hot paths).
+	maxTSOBatchWaitInterval atomic.Int64
+	enableTSOFollowerProxy  atomic.Bool
+	enableFollowerHandle    atomic.Bool
+	tsoClientRPCConcurrency atomic.Int64
+	enableRouterClient      atomic.Bool
 
 	EnableTSOFollowerProxyCh chan struct{}
 	EnableFollowerHandleCh   chan struct{}
@@ -89,11 +91,11 @@ func NewOption() *Option {
 		InitMetrics:              true,
 	}
 
-	co.dynamicOptions[MaxTSOBatchWaitInterval].Store(defaultMaxTSOBatchWaitInterval)
-	co.dynamicOptions[EnableTSOFollowerProxy].Store(defaultEnableTSOFollowerProxy)
-	co.dynamicOptions[EnableFollowerHandle].Store(defaultEnableFollowerHandle)
-	co.dynamicOptions[TSOClientRPCConcurrency].Store(defaultTSOClientRPCConcurrency)
-	co.dynamicOptions[EnableRouterClient].Store(defaultEnableRouterClient)
+	co.maxTSOBatchWaitInterval.Store(int64(defaultMaxTSOBatchWaitInterval))
+	co.enableTSOFollowerProxy.Store(defaultEnableTSOFollowerProxy)
+	co.enableFollowerHandle.Store(defaultEnableFollowerHandle)
+	co.tsoClientRPCConcurrency.Store(defaultTSOClientRPCConcurrency)
+	co.enableRouterClient.Store(defaultEnableRouterClient)
 	return co
 }
 
@@ -103,13 +105,13 @@ func (o *Option) SetMaxTSOBatchWaitInterval(interval time.Duration) error {
 	if interval < 0 || interval > 10*time.Millisecond {
 		return errors.New("[pd] invalid max TSO batch wait interval, should be between 0 and 10ms")
 	}
-	o.dynamicOptions[MaxTSOBatchWaitInterval].CompareAndSwap(o.GetMaxTSOBatchWaitInterval(), interval)
+	o.maxTSOBatchWaitInterval.Store(int64(interval))
 	return nil
 }
 
 // SetEnableFollowerHandle set the Follower Handle option.
 func (o *Option) SetEnableFollowerHandle(enable bool) {
-	if o.dynamicOptions[EnableFollowerHandle].CompareAndSwap(!enable, enable) {
+	if o.enableFollowerHandle.CompareAndSwap(!enable, enable) {
 		select {
 		case o.EnableFollowerHandleCh <- struct{}{}:
 		default:
@@ -119,17 +121,17 @@ func (o *Option) SetEnableFollowerHandle(enable bool) {
 
 // GetEnableFollowerHandle gets the Follower Handle enable option.
 func (o *Option) GetEnableFollowerHandle() bool {
-	return o.dynamicOptions[EnableFollowerHandle].Load().(bool)
+	return o.enableFollowerHandle.Load()
 }
 
 // GetMaxTSOBatchWaitInterval gets the max TSO batch wait interval option.
 func (o *Option) GetMaxTSOBatchWaitInterval() time.Duration {
-	return o.dynamicOptions[MaxTSOBatchWaitInterval].Load().(time.Duration)
+	return time.Duration(o.maxTSOBatchWaitInterval.Load())
 }
 
 // SetEnableTSOFollowerProxy sets the TSO Follower Proxy option.
 func (o *Option) SetEnableTSOFollowerProxy(enable bool) {
-	if o.dynamicOptions[EnableTSOFollowerProxy].CompareAndSwap(!enable, enable) {
+	if o.enableTSOFollowerProxy.CompareAndSwap(!enable, enable) {
 		select {
 		case o.EnableTSOFollowerProxyCh <- struct{}{}:
 		default:
@@ -139,22 +141,22 @@ func (o *Option) SetEnableTSOFollowerProxy(enable bool) {
 
 // GetEnableTSOFollowerProxy gets the TSO Follower Proxy option.
 func (o *Option) GetEnableTSOFollowerProxy() bool {
-	return o.dynamicOptions[EnableTSOFollowerProxy].Load().(bool)
+	return o.enableTSOFollowerProxy.Load()
 }
 
 // SetTSOClientRPCConcurrency sets the TSO client RPC concurrency option.
 func (o *Option) SetTSOClientRPCConcurrency(value int) {
-	o.dynamicOptions[TSOClientRPCConcurrency].CompareAndSwap(o.GetTSOClientRPCConcurrency(), value)
+	o.tsoClientRPCConcurrency.Store(int64(value))
 }
 
 // GetTSOClientRPCConcurrency gets the TSO client RPC concurrency option.
 func (o *Option) GetTSOClientRPCConcurrency() int {
-	return o.dynamicOptions[TSOClientRPCConcurrency].Load().(int)
+	return int(o.tsoClientRPCConcurrency.Load())
 }
 
 // SetEnableRouterClient sets the router client option.
 func (o *Option) SetEnableRouterClient(enable bool) {
-	if o.dynamicOptions[EnableRouterClient].CompareAndSwap(!enable, enable) {
+	if o.enableRouterClient.CompareAndSwap(!enable, enable) {
 		select {
 		case o.EnableRouterClientCh <- struct{}{}:
 		default:
@@ -164,7 +166,7 @@ func (o *Option) SetEnableRouterClient(enable bool) {
 
 // GetEnableRouterClient gets the router client option.
 func (o *Option) GetEnableRouterClient() bool {
-	return o.dynamicOptions[EnableRouterClient].Load().(bool)
+	return o.enableRouterClient.Load()
 }
 
 // ClientOption configures client.

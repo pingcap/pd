@@ -38,14 +38,14 @@ func TestAdjustBestBatchSize(t *testing.T) {
 	bc.FinishCollectedRequests(nil, nil)
 	// Push 10 requests - do not increase the best batch size.
 	for i := range 10 {
-		bc.pushRequest(i)
+		bc.PushRequest(i)
 	}
 	bc.AdjustBestBatchSize()
 	re.Equal(defaultBestBatchSize-1, bc.bestBatchSize)
 	bc.FinishCollectedRequests(nil, nil)
 	// Push 15 requests, increase the best batch size.
 	for i := range 15 {
-		bc.pushRequest(i)
+		bc.PushRequest(i)
 	}
 	bc.AdjustBestBatchSize()
 	re.Equal(defaultBestBatchSize, bc.bestBatchSize)
@@ -68,7 +68,7 @@ func TestFinishCollectedRequests(t *testing.T) {
 	requests := make([]*testRequest, 10)
 	for i := range 10 {
 		requests[i] = &testRequest{}
-		bc.pushRequest(requests[i])
+		bc.PushRequest(requests[i])
 	}
 	re.Equal(10, bc.collectedRequestCount)
 	bc.FinishCollectedRequests(nil, nil)
@@ -76,7 +76,7 @@ func TestFinishCollectedRequests(t *testing.T) {
 	// Finish with custom finisher.
 	for i := range 10 {
 		requests[i] = &testRequest{}
-		bc.pushRequest(requests[i])
+		bc.PushRequest(requests[i])
 	}
 	bc.FinishCollectedRequests(func(idx int, tr *testRequest, err error) {
 		tr.idx = idx

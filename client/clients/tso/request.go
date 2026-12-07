@@ -50,6 +50,9 @@ type Request struct {
 	// Runtime fields.
 	start time.Time
 	pool  *sync.Pool
+
+	// Intrusive link used exclusively by tsoDispatcher's lock-free MPSC queue.
+	next *Request
 }
 
 // IsFrom checks if the request is from the specified pool.
@@ -79,26 +82,67 @@ func (req *Request) waitCtx(ctx context.Context) (physical int64, logical int64,
 	// takes too long for Wait() be called.
 	start := time.Now()
 	metrics.CmdDurationTSOAsyncWait.Observe(start.Sub(req.start).Seconds())
+
+	// Fast non-blocking check: if the response is already ready, avoid selectgo and a second time.Now().
 	select {
 	case err = <-req.done:
-		defer req.pool.Put(req)
-		defer trace.StartRegion(req.requestCtx, "pdclient.tsoReqDone").End()
-		err = errors.WithStack(err)
-		now := time.Now()
-		if err != nil {
-			metrics.CmdFailedDurationTSOWait.Observe(now.Sub(start).Seconds())
-			metrics.CmdFailedDurationTSO.Observe(now.Sub(req.start).Seconds())
-			return 0, 0, err
-		}
-		physical, logical = req.physical, req.logical
-		metrics.CmdDurationTSOWait.Observe(now.Sub(start).Seconds())
-		metrics.CmdDurationTSO.Observe(now.Sub(req.start).Seconds())
-		return
-	case <-ctx.Done():
-		return 0, 0, errors.WithStack(ctx.Err())
-	case <-req.clientCtx.Done():
-		return 0, 0, errors.WithStack(req.clientCtx.Err())
+		return req.completeWaitWithNow(start, start, err)
+	default:
 	}
+
+	ctxDone := ctx.Done()
+	clientDone := req.clientCtx.Done()
+	switch {
+	case ctxDone == nil && clientDone == nil:
+		err = <-req.done
+		return req.completeWait(start, err)
+	case ctxDone == nil:
+		select {
+		case err = <-req.done:
+			return req.completeWait(start, err)
+		case <-clientDone:
+			return 0, 0, errors.WithStack(req.clientCtx.Err())
+		}
+	case clientDone == nil:
+		select {
+		case err = <-req.done:
+			return req.completeWait(start, err)
+		case <-ctxDone:
+			return 0, 0, errors.WithStack(ctx.Err())
+		}
+	default:
+		select {
+		case err = <-req.done:
+			return req.completeWait(start, err)
+		case <-ctxDone:
+			return 0, 0, errors.WithStack(ctx.Err())
+		case <-clientDone:
+			return 0, 0, errors.WithStack(req.clientCtx.Err())
+		}
+	}
+}
+
+func (req *Request) completeWait(start time.Time, err error) (physical int64, logical int64, retErr error) {
+	return req.completeWaitWithNow(start, time.Now(), err)
+}
+
+func (req *Request) completeWaitWithNow(start, now time.Time, err error) (physical int64, logical int64, retErr error) {
+	if trace.IsEnabled() {
+		defer trace.StartRegion(req.requestCtx, "pdclient.tsoReqDone").End()
+	}
+	reqStart := req.start
+	if err != nil {
+		err = errors.WithStack(err)
+		req.pool.Put(req)
+		metrics.CmdFailedDurationTSOWait.Observe(now.Sub(start).Seconds())
+		metrics.CmdFailedDurationTSO.Observe(now.Sub(reqStart).Seconds())
+		return 0, 0, err
+	}
+	physical, logical = req.physical, req.logical
+	req.pool.Put(req)
+	metrics.CmdDurationTSOWait.Observe(now.Sub(start).Seconds())
+	metrics.CmdDurationTSO.Observe(now.Sub(reqStart).Seconds())
+	return physical, logical, nil
 }
 
 // waitTimeout waits for the TSO result for limited time. Currently only for test purposes.

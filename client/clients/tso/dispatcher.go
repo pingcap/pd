@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/bits"
 	"runtime/trace"
 	"slices"
 	"sync"
@@ -37,11 +38,123 @@ import (
 	"github.com/tikv/pd/client/opt"
 	"github.com/tikv/pd/client/pkg/batch"
 	cctx "github.com/tikv/pd/client/pkg/connectionctx"
-	"github.com/tikv/pd/client/pkg/deadline"
 	"github.com/tikv/pd/client/pkg/retry"
 	"github.com/tikv/pd/client/pkg/utils/tsoutil"
 	sd "github.com/tikv/pd/client/servicediscovery"
 )
+
+var dispatcherMonoBase = time.Now()
+
+func monoNowNano() int64 {
+	return int64(time.Since(dispatcherMonoBase))
+}
+
+type deadlineSlot struct {
+	deadlineNano atomic.Int64 // 0 = inactive; >0 = monotonic ns since dispatcherMonoBase
+	connCtx      atomic.Pointer[cctx.ConnectionCtx[*tsoStream]]
+}
+
+const (
+	tokenChCapacity             = 64
+	defaultDeadlineScanInterval = 50 * time.Millisecond
+)
+
+// fastDeadlineTracker watches up to 64 in-flight TSO batch RPC deadlines using an
+// atomic bitmask + fixed slot array, avoiding per-batch heap allocations, channels,
+// Go runtime timers, and watcher goroutine wakeups.
+type fastDeadlineTracker struct {
+	freeSlots    atomic.Uint64 // bit i == 1 means slot i is free
+	slots        [tokenChCapacity]deadlineSlot
+	scanInterval atomic.Int64 // nanoseconds
+	wakeCh       chan struct{}
+}
+
+func newFastDeadlineTracker() *fastDeadlineTracker {
+	t := &fastDeadlineTracker{
+		wakeCh: make(chan struct{}, 1),
+	}
+	t.freeSlots.Store(^uint64(0))
+	t.scanInterval.Store(int64(defaultDeadlineScanInterval))
+	return t
+}
+
+func (t *fastDeadlineTracker) startWithNow(now time.Time, timeout time.Duration, cc *cctx.ConnectionCtx[*tsoStream]) int {
+	for {
+		mask := t.freeSlots.Load()
+		if mask == 0 {
+			return -1
+		}
+		idx := bits.TrailingZeros64(mask)
+		if t.freeSlots.CompareAndSwap(mask, mask&^(uint64(1)<<idx)) {
+			t.slots[idx].connCtx.Store(cc)
+			dl := int64(now.Sub(dispatcherMonoBase)) + int64(timeout)
+			if dl <= 0 {
+				dl = 1
+			}
+			t.slots[idx].deadlineNano.Store(dl)
+			// Tighten scan interval when caller configures a very short timeout (e.g. tests).
+			if desired := max(int64(timeout)/4, int64(time.Millisecond)); desired < t.scanInterval.Load() {
+				t.scanInterval.Store(desired)
+				select {
+				case t.wakeCh <- struct{}{}:
+				default:
+				}
+			}
+			return idx
+		}
+	}
+}
+
+func (t *fastDeadlineTracker) stop(idx int) {
+	if idx < 0 || idx >= tokenChCapacity {
+		return
+	}
+	t.slots[idx].deadlineNano.Store(0)
+	for {
+		mask := t.freeSlots.Load()
+		if t.freeSlots.CompareAndSwap(mask, mask|(uint64(1)<<idx)) {
+			return
+		}
+	}
+}
+
+func (t *fastDeadlineTracker) run(ctx context.Context, done chan struct{}) {
+	defer close(done)
+	curInterval := time.Duration(t.scanInterval.Load())
+	ticker := time.NewTicker(curInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.wakeCh:
+			if next := time.Duration(t.scanInterval.Load()); next > 0 && next != curInterval {
+				curInterval = next
+				ticker.Reset(curInterval)
+			}
+		case <-ticker.C:
+			active := ^t.freeSlots.Load()
+			if active == 0 {
+				continue
+			}
+			now := monoNowNano()
+			for active != 0 {
+				idx := bits.TrailingZeros64(active)
+				active &= active - 1
+				dl1 := t.slots[idx].deadlineNano.Load()
+				if dl1 == 0 || now < dl1 {
+					continue
+				}
+				cc := t.slots[idx].connCtx.Load()
+				dl2 := t.slots[idx].deadlineNano.Load()
+				if dl1 == dl2 && cc != nil && t.slots[idx].deadlineNano.CompareAndSwap(dl1, 0) {
+					log.Error("[pd] the deadline is reached", zap.String("source", "tso"))
+					cc.Cancel()
+				}
+			}
+		}
+	}
+}
 
 type tsoInfo struct {
 	tsoServer           string
@@ -65,11 +178,21 @@ const dispatcherCheckRPCConcurrencyInterval = time.Second * 5
 type tsoDispatcher struct {
 	ctx    context.Context
 	cancel context.CancelFunc
+	closed atomic.Bool
 
-	provider        tsoServiceProvider
-	tsoRequestCh    chan *Request
-	deadlineWatcher *deadline.Watcher
-	latestTSOInfo   atomic.Pointer[tsoInfo]
+	provider     tsoServiceProvider
+	tsoRequestCh chan *Request
+	// Lock-free MPSC queue used in steady state (when shortDispatcherChannel is not injected).
+	useFastQueue bool
+	fastHead     atomic.Pointer[Request]
+	fastNotifyCh chan struct{}
+	fastOverflow []*Request // accessed exclusively by handleDispatcher
+
+	deadlineTracker *fastDeadlineTracker
+
+	latestTSOMu  sync.Mutex
+	latestTSO    tsoInfo
+	hasLatestTSO bool
 	// For reusing `*batchController` objects
 	batchBufferPool *sync.Pool
 
@@ -88,13 +211,13 @@ func newTSODispatcher(
 	provider tsoServiceProvider,
 ) *tsoDispatcher {
 	dispatcherCtx, dispatcherCancel := context.WithCancel(ctx)
-	tsoRequestCh := make(chan *Request, defaultMaxTSOBatchSize*2)
+	useFastQueue := true
+	var tsoRequestCh chan *Request
 	failpoint.Inject("shortDispatcherChannel", func() {
 		tsoRequestCh = make(chan *Request, 1)
+		useFastQueue = false
 	})
 
-	// A large-enough capacity to hold maximum concurrent RPC requests. In our design, the concurrency is at most 16.
-	const tokenChCapacity = 64
 	tokenCh := make(chan struct{}, tokenChCapacity)
 
 	td := &tsoDispatcher{
@@ -102,7 +225,9 @@ func newTSODispatcher(
 		cancel:          dispatcherCancel,
 		provider:        provider,
 		tsoRequestCh:    tsoRequestCh,
-		deadlineWatcher: deadline.NewWatcher(dispatcherCtx, tokenChCapacity, "tso"),
+		useFastQueue:    useFastQueue,
+		fastNotifyCh:    make(chan struct{}, 1),
+		deadlineTracker: newFastDeadlineTracker(),
 		batchBufferPool: &sync.Pool{
 			New: func() any {
 				return batch.NewController[*Request](
@@ -124,23 +249,96 @@ func (td *tsoDispatcher) revokePendingRequests() {
 		err = errs.ErrClosing
 	}
 	err = errors.WithStack(err)
-	for {
-		select {
-		case req := <-td.tsoRequestCh:
+	if head := td.fastHead.Swap(nil); head != nil {
+		for req := head; req != nil; {
+			next := req.next
+			req.next = nil
 			req.TryDone(err)
-		default:
-			return
+			req = next
+		}
+	}
+	if td.tsoRequestCh != nil {
+		for {
+			select {
+			case req := <-td.tsoRequestCh:
+				req.TryDone(err)
+			default:
+				return
+			}
 		}
 	}
 }
 
+func (td *tsoDispatcher) revokeFastOverflow() {
+	if len(td.fastOverflow) == 0 {
+		return
+	}
+	err := td.ctx.Err()
+	if err == nil {
+		err = errs.ErrClosing
+	}
+	err = errors.WithStack(err)
+	for i, req := range td.fastOverflow {
+		req.TryDone(err)
+		td.fastOverflow[i] = nil
+	}
+	td.fastOverflow = td.fastOverflow[:0]
+}
+
 func (td *tsoDispatcher) close() {
+	td.closed.Store(true)
 	td.cancel()
 	td.revokePendingRequests()
 }
 
 // push takes ownership of completing the request, even if it cannot be enqueued.
 func (td *tsoDispatcher) push(request *Request) {
+	if td.useFastQueue {
+		if td.closed.Load() {
+			err := td.ctx.Err()
+			if err == nil {
+				err = errs.ErrClosing
+			}
+			request.TryDone(errors.WithStack(err))
+			return
+		}
+		if request.requestCtx.Done() != nil {
+			if err := request.requestCtx.Err(); err != nil {
+				request.TryDone(err)
+				return
+			}
+		}
+		if request.clientCtx.Done() != nil {
+			if err := request.clientCtx.Err(); err != nil {
+				request.TryDone(err)
+				return
+			}
+		}
+		if td.ctx.Done() != nil {
+			if err := td.ctx.Err(); err != nil {
+				request.TryDone(errors.WithStack(err))
+				return
+			}
+		}
+		for {
+			old := td.fastHead.Load()
+			request.next = old
+			if td.fastHead.CompareAndSwap(old, request) {
+				if old == nil {
+					select {
+					case td.fastNotifyCh <- struct{}{}:
+					default:
+					}
+				}
+				break
+			}
+		}
+		failpoint.InjectCall("afterPushTSORequest")
+		if td.closed.Load() || td.ctx.Err() != nil {
+			td.revokePendingRequests()
+		}
+		return
+	}
 	select {
 	case <-request.requestCtx.Done():
 		request.TryDone(request.requestCtx.Err())
@@ -162,6 +360,182 @@ func (td *tsoDispatcher) push(request *Request) {
 	}
 }
 
+// drainFastQueueIntoBatch atomically grabs all currently queued requests from the lock-free
+// MPSC stack (plus any consumer-local overflow) into tbc up to maxBatchSize.
+func (td *tsoDispatcher) drainFastQueueIntoBatch(tbc *batch.Controller[*Request]) {
+	maxSize := tbc.MaxBatchSize()
+	// First consume any consumer-local overflow in FIFO order.
+	if len(td.fastOverflow) > 0 {
+		space := maxSize - tbc.GetCollectedRequestCount()
+		if space > 0 {
+			n := min(space, len(td.fastOverflow))
+			for i := range n {
+				tbc.PushRequest(td.fastOverflow[i])
+				td.fastOverflow[i] = nil
+			}
+			remaining := copy(td.fastOverflow, td.fastOverflow[n:])
+			clear(td.fastOverflow[remaining:])
+			td.fastOverflow = td.fastOverflow[:remaining]
+		}
+	}
+	if tbc.GetCollectedRequestCount() >= maxSize {
+		return
+	}
+	head := td.fastHead.Swap(nil)
+	if head == nil {
+		return
+	}
+	// Fast path for the common single-request case (avoids reversal loop).
+	if head.next == nil {
+		tbc.PushRequest(head)
+		return
+	}
+	// Reverse the intrusive singly-linked stack to restore arrival order.
+	var prev *Request
+	for cur := head; cur != nil; {
+		next := cur.next
+		cur.next = prev
+		prev = cur
+		cur = next
+	}
+	for cur := prev; cur != nil; {
+		next := cur.next
+		cur.next = nil
+		if tbc.GetCollectedRequestCount() < maxSize {
+			tbc.PushRequest(cur)
+		} else {
+			td.fastOverflow = append(td.fastOverflow, cur)
+		}
+		cur = next
+	}
+}
+
+func (td *tsoDispatcher) hasFastPending() bool {
+	return len(td.fastOverflow) > 0 || td.fastHead.Load() != nil
+}
+
+func (td *tsoDispatcher) fetchPendingFast(
+	ctx context.Context, tbc *batch.Controller[*Request], maxBatchWaitInterval time.Duration,
+) (errRet error) {
+	var tokenAcquired bool
+	defer func() {
+		if errRet != nil {
+			if tokenAcquired {
+				td.tokenCh <- struct{}{}
+			}
+			td.finishRequestsDirect(tbc, 0, 0, invalidStreamID, errRet)
+		}
+	}()
+
+	tbc.Reset()
+	maxSize := tbc.MaxBatchSize()
+
+	// Wait until BOTH token and at least one request are available.
+waitLoop:
+	for {
+		td.drainFastQueueIntoBatch(tbc)
+		if !tokenAcquired {
+			if tbc.GetCollectedRequestCount() >= maxSize {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-td.tokenCh:
+					tokenAcquired = true
+					break waitLoop
+				}
+			}
+			// Fast non-blocking token check if we already have requests.
+			select {
+			case <-td.tokenCh:
+				tokenAcquired = true
+			default:
+			}
+			if !tokenAcquired {
+				if td.hasFastPending() {
+					continue
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-td.tokenCh:
+					tokenAcquired = true
+				case <-td.fastNotifyCh:
+					continue
+				}
+			}
+		}
+
+		// Token is acquired; ensure we have at least one request.
+		if tbc.GetCollectedRequestCount() == 0 {
+			td.drainFastQueueIntoBatch(tbc)
+			if tbc.GetCollectedRequestCount() == 0 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-td.fastNotifyCh:
+					td.drainFastQueueIntoBatch(tbc)
+					if tbc.GetCollectedRequestCount() == 0 {
+						continue
+					}
+				}
+			}
+		}
+		break
+	}
+
+	tbc.SetExtraBatchingStartTime(time.Now())
+	// Drain any additional requests that arrived while acquiring token/timestamp.
+	td.drainFastQueueIntoBatch(tbc)
+
+	if tbc.GetCollectedRequestCount() >= maxSize || maxBatchWaitInterval <= 0 {
+		return nil
+	}
+
+	bestSize := tbc.BestBatchSize()
+	if tbc.GetCollectedRequestCount() < bestSize {
+		after := time.NewTimer(maxBatchWaitInterval)
+		defer after.Stop()
+		for tbc.GetCollectedRequestCount() < bestSize {
+			td.drainFastQueueIntoBatch(tbc)
+			if tbc.GetCollectedRequestCount() >= bestSize {
+				break
+			}
+			select {
+			case <-td.fastNotifyCh:
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-after.C:
+				td.drainFastQueueIntoBatch(tbc)
+				return nil
+			}
+		}
+	}
+	td.drainFastQueueIntoBatch(tbc)
+	return nil
+}
+
+func (td *tsoDispatcher) fetchRequestsWithTimerFast(
+	ctx context.Context, tbc *batch.Controller[*Request], timer *time.Timer,
+) error {
+	maxSize := tbc.MaxBatchSize()
+	for tbc.GetCollectedRequestCount() < maxSize {
+		td.drainFastQueueIntoBatch(tbc)
+		if tbc.GetCollectedRequestCount() >= maxSize {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-td.fastNotifyCh:
+		case <-timer.C:
+			td.drainFastQueueIntoBatch(tbc)
+			return nil
+		}
+	}
+	td.drainFastQueueIntoBatch(tbc)
+	return nil
+}
+
 func (td *tsoDispatcher) handleDispatcher(wg *sync.WaitGroup) {
 	var (
 		ctx                = td.ctx
@@ -173,29 +547,39 @@ func (td *tsoDispatcher) handleDispatcher(wg *sync.WaitGroup) {
 	)
 
 	log.Info("[tso] tso dispatcher created")
+	dlCtx, dlCancel := context.WithCancel(ctx)
+	dlDone := make(chan struct{})
+	go td.deadlineTracker.run(dlCtx, dlDone)
+
 	// Clean up the connectionCtxs when the dispatcher exits.
 	defer func() {
 		log.Info("[tso] exit tso dispatcher")
+		dlCancel()
+		<-dlDone
 		// Cancel all connections.
 		conCtxMgr.ReleaseAll()
 		if tsoBatchController != nil && tsoBatchController.GetCollectedRequestCount() != 0 {
 			// If you encounter this failure, please check the stack in the logs to see if it's a panic.
 			log.Fatal("batched tso requests not cleared when exiting the tso dispatcher loop", zap.Any("panic", recover()))
 		}
+		td.revokeFastOverflow()
 		td.revokePendingRequests()
 		wg.Done()
 	}()
 
 	var (
-		err       error
-		streamCtx context.Context
-		cancel    context.CancelFunc
-		streamURL string
-		stream    *tsoStream
+		err             error
+		connectionCtx   *cctx.ConnectionCtx[*tsoStream]
+		streamCtx       context.Context
+		streamURL       string
+		stream          *tsoStream
+		streamLoopTimer *time.Timer
 	)
-	// Loop through each batch of TSO requests and send them for processing.
-	streamLoopTimer := time.NewTimer(option.Timeout)
-	defer streamLoopTimer.Stop()
+	defer func() {
+		if streamLoopTimer != nil {
+			streamLoopTimer.Stop()
+		}
+	}()
 
 	// Create a not-started-timer to be used for collecting batches for concurrent RPC.
 	batchingTimer := time.NewTimer(0)
@@ -205,10 +589,8 @@ func (td *tsoDispatcher) handleDispatcher(wg *sync.WaitGroup) {
 	bo := retry.InitialBackoffer(sd.UpdateMemberBackOffBaseTime, sd.UpdateMemberMaxBackoffTime, sd.UpdateMemberTimeout)
 tsoBatchLoop:
 	for {
-		select {
-		case <-ctx.Done():
+		if td.closed.Load() || ctx.Err() != nil {
 			return
-		default:
 		}
 
 		// In case error happens, the loop may continue without resetting `tsoBatchController` for retrying.
@@ -230,7 +612,12 @@ tsoBatchLoop:
 		// Start to collect the TSO requests.
 		// Once the TSO requests are collected, must make sure they could be finished or revoked eventually,
 		// otherwise the upper caller may get blocked on waiting for the results.
-		if err = tsoBatchController.FetchPendingRequests(ctx, td.tsoRequestCh, td.tokenCh, maxBatchWaitInterval); err != nil {
+		if td.useFastQueue {
+			err = td.fetchPendingFast(ctx, tsoBatchController, maxBatchWaitInterval)
+		} else {
+			err = tsoBatchController.FetchPendingRequests(ctx, td.tsoRequestCh, td.tokenCh, maxBatchWaitInterval)
+		}
+		if err != nil {
 			if err == context.Canceled {
 				log.Info("[tso] stop fetching the pending tso requests due to context canceled")
 			} else {
@@ -239,19 +626,35 @@ tsoBatchLoop:
 			}
 			return
 		}
-		if maxBatchWaitInterval >= 0 {
+		if maxBatchWaitInterval > 0 {
 			tsoBatchController.AdjustBestBatchSize()
 		}
-		streamLoopTimer.Reset(option.Timeout)
+		streamLoopTimerArmed := false
 		// Choose a stream to send the TSO gRPC request.
 	streamChoosingLoop:
 		for {
-			connectionCtx := conCtxMgr.RandomlyPick()
+			connectionCtx = conCtxMgr.RandomlyPick()
 			if connectionCtx != nil {
-				streamCtx, cancel, streamURL, stream = connectionCtx.Ctx, connectionCtx.Cancel, connectionCtx.StreamURL, connectionCtx.Stream
+				streamCtx, streamURL, stream = connectionCtx.Ctx, connectionCtx.StreamURL, connectionCtx.Stream
+			} else {
+				stream = nil
 			}
 			// Check stream and retry if necessary.
 			if stream == nil {
+				if !streamLoopTimerArmed {
+					if streamLoopTimer == nil {
+						streamLoopTimer = time.NewTimer(option.Timeout)
+					} else {
+						if !streamLoopTimer.Stop() {
+							select {
+							case <-streamLoopTimer.C:
+							default:
+							}
+						}
+						streamLoopTimer.Reset(option.Timeout)
+					}
+					streamLoopTimerArmed = true
+				}
 				log.Info("[tso] tso stream is not ready")
 				if provider.updateConnectionCtxs(ctx) {
 					continue streamChoosingLoop
@@ -276,14 +679,12 @@ tsoBatchLoop:
 					continue streamChoosingLoop
 				}
 			}
-			select {
-			case <-streamCtx.Done():
+			if streamCtx.Err() != nil {
 				log.Info("[tso] tso stream is canceled", zap.String("stream-url", streamURL))
 				// Set `stream` to nil and remove this stream from the `connectionCtxs` due to being canceled.
 				conCtxMgr.Release(streamURL)
 				stream = nil
 				continue
-			default:
 			}
 
 			// Check if any error has occurred on this stream when receiving asynchronously.
@@ -339,7 +740,11 @@ tsoBatchLoop:
 				}
 				batchingTimer.Reset(remainingBatchTime)
 
-				err = tsoBatchController.FetchRequestsWithTimer(ctx, td.tsoRequestCh, batchingTimer)
+				if td.useFastQueue {
+					err = td.fetchRequestsWithTimerFast(ctx, tsoBatchController, batchingTimer)
+				} else {
+					err = tsoBatchController.FetchRequestsWithTimer(ctx, td.tsoRequestCh, batchingTimer)
+				}
 				if err != nil {
 					// There should not be other kinds of errors.
 					log.Info("[tso] stop fetching the pending tso requests due to context canceled",
@@ -350,14 +755,17 @@ tsoBatchLoop:
 			}
 		}
 
-		done := td.deadlineWatcher.Start(ctx, option.Timeout, cancel)
-		if done == nil {
-			// Finish the collected requests if the context is canceled.
+		if ctx.Err() != nil {
 			td.cancelCollectedRequests(tsoBatchController, invalidStreamID, errors.WithStack(ctx.Err()))
 			return
 		}
+		sendNow := tsoBatchController.GetExtraBatchingStartTime()
+		if maxBatchWaitInterval > 0 || td.isConcurrentRPCEnabled() || sendNow.IsZero() {
+			sendNow = time.Now()
+		}
+		deadlineIdx := td.deadlineTracker.startWithNow(sendNow, option.Timeout, connectionCtx)
 		// processRequests guarantees that the collected requests could be finished properly.
-		err = td.processRequests(stream, tsoBatchController, done)
+		err = td.processRequests(stream, tsoBatchController, deadlineIdx, sendNow)
 		// If error happens during tso stream handling, reset stream and run the next trial.
 		if err == nil {
 			// A nil error returned by `processRequests` indicates that the request batch is started successfully.
@@ -427,32 +835,34 @@ func (td *tsoDispatcher) handleProcessRequestError(
 
 // processRequests sends the RPC request for the batch. It's guaranteed that after calling this function, requests
 // in the batch must be eventually finished (done or canceled), either synchronously or asynchronously.
-// `close(done)` will be called at the same time when finishing the requests.
+// The deadline slot is always stopped when finishing the requests.
 // If this function returns a non-nil error, the requests will always be canceled synchronously.
 func (td *tsoDispatcher) processRequests(
-	stream *tsoStream, tbc *batch.Controller[*Request], done chan struct{},
+	stream *tsoStream, tbc *batch.Controller[*Request], deadlineIdx int, sendNow time.Time,
 ) error {
-	// `done` must be guaranteed to be eventually called.
-	var (
-		requests = tbc.GetCollectedRequests()
-		spans    = make([]opentracing.Span, 0, len(requests))
-	)
-	traceCtx := context.Background()
-	if len(requests) > 0 {
-		traceCtx = requests[0].requestCtx
+	requests := tbc.GetCollectedRequests()
+	if trace.IsEnabled() {
+		traceCtx := context.Background()
+		if len(requests) > 0 {
+			traceCtx = requests[0].requestCtx
+		}
+		defer trace.StartRegion(traceCtx, "pdclient.tsoReqSendBatch").End()
 	}
-	traceRegion := trace.StartRegion(traceCtx, "pdclient.tsoReqSendBatch")
+	var spans []opentracing.Span
 	for _, req := range requests {
-		if span := opentracing.SpanFromContext(req.requestCtx); span != nil && span.Tracer() != nil {
-			spans = append(spans, span.Tracer().StartSpan("pdclient.processRequests", opentracing.ChildOf(span.Context())))
+		if req.requestCtx != context.Background() && req.requestCtx != context.TODO() {
+			if span := opentracing.SpanFromContext(req.requestCtx); span != nil && span.Tracer() != nil {
+				spans = append(spans, span.Tracer().StartSpan("pdclient.processRequests", opentracing.ChildOf(span.Context())))
+			}
 		}
 	}
-	defer func() {
-		for _, span := range slices.Backward(spans) {
-			span.Finish()
-		}
-		traceRegion.End()
-	}()
+	if len(spans) > 0 {
+		defer func() {
+			for _, span := range slices.Backward(spans) {
+				span.Finish()
+			}
+		}()
+	}
 
 	var (
 		count              = int64(len(requests))
@@ -462,46 +872,58 @@ func (td *tsoDispatcher) processRequests(
 		reqKeyspaceGroupID = svcDiscovery.GetKeyspaceGroupID()
 	)
 
-	// Load latest allocated ts for monotonicity assertion.
-	tsoInfoBeforeReq := td.latestTSOInfo.Load()
+	// Load latest allocated ts by value (zero allocation) for monotonicity assertion.
+	td.latestTSOMu.Lock()
+	beforeTSO := td.latestTSO
+	hasBeforeTSO := td.hasLatestTSO
+	td.latestTSOMu.Unlock()
 
-	cb := func(result tsoRequestResult, reqKeyspaceGroupID uint32, err error) {
-		// As golang doesn't allow double-closing a channel, here is implicitly a check that the callback
-		// is never called twice or called while it's also being cancelled elsewhere.
-		close(done)
-
-		defer td.batchBufferPool.Put(tbc)
-		if err != nil {
-			td.cancelCollectedRequests(tbc, stream.streamID, err)
-			return
-		}
-
-		curTSOInfo := &tsoInfo{
-			tsoServer:           stream.getServerURL(),
-			reqKeyspaceGroupID:  reqKeyspaceGroupID,
-			respKeyspaceGroupID: result.respKeyspaceGroupID,
-			respReceivedAt:      time.Now(),
-			physical:            result.physical,
-			logical:             result.logical,
-			sourceStreamID:      stream.streamID,
-		}
-		// `logical` is the largest ts's logical part here, we need to do the subtracting before we finish each TSO request.
-		firstLogical := result.logical - int64(result.count) + 1
-		// Do the check before releasing the token.
-		td.checkMonotonicity(tsoInfoBeforeReq, curTSOInfo, firstLogical)
-		td.doneCollectedRequests(tbc, result.physical, firstLogical, stream.streamID)
-	}
-
-	err := stream.processRequests(
+	err := stream.processBatchedRequest(
 		clusterID, keyspaceID, reqKeyspaceGroupID,
-		count, tbc.GetExtraBatchingStartTime(), cb)
+		count, tbc.GetExtraBatchingStartTime(),
+		batchedRequests{
+			startTime:          sendNow,
+			count:              count,
+			reqKeyspaceGroupID: reqKeyspaceGroupID,
+			dispatcher:         td,
+			tbc:                tbc,
+			beforeTSO:          beforeTSO,
+			hasBeforeTSO:       hasBeforeTSO,
+			deadlineIdx:        deadlineIdx,
+		})
 	if err != nil {
-		close(done)
-
+		td.deadlineTracker.stop(deadlineIdx)
 		td.cancelCollectedRequests(tbc, stream.streamID, err)
 		return err
 	}
 	return nil
+}
+
+func (td *tsoDispatcher) finishBatch(
+	stream *tsoStream, req *batchedRequests, result tsoRequestResult, recvNow time.Time, err error,
+) {
+	td.deadlineTracker.stop(req.deadlineIdx)
+	tbc := req.tbc
+	defer td.batchBufferPool.Put(tbc)
+	if err != nil {
+		td.cancelCollectedRequests(tbc, stream.streamID, err)
+		return
+	}
+
+	curTSOInfo := tsoInfo{
+		tsoServer:           stream.getServerURL(),
+		reqKeyspaceGroupID:  req.reqKeyspaceGroupID,
+		respKeyspaceGroupID: result.respKeyspaceGroupID,
+		respReceivedAt:      recvNow,
+		physical:            result.physical,
+		logical:             result.logical,
+		sourceStreamID:      stream.streamID,
+	}
+	// `logical` is the largest ts's logical part here, we need to do the subtracting before we finish each TSO request.
+	firstLogical := result.logical - int64(result.count) + 1
+	// Do the check before releasing the token.
+	td.checkMonotonicity(req.hasBeforeTSO, &req.beforeTSO, &curTSOInfo, firstLogical)
+	td.doneCollectedRequests(tbc, result.physical, firstLogical, stream.streamID)
 }
 
 func tsoRequestFinisher(physical, firstLogical int64, streamID string) batch.FinisherFunc[*Request] {
@@ -511,33 +933,56 @@ func tsoRequestFinisher(physical, firstLogical int64, streamID string) batch.Fin
 		tsoReq.physical, tsoReq.logical = physical, firstLogical+int64(idx)
 		tsoReq.streamID = streamID
 		tsoReq.TryDone(err)
-		trace.StartRegion(requestCtx, "pdclient.tsoReqDequeue").End()
+		if trace.IsEnabled() {
+			trace.StartRegion(requestCtx, "pdclient.tsoReqDequeue").End()
+		}
 	}
+}
+
+func (*tsoDispatcher) finishRequestsDirect(
+	tbc *batch.Controller[*Request], physical, firstLogical int64, streamID string, err error,
+) {
+	requests := tbc.GetCollectedRequests()
+	if trace.IsEnabled() {
+		for idx, tsoReq := range requests {
+			requestCtx := tsoReq.requestCtx
+			tsoReq.physical, tsoReq.logical = physical, firstLogical+int64(idx)
+			tsoReq.streamID = streamID
+			tsoReq.TryDone(err)
+			trace.StartRegion(requestCtx, "pdclient.tsoReqDequeue").End()
+		}
+	} else {
+		for idx, tsoReq := range requests {
+			tsoReq.physical, tsoReq.logical = physical, firstLogical+int64(idx)
+			tsoReq.streamID = streamID
+			tsoReq.TryDone(err)
+		}
+	}
+	tbc.Reset()
 }
 
 func (td *tsoDispatcher) cancelCollectedRequests(tbc *batch.Controller[*Request], streamID string, err error) {
 	td.tokenCh <- struct{}{}
-	tbc.FinishCollectedRequests(tsoRequestFinisher(0, 0, streamID), err)
+	td.finishRequestsDirect(tbc, 0, 0, streamID, err)
 }
 
 func (td *tsoDispatcher) doneCollectedRequests(tbc *batch.Controller[*Request], physical, firstLogical int64, streamID string) {
 	td.tokenCh <- struct{}{}
-	tbc.FinishCollectedRequests(tsoRequestFinisher(physical, firstLogical, streamID), nil)
+	td.finishRequestsDirect(tbc, physical, firstLogical, streamID, nil)
 }
 
 // checkMonotonicity checks whether the monotonicity of the TSO allocation is violated.
-// It asserts (curTSOInfo, firstLogical) must be larger than lastTSOInfo, and updates td.latestTSOInfo if it grows.
+// It asserts (curTSOInfo, firstLogical) must be larger than lastTSOInfo, and updates td.latestTSO if it grows.
 //
-// Note that when concurrent RPC is enabled, the lastTSOInfo may not be the latest value stored in td.latestTSOInfo
+// Note that when concurrent RPC is enabled, the lastTSOInfo may not be the latest value stored in td.latestTSO
 // field. Instead, it's the value that was loaded just before the current RPC request's beginning. The reason is,
 // if two requests processing time has overlap, they don't have a strong order, and the later-finished one may be
 // allocated later (with larger value) than another. We only need to guarantee request A returns larger ts than B
 // if request A *starts* after request B *finishes*.
 func (td *tsoDispatcher) checkMonotonicity(
-	lastTSOInfo *tsoInfo, curTSOInfo *tsoInfo, firstLogical int64,
+	hasLastTSO bool, lastTSOInfo *tsoInfo, curTSOInfo *tsoInfo, firstLogical int64,
 ) {
-	keyspaceID := td.provider.getServiceDiscovery().GetKeyspaceID()
-	if lastTSOInfo != nil {
+	if hasLastTSO {
 		if lastTSOInfo.respKeyspaceGroupID != curTSOInfo.respKeyspaceGroupID {
 			log.Info("[tso] keyspace group changed",
 				zap.Uint32("old-group-id", lastTSOInfo.respKeyspaceGroupID),
@@ -545,9 +990,10 @@ func (td *tsoDispatcher) checkMonotonicity(
 		}
 		// The TSO we get is a range like [largestLogical-count+1, largestLogical], so we save the last TSO's largest logical
 		// to compare with the new TSO's first logical. For example, if we have a TSO resp with logical 10, count 5, then
-		// all TSOs we get will be [6, 7, 8, 9, 10]. latestTSOInfo.logical stores the logical part of the largest ts returned
+		// all TSOs we get will be [6, 7, 8, 9, 10]. latestTSO.logical stores the logical part of the largest ts returned
 		// last time.
 		if tsoutil.TSLessEqual(curTSOInfo.physical, firstLogical, lastTSOInfo.physical, lastTSOInfo.logical) {
+			keyspaceID := td.provider.getServiceDiscovery().GetKeyspaceID()
 			log.Panic("[tso] timestamp fallback",
 				zap.Uint32("keyspace", keyspaceID),
 				zap.String("last-ts", fmt.Sprintf("(%d, %d)", lastTSOInfo.physical, lastTSOInfo.logical)),
@@ -565,23 +1011,12 @@ func (td *tsoDispatcher) checkMonotonicity(
 		}
 	}
 
-	if td.latestTSOInfo.CompareAndSwap(nil, curTSOInfo) {
-		// If latestTSOInfo is missing, simply store it and exit.
-		return
+	td.latestTSOMu.Lock()
+	if !td.hasLatestTSO || !tsoutil.TSLessEqual(curTSOInfo.physical, curTSOInfo.logical, td.latestTSO.physical, td.latestTSO.logical) {
+		td.latestTSO = *curTSOInfo
+		td.hasLatestTSO = true
 	}
-
-	// Replace if we are holding a larger ts than that has been recorded.
-	for {
-		old := td.latestTSOInfo.Load()
-		if tsoutil.TSLessEqual(curTSOInfo.physical, curTSOInfo.logical, old.physical, old.logical) {
-			// The current one is large enough. Skip.
-			break
-		}
-		if td.latestTSOInfo.CompareAndSwap(old, curTSOInfo) {
-			// Successfully replaced.
-			break
-		}
-	}
+	td.latestTSOMu.Unlock()
 }
 
 // checkTSORPCConcurrency checks configurations about TSO RPC concurrency, and adjust the token count if needed.

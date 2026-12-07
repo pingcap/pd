@@ -39,6 +39,7 @@ import (
 	"github.com/tikv/pd/client/constants"
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/metrics"
+	"github.com/tikv/pd/client/pkg/batch"
 	"github.com/tikv/pd/client/pkg/utils/grpcutil"
 )
 
@@ -80,7 +81,7 @@ func (b *pdStreamBuilder) build(ctx context.Context, cancel context.CancelFunc, 
 	stream, err := b.client.Tso(ctx)
 	done <- struct{}{}
 	if err == nil {
-		return newTSOStream(ctx, b.serverURL, pdTSOStreamAdapter{stream}), nil
+		return newTSOStream(ctx, b.serverURL, newPDTSOStreamAdapter(stream)), nil
 	}
 	return nil, err
 }
@@ -99,10 +100,7 @@ func (b *msStreamBuilder) build(
 	stream, err := b.client.Tso(ctx)
 	done <- struct{}{}
 	if err == nil {
-		return newTSOStream(ctx, b.serverURL, tsoTSOStreamAdapter{
-			stream:   stream,
-			calleeID: grpcutil.GetCalleeID(b.serverURL),
-		}), nil
+		return newTSOStream(ctx, b.serverURL, newTSOTSOStreamAdapter(stream, grpcutil.GetCalleeID(b.serverURL))), nil
 	}
 	return nil, err
 }
@@ -133,21 +131,29 @@ type grpcTSOStreamAdapter interface {
 
 type pdTSOStreamAdapter struct {
 	stream pdpb.PD_TsoClient
+	// Reusable request structs; Send is called from a single goroutine and gRPC marshals synchronously.
+	reqHeader *pdpb.RequestHeader
+	req       *pdpb.TsoRequest
+}
+
+func newPDTSOStreamAdapter(stream pdpb.PD_TsoClient) *pdTSOStreamAdapter {
+	hdr := &pdpb.RequestHeader{}
+	return &pdTSOStreamAdapter{
+		stream:    stream,
+		reqHeader: hdr,
+		req:       &pdpb.TsoRequest{Header: hdr},
+	}
 }
 
 // Send implements the grpcTSOStreamAdapter interface.
-func (s pdTSOStreamAdapter) Send(clusterID uint64, _, _ uint32, count int64) error {
-	req := &pdpb.TsoRequest{
-		Header: &pdpb.RequestHeader{
-			ClusterId: clusterID,
-		},
-		Count: uint32(count),
-	}
-	return s.stream.Send(req)
+func (s *pdTSOStreamAdapter) Send(clusterID uint64, _, _ uint32, count int64) error {
+	s.reqHeader.ClusterId = clusterID
+	s.req.Count = uint32(count)
+	return s.stream.Send(s.req)
 }
 
 // Recv implements the grpcTSOStreamAdapter interface.
-func (s pdTSOStreamAdapter) Recv() (tsoRequestResult, error) {
+func (s *pdTSOStreamAdapter) Recv() (tsoRequestResult, error) {
 	resp, err := s.stream.Recv()
 	if err != nil {
 		return tsoRequestResult{}, err
@@ -163,26 +169,38 @@ func (s pdTSOStreamAdapter) Recv() (tsoRequestResult, error) {
 type tsoTSOStreamAdapter struct {
 	stream   tsopb.TSO_TsoClient
 	calleeID string
+	// Reusable request structs; Send is called from a single goroutine and gRPC marshals synchronously.
+	reqKS     *tsopb.RequestHeader_KeyspaceId
+	reqHeader *tsopb.RequestHeader
+	req       *tsopb.TsoRequest
+}
+
+func newTSOTSOStreamAdapter(stream tsopb.TSO_TsoClient, calleeID string) *tsoTSOStreamAdapter {
+	ks := &tsopb.RequestHeader_KeyspaceId{}
+	hdr := &tsopb.RequestHeader{
+		Keyspace: ks,
+		CalleeId: calleeID,
+	}
+	return &tsoTSOStreamAdapter{
+		stream:    stream,
+		calleeID:  calleeID,
+		reqKS:     ks,
+		reqHeader: hdr,
+		req:       &tsopb.TsoRequest{Header: hdr},
+	}
 }
 
 // Send implements the grpcTSOStreamAdapter interface.
-func (s tsoTSOStreamAdapter) Send(clusterID uint64, keyspaceID, keyspaceGroupID uint32, count int64) error {
-	req := &tsopb.TsoRequest{
-		Header: &tsopb.RequestHeader{
-			ClusterId: clusterID,
-			Keyspace: &tsopb.RequestHeader_KeyspaceId{
-				KeyspaceId: keyspaceID,
-			},
-			KeyspaceGroupId: keyspaceGroupID,
-			CalleeId:        s.calleeID,
-		},
-		Count: uint32(count),
-	}
-	return s.stream.Send(req)
+func (s *tsoTSOStreamAdapter) Send(clusterID uint64, keyspaceID, keyspaceGroupID uint32, count int64) error {
+	s.reqHeader.ClusterId = clusterID
+	s.reqKS.KeyspaceId = keyspaceID
+	s.reqHeader.KeyspaceGroupId = keyspaceGroupID
+	s.req.Count = uint32(count)
+	return s.stream.Send(s.req)
 }
 
 // Recv implements the grpcTSOStreamAdapter interface.
-func (s tsoTSOStreamAdapter) Recv() (tsoRequestResult, error) {
+func (s *tsoTSOStreamAdapter) Recv() (tsoRequestResult, error) {
 	resp, err := s.stream.Recv()
 	if err != nil {
 		return tsoRequestResult{}, err
@@ -202,6 +220,20 @@ type batchedRequests struct {
 	count              int64
 	reqKeyspaceGroupID uint32
 	callback           onFinishedCallback
+	// Zero-allocation fast path used by tsoDispatcher (avoids per-batch closure allocation).
+	dispatcher   *tsoDispatcher
+	tbc          *batch.Controller[*Request]
+	beforeTSO    tsoInfo
+	hasBeforeTSO bool
+	deadlineIdx  int
+}
+
+func (b *batchedRequests) finish(s *tsoStream, result tsoRequestResult, recvTime time.Time, err error) {
+	if b.dispatcher != nil {
+		b.dispatcher.finishBatch(s, b, result, recvTime, err)
+		return
+	}
+	b.callback(result, b.reqKeyspaceGroupID, err)
 }
 
 // tsoStream represents an abstracted stream for requesting TSO.
@@ -233,6 +265,7 @@ type tsoStream struct {
 	estimatedLatencyMicros atomic.Uint64
 
 	ongoingRequestCountGauge prometheus.Gauge
+	estimateTSOLatencyGauge  prometheus.Gauge
 	ongoingRequests          atomic.Int32
 }
 
@@ -264,6 +297,7 @@ func newTSOStream(ctx context.Context, serverURL string, stream grpcTSOStreamAda
 		cancel: cancel,
 
 		ongoingRequestCountGauge: metrics.OngoingRequestCountGauge.WithLabelValues(streamID),
+		estimateTSOLatencyGauge:  metrics.EstimateTSOLatencyGauge.WithLabelValues(streamID),
 	}
 	s.wg.Add(1)
 	go s.recvLoop(ctx)
@@ -281,10 +315,26 @@ func (s *tsoStream) getServerURL() string {
 //
 // It's guaranteed that the `callback` will be called, but when the request is failed to be scheduled, the callback
 // will be ignored.
+//
+//nolint:unparam // kept as general stream API used by tests.
 func (s *tsoStream) processRequests(
 	clusterID uint64, keyspaceID, keyspaceGroupID uint32, count int64, batchStartTime time.Time, callback onFinishedCallback,
 ) error {
-	start := time.Now()
+	return s.processBatchedRequest(clusterID, keyspaceID, keyspaceGroupID, count, batchStartTime, batchedRequests{
+		count:              count,
+		reqKeyspaceGroupID: keyspaceGroupID,
+		callback:           callback,
+	})
+}
+
+func (s *tsoStream) processBatchedRequest(
+	clusterID uint64, keyspaceID, keyspaceGroupID uint32, count int64, batchStartTime time.Time, req batchedRequests,
+) error {
+	start := req.startTime
+	if start.IsZero() {
+		start = time.Now()
+		req.startTime = start
+	}
 
 	// Check if the stream is closing or closed, in which case no more requests should be put in.
 	// Note that the prevState should be restored very soon, as the receiver may check
@@ -307,12 +357,7 @@ func (s *tsoStream) processRequests(
 	}
 
 	select {
-	case s.pendingRequests <- batchedRequests{
-		startTime:          start,
-		count:              count,
-		reqKeyspaceGroupID: keyspaceGroupID,
-		callback:           callback,
-	}:
+	case s.pendingRequests <- req:
 	default:
 		s.state.Store(prevState)
 		return errors.New("unexpected channel full")
@@ -353,7 +398,7 @@ func (s *tsoStream) recvLoop(ctx context.Context) {
 
 		if hasReq {
 			// There's an unfinished request, cancel it, otherwise it will be blocked forever.
-			currentReq.callback(tsoRequestResult{}, currentReq.reqKeyspaceGroupID, finishWithErr)
+			currentReq.finish(s, tsoRequestResult{}, time.Time{}, finishWithErr)
 		}
 
 		s.stoppedWithErr.Store(&finishWithErr)
@@ -377,7 +422,7 @@ func (s *tsoStream) recvLoop(ctx context.Context) {
 
 		// Cancel remaining pending requests.
 		for req := range s.pendingRequests {
-			req.callback(tsoRequestResult{}, req.reqKeyspaceGroupID, errors.WithStack(finishWithErr))
+			req.finish(s, tsoRequestResult{}, time.Time{}, errors.WithStack(finishWithErr))
 		}
 
 		s.ongoingRequests.Store(0)
@@ -405,16 +450,14 @@ func (s *tsoStream) recvLoop(ctx context.Context) {
 		micros := math.Exp(filteredValue)
 		s.estimatedLatencyMicros.Store(uint64(micros))
 		// Update the metrics in seconds.
-		metrics.EstimateTSOLatencyGauge.WithLabelValues(s.streamID).Set(micros * 1e-6)
+		s.estimateTSOLatencyGauge.Set(micros * 1e-6)
 	}
 
 recvLoop:
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			finishWithErr = s.canceledErr()
 			break recvLoop
-		default:
 		}
 
 		res, err := s.stream.Recv()
@@ -428,7 +471,8 @@ recvLoop:
 			hasReq = false
 		}
 
-		latency := time.Since(currentReq.startTime)
+		recvNow := time.Now()
+		latency := recvNow.Sub(currentReq.startTime)
 		latencySeconds := latency.Seconds()
 
 		if err != nil {
@@ -460,7 +504,7 @@ recvLoop:
 			break recvLoop
 		}
 
-		currentReq.callback(res, currentReq.reqKeyspaceGroupID, nil)
+		currentReq.finish(s, res, recvNow, nil)
 		// After finishing the requests, unset these variables which will be checked in the defer block.
 		currentReq = batchedRequests{}
 		hasReq = false

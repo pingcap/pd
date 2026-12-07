@@ -542,10 +542,14 @@ func (c *client) getClientAndContext(ctx context.Context) (pdpb.PDClient, contex
 
 // GetTSAsync implements the TSOClient interface.
 func (c *client) GetTSAsync(ctx context.Context) tso.TSFuture {
-	defer trace.StartRegion(ctx, "pdclient.GetTSAsync").End()
-	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
-		span = span.Tracer().StartSpan("pdclient.GetTSAsync", opentracing.ChildOf(span.Context()))
-		defer span.Finish()
+	if trace.IsEnabled() {
+		defer trace.StartRegion(ctx, "pdclient.GetTSAsync").End()
+	}
+	if ctx != context.Background() && ctx != context.TODO() {
+		if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
+			span = span.Tracer().StartSpan("pdclient.GetTSAsync", opentracing.ChildOf(span.Context()))
+			defer span.Finish()
+		}
 	}
 	return c.inner.dispatchTSORequestWithRetry(ctx)
 }
