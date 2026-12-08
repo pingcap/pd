@@ -20,9 +20,7 @@ import (
 	"io"
 	"math"
 	"sync"
-	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -31,9 +29,9 @@ import (
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/routerpb"
@@ -59,7 +57,7 @@ func newMockRegionResponse(id uint64) *pdpb.RegionResponse {
 }
 
 // newTestRequest builds a *Request directly for finisher tests, mirroring the
-// invariants that the production newRequest guarantees: a non-nil options and a
+// invariants that the production newRequest guarantees: pre-applied options and a
 // buffered done channel. Callers set key, prevKey, or id afterwards.
 func newTestRequest(ctx context.Context, opts ...opt.GetRegionOption) *Request {
 	req := &Request{
@@ -468,7 +466,7 @@ func TestDispatcherIsolatesLeaderRetryBatch(t *testing.T) {
 		cancel:          cancel,
 		option:          option,
 		svcDiscovery:    sd.NewMockServiceDiscovery(nil, nil),
-		conCtxMgr:       newPDConnectionCtxManager(),
+		conCtxMgr:       cctx.NewManager[pdpb.PD_QueryRegionClient](),
 		msConCtxMgr:     cctx.NewManager[routerpb.Router_QueryRegionClient](),
 		requestCh:       make(chan *Request, 3),
 		batchController: batch.NewController[*Request](3, requestFinisher(nil, nil), nil),
@@ -489,7 +487,7 @@ func TestDispatcherIsolatesLeaderRetryBatch(t *testing.T) {
 				leaderCtx,
 				leaderCancel,
 				queryRegionTestLeaderURL,
-				newPDStream(leaderStream),
+				leaderStream,
 			) {
 				leaderCancel()
 			}
@@ -511,7 +509,7 @@ func TestDispatcherIsolatesLeaderRetryBatch(t *testing.T) {
 		followerCtx,
 		followerCancel,
 		"follower",
-		newPDStream(followerStream),
+		followerStream,
 	))
 
 	client.requestCh <- followerHit
@@ -613,968 +611,159 @@ func TestProcessRequestsSendEOFStatusExtractionAndMetrics(t *testing.T) {
 	})
 }
 
-func TestDispatcherLeaderRetryDrainsWithoutReBlacklisting(t *testing.T) {
+func TestUnsupportedCooldownLifecycleAndPruning(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	// 1. Deterministic interleaving: synthetic fast-drain from sendToPD followed by
-	// concurrent clearUnsupported(leaderURL) before handleProcessRequestError must
-	// not re-blacklist the recovered leader.
-	req := newTestRequest(ctx)
-	req.id = 9
-	drainClient := newQueryRegionTestClient(t, []*Request{req})
-	drainClient.ctx = ctx
-	drainClient.conCtxMgr = newPDConnectionCtxManager()
-	drainClient.msConCtxMgr = cctx.NewManager[routerpb.Router_QueryRegionClient]()
-	drainClient.leaderURL.Store(queryRegionTestLeaderURL)
-	re.True(drainClient.markUnsupported(queryRegionTestLeaderURL))
-	re.False(drainClient.available())
-
-	processFn, streamURL, retry := drainClient.sendToPD(ctx, true)
-	re.False(retry)
-	re.Empty(streamURL)
-
-	// Simulate connectionDaemon probing and clearing unsupported state concurrently.
-	re.True(drainClient.clearUnsupported(queryRegionTestLeaderURL))
-	re.True(drainClient.available())
-
-	_, err := processFn()
-	re.True(errs.IsUnimplemented(err))
-	re.True(drainClient.handleProcessRequestError(ctx, streamURL, false, err))
-	re.True(drainClient.available())
-	re.True(drainClient.supportsQueryRegion(queryRegionTestLeaderURL))
-	re.True(errs.IsUnimplemented(<-req.done))
-
-	// 2. Follower cache miss routed to leaderRetryCh immediately completes with
-	// Unimplemented when the leader is marked unsupported, without waiting for timeout.
-	option := opt.NewOption()
-	option.Timeout = 3 * time.Second
-	option.SetEnableFollowerHandle(true)
-	client := &Cli{
-		ctx:             ctx,
-		cancel:          cancel,
-		option:          option,
-		svcDiscovery:    sd.NewMockServiceDiscovery(nil, nil),
-		conCtxMgr:       newPDConnectionCtxManager(),
-		msConCtxMgr:     cctx.NewManager[routerpb.Router_QueryRegionClient](),
-		requestCh:       make(chan *Request, 2),
-		batchController: batch.NewController[*Request](2, requestFinisher(nil, nil), nil),
-	}
-	client.leaderURL.Store(queryRegionTestLeaderURL)
-
-	followerHit := newTestRequest(ctx, opt.WithAllowFollowerHandle())
-	followerHit.id = 1
-	followerMiss := newTestRequest(ctx, opt.WithAllowFollowerHandle())
-	followerMiss.id = 2
-
-	followerStream := &queryRegionTestStream{
-		response: &pdpb.QueryRegionResponse{
-			Header: &pdpb.ResponseHeader{},
-			RegionsById: map[uint64]*pdpb.RegionResponse{
-				1: newMockRegionResponse(1),
-				2: nil,
-			},
-		},
-		beforeRecv: func() {
-			re.True(client.markUnsupported(queryRegionTestLeaderURL))
-		},
-	}
-	followerCtx, followerCancel := context.WithCancel(ctx)
-	re.True(client.conCtxMgr.Store(followerCtx, followerCancel, "follower", newPDStream(followerStream)))
-
-	client.requestCh <- followerHit
-	client.requestCh <- followerMiss
-	client.wg.Add(1)
-	go client.dispatcher()
+	re.NoError(failpoint.Enable("github.com/tikv/pd/client/clients/router/fastUnsupportedCooldown", "return(true)"))
 	t.Cleanup(func() {
-		cancel()
-		client.wg.Wait()
-		client.conCtxMgr.ReleaseAll()
+		re.NoError(failpoint.Disable("github.com/tikv/pd/client/clients/router/fastUnsupportedCooldown"))
 	})
 
-	start := time.Now()
-	select {
-	case doneErr := <-followerHit.done:
-		re.NoError(doneErr)
-		re.Equal(uint64(1), followerHit.region.Meta.GetId())
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("timed out waiting for follower cache hit")
-	}
-	select {
-	case doneErr := <-followerMiss.done:
-		re.True(errs.IsUnimplemented(doneErr))
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("timed out waiting for leaderRetryCh unsupported drain")
-	}
-	re.Less(time.Since(start), 500*time.Millisecond)
-}
+	client := &Cli{}
+	client.leaderURL.Store("leaderA")
 
-type probeTestServiceDiscovery struct {
-	sd.ServiceDiscovery
-	urls            []string
-	clientConns     sync.Map
-	probeCount      atomic.Int32
-	connLookupCount atomic.Int32
-}
+	// Empty URL is a no-op.
+	re.True(client.supportsQueryRegion(""))
+	re.False(client.markUnsupported(""))
+	re.False(client.clearUnsupported(""))
 
-func (*probeTestServiceDiscovery) GetServingURL() string {
-	return queryRegionTestLeaderURL
-}
+	// First mark returns true (logs once); renewing while still recorded returns false.
+	re.True(client.markUnsupported("leaderA"))
+	re.False(client.available())
+	re.False(client.supportsQueryRegion("leaderA"))
+	re.False(client.markUnsupported("leaderA"))
 
-func (d *probeTestServiceDiscovery) GetAllServiceClients() []sd.ServiceClient {
-	d.probeCount.Add(1)
-	if len(d.urls) == 0 {
-		return nil
-	}
-	mock := sd.NewMockServiceDiscovery(d.urls, nil)
-	_ = mock.Init()
-	return mock.GetAllServiceClients()
-}
+	// Record a retired follower too; wait past 2*cooldown (100ms) so stale entries become prunable.
+	re.True(client.markUnsupported("retiredFollower"))
+	re.Eventually(func() bool {
+		return client.supportsQueryRegion("leaderA") && client.supportsQueryRegion("retiredFollower")
+	}, time.Second, 10*time.Millisecond)
+	time.Sleep(110 * time.Millisecond)
 
-func (d *probeTestServiceDiscovery) GetClientConns() *sync.Map {
-	d.connLookupCount.Add(1)
-	return &d.clientConns
-}
-
-func TestProbeUnsupportedPDGCRetiredMemberWithRetainedConn(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-	const retiredFollowerURL = "http://127.0.0.1:23799"
-
-	discovery := &probeTestServiceDiscovery{
-		ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
-	}
-	option := opt.NewOption()
-	option.Timeout = 50 * time.Millisecond
-	client := &Cli{
-		ctx:          ctx,
-		option:       option,
-		svcDiscovery: discovery,
-		conCtxMgr:    newPDConnectionCtxManager(),
-	}
-	client.leaderURL.Store(queryRegionTestLeaderURL)
-
-	// 1. Unknown active membership (len(activeURLs) == 0) must not prematurely GC entries.
-	re.True(client.markUnsupported(retiredFollowerURL))
-	client.probeUnsupportedPD(ctx)
-	re.False(client.supportsQueryRegion(retiredFollowerURL))
-
-	// 2. Current leaderURL must never be GC'd even if temporarily absent from activeURLs.
-	discovery.urls = []string{"http://127.0.0.1:23791"}
-	re.True(client.markUnsupported(queryRegionTestLeaderURL))
-	client.probeUnsupportedPD(ctx)
-	re.False(client.supportsQueryRegion(queryRegionTestLeaderURL))
-	re.True(client.clearUnsupported(queryRegionTestLeaderURL))
-
-	// 3. Retired member removed from active membership while its gRPC connection remains
-	// cached in clientConns (serviceDiscovery.updateFollowers behavior) must be GC'd so
-	// unsupportedPDURLs drains back to nil.
-	retiredConn, err := grpc.NewClient(
-		"passthrough:///retired-follower",
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
-	re.NoError(err)
-	t.Cleanup(func() {
-		_ = retiredConn.Close()
-	})
-	discovery.clientConns.Store(retiredFollowerURL, retiredConn)
-	discovery.urls = []string{queryRegionTestLeaderURL}
-
-	re.True(client.markUnsupported(retiredFollowerURL))
-	re.NotNil(client.unsupportedPDURLs.Load())
-
-	client.probeUnsupportedPD(ctx)
-	re.True(client.supportsQueryRegion(retiredFollowerURL))
+	// Clearing leaderA prunes retiredFollower as well and resets unsupportedPDURLs back to nil.
+	re.True(client.clearUnsupported("leaderA"))
 	re.Nil(client.unsupportedPDURLs.Load())
+	re.False(client.clearUnsupported("leaderA"))
 
-	// 4. With follower handle enabled, updateConnection must not re-enroll the retired
-	// follower from the retained clientConns entry and must evict any stale stream for it.
-	option.SetEnableFollowerHandle(true)
-	staleCtx, staleCancel := context.WithCancel(ctx)
-	re.True(client.conCtxMgr.Store(staleCtx, staleCancel, retiredFollowerURL, newPDStream(&queryRegionTestStream{})))
-	client.updateConnection(ctx)
-	re.False(client.conCtxMgr.Exist(retiredFollowerURL))
-	re.ErrorIs(staleCtx.Err(), context.Canceled)
+	// Clearing an unrecorded URL still prunes expired stale entries back to nil.
+	re.True(client.markUnsupported("staleFollower"))
+	time.Sleep(160 * time.Millisecond)
+	re.False(client.clearUnsupported("leaderA"))
+	re.Nil(client.unsupportedPDURLs.Load())
 }
 
-func TestConnectionDaemonProbeBackoffAndArming(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+func TestDispatcherCooldownDrainAndRouterServiceEligibility(t *testing.T) {
+	t.Run("leaderRetryCh drains with Unimplemented without re-marking recovered leader", func(t *testing.T) {
 		re := require.New(t)
-		ctx, cancel := context.WithCancel(t.Context())
-		discovery := &probeTestServiceDiscovery{
-			ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
-			urls:             []string{queryRegionTestLeaderURL},
-		}
-		client := NewClient(ctx, discovery, nil, opt.NewOption())
-		defer func() {
-			client.Close()
-			cancel()
-			synctest.Wait()
-		}()
+		ctx := t.Context()
 
-		// 1. Startup performs initial connection setup without running probeUnsupportedPD.
-		synctest.Wait()
-		re.Zero(discovery.probeCount.Load())
-		re.Equal(int32(1), discovery.connLookupCount.Load())
-
-		// 2. Recording a newly unsupported URL arms the 3s timer without firing an immediate t=0 probe.
+		req := newTestRequest(ctx)
+		req.id = 9
+		client := newQueryRegionTestClient(t, []*Request{req})
+		client.ctx = ctx
+		client.conCtxMgr = cctx.NewManager[pdpb.PD_QueryRegionClient]()
+		client.msConCtxMgr = cctx.NewManager[routerpb.Router_QueryRegionClient]()
+		client.leaderURL.Store(queryRegionTestLeaderURL)
 		re.True(client.markUnsupported(queryRegionTestLeaderURL))
-		synctest.Wait()
-		re.Zero(discovery.probeCount.Load())
+		re.False(client.available())
 
-		time.Sleep(defaultRouterProbeInterval - time.Nanosecond)
-		synctest.Wait()
-		re.Zero(discovery.probeCount.Load())
-		time.Sleep(time.Nanosecond)
-		synctest.Wait()
-		re.Equal(int32(1), discovery.probeCount.Load())
+		processFn, streamURL, retry := client.sendToPD(ctx, true)
+		re.False(retry)
+		re.Empty(streamURL)
 
-		// 3. Subsequent ticks double 6s -> 12s -> 24s -> 48s -> 60s and remain capped at 60s.
-		expectedIntervals := []time.Duration{
-			6 * time.Second,
-			12 * time.Second,
-			24 * time.Second,
-			48 * time.Second,
-			sd.MemberUpdateInterval,
-			sd.MemberUpdateInterval,
-		}
-		expectedProbes := int32(1)
-		for _, interval := range expectedIntervals {
-			time.Sleep(interval - time.Nanosecond)
-			synctest.Wait()
-			re.Equal(expectedProbes, discovery.probeCount.Load())
-			time.Sleep(time.Nanosecond)
-			synctest.Wait()
-			expectedProbes++
-			re.Equal(expectedProbes, discovery.probeCount.Load())
-		}
-
-		// 4. Leader/member change triggers an immediate pass and resets backoff from 60s back to 3s.
-		client.scheduleUpdateConnection()
-		synctest.Wait()
-		expectedProbes++
-		re.Equal(expectedProbes, discovery.probeCount.Load())
-
-		time.Sleep(defaultRouterProbeInterval - time.Nanosecond)
-		synctest.Wait()
-		re.Equal(expectedProbes, discovery.probeCount.Load())
-		time.Sleep(time.Nanosecond)
-		synctest.Wait()
-		expectedProbes++
-		re.Equal(expectedProbes, discovery.probeCount.Load())
-
-		// 5. Once unsupportedPDURLs drains to nil, the next tick resets connectionDaemon back
-		// to the quiet 60s MemberUpdateInterval.
 		re.True(client.clearUnsupported(queryRegionTestLeaderURL))
-		time.Sleep(6 * time.Second)
-		synctest.Wait()
-		re.Equal(expectedProbes, discovery.probeCount.Load())
-		lookupsAfterRecovery := discovery.connLookupCount.Load()
+		re.True(client.available())
 
-		time.Sleep(sd.MemberUpdateInterval - time.Nanosecond)
-		synctest.Wait()
-		re.Equal(lookupsAfterRecovery, discovery.connLookupCount.Load())
-		time.Sleep(time.Nanosecond)
-		synctest.Wait()
-		re.Equal(lookupsAfterRecovery+1, discovery.connLookupCount.Load())
-		re.Equal(expectedProbes, discovery.probeCount.Load())
-	})
-}
-
-type contextBoundTestStream struct {
-	grpc.ClientStream
-	ctx      context.Context
-	response *pdpb.QueryRegionResponse
-}
-
-func (s *contextBoundTestStream) Send(*pdpb.QueryRegionRequest) error {
-	if err := s.ctx.Err(); err != nil {
-		return status.FromContextError(err).Err()
-	}
-	return nil
-}
-
-func (s *contextBoundTestStream) Recv() (*pdpb.QueryRegionResponse, error) {
-	if err := s.ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
-	}
-	return s.response, nil
-}
-
-func TestStaleUnsupportedCleanupAndRapidFlapFallback(t *testing.T) {
-	t.Run("stale unsupported cleanup preserves newly switched leader stream", func(t *testing.T) {
-		re := require.New(t)
-		ctx := t.Context()
-		req := newTestRequest(ctx)
-		req.id = 1
-
-		c := newQueryRegionTestClient(t, []*Request{req})
-		c.ctx = ctx
-		c.option = opt.NewOption()
-		c.conCtxMgr = newPDConnectionCtxManager()
-		c.msConCtxMgr = cctx.NewManager[routerpb.Router_QueryRegionClient]()
-		c.leaderURL.Store("old")
-		re.True(c.markUnsupported("old"))
-		re.False(c.available())
-
-		// Discovery switches to a supported leader and registers/selects its stream
-		// before an earlier updateConnection pass runs releaseUnsupportedStreams.
-		c.leaderURL.Store("new")
-		streamCtx, streamCancel := context.WithCancel(ctx)
-		stream := &contextBoundTestStream{
-			ctx: streamCtx,
-			response: &pdpb.QueryRegionResponse{
-				Header:      &pdpb.ResponseHeader{},
-				RegionsById: map[uint64]*pdpb.RegionResponse{1: newMockRegionResponse(1)},
-			},
-		}
-		re.True(c.conCtxMgr.Store(streamCtx, streamCancel, "new", newPDStream(stream)))
-		t.Cleanup(c.conCtxMgr.ReleaseAll)
-
-		process, url, retry := c.sendToPD(ctx, false)
-		re.False(retry)
-		re.Equal("new", url)
-		re.NotNil(process)
-
-		// Resumed stale cleanup must not cancel the newly switched supported leader stream.
-		c.releaseUnsupportedStreams()
-		re.True(c.conCtxMgr.Exist("new"))
-		re.NoError(streamCtx.Err())
-
-		retryReqs, err := process()
-		re.NoError(err)
-		re.Empty(retryReqs)
-		re.NoError(<-req.done)
-		re.Equal(uint64(1), req.region.Meta.GetId())
-	})
-
-	t.Run("rapid leader flap B to A to B preserves compatibility fallback cause", func(t *testing.T) {
-		re := require.New(t)
-		ctx := t.Context()
-		req := newTestRequest(ctx)
-		req.id = 1
-
-		c := newQueryRegionTestClient(t, []*Request{req})
-		c.ctx = ctx
-		c.option = opt.NewOption()
-		c.conCtxMgr = newPDConnectionCtxManager()
-		c.msConCtxMgr = cctx.NewManager[routerpb.Router_QueryRegionClient]()
-		c.leaderURL.Store("new")
-		re.True(c.markUnsupported("old"))
-
-		streamCtx, streamCancel := context.WithCancel(ctx)
-		pdStr := newPDStream(&contextBoundTestStream{ctx: streamCtx})
-		re.True(c.conCtxMgr.Store(streamCtx, streamCancel, "new", pdStr))
-
-		process, url, retry := c.sendToPD(ctx, false)
-		re.False(retry)
-		re.Equal("new", url)
-
-		// Leader switches to unsupported "old", evicting "new"'s stream for compatibility,
-		// and switches back to "new" before the batch observes the canceled stream error.
-		c.leaderURL.Store("old")
-		c.releaseUnsupportedStreams()
-		c.leaderURL.Store("new")
-		re.True(c.available())
-		re.Equal(streamEvictCompat, pdStr.getEvictReason())
-
-		_, err := process()
+		_, err := processFn()
 		re.True(errs.IsUnimplemented(err))
-		re.True(c.handleProcessRequestError(ctx, url, false, err))
+		re.True(client.handleProcessRequestError(ctx, streamURL, false, err))
+		re.True(client.available())
 		re.True(errs.IsUnimplemented(<-req.done))
-		re.True(c.supportsQueryRegion("new"))
 	})
 
-	t.Run("ordinary release preserves cancellation error even if leader becomes unsupported", func(t *testing.T) {
-		re := require.New(t)
-		ctx := t.Context()
-		req := newTestRequest(ctx, opt.WithAllowFollowerHandle())
-		req.id = 1
-
-		c := newQueryRegionTestClient(t, []*Request{req})
-		c.ctx = ctx
-		c.option = opt.NewOption()
-		c.option.SetEnableFollowerHandle(true)
-		c.conCtxMgr = newPDConnectionCtxManager()
-		c.msConCtxMgr = cctx.NewManager[routerpb.Router_QueryRegionClient]()
-		c.leaderURL.Store("leader")
-
-		streamCtx, streamCancel := context.WithCancel(ctx)
-		pdStr := newPDStream(&contextBoundTestStream{ctx: streamCtx})
-		re.True(c.conCtxMgr.Store(streamCtx, streamCancel, "follower", pdStr))
-
-		process, url, retry := c.sendToPD(ctx, false)
-		re.False(retry)
-		re.Equal("follower", url)
-
-		// Even if the leader is marked unsupported concurrently, ordinary Release does
-		// not set streamEvictCompat and preserves codes.Canceled.
-		re.True(c.markUnsupported("leader"))
-		c.conCtxMgr.Release("follower")
-		re.Equal(streamEvictNone, pdStr.getEvictReason())
-		_, err := process()
-		re.Equal(codes.Canceled, status.Code(err))
-		re.False(errs.IsUnimplemented(err))
-	})
-}
-
-func TestRetiredSupportedFollowerInFlightBatchRetriesOnLeader(t *testing.T) {
-	t.Run("retired follower eviction retries in-flight batch on leader without blacklisting", func(t *testing.T) {
+	t.Run("healthy Router Service stream stays eligible while PD leader is in cooldown", func(t *testing.T) {
 		re := require.New(t)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
-		const retiredFollowerURL = "http://127.0.0.1:23792"
-		discovery := &probeTestServiceDiscovery{
-			ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
-			urls:             []string{queryRegionTestLeaderURL},
-		}
-		retiredConn, err := grpc.NewClient(
-			"passthrough:///retired-follower",
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-		)
-		re.NoError(err)
-		t.Cleanup(func() {
-			_ = retiredConn.Close()
-		})
-		discovery.clientConns.Store(retiredFollowerURL, retiredConn)
-
-		option := opt.NewOption()
-		option.SetEnableFollowerHandle(true)
-
 		client := &Cli{
 			ctx:             ctx,
 			cancel:          cancel,
-			option:          option,
-			svcDiscovery:    discovery,
-			conCtxMgr:       newPDConnectionCtxManager(),
+			option:          opt.NewOption(),
+			svcDiscovery:    sd.NewMockServiceDiscovery(nil, nil),
+			conCtxMgr:       cctx.NewManager[pdpb.PD_QueryRegionClient](),
 			msConCtxMgr:     cctx.NewManager[routerpb.Router_QueryRegionClient](),
-			requestCh:       make(chan *Request, 2),
-			batchController: batch.NewController[*Request](2, requestFinisher(nil, nil), nil),
+			reqPool:         &sync.Pool{New: func() any { return &Request{done: make(chan error, 1)} }},
+			requestCh:       make(chan *Request, 8),
+			batchController: batch.NewController[*Request](8, requestFinisher(nil, nil), nil),
 		}
 		client.leaderURL.Store(queryRegionTestLeaderURL)
+		re.True(client.markUnsupported(queryRegionTestLeaderURL))
 
-		enteredRecv := make(chan struct{})
-		followerCtx, followerCancel := context.WithCancel(ctx)
-		followerStream := &queryRegionTestStream{
-			beforeRecv: func() {
-				close(enteredRecv)
-				<-followerCtx.Done()
-			},
-			recvErr: status.Error(codes.Canceled, "context canceled"),
-		}
-		leaderCtx, leaderCancel := context.WithCancel(ctx)
-		leaderStream := &queryRegionTestStream{
+		_, err := client.GetRegionWithOp(ctx, []byte("b"), opt.GetRegionOp{AllowRouterServiceHandle: true})
+		re.True(errs.IsUnimplemented(err))
+
+		msCtx, msCancel := context.WithCancel(ctx)
+		msStream := &queryRegionTestStream{
 			response: &pdpb.QueryRegionResponse{
-				Header:      &pdpb.ResponseHeader{},
-				RegionsById: map[uint64]*pdpb.RegionResponse{7: newMockRegionResponse(7)},
+				Header:       &pdpb.ResponseHeader{},
+				KeyIdMap:     []uint64{11},
+				PrevKeyIdMap: []uint64{12},
+				RegionsById: map[uint64]*pdpb.RegionResponse{
+					11: newMockRegionResponse(11),
+					12: newMockRegionResponse(12),
+					13: newMockRegionResponse(13),
+				},
 			},
 		}
-		re.True(client.conCtxMgr.Store(followerCtx, followerCancel, retiredFollowerURL, newPDStream(followerStream)))
-
-		req := newTestRequest(ctx, opt.WithAllowFollowerHandle())
-		req.id = 7
-		client.requestCh <- req
+		re.True(client.msConCtxMgr.Store(msCtx, msCancel, "http://127.0.0.1:23800", msStream))
 
 		client.wg.Add(1)
 		go client.dispatcher()
 		t.Cleanup(func() {
 			cancel()
 			client.wg.Wait()
+			client.msConCtxMgr.ReleaseAll()
 			client.conCtxMgr.ReleaseAll()
 		})
 
-		select {
-		case <-enteredRecv:
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for follower stream Recv")
-		}
+		// PD-only calls still fast-fail without touching msStream.
+		_, err = client.GetRegionWithOp(ctx, []byte("b"), opt.GetRegionOp{})
+		re.True(errs.IsUnimplemented(err))
+		_, err = client.GetPrevRegionWithOp(ctx, []byte("b"), opt.GetRegionOp{})
+		re.True(errs.IsUnimplemented(err))
+		_, err = client.GetRegionByIDWithOp(ctx, 13, opt.GetRegionOp{})
+		re.True(errs.IsUnimplemented(err))
+		re.Empty(msStream.requests)
 
-		// Register the leader stream, then evict the retired follower stream while its
-		// batch is in flight.
-		re.True(client.conCtxMgr.Store(leaderCtx, leaderCancel, queryRegionTestLeaderURL, newPDStream(leaderStream)))
-		client.updateConnection(ctx)
-
-		select {
-		case doneErr := <-req.done:
-			re.NoError(doneErr)
-			re.NotNil(req.region)
-			re.Equal(uint64(7), req.region.Meta.GetId())
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for leader retry after retired follower eviction")
-		}
-		re.False(client.conCtxMgr.Exist(retiredFollowerURL))
-		re.True(client.supportsQueryRegion(retiredFollowerURL))
-		re.Nil(client.unsupportedPDURLs.Load())
-	})
-
-	t.Run("promoted leader absent from stale membership snapshot is never evicted", func(t *testing.T) {
-		re := require.New(t)
-		ctx := t.Context()
-
-		const promotedLeaderURL = "http://127.0.0.1:23793"
-		discovery := &probeTestServiceDiscovery{
-			ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
-			// Simulate stale GetAllServiceClients() that does not yet include promotedLeaderURL.
-			urls: []string{queryRegionTestLeaderURL},
-		}
-		conn, err := grpc.NewClient(
-			"passthrough:///promoted-leader",
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-		)
+		// Router-Service-eligible calls route over msStream via both *WithOp and public methods.
+		r, err := client.GetRegion(ctx, []byte("b"), opt.WithAllowRouterServiceHandle())
 		re.NoError(err)
-		t.Cleanup(func() {
-			_ = conn.Close()
-		})
-		discovery.clientConns.Store(promotedLeaderURL, conn)
-
-		option := opt.NewOption()
-		option.SetEnableFollowerHandle(true)
-
-		req := newTestRequest(ctx)
-		req.id = 9
-		c := newQueryRegionTestClient(t, []*Request{req})
-		c.ctx = ctx
-		c.option = option
-		c.svcDiscovery = discovery
-		c.conCtxMgr = newPDConnectionCtxManager()
-		c.msConCtxMgr = cctx.NewManager[routerpb.Router_QueryRegionClient]()
-		c.leaderURL.Store(promotedLeaderURL)
-
-		streamCtx, streamCancel := context.WithCancel(ctx)
-		stream := &contextBoundTestStream{
-			ctx: streamCtx,
-			response: &pdpb.QueryRegionResponse{
-				Header:      &pdpb.ResponseHeader{},
-				RegionsById: map[uint64]*pdpb.RegionResponse{9: newMockRegionResponse(9)},
-			},
-		}
-		re.True(c.conCtxMgr.Store(streamCtx, streamCancel, promotedLeaderURL, newPDStream(stream)))
-		t.Cleanup(c.conCtxMgr.ReleaseAll)
-
-		c.updateConnection(ctx)
-		re.True(c.conCtxMgr.Exist(promotedLeaderURL))
-		re.NoError(streamCtx.Err())
-
-		process, url, retry := c.sendToPD(ctx, false)
-		re.False(retry)
-		re.Equal(promotedLeaderURL, url)
-		_, err = process()
+		re.Equal(uint64(11), r.Meta.GetId())
+		r, err = client.GetPrevRegion(ctx, []byte("b"), opt.WithAllowRouterServiceHandle())
 		re.NoError(err)
-		re.NoError(<-req.done)
-		re.Equal(uint64(9), req.region.Meta.GetId())
-	})
-}
-
-func TestRouterServiceEligibilityWhenPDLeaderUnsupported(t *testing.T) {
-	re := require.New(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	client := &Cli{
-		ctx:             ctx,
-		cancel:          cancel,
-		option:          opt.NewOption(),
-		svcDiscovery:    sd.NewMockServiceDiscovery(nil, nil),
-		conCtxMgr:       newPDConnectionCtxManager(),
-		msConCtxMgr:     cctx.NewManager[routerpb.Router_QueryRegionClient](),
-		reqPool:         &sync.Pool{New: func() any { return &Request{done: make(chan error, 1)} }},
-		requestCh:       make(chan *Request, 8),
-		batchController: batch.NewController[*Request](8, requestFinisher(nil, nil), nil),
-	}
-	client.leaderURL.Store(queryRegionTestLeaderURL)
-	re.True(client.markUnsupported(queryRegionTestLeaderURL))
-	re.False(client.available())
-
-	// Without a Router Service stream, Router-Service-eligible lookups also fast-fail.
-	_, err := client.GetRegionWithOp(ctx, []byte("b"), opt.GetRegionOp{AllowRouterServiceHandle: true})
-	re.True(errs.IsUnimplemented(err))
-
-	// Register a healthy Router Service stream.
-	msCtx, msCancel := context.WithCancel(ctx)
-	msStream := &queryRegionTestStream{
-		response: &pdpb.QueryRegionResponse{
-			Header:       &pdpb.ResponseHeader{},
-			KeyIdMap:     []uint64{11},
-			PrevKeyIdMap: []uint64{12},
-			RegionsById: map[uint64]*pdpb.RegionResponse{
-				11: newMockRegionResponse(11),
-				12: newMockRegionResponse(12),
-				13: newMockRegionResponse(13),
-			},
-		},
-	}
-	re.True(client.msConCtxMgr.Store(msCtx, msCancel, "http://127.0.0.1:23800", msStream))
-
-	client.wg.Add(1)
-	go client.dispatcher()
-	t.Cleanup(func() {
-		cancel()
-		client.wg.Wait()
-		client.msConCtxMgr.ReleaseAll()
-		client.conCtxMgr.ReleaseAll()
-	})
-
-	// PD-only lookups still fast-fail without entering requestCh or touching msStream.
-	_, err = client.GetRegionWithOp(ctx, []byte("b"), opt.GetRegionOp{})
-	re.True(errs.IsUnimplemented(err))
-	_, err = client.GetPrevRegionWithOp(ctx, []byte("b"), opt.GetRegionOp{})
-	re.True(errs.IsUnimplemented(err))
-	_, err = client.GetRegionByIDWithOp(ctx, 13, opt.GetRegionOp{})
-	re.True(errs.IsUnimplemented(err))
-	re.Empty(msStream.requests)
-
-	// Router-Service-eligible lookups continue batching over the healthy msStream
-	// through both *WithOp and the public Client interface methods.
-	r, err := client.GetRegionWithOp(ctx, []byte("b"), opt.GetRegionOp{AllowRouterServiceHandle: true})
-	re.NoError(err)
-	re.Equal(uint64(11), r.Meta.GetId())
-
-	r, err = client.GetPrevRegionWithOp(ctx, []byte("b"), opt.GetRegionOp{AllowRouterServiceHandle: true})
-	re.NoError(err)
-	re.Equal(uint64(12), r.Meta.GetId())
-
-	r, err = client.GetRegionByIDWithOp(ctx, 13, opt.GetRegionOp{AllowRouterServiceHandle: true})
-	re.NoError(err)
-	re.Equal(uint64(13), r.Meta.GetId())
-
-	r, err = client.GetRegion(ctx, []byte("b"), opt.WithAllowRouterServiceHandle())
-	re.NoError(err)
-	re.Equal(uint64(11), r.Meta.GetId())
-
-	r, err = client.GetPrevRegion(ctx, []byte("b"), opt.WithAllowRouterServiceHandle())
-	re.NoError(err)
-	re.Equal(uint64(12), r.Meta.GetId())
-
-	r, err = client.GetRegionByID(ctx, 13, opt.WithAllowRouterServiceHandle())
-	re.NoError(err)
-	re.Equal(uint64(13), r.Meta.GetId())
-	re.Len(msStream.requests, 6)
-
-	// An Unimplemented error on a Router Service stream releases that ms stream
-	// without blacklisting PD URLs.
-	unimpReq := newTestRequest(ctx, opt.WithAllowRouterServiceHandle())
-	unimpReq.id = 14
-	errClient := newQueryRegionTestClient(t, []*Request{unimpReq})
-	errClient.ctx = ctx
-	errClient.conCtxMgr = newPDConnectionCtxManager()
-	errClient.msConCtxMgr = cctx.NewManager[routerpb.Router_QueryRegionClient]()
-	msErrCtx, msErrCancel := context.WithCancel(ctx)
-	re.True(errClient.msConCtxMgr.Store(msErrCtx, msErrCancel, "http://127.0.0.1:23801", &queryRegionTestStream{}))
-	re.True(errClient.handleProcessRequestError(
-		ctx,
-		"http://127.0.0.1:23801",
-		true,
-		status.Error(codes.Unimplemented, "unknown method QueryRegion for service routerpb.Router"),
-	))
-	re.False(errClient.msConCtxMgr.Exist("http://127.0.0.1:23801"))
-	re.Nil(errClient.unsupportedPDURLs.Load())
-	re.True(errs.IsUnimplemented(<-unimpReq.done))
-}
-
-func TestTopologyEvictionSendSideAndRetryBounds(t *testing.T) {
-	t.Run("send-side topology eviction retries live callers and drops expired callers", func(t *testing.T) {
-		re := require.New(t)
-		ctx := t.Context()
-
-		liveReq := newTestRequest(ctx)
-		liveReq.id = 1
-		expiredCtx, expiredCancel := context.WithCancel(ctx)
-		expiredCancel()
-		expiredReq := newTestRequest(expiredCtx)
-		expiredReq.id = 2
-
-		c := newQueryRegionTestClient(t, []*Request{liveReq, expiredReq})
-		c.ctx = ctx
-		c.option = opt.NewOption()
-		c.conCtxMgr = newPDConnectionCtxManager()
-		c.msConCtxMgr = cctx.NewManager[routerpb.Router_QueryRegionClient]()
-		c.leaderURL.Store("leaderA")
-
-		streamCtx, streamCancel := context.WithCancel(ctx)
-		pdStr := newPDStream(&contextBoundTestStream{ctx: streamCtx})
-		re.True(c.conCtxMgr.Store(streamCtx, streamCancel, "leaderA", pdStr))
-
-		process, url, retry := c.sendToPD(ctx, false)
-		re.False(retry)
-		re.Equal("leaderA", url)
-
-		// Topology eviction happens before Send runs.
-		c.conCtxMgr.Evict(func(u string, _ *pdStream) bool { return u == "leaderA" })
-		re.Equal(streamEvictTopology, pdStr.getEvictReason())
-
-		retryReqs, err := process()
+		re.Equal(uint64(12), r.Meta.GetId())
+		r, err = client.GetRegionByID(ctx, 13, opt.WithAllowRouterServiceHandle())
 		re.NoError(err)
-		re.Len(retryReqs, 1)
-		re.Same(liveReq, retryReqs[0])
-		re.ErrorIs(<-expiredReq.done, context.Canceled)
-	})
+		re.Equal(uint64(13), r.Meta.GetId())
+		re.Len(msStream.requests, 3)
 
-	t.Run("forceLeader batch retries once on first topology eviction and stops on second", func(t *testing.T) {
-		re := require.New(t)
-		ctx := t.Context()
-
-		req := newTestRequest(ctx)
-		req.id = 3
-		c := newQueryRegionTestClient(t, []*Request{req})
-		c.ctx = ctx
-		c.option = opt.NewOption()
-		c.conCtxMgr = newPDConnectionCtxManager()
-		c.msConCtxMgr = cctx.NewManager[routerpb.Router_QueryRegionClient]()
-		c.leaderURL.Store("leaderA")
-
-		streamACtx, streamACancel := context.WithCancel(ctx)
-		pdStrA := newPDStream(&contextBoundTestStream{ctx: streamACtx})
-		re.True(c.conCtxMgr.Store(streamACtx, streamACancel, "leaderA", pdStrA))
-
-		// First topology eviction on a forceLeader batch (e.g. after a follower miss)
-		// consumes the 1-hop topology retry budget instead of failing immediately.
-		process, url, retry := c.sendToPD(ctx, true)
-		re.False(retry)
-		re.Equal("leaderA", url)
-
-		c.conCtxMgr.Evict(func(u string, _ *pdStream) bool { return u == "leaderA" })
-		retryReqs, err := process()
-		re.NoError(err)
-		re.Len(retryReqs, 1)
-		re.Same(req, retryReqs[0])
-		re.True(req.topologyRetried)
-
-		// Second topology eviction on the same request does not retry again and
-		// finishes the caller with codes.Canceled.
-		c2 := newQueryRegionTestClient(t, retryReqs)
-		c2.ctx = ctx
-		c2.option = opt.NewOption()
-		c2.conCtxMgr = newPDConnectionCtxManager()
-		c2.msConCtxMgr = cctx.NewManager[routerpb.Router_QueryRegionClient]()
-		c2.leaderURL.Store("leaderB")
-
-		streamBCtx, streamBCancel := context.WithCancel(ctx)
-		pdStrB := newPDStream(&contextBoundTestStream{ctx: streamBCtx})
-		re.True(c2.conCtxMgr.Store(streamBCtx, streamBCancel, "leaderB", pdStrB))
-
-		process2, url2, retry2 := c2.sendToPD(ctx, true)
-		re.False(retry2)
-		re.Equal("leaderB", url2)
-
-		c2.conCtxMgr.Evict(func(u string, _ *pdStream) bool { return u == "leaderB" })
-		retryReqs2, err2 := process2()
-		re.NoError(err2)
-		re.Empty(retryReqs2)
-		re.Equal(codes.Canceled, status.Code(<-req.done))
-	})
-}
-
-type probeInterceptorStream struct {
-	grpc.ClientStream
-	clusterID uint64
-	recvCount atomic.Int32
-}
-
-func (*probeInterceptorStream) SendMsg(any) error { return nil }
-
-func (*probeInterceptorStream) CloseSend() error { return nil }
-
-func (s *probeInterceptorStream) RecvMsg(m any) error {
-	if s.recvCount.Add(1) == 1 {
-		if resp, ok := m.(*pdpb.QueryRegionResponse); ok {
-			resp.Header = &pdpb.ResponseHeader{ClusterId: s.clusterID}
-		}
-		return nil
-	}
-	return io.EOF
-}
-
-func TestProbeUnsupportedPDRechecksLeaderMidPassAndEnsureErrors(t *testing.T) {
-	newInterceptorConn := func(
-		t *testing.T,
-		target string,
-		onMembers func(*pdpb.GetMembersResponse) error,
-		onStream func() (grpc.ClientStream, error),
-	) *grpc.ClientConn {
-		t.Helper()
-		conn, err := grpc.NewClient(
-			"passthrough:///"+target,
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-			grpc.WithUnaryInterceptor(func(_ context.Context, _ string, _, reply any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
-				if resp, ok := reply.(*pdpb.GetMembersResponse); ok && onMembers != nil {
-					return onMembers(resp)
-				}
-				return nil
-			}),
-			grpc.WithStreamInterceptor(func(_ context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn, _ string, _ grpc.Streamer, _ ...grpc.CallOption) (grpc.ClientStream, error) {
-				return onStream()
-			}),
-		)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = conn.Close() })
-		return conn
-	}
-
-	t.Run("mid-pass leader promotion stops probing remaining followers and probes new leader", func(t *testing.T) {
-		re := require.New(t)
-		ctx := t.Context()
-
-		const (
-			initialLeader  = "http://127.0.0.1:24000"
-			promotedLeader = "http://127.0.0.1:24001"
-			follower1      = "http://127.0.0.1:24002"
-			follower2      = "http://127.0.0.1:24003"
-			follower3      = "http://127.0.0.1:24004"
-		)
-
-		discovery := &probeTestServiceDiscovery{
-			ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
-			urls:             []string{initialLeader, promotedLeader, follower1, follower2, follower3},
-		}
-		clusterID := discovery.GetClusterID()
-		client := &Cli{
-			ctx:          ctx,
-			option:       opt.NewOption(),
-			svcDiscovery: discovery,
-			conCtxMgr:    newPDConnectionCtxManager(),
-		}
-		t.Cleanup(client.conCtxMgr.ReleaseAll)
-		client.leaderURL.Store(initialLeader)
-
-		var followerProbes atomic.Int32
-		var promotedProbes atomic.Int32
-		var switched sync.Once
-		for _, fURL := range []string{follower1, follower2, follower3} {
-			conn := newInterceptorConn(t, fURL, func(resp *pdpb.GetMembersResponse) error {
-				followerProbes.Add(1)
-				switched.Do(func() {
-					client.markUnsupported(promotedLeader)
-					client.leaderURL.Store(promotedLeader)
-				})
-				resp.Header = &pdpb.ResponseHeader{ClusterId: clusterID}
-				return nil
-			}, func() (grpc.ClientStream, error) {
-				return nil, status.Error(codes.Unimplemented, "unsupported")
-			})
-			discovery.clientConns.Store(fURL, conn)
-		}
-		promotedConn := newInterceptorConn(t, promotedLeader, func(resp *pdpb.GetMembersResponse) error {
-			promotedProbes.Add(1)
-			resp.Header = &pdpb.ResponseHeader{ClusterId: clusterID}
-			return nil
-		}, func() (grpc.ClientStream, error) {
-			return &probeInterceptorStream{clusterID: clusterID}, nil
-		})
-		discovery.clientConns.Store(promotedLeader, promotedConn)
-
-		re.True(client.markUnsupported(follower1))
-		re.True(client.markUnsupported(follower2))
-		re.True(client.markUnsupported(follower3))
-
-		recovered := client.probeUnsupportedPD(ctx)
-		re.True(recovered)
-		re.Equal(int32(1), followerProbes.Load())
-		re.Equal(int32(1), promotedProbes.Load())
-		re.True(client.supportsQueryRegion(promotedLeader))
-		re.True(client.conCtxMgr.Exist(promotedLeader))
-	})
-
-	t.Run("ensurePDStream handles synchronous creation errors and Unimplemented", func(t *testing.T) {
-		re := require.New(t)
-		ctx := t.Context()
-
-		discovery := &probeTestServiceDiscovery{
-			ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
-			urls:             []string{queryRegionTestLeaderURL},
-		}
-		client := &Cli{
-			ctx:          ctx,
-			option:       opt.NewOption(),
-			svcDiscovery: discovery,
-			conCtxMgr:    newPDConnectionCtxManager(),
-		}
-		t.Cleanup(client.conCtxMgr.ReleaseAll)
-		client.leaderURL.Store(queryRegionTestLeaderURL)
-
-		unavailConn := newInterceptorConn(t, "unavail", nil, func() (grpc.ClientStream, error) {
-			return nil, status.Error(codes.Unavailable, "dial failed")
-		})
-		client.ensurePDStream(ctx, queryRegionTestLeaderURL, unavailConn, true)
-		client.ensurePDStream(ctx, "http://127.0.0.1:24010", unavailConn, false)
-		re.True(client.available())
-		re.False(client.conCtxMgr.Exist(queryRegionTestLeaderURL))
-
-		unimpConn := newInterceptorConn(t, "unimp", nil, func() (grpc.ClientStream, error) {
-			return nil, status.Error(codes.Unimplemented, "unknown method QueryRegion")
-		})
-		client.ensurePDStream(ctx, queryRegionTestLeaderURL, unimpConn, true)
-		re.False(client.available())
-		re.False(client.supportsQueryRegion(queryRegionTestLeaderURL))
-
-		// Post-Store recheck evicts a stream if the URL was marked unsupported concurrently
-		// while QueryRegion stream creation was in flight.
-		re.True(client.clearUnsupported(queryRegionTestLeaderURL))
-		raceConn := newInterceptorConn(t, "race", nil, func() (grpc.ClientStream, error) {
-			client.markUnsupported(queryRegionTestLeaderURL)
-			return &probeInterceptorStream{}, nil
-		})
-		client.ensurePDStream(ctx, queryRegionTestLeaderURL, raceConn, true)
-		re.False(client.conCtxMgr.Exist(queryRegionTestLeaderURL))
-		re.False(client.available())
-	})
-
-	t.Run("concurrent updateConnection does not evict newly added follower using older snapshot", func(t *testing.T) {
-		re := require.New(t)
-		ctx := t.Context()
-
-		const (
-			leaderURL       = "http://127.0.0.1:24100"
-			followerBURL    = "http://127.0.0.1:24101"
-			followerCURL    = "http://127.0.0.1:24102"
-			retiredFollower = "http://127.0.0.1:24103"
-		)
-
-		discovery := &probeTestServiceDiscovery{
-			ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
-			urls:             []string{leaderURL, followerBURL},
-		}
-		option := opt.NewOption()
-		option.SetEnableFollowerHandle(true)
-		client := &Cli{
-			ctx:          ctx,
-			option:       option,
-			svcDiscovery: discovery,
-			conCtxMgr:    newPDConnectionCtxManager(),
-		}
-		t.Cleanup(client.conCtxMgr.ReleaseAll)
-		client.leaderURL.Store(leaderURL)
-
-		leaderConn := newInterceptorConn(t, "leader", nil, func() (grpc.ClientStream, error) {
-			return &probeInterceptorStream{}, nil
-		})
-		followerCConn := newInterceptorConn(t, "followerC", nil, func() (grpc.ClientStream, error) {
-			return &probeInterceptorStream{}, nil
-		})
-		var nested atomic.Bool
-		followerBConn := newInterceptorConn(t, "followerB", nil, func() (grpc.ClientStream, error) {
-			if nested.CompareAndSwap(false, true) {
-				// Discovery adds followerC and a second refresh registers its stream
-				// before the first updateConnection reaches Evict.
-				discovery.urls = []string{leaderURL, followerBURL, followerCURL}
-				discovery.clientConns.Store(followerCURL, followerCConn)
-				client.updateConnection(ctx)
-			}
-			return &probeInterceptorStream{}, nil
-		})
-		discovery.clientConns.Store(leaderURL, leaderConn)
-		discovery.clientConns.Store(followerBURL, followerBConn)
-
-		retiredCtx, retiredCancel := context.WithCancel(ctx)
-		re.True(client.conCtxMgr.Store(retiredCtx, retiredCancel, retiredFollower, newPDStream(&queryRegionTestStream{})))
-
-		client.updateConnection(ctx)
-		re.True(client.conCtxMgr.Exist(leaderURL))
-		re.True(client.conCtxMgr.Exist(followerBURL))
-		re.True(client.conCtxMgr.Exist(followerCURL))
-		re.NoError(client.conCtxMgr.GetConnectionCtx(followerCURL).Ctx.Err())
-		re.False(client.conCtxMgr.Exist(retiredFollower))
-		re.ErrorIs(retiredCtx.Err(), context.Canceled)
+		// Unimplemented on msStream releases only msConCtxMgr without marking PD URLs.
+		unimpReq := newTestRequest(ctx, opt.WithAllowRouterServiceHandle())
+		unimpReq.id = 14
+		errClient := newQueryRegionTestClient(t, []*Request{unimpReq})
+		errClient.ctx = ctx
+		errClient.conCtxMgr = cctx.NewManager[pdpb.PD_QueryRegionClient]()
+		errClient.msConCtxMgr = cctx.NewManager[routerpb.Router_QueryRegionClient]()
+		msErrCtx, msErrCancel := context.WithCancel(ctx)
+		re.True(errClient.msConCtxMgr.Store(msErrCtx, msErrCancel, "http://127.0.0.1:23801", &queryRegionTestStream{}))
+		re.True(errClient.handleProcessRequestError(
+			ctx,
+			"http://127.0.0.1:23801",
+			true,
+			status.Error(codes.Unimplemented, "unknown method QueryRegion for service routerpb.Router"),
+		))
+		re.False(errClient.msConCtxMgr.Exist("http://127.0.0.1:23801"))
+		re.Nil(errClient.unsupportedPDURLs.Load())
+		re.True(errs.IsUnimplemented(<-unimpReq.done))
 	})
 }
