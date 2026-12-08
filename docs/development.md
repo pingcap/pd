@@ -24,9 +24,9 @@ The full test suite is run with:
 
     make test
 
-This takes a while to run. The test suite uses a fork of [gocheck](http://labix.org/gocheck). With gocheck, individual tests can be run with this form:
+To run an individual test with failpoints enabled, use this command:
 
-    go test github.com/tikv/pd/server/api -check.f TestJsonRespondError
+    make gotest GOTEST_ARGS='./server/api -run TestFoo -count=1'
 
 # Changing APIs
 

@@ -35,6 +35,7 @@ Collect all information needed to fill the PR template. Run these in parallel:
 
 1. Following the filling guidelines in `references/pr-template.md`, compose the PR title and fill every section of the PR body template.
 2. Summarize the problem being solved based on commit messages and diff analysis.
+   - Run `./scripts/check-pr-template.sh --title "<title>" --body-file "<file>"` locally to verify title and checklist syntax before presenting the draft.
 3. Show the composed PR title and full body to the user for review **before** creating the PR. Ask if any section needs adjustment (especially the issue number).
 
 ## Phase 3: Push and Create PR

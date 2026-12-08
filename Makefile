@@ -272,7 +272,7 @@ failpoint-disable: install-tools
 ut: install-test-tools pd-ut
 	@$(FAILPOINT_ENABLE)
 	# only run unit tests
-	./bin/pd-ut run --ignore tests --race --junitfile ./junitfile
+	PD_FAILPOINTS_ENABLED=1 ./bin/pd-ut run --ignore tests --race --junitfile ./junitfile
 	@$(CLEAN_UT_BINARY)
 	@$(FAILPOINT_DISABLE)
 
@@ -287,28 +287,27 @@ SUBMODULES := $(filter $(shell find . -iname "go.mod" -exec dirname {} \;),\
 test: install-tools
 	# testing all pkgs...
 	@$(FAILPOINT_ENABLE)
-	CGO_ENABLED=1 go test -tags deadlock -timeout 20m -race -cover $(TEST_PKGS) || { $(FAILPOINT_DISABLE); exit 1; }
+	PD_FAILPOINTS_ENABLED=1 CGO_ENABLED=1 go test -tags deadlock -timeout 20m -race -cover $(TEST_PKGS) || { $(FAILPOINT_DISABLE); exit 1; }
 	@$(FAILPOINT_DISABLE)
 
 basic-test: install-tools
 	# testing basic pkgs...
 	@$(FAILPOINT_ENABLE)
-	go test $(BASIC_TEST_PKGS) || { $(FAILPOINT_DISABLE); exit 1; }
+	PD_FAILPOINTS_ENABLED=1 go test $(BASIC_TEST_PKGS) || { $(FAILPOINT_DISABLE); exit 1; }
 	@$(FAILPOINT_DISABLE)
 
 # gotest runs a targeted go test with failpoints automatically enabled/disabled.
 # Usage: make gotest GOTEST_ARGS='./pkg/gctuner -run TestInitGCTuner -count=1'
 GOTEST_ARGS ?= ./...
-gotest: install-tools
-	@$(FAILPOINT_ENABLE)
-	go test $(GOTEST_ARGS) || { $(FAILPOINT_DISABLE); exit 1; }
-	@$(FAILPOINT_DISABLE)
+gotest:
+	@command -v failpoint-ctl > /dev/null || $(MAKE) install-test-tools
+	./scripts/gotest.sh $(value GOTEST_ARGS)
 
 JOB_COUNT ?= 10
 JOB_LAYOUT ?= standard
 ci-test-job: install-test-tools dashboard-ui pd-ut
 	@$(FAILPOINT_ENABLE)
-	./scripts/ci-subtask.sh $(JOB_INDEX) $(JOB_COUNT) $(JOB_LAYOUT) || { $(FAILPOINT_DISABLE); exit 1; }
+	PD_FAILPOINTS_ENABLED=1 ./scripts/ci-subtask.sh $(JOB_INDEX) $(JOB_COUNT) $(JOB_LAYOUT) || { $(FAILPOINT_DISABLE); exit 1; }
 	@$(FAILPOINT_DISABLE)
 
 TSO_FUNCTION_TEST_PKGS := $(PD_PKG)/tests/server/tso
@@ -316,7 +315,7 @@ TSO_FUNCTION_TEST_PKGS := $(PD_PKG)/tests/server/tso
 test-tso-function: install-test-tools
 	# testing TSO function...
 	@$(FAILPOINT_ENABLE)
-	CGO_ENABLED=1 go test -count=1 -race -tags without_dashboard,deadlock $(TSO_FUNCTION_TEST_PKGS) || { $(FAILPOINT_DISABLE); exit 1; }
+	PD_FAILPOINTS_ENABLED=1 CGO_ENABLED=1 go test -count=1 -race -tags without_dashboard,deadlock $(TSO_FUNCTION_TEST_PKGS) || { $(FAILPOINT_DISABLE); exit 1; }
 	@$(FAILPOINT_DISABLE)
 
 REAL_CLUSTER_TEST_PATH := $(ROOT_PATH)/tests/integrations/realcluster
@@ -338,7 +337,7 @@ TASK_ID=1
 test-with-cover-parallel: install-tools dashboard-ui split
 	@$(FAILPOINT_ENABLE)
 	set -euo pipefail;\
-	CGO_ENABLED=1 GO111MODULE=on gotestsum --junitfile report.xml -- -v --race -covermode=atomic -coverprofile=coverage $(shell cat package.list)  2>&1 || { $(FAILPOINT_DISABLE); }; \
+	PD_FAILPOINTS_ENABLED=1 CGO_ENABLED=1 GO111MODULE=on gotestsum --junitfile report.xml -- -v --race -covermode=atomic -coverprofile=coverage $(shell cat package.list)  2>&1 || { $(FAILPOINT_DISABLE); }; \
 	gocov convert coverage | gocov-xml >> coverage.xml;\
 	@$(FAILPOINT_DISABLE)
 

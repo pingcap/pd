@@ -37,6 +37,8 @@ linters:
               desc: Use 'sync/atomic' instead of 'go.uber.org/atomic'
             - pkg: github.com/pkg/errors
               desc: Use 'github.com/pingcap/errors' instead of 'github.com/pkg/errors'
+            - pkg: github.com/pingcap/errcode
+              desc: "Use 'github.com/tikv/pd/pkg/errs' and 'apiutil.ErrorResp' instead of 'github.com/pingcap/errcode'"
             - pkg: "math/rand$"
               desc: "Use 'math/rand/v2' instead of 'math/rand'" 
     errcheck:

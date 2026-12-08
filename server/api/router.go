@@ -16,7 +16,6 @@ package api
 
 import (
 	"net/http"
-	"net/http/pprof"
 	"reflect"
 	"runtime"
 	"strings"
@@ -28,7 +27,6 @@ import (
 
 	"github.com/tikv/pd/pkg/audit"
 	"github.com/tikv/pd/pkg/ratelimit"
-	"github.com/tikv/pd/pkg/tso"
 	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/server"
 )
@@ -348,9 +346,9 @@ func createRouter(prefix string, svr *server.Server) *mux.Router {
 
 	pprofHandler := newPprofHandler(svr, rd)
 	// profile API
-	registerFunc(apiRouter, "/debug/pprof/profile", pprof.Profile, setAuditBackend(localLog))
-	registerFunc(apiRouter, "/debug/pprof/trace", pprof.Trace, setAuditBackend(localLog))
-	registerFunc(apiRouter, "/debug/pprof/symbol", pprof.Symbol, setAuditBackend(localLog))
+	registerFunc(apiRouter, "/debug/pprof/profile", pprofHandler.Profile, setAuditBackend(localLog))
+	registerFunc(apiRouter, "/debug/pprof/trace", pprofHandler.Trace, setAuditBackend(localLog))
+	registerFunc(apiRouter, "/debug/pprof/symbol", pprofHandler.Symbol, setAuditBackend(localLog))
 	registerFunc(apiRouter, "/debug/pprof/heap", pprofHandler.PProfHeap, setAuditBackend(localLog))
 	registerFunc(apiRouter, "/debug/pprof/mutex", pprofHandler.PProfMutex, setAuditBackend(localLog))
 	registerFunc(apiRouter, "/debug/pprof/allocs", pprofHandler.PProfAllocs, setAuditBackend(localLog))
@@ -381,7 +379,7 @@ func createRouter(prefix string, svr *server.Server) *mux.Router {
 	// tso API
 	tsoHandler := newTSOHandler(svr, rd)
 	registerFunc(apiRouter, "/tso/allocator/transfer/{name}", tsoHandler.TransferLocalTSOAllocator, setMethods(http.MethodPost), setAuditBackend(localLog, prometheus))
-	tsoAdminHandler := tso.NewAdminHandler(svr.GetHandler(), rd)
+	tsoAdminHandler := newTSOAdminHandler(svr, rd)
 	// br ebs restore phase 1 will reset ts, but at that time the cluster hasn't bootstrapped, so cannot use clusterRouter
 	registerFunc(apiRouter, "/admin/reset-ts", tsoAdminHandler.ResetTS, setMethods(http.MethodPost), setAuditBackend(localLog, prometheus))
 

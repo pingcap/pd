@@ -9,19 +9,16 @@ Start by forking the `pd` GitHub repository, make changes in a branch and then s
 After forking the [PD upstream](https://github.com/tikv/pd/fork) source repository to your personal repository. You can set up your personal development environment for PD project.
 
 ```sh
-$ cd $GOPATH/src/github.com/pingcap
-$ git clone < your personal forked pd repo>
-$ cd pd
+git clone <your-fork-url> pd && cd pd
 ```
 
 ## Set git remote as ``upstream``
 
 
 ```sh
-$ git remote add upstream https://github.com/tikv/pd
-$ git fetch upstream
-$ git merge upstream/master
-...
+git remote add upstream https://github.com/tikv/pd.git
+git fetch upstream
+git merge upstream/master
 ```
 
 ## Create your feature branch
