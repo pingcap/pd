@@ -31,6 +31,54 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
 }
 
+func TestMatchMicroserviceRedirectPathBoundary(t *testing.T) {
+	rules := []RedirectRule{
+		{
+			MatchPath:         "/pd/api/v1/checker",
+			TargetPath:        "/scheduling/api/v1/checkers",
+			TargetServiceName: constant.SchedulingServiceName,
+			MatchMethods:      []string{http.MethodGet},
+		},
+		{
+			MatchPath:         "/pd/api/v1/config/region-label/rule/",
+			TargetPath:        "/scheduling/api/v1/config/region-label/rules",
+			TargetServiceName: constant.SchedulingServiceName,
+			MatchMethods:      []string{http.MethodGet},
+		},
+	}
+	for _, tc := range []struct {
+		name       string
+		path       string
+		targetPath string
+	}{
+		{"checker with name", "/pd/api/v1/checker/merge", "/scheduling/api/v1/checkers/merge"},
+		{"exact checker", "/pd/api/v1/checker", "/scheduling/api/v1/checkers"},
+		{"plural checker", "/pd/api/v1/checkers", ""},
+		{"region label rule with ID", "/pd/api/v1/config/region-label/rule/123", "/scheduling/api/v1/config/region-label/rules/123"},
+		{"region label rule without ID", "/pd/api/v1/config/region-label/rule", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			req, err := http.NewRequest(http.MethodGet, tc.path, http.NoBody)
+			re.NoError(err)
+
+			matched, addr := MatchMicroserviceRedirect(req, rules, true,
+				func(string) bool { return true },
+				func(context.Context, string) (string, bool) { return "addr", true },
+			)
+			if tc.targetPath == "" {
+				re.False(matched)
+				re.Empty(addr)
+				re.Equal(tc.path, req.URL.Path)
+				return
+			}
+			re.True(matched)
+			re.Equal("addr", addr)
+			re.Equal(tc.targetPath, req.URL.Path)
+		})
+	}
+}
+
 // Ensure when a rule matches but no primary address is available, we still mark it matched
 // so the caller can return ErrRedirect (expected by API behavior).
 func TestMatchMicroserviceRedirectNoPrimary(t *testing.T) {

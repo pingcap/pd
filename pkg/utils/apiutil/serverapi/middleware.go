@@ -149,6 +149,10 @@ func MatchMicroserviceRedirect(
 		if !strings.HasPrefix(r.URL.Path, rule.MatchPath) || !slices.Contains(rule.MatchMethods, r.Method) {
 			continue
 		}
+		// A prefix without a trailing slash must end at a path segment boundary.
+		if len(r.URL.Path) > len(rule.MatchPath) && r.URL.Path[len(rule.MatchPath)] != '/' && !strings.HasSuffix(rule.MatchPath, "/") {
+			continue
+		}
 		if rule.Filter != nil && !rule.Filter(r) {
 			continue
 		}
