@@ -106,23 +106,22 @@ func TestGCConcurrencyConfigUpdateAndReload(t *testing.T) {
 		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, configURL+"/pd-server", result))
 		return result
 	}
-	re.Equal(4, getConfig().GCKeyspaceIndexLoadConcurrency)
-	re.Equal(4, getConfig().GCStateCacheWarmupConcurrency)
-	data := []byte(`{"gc-keyspace-index-load-concurrency":16,"pd-server.gc-state-cache-warmup-concurrency":16}`)
+	re.Zero(getConfig().GCStateCacheWarmupConcurrency)
+	data := []byte(`{"pd-server.gc-state-cache-warmup-concurrency":16}`)
 	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, configURL, data, testutil.StatusOK(re)))
-	re.Equal(16, getConfig().GCKeyspaceIndexLoadConcurrency)
 	re.Equal(16, getConfig().GCStateCacheWarmupConcurrency)
-	data = []byte(`{"gc-keyspace-index-load-concurrency":1,"pd-server.gc-state-cache-warmup-concurrency":2}`)
+	data = []byte(`{"pd-server.gc-state-cache-warmup-concurrency":0}`)
 	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, configURL, data, testutil.StatusOK(re)))
-	for _, name := range []string{"gc-keyspace-index-load-concurrency", "gc-state-cache-warmup-concurrency"} {
-		for _, value := range []int{0, -1, 17, 128, 1 << 30} {
-			data, err := json.Marshal(map[string]int{name: value})
-			re.NoError(err)
-			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, configURL, data,
-				testutil.StatusNotOK(re), testutil.StringContain(re, name)))
-			re.Equal(1, getConfig().GCKeyspaceIndexLoadConcurrency)
-			re.Equal(2, getConfig().GCStateCacheWarmupConcurrency)
-		}
+	re.Zero(getConfig().GCStateCacheWarmupConcurrency)
+	data = []byte(`{"pd-server.gc-state-cache-warmup-concurrency":2}`)
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, configURL, data, testutil.StatusOK(re)))
+	const name = "gc-state-cache-warmup-concurrency"
+	for _, value := range []int{-1, 17, 128, 1 << 30} {
+		data, err := json.Marshal(map[string]int{name: value})
+		re.NoError(err)
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, configURL, data,
+			testutil.StatusNotOK(re), testutil.StringContain(re, name)))
+		re.Equal(2, getConfig().GCStateCacheWarmupConcurrency)
 	}
 	// Leadership reload must retain successful updates and exclude rejected ones.
 	core, logs := observer.New(zap.InfoLevel)
@@ -134,13 +133,12 @@ func TestGCConcurrencyConfigUpdateAndReload(t *testing.T) {
 	leader = cluster.GetLeaderServer()
 	re.NotEqual(oldLeader, leader.GetServer().Name())
 	configURL = leader.GetAddr() + "/pd/api/v1/config"
-	re.Equal(1, getConfig().GCKeyspaceIndexLoadConcurrency)
 	re.Equal(2, getConfig().GCStateCacheWarmupConcurrency)
 	if kerneltype.IsNextGen() {
 		// These executions must consume the reloaded options through the server's
-		// manager wiring, even though its original startup configuration was 4.
+		// manager wiring, even though they differ from the startup configuration.
 		testutil.Eventually(re, func() bool {
-			return logs.FilterMessage("start loading GC keyspace index").FilterField(zap.Int("concurrency", 1)).Len() > 0 &&
+			return logs.FilterMessage("start loading GC keyspace index").FilterField(zap.Int("concurrency", 2)).Len() > 0 &&
 				logs.FilterMessage("start warming GC state cache").FilterField(zap.Int("concurrency", 2)).Len() > 0
 		})
 	}

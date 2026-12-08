@@ -218,8 +218,23 @@ type GCStateManager struct {
 	nextWatcherID uint64
 }
 
+<<<<<<< HEAD
 // NewGCStateManager creates a GCStateManager of GC and services.
 func NewGCStateManager(store endpoint.GCStateProvider, cfg config.PDServerConfig, keyspaceManager *keyspace.Manager, metaServiceGroupManager *keyspace.MetaServiceGroupManager) *GCStateManager {
+=======
+// NewGCStateManager creates the GC state manager. Leader initialization starts
+// the keyspace index and warmup when the etcd client is non-nil and the term's
+// warmup concurrency is positive. A positive migration cutoff enables on-demand
+// transaction safe point migration.
+func NewGCStateManager(
+	store endpoint.GCStateProvider,
+	cfg config.PDServerConfig,
+	keyspaceManager *keyspace.Manager,
+	metaServiceGroupManager *keyspace.MetaServiceGroupManager,
+	etcdClient *clientv3.Client,
+	migrationCutoff int64,
+) *GCStateManager {
+>>>>>>> 8572207d31 (gc: make full GC safe point cache warmup optional (#11817))
 	m := &GCStateManager{
 		gcMetaStorage:                    store,
 		cfg:                              cfg,

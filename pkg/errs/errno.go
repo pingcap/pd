@@ -76,6 +76,9 @@ var (
 		return status.Errorf(codes.FailedPrecondition, "mismatch cluster id, need %d but got %d", clusterID, requestClusterID)
 	}
 
+	// ErrGCStateInitialLoadDisabled indicates that only incremental GC state subscriptions are available.
+	ErrGCStateInitialLoadDisabled = status.Error(codes.Unimplemented, "initial gc state loading requires positive gc-state-cache-warmup-concurrency (set skip_loading_initial to true for an incremental subscription)")
+
 	// Unavailable indicates the service is currently unavailable.
 	// This is a most likely a transient condition and may be corrected
 	// by retrying with a backoff. Note that it is not always safe to retry

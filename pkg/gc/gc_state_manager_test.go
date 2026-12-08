@@ -101,7 +101,12 @@ type newGCStateManagerForTestOptions struct {
 	serverNodes             int
 	etcdServerCfgModifier   func(cfg *embed.Config)
 	etcdClientCfgModifier   etcdutil.CreateEtcdClientOpt
+<<<<<<< HEAD
 	useEnabledKeyspaceIndex bool
+=======
+	useNextGenGC            bool
+	warmupConcurrency       int
+>>>>>>> 8572207d31 (gc: make full GC safe point cache warmup optional (#11817))
 	beforeLeader            func(*clientv3.Client)
 	metaServiceGroups       map[string]string
 }
@@ -232,6 +237,19 @@ func newGCStateManagerForTest(t testing.TB, opt newGCStateManagerForTestOptions)
 	if opt.beforeLeader != nil {
 		opt.beforeLeader(client)
 	}
+<<<<<<< HEAD
+=======
+	var gcClient *clientv3.Client
+	var cutoff int64
+	if opt.useNextGenGC {
+		gcClient = client
+		cutoff, err = LoadMigrationCutoff(ctx, client)
+		re.NoError(err)
+	}
+	cfg.PDServerCfg.GCStateCacheWarmupConcurrency = opt.warmupConcurrency
+	gcStateManager = NewGCStateManager(s.GetGCStateProvider(), cfg.PDServerCfg, keyspaceManager, mgm, gcClient, cutoff)
+	t.Cleanup(gcStateManager.CloseBarrierMetrics)
+>>>>>>> 8572207d31 (gc: make full GC safe point cache warmup optional (#11817))
 	stopGCStateManager := gcStateManager.OnNodeBecomesLeader()
 	originalClean := clean
 	clean = func() {
@@ -3708,3 +3726,54 @@ func BenchmarkGetGCState_ExcludeGCBarriers_KS128_P64_W10(b *testing.B) {
 func BenchmarkGetGCState_KS128_P64_W10(b *testing.B) {
 	benchmarkGetGCStateImpl(b, false, 128, 64, 10)
 }
+<<<<<<< HEAD
+=======
+
+func TestLegacyGCModeWarmupAndIndexedWatch(t *testing.T) {
+	id := uint32(42)
+	_, _, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{
+		specifyInitialKeyspaces: []*keyspace.CreateKeyspaceByIDRequest{{ID: &id, Name: "legacy", Config: map[string]string{"safe_point_version": "v2"}}},
+		useNextGenGC:            true,
+		warmupConcurrency:       4,
+		beforeLeader: func(client *clientv3.Client) {
+			provider := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil).GetGCStateProvider()
+			require.NoError(t, provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+				if err := wb.SetTxnSafePoint(42, 20); err != nil {
+					return err
+				}
+				return wb.SetGCSafePoint(42, 15)
+			}))
+		},
+	})
+	defer clean()
+	defer cancel()
+	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stop()
+	select {
+	case <-m.generation.warmup.done:
+	case <-ctx.Done():
+		t.Fatal("legacy GC warmup timed out")
+	}
+	cached, ok := m.gcStateCache.load(42)
+	require.True(t, ok, "warmup must recognize the legacy independent scope")
+	require.Equal(t, uint64(20), cached.TxnSafePoint)
+	require.Equal(t, uint64(15), cached.GCSafePoint)
+	watcher, err := m.WatchGCStates(ctx, false)
+	require.NoError(t, err)
+	defer watcher.Close()
+	found := false
+	for !found {
+		changes, err := watcher.RecvBatch(16)
+		require.NoError(t, err)
+		for _, change := range changes {
+			state := mustUpsert(t, change)
+			if state.KeyspaceID == 42 {
+				require.True(t, state.IsKeyspaceLevel)
+				require.Equal(t, uint64(20), state.TxnSafePoint)
+				require.Equal(t, uint64(15), state.GCSafePoint)
+				found = true
+			}
+		}
+	}
+}
+>>>>>>> 8572207d31 (gc: make full GC safe point cache warmup optional (#11817))

@@ -82,8 +82,7 @@ type gcStateWarmup struct {
 	finished                  chan struct{}
 }
 
-func newGCStateWarmup(m *GCStateManager, generation *gcStateGeneration, index *enabledKeyspaceIndex) *gcStateWarmup {
-	concurrency := m.getConfig().GCStateCacheWarmupConcurrency
+func newGCStateWarmup(m *GCStateManager, generation *gcStateGeneration, index *enabledKeyspaceIndex, concurrency int) *gcStateWarmup {
 	return &gcStateWarmup{
 		manager:     m,
 		generation:  generation,

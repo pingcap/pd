@@ -42,7 +42,15 @@ const (
 // stays private until every range succeeds; a failed attempt cancels and joins
 // the producer and workers before discarding the partial result.
 func (i *enabledKeyspaceIndex) load(ctx context.Context, onPage func([]enabledKeyspace)) (entries map[uint32]enabledKeyspace, revision int64, err error) {
+<<<<<<< HEAD
 	concurrency := i.getLoadConcurrency()
+=======
+	concurrency := i.loadConcurrency
+	var diagnostics *gcConfigLoadDiagnostics
+	if kerneltype.IsNextGen() {
+		diagnostics = &gcConfigLoadDiagnostics{}
+	}
+>>>>>>> 8572207d31 (gc: make full GC safe point cache warmup optional (#11817))
 	started := time.Now()
 	log.Info("start loading GC keyspace index", zap.String("prefix", i.prefix),
 		zap.Int("concurrency", concurrency), zap.Int("page-size", enabledKeyspacePageSize))
