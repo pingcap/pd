@@ -803,15 +803,6 @@ func (suite *serverTestSuite) TestForwardReportBuckets() {
 
 func (suite *serverTestSuite) TestStoreLimit() {
 	re := suite.Require()
-	// Keep automatic operators from consuming the tokens measured below.
-	options := suite.pdLeader.GetPersistOptions()
-	wasHalted := options.IsSchedulingHalted()
-	options.SetHaltScheduling(true, "test")
-	persistConfig(re, suite.pdLeader)
-	defer func() {
-		options.SetHaltScheduling(wasHalted, "test")
-		persistConfig(re, suite.pdLeader)
-	}()
 	tc, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
 	re.NoError(err)
 	defer tc.Destroy()
