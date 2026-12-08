@@ -33,11 +33,14 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/mcs/discovery"
 	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/syncutil"
@@ -668,6 +671,34 @@ func (suite *keyspaceGroupManagerTestSuite) TestHandleTSORequestWithWrongMembers
 	_, keyspaceGroupBelongTo, err = mgr.HandleTSORequest(suite.ctx, 100, 1, 1)
 	re.Error(err)
 	re.Equal(uint32(1), keyspaceGroupBelongTo)
+
+	for i, tc := range []struct {
+		name       string
+		config     map[string]string
+		configured bool
+	}{
+		{name: "legacy", config: map[string]string{"user_kind": "basic"}},
+		{name: "assigned_default", config: map[string]string{constant.TSOKeyspaceGroupIDKey: "0"}, configured: true},
+		{name: "assigned_other", config: map[string]string{constant.TSOKeyspaceGroupIDKey: "7"}, configured: true},
+		{name: "empty_assignment", config: map[string]string{constant.TSOKeyspaceGroupIDKey: ""}, configured: true},
+	} {
+		suite.Run(tc.name, func() {
+			re := suite.Require()
+			id := uint32(101 + i)
+			re.NoError(mgr.storage.RunInTxn(suite.ctx, func(txn kv.Txn) error {
+				return mgr.storage.SaveKeyspaceMeta(txn, &keyspacepb.KeyspaceMeta{Id: id, Config: tc.config})
+			}))
+			ts, groupID, err := mgr.HandleTSORequest(suite.ctx, id, constant.DefaultKeyspaceGroupID, 1)
+			re.Equal(constant.DefaultKeyspaceGroupID, groupID)
+			if tc.configured {
+				re.ErrorIs(err, errs.ErrKeyspaceNotAssigned)
+				re.Zero(ts.GetPhysical())
+			} else {
+				re.NoError(err)
+				re.Positive(ts.GetPhysical())
+			}
+		})
+	}
 }
 
 type etcdEvent struct {

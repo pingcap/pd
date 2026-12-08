@@ -15,6 +15,9 @@
 package constant
 
 const (
+	// TSOKeyspaceGroupIDKey identifies an assigned group in keyspace configuration.
+	TSOKeyspaceGroupIDKey = "tso_keyspace_group_id"
+
 	// DefaultKeyspaceName is the name reserved for default keyspace.
 	DefaultKeyspaceName = "DEFAULT"
 

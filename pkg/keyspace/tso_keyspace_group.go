@@ -425,27 +425,44 @@ func (m *GroupManager) UpdateKeyspaceForGroup(userKind endpoint.UserKind, groupI
 		return err
 	}
 
+	m.injectExternalAllocNode()
+	m.Lock()
+	defer m.Unlock()
+	var group *endpoint.KeyspaceGroup
+	if err := m.store.RunInTxn(m.ctx, func(txn kv.Txn) (err error) {
+		group, err = m.updateKeyspaceForGroupTxn(txn, userKind, uint32(id), keyspaceID, mutation)
+		return err
+	}); err != nil {
+		return err
+	}
+	if group != nil {
+		m.groups[userKind].Put(group)
+	}
+	return nil
+}
+
+func (m *GroupManager) injectExternalAllocNode() {
 	failpoint.Inject("externalAllocNode", func(val failpoint.Value) {
 		failpointOnce.Do(func() {
 			addrs := val.(string)
 			_ = m.SetNodesForKeyspaceGroup(constant.DefaultKeyspaceGroupID, strings.Split(addrs, ","))
 		})
 	})
-	m.Lock()
-	defer m.Unlock()
-	return m.updateKeyspaceForGroupLocked(userKind, id, keyspaceID, mutation)
 }
 
-func (m *GroupManager) updateKeyspaceForGroupLocked(userKind endpoint.UserKind, groupID uint64, keyspaceID uint32, mutation int) error {
-	kg := m.groups[userKind].Get(uint32(groupID))
-	if kg == nil {
-		return errs.ErrKeyspaceGroupNotExists.FastGenByArgs(uint32(groupID))
+func (m *GroupManager) updateKeyspaceForGroupTxn(txn kv.Txn, userKind endpoint.UserKind, groupID, keyspaceID uint32, mutation int) (*endpoint.KeyspaceGroup, error) {
+	kg, err := m.store.LoadKeyspaceGroup(txn, groupID)
+	if err != nil {
+		return nil, err
+	}
+	if kg == nil || endpoint.StringUserKind(kg.UserKind) != userKind {
+		return nil, errs.ErrKeyspaceGroupNotExists.FastGenByArgs(groupID)
 	}
 	if kg.IsSplitting() {
-		return errs.ErrKeyspaceGroupInSplit.FastGenByArgs(uint32(groupID))
+		return nil, errs.ErrKeyspaceGroupInSplit.FastGenByArgs(groupID)
 	}
 	if kg.IsMerging() {
-		return errs.ErrKeyspaceGroupInMerging.FastGenByArgs(uint32(groupID))
+		return nil, errs.ErrKeyspaceGroupInMerging.FastGenByArgs(groupID)
 	}
 
 	changed := false
@@ -464,13 +481,10 @@ func (m *GroupManager) updateKeyspaceForGroupLocked(userKind endpoint.UserKind, 
 		}
 	}
 
-	if changed {
-		if err := m.saveKeyspaceGroups([]*endpoint.KeyspaceGroup{kg}, true); err != nil {
-			return err
-		}
-		m.groups[userKind].Put(kg)
+	if !changed {
+		return nil, nil
 	}
-	return nil
+	return kg, m.store.SaveKeyspaceGroup(txn, kg)
 }
 
 // UpdateKeyspaceGroup updates the keyspace group.
