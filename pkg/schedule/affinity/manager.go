@@ -60,15 +60,12 @@ type regionGetter interface {
 // Manager is the manager of all affinity information.
 type Manager struct {
 	// RWMutex protects only in-memory data. (Does not include auxiliary data needed for meta updates, such as keyRanges)
-	// When nested, acquire locks in this order: metaMutex, targetWriteMutex, RWMutex.
+	// When nested, acquire metaMutex before RWMutex.
 	syncutil.RWMutex
 	// metaMutex protects both in-memory and storage metadata.
 	// Metadata updates typically hold metaMutex for the whole operation,
 	// and may acquire RWMutex only for the final in-memory update.
 	metaMutex syncutil.Mutex
-	// A DELETE can remove a group while its confirmation is in flight. Keep the
-	// confirmed revision by ID until the watcher recreates or deletes the group.
-	deletedTargetConfirmations map[string]int64
 
 	ctx              context.Context
 	storage          endpoint.AffinityStorage
@@ -79,15 +76,12 @@ type Manager struct {
 	// targetWriter writes the targets this Manager decides when it does not own the storage,
 	// as in the scheduling service. When it is nil, the Manager writes its own storage.
 	targetWriter TargetWriter
-	// targetWriteMutex protects the queue, backoff, and per-group state for background first-win requests.
-	targetWriteMutex   syncutil.Mutex
+	// metaMutex protects the queue and backoff for background target requests.
 	pendingTargets     map[string][]observedTarget // FIFO candidates by group ID
 	pendingTargetIDs   []string
-	sendingTargets     map[string]inFlightTarget
 	targetDrainRunning bool
 	targetDrainWake    chan struct{}
 	targetWriteRetryAt time.Time
-	balancingTargets   map[string][]*int64
 
 	// labelRuleVer is increased while holding RWMutex whenever a group's label rule may change.
 	// A lookup reads it before the region labeler and saves its result only if it is unchanged,
@@ -114,15 +108,10 @@ type Manager struct {
 	// rangeConflictsStale is set when the etcd sync methods change groups or key
 	// ranges without recomputing range conflicts.
 	rangeConflictsStale bool
-	// The label watcher has not finished applying this batch. Protected by metaMutex.
-	labelRuleBatchInProgress bool
-	// keyRanges cached in memory to reduce labeler lock contention
-	keyRanges map[string]GroupKeyRanges // {group_id} -> key ranges
-	// labelRuleBuffer is a buffer used during etcd synchronization. It holds the
-	// label rule that the affinity label watcher has applied for a group ID that
-	// has no group, because the group watcher may be behind: the rule may arrive
-	// before its group, or before the deletion of the group that it replaces.
-	labelRuleBuffer map[string]*labeler.LabelRule // {group_id} -> labelRule
+	// keyRanges is the cache of ranges for live groups.
+	keyRanges map[string]GroupKeyRanges
+	// labelRuleBuffer retains watched ranges whose group has not arrived yet.
+	labelRuleBuffer map[string]GroupKeyRanges
 
 	// splitMutex orders denial and recovery notifications. Policy lookups run outside it.
 	splitMutex         syncutil.Mutex
@@ -148,7 +137,7 @@ func NewManager(ctx context.Context, storage endpoint.AffinityStorage, storeSetI
 		unavailableStores:   make(map[uint64]storeCondition),
 		balanceTables:       make(map[TableID]*balanceTable),
 		keyRanges:           make(map[string]GroupKeyRanges),
-		labelRuleBuffer:     make(map[string]*labeler.LabelRule),
+		labelRuleBuffer:     make(map[string]GroupKeyRanges),
 		splitDeniedRegions:  cache.NewCache(splitDeniedRegionLimit, cache.LRUCache),
 	}
 	if err := m.initialize(); err != nil {
@@ -286,7 +275,7 @@ func (m *Manager) ExpireAffinityGroupIf(expected *GroupState, autoOnly bool) (*G
 	m.Lock()
 	defer m.Unlock()
 	groupInfo, ok := m.groups[expected.ID]
-	if !ok ||
+	if !ok || groupInfo.awaitingTarget != nil ||
 		(autoOnly && groupInfo.BalancePolicy.IsFixed()) ||
 		(expected.groupInfoPtr != nil && groupInfo != expected.groupInfoPtr) ||
 		groupInfo.CreateTimestamp != expected.CreateTimestamp ||
@@ -315,30 +304,14 @@ func (m *Manager) RestoreAffinityGroup(groupID string) {
 	m.updateGroupAvailabilityLocked(groupID, groupAvailable)
 }
 
-func (m *Manager) updateGroupLabelRuleLocked(groupID string, labelRule *labeler.LabelRule, needClear bool) {
-	rangeCount := 0
-	if labelRule != nil {
-		if ranges, ok := labelRule.Data.([]*labeler.KeyRangeRule); ok {
-			rangeCount = len(ranges)
-		}
-	}
-	m.updateGroupLabelRuleLockedWithCount(groupID, labelRule, rangeCount, needClear)
-}
-
-func (m *Manager) updateGroupLabelRuleLockedWithCount(groupID string, labelRule *labeler.LabelRule, rangeCount int, needClear bool) {
-	groupInfo, ok := m.groups[groupID]
-	if !ok {
-		log.Error("group not initialized", zap.String("group-id", groupID))
-		return
-	}
+func (m *Manager) updateGroupRangeCountLocked(groupID string, rangeCount int, needClear bool) {
+	groupInfo := m.groups[groupID]
 	m.labelRuleVer.Add(1)
 	if needClear {
 		m.clearGroupCacheLocked(groupID)
 	} else {
 		m.resetCountLocked(groupInfo)
 	}
-	// Set LabelRule
-	groupInfo.LabelRule = labelRule
 	groupInfo.RangeCount = rangeCount
 }
 
@@ -430,7 +403,7 @@ func (m *Manager) evictRegionCache(region *core.RegionInfo, group *GroupState, l
 }
 
 // saveCache returns whether the lookup still reflects the Region's affinity group.
-func (m *Manager) saveCache(cache *regionCache, labelRuleVer uint64) bool {
+func (m *Manager) saveCache(cache *regionCache, labelRuleVer uint64, schedulingAllowed bool) bool {
 	regionID := cache.region.GetID()
 	m.Lock()
 	defer m.Unlock()
@@ -460,8 +433,9 @@ func (m *Manager) saveCache(cache *regionCache, labelRuleVer uint64) bool {
 	} else if current, ok := m.regions[regionID]; ok && isRegionSnapshotStale(cache.region, current.region.GetRegionEpoch()) {
 		return true
 	}
-	// Target changes and range conflict transitions invalidate the captured AffinityVer.
-	if groupInfo == cache.groupInfo && groupInfo.AffinityVer == cache.affinityVer {
+	// A proposal can be rejected during lookup without changing AffinityVer.
+	if groupInfo == cache.groupInfo && groupInfo.AffinityVer == cache.affinityVer &&
+		groupInfo.awaitingTarget == nil && groupInfo.IsAffinitySchedulingAllowed() == schedulingAllowed {
 		m.deleteCacheLocked(regionID)
 		m.regions[regionID] = *cache
 		groupInfo.Regions[regionID] = *cache
@@ -516,7 +490,7 @@ func (m *Manager) calcRegionAffinityGroupState(region *core.RegionInfo, saveCach
 	if ok && cached.affinityVer == cached.groupInfo.AffinityVer && region == cached.region {
 		group = newGroupState(cached.groupInfo)
 		m.RUnlock()
-		return group, cached.isAffinity
+		return group, cached.isAffinity && group.AffinitySchedulingAllowed
 	}
 	m.RUnlock()
 
@@ -536,7 +510,7 @@ func (m *Manager) calcRegionAffinityGroupState(region *core.RegionInfo, saveCach
 		groupInfo:   group.groupInfoPtr,
 		affinityVer: group.affinityVer,
 		isAffinity:  isAffinity,
-	}, labelRuleVer) {
+	}, labelRuleVer, group.AffinitySchedulingAllowed) {
 		return nil, false
 	}
 	return group, isAffinity
@@ -600,20 +574,13 @@ func (m *Manager) GetAllAffinityGroupStates() []*GroupState {
 // sorts all key ranges. The watcher calls ReconcileRangeConflicts once after
 // each batch of events instead.
 
-// SetLabelRuleBatchInProgress marks the label watcher batch under metaMutex.
-func (m *Manager) SetLabelRuleBatchInProgress(inProgress bool) {
-	m.metaMutex.Lock()
-	m.labelRuleBatchInProgress = inProgress
-	m.metaMutex.Unlock()
-}
-
 // ReconcileRangeConflicts recomputes range conflicts after the Sync methods
 // change groups or key ranges. It returns immediately if there is nothing to
 // recompute.
 func (m *Manager) ReconcileRangeConflicts() {
 	m.metaMutex.Lock()
 	defer m.metaMutex.Unlock()
-	if m.labelRuleBatchInProgress || !m.rangeConflictsStale {
+	if !m.rangeConflictsStale {
 		return
 	}
 	conflicts := m.collectRangeConflictsLocked()
@@ -640,17 +607,12 @@ func (m *Manager) SyncGroupFromEtcdWithRevision(group *Group, modRevision int64)
 	m.metaMutex.Lock()
 	defer m.metaMutex.Unlock()
 
-	if modRevision > 0 && modRevision < m.deletedTargetConfirmations[group.ID] {
-		return
-	}
-	delete(m.deletedTargetConfirmations, group.ID)
-
 	// Fast path: avoid taking write lock if nothing changes.
 	m.RLock()
 	existingGroup, exists := m.groups[group.ID]
 	matchesStored := false
 	if exists {
-		if modRevision > 0 && (modRevision <= existingGroup.modRevision || modRevision < existingGroup.confirmedRevision) {
+		if modRevision > 0 && modRevision <= existingGroup.modRevision {
 			m.RUnlock()
 			return
 		}
@@ -662,40 +624,13 @@ func (m *Manager) SyncGroupFromEtcdWithRevision(group *Group, modRevision int64)
 	}
 	m.RUnlock()
 
-	// If the group is newly created, try to attach the buffered label rule without holding the write lock.
-	var (
-		labelRule *labeler.LabelRule
-		gkr       GroupKeyRanges
-		labelErr  error
-	)
-	if !exists {
-		// Only use the buffered rule, which later events of the affinity label watcher
-		// replace or delete. If nothing is buffered, that watcher has not delivered a
-		// rule of the group or has deleted it, and SyncKeyRangesFromEtcd attaches a
-		// rule that arrives later. Do not read the region labeler: another watcher
-		// syncs it, so it may still hold a rule that has been replaced or deleted, and
-		// no later affinity event would correct it.
-		labelRule = m.labelRuleBuffer[group.ID]
-		if labelRule != nil {
-			gkr, labelErr = extractKeyRangesFromLabelRule(labelRule)
-		}
-	}
-
-	m.targetWriteMutex.Lock()
 	m.Lock()
+	defer m.Unlock()
 	prevBalanceVer := m.lastBalanceVersion
-	wasSentWritten := exists && existingGroup.lastSentWritten
+	wasAwaiting := exists && existingGroup.awaitingTarget != nil
 	if exists {
-		existingGroup.lastSentWritten = false
 		existingGroup.lastSentPolicyMismatch = false
-		existingGroup.confirmedRevision = 0
-		if existingGroup.awaitingTarget {
-			existingGroup.awaitingTarget = false
-			m.resetCountLocked(existingGroup)
-		}
-		if modRevision == 0 {
-			delete(m.sendingTargets, group.ID)
-		}
+		existingGroup.awaitingTarget = nil
 	}
 	if !exists {
 		m.initGroupLocked(group)
@@ -707,9 +642,8 @@ func (m *Manager) SyncGroupFromEtcdWithRevision(group *Group, modRevision int64)
 			// A newer write can restore a healthy target after the group has expired.
 			m.setTargetAvailabilityLocked(existingGroup)
 			m.resetCountLocked(existingGroup)
-		} else if !changed && wasSentWritten && !existingGroup.IsAvailable() && !existingGroup.IsExpired() && m.storeConditionsKnown && m.allVotersExist(existingGroup.VoterStoreIDs) &&
-			calcGroupAvailability(m.unavailableStores, existingGroup.LeaderStoreID, existingGroup.VoterStoreIDs) == groupAvailable {
-			m.updateGroupAvailabilityLocked(existingGroup.ID, groupAvailable)
+		} else if !changed && wasAwaiting {
+			m.restoreHealthyTargetLocked(existingGroup, false)
 		}
 	}
 	if modRevision > 0 {
@@ -720,23 +654,28 @@ func (m *Manager) SyncGroupFromEtcdWithRevision(group *Group, modRevision int64)
 	}
 	if !exists {
 		m.rangeConflictsStale = true
-		if labelRule != nil {
-			if labelErr != nil {
-				log.Warn("failed to attach existing label rule to new affinity group",
-					zap.String("group-id", group.ID),
-					zap.Error(labelErr))
-			} else if len(gkr.KeyRanges) > 0 {
-				// Pass the rangeCount directly instead of letting updateGroupLabelRuleLocked calculate it
-				// because labelRule.Data might be []any (from watcher) instead of []*labeler.KeyRangeRule
-				m.keyRanges[group.ID] = gkr
-				m.updateGroupLabelRuleLockedWithCount(group.ID, labelRule, len(gkr.KeyRanges), false)
-			}
+		if ranges, ok := m.labelRuleBuffer[group.ID]; ok {
+			m.keyRanges[group.ID] = ranges
+			m.updateGroupRangeCountLocked(group.ID, len(ranges.KeyRanges), false)
+			delete(m.labelRuleBuffer, group.ID)
 		}
-		// Once group created, the buffer must be deleted.
-		delete(m.labelRuleBuffer, group.ID)
 	}
-	m.Unlock()
-	m.targetWriteMutex.Unlock()
+}
+
+// confirmUnchangedTargetLocked reconciles an accepted target that produces no watch event.
+func (m *Manager) confirmUnchangedTargetLocked(group *runtimeGroupInfo) {
+	group.awaitingTarget = nil
+	m.restoreHealthyTargetLocked(group, true)
+}
+
+// restoreHealthyTargetLocked resumes scheduling for healthy targets under the write lock.
+func (m *Manager) restoreHealthyTargetLocked(group *runtimeGroupInfo, confirmed bool) {
+	if (group.GetAvailability() == groupDegraded || (confirmed && group.IsExpired())) &&
+		m.storeConditionsKnown && m.allVotersExist(group.VoterStoreIDs) &&
+		calcGroupAvailability(m.unavailableStores, group.LeaderStoreID, group.VoterStoreIDs) == groupAvailable {
+		group.resetTargetAvailability(groupAvailable)
+		m.resetCountLocked(group)
+	}
 }
 
 // syncGroupTargetLocked applies the stored target and returns whether it
@@ -785,7 +724,7 @@ func (m *Manager) installGroupTargetLocked(groupInfo *runtimeGroupInfo, group *G
 		m.clearGroupCacheLocked(group.ID)
 		recreated := m.setGroupLocked(group)
 		// The label watcher will not resend an unchanged rule for the new instance.
-		m.updateGroupLabelRuleLockedWithCount(group.ID, groupInfo.LabelRule, groupInfo.RangeCount, false)
+		m.updateGroupRangeCountLocked(group.ID, groupInfo.RangeCount, false)
 		recreated.rangeConflict = groupInfo.rangeConflict
 		return recreated
 	}
@@ -805,157 +744,71 @@ func (m *Manager) SyncGroupDeleteFromEtcdWithRevision(groupID string, revision i
 	m.metaMutex.Lock()
 	defer m.metaMutex.Unlock()
 
-	m.targetWriteMutex.Lock()
-	defer m.targetWriteMutex.Unlock()
 	m.Lock()
 	defer m.Unlock()
-	groupInfo, exists := m.groups[groupID]
-	if revision > 0 && (revision < m.deletedTargetConfirmations[groupID] ||
-		(exists && (revision <= groupInfo.modRevision || revision < groupInfo.confirmedRevision))) {
+	groupInfo := m.groups[groupID]
+	if groupInfo == nil || (revision > 0 && revision <= groupInfo.modRevision) {
 		return
 	}
-	delete(m.deletedTargetConfirmations, groupID)
+	// The label stream can already hold the rule for a recreated group.
+	if ranges, ok := m.keyRanges[groupID]; ok {
+		m.labelRuleBuffer[groupID] = ranges
+	}
 	delete(m.keyRanges, groupID)
-	sending, inFlight := m.sendingTargets[groupID]
-	if revision == 0 {
-		delete(m.sendingTargets, groupID)
-	} else if inFlight {
-		sending.deleteRevision = max(sending.deleteRevision, revision)
-		m.sendingTargets[groupID] = sending
-	}
-	for _, deletedAt := range m.balancingTargets[groupID] {
-		*deletedAt = max(*deletedAt, revision)
-	}
-	if !exists {
-		return
-	}
-	// The affinity label watcher may be ahead and have applied the rule of a group
-	// recreated with the same ID to this group. Move the rule to the buffer for the
-	// new group. If it is still the rule of this group, PD deleted it together with
-	// the group, and the affinity label watcher clears the buffer when it delivers
-	// the deletion.
-	if groupInfo.LabelRule != nil && groupInfo.RangeCount > 0 {
-		m.labelRuleBuffer[groupID] = groupInfo.LabelRule
-	}
 	m.deleteGroupLocked(groupID)
 	m.rangeConflictsStale = true
 }
 
-// GroupIDsAwaitingTargetRevision returns groups still awaiting watch events,
-// including groups deleted while a request was in flight. A full snapshot can
-// reconcile their absence if the intervening watch events were compacted.
-func (m *Manager) GroupIDsAwaitingTargetRevision() []string {
-	m.metaMutex.Lock()
-	defer m.metaMutex.Unlock()
-	m.targetWriteMutex.Lock()
-	defer m.targetWriteMutex.Unlock()
-	m.RLock()
-	defer m.RUnlock()
-
-	var ids []string
-	for id, group := range m.groups {
-		if group.confirmedRevision > 0 {
-			ids = append(ids, id)
-		}
-	}
-	for id := range m.deletedTargetConfirmations {
-		ids = append(ids, id)
-	}
-	for id, sending := range m.sendingTargets {
-		if sending.deleteRevision > 0 && m.groups[id] == nil {
-			ids = append(ids, id)
-		}
-	}
-	for id := range m.balancingTargets {
-		if m.groups[id] == nil {
-			ids = append(ids, id)
-		}
-	}
-	return ids
+// LabelRuleChange is an ordered region label watch event with detached affinity ranges.
+type LabelRuleChange struct {
+	ID     string
+	ranges GroupKeyRanges
+	err    error
 }
 
-// SyncKeyRangesFromEtcd synchronizes key ranges from a label rule.
-func (m *Manager) SyncKeyRangesFromEtcd(labelRule *labeler.LabelRule) error {
-	groupID, isAffinity := parseAffinityGroupIDFromLabelRule(labelRule)
-	if !isAffinity {
-		return nil
-	}
-
-	// Extract key ranges from label rule
-	gkr, err := extractKeyRangesFromLabelRule(labelRule)
-	if err != nil {
-		log.Error("failed to extract key ranges from label rule during sync",
-			zap.String("rule-id", labelRule.ID),
-			zap.Error(err))
-		return err
-	}
-
-	m.metaMutex.Lock()
-	defer m.metaMutex.Unlock()
-	m.Lock()
-	defer m.Unlock()
-
-	// Only buffer non-empty rules
-	if _, exists := m.groups[groupID]; !exists {
-		if len(gkr.KeyRanges) == 0 {
-			delete(m.labelRuleBuffer, groupID)
-			return nil
-		}
-		// Store LabelRule information in the buffer when it is synchronized before the group.
-		m.labelRuleBuffer[groupID] = labelRule
-		return nil
-	}
-	// Once group created, the buffer must be deleted.
-	delete(m.labelRuleBuffer, groupID)
-
-	// Keep cache in sync: store when ranges exist, clear when they do not.
-	if len(gkr.KeyRanges) > 0 {
-		m.keyRanges[groupID] = gkr
-	} else {
-		delete(m.keyRanges, groupID)
-	}
-
-	// Pass the rangeCount directly instead of letting updateGroupLabelRuleLocked calculate it
-	// because labelRule.Data might be []any (from watcher) instead of []*labeler.KeyRangeRule
-	m.updateGroupLabelRuleLockedWithCount(groupID, labelRule, len(gkr.KeyRanges), false)
-	m.rangeConflictsStale = true
-
-	return nil
+// NewLabelRuleChange snapshots the affinity ranges while the caller holds the
+// region labeler lock. A nil rule deletes id.
+func NewLabelRuleChange(id string, rule *labeler.LabelRule) LabelRuleChange {
+	ranges, err := extractKeyRangesFromLabelRule(rule)
+	return LabelRuleChange{ID: id, ranges: ranges, err: err}
 }
 
-// SyncKeyRangesDeleteFromEtcd synchronizes key ranges deletion.
-func (m *Manager) SyncKeyRangesDeleteFromEtcd(ruleID string) {
-	groupID := strings.TrimPrefix(ruleID, LabelRuleIDPrefix)
-	if groupID == "" || groupID == ruleID {
+// SyncKeyRangesBatch applies a batch after the region labeler has published it.
+func (m *Manager) SyncKeyRangesBatch(changes []LabelRuleChange) {
+	m.metaMutex.Lock()
+	defer m.metaMutex.Unlock()
+	changedGroups := make(map[string]struct{}, len(changes))
+
+	for _, change := range changes {
+		groupID, ok := strings.CutPrefix(change.ID, LabelRuleIDPrefix)
+		if !ok || groupID == "" {
+			continue
+		}
+		if change.err != nil {
+			log.Warn("failed to sync affinity key ranges", zap.String("rule-id", change.ID), zap.Error(change.err))
+			continue
+		}
+		// The group map is stable while metaMutex is held.
+		ranges := m.keyRanges
+		if m.groups[groupID] == nil {
+			ranges = m.labelRuleBuffer
+		} else {
+			changedGroups[groupID] = struct{}{}
+		}
+		if len(change.ranges.KeyRanges) > 0 {
+			ranges[groupID] = change.ranges
+		} else {
+			delete(ranges, groupID)
+		}
+	}
+	if len(changedGroups) == 0 && !m.rangeConflictsStale {
 		return
 	}
-
-	// Clear keyRanges cache (needs metaMutex)
-	m.metaMutex.Lock()
-	defer m.metaMutex.Unlock()
-
-	delete(m.keyRanges, groupID)
-	delete(m.labelRuleBuffer, groupID)
-
-	// Update group label rule (needs RWMutex)
+	conflicts := m.collectRangeConflictsLocked()
 	m.Lock()
 	defer m.Unlock()
-	if _, exists := m.groups[groupID]; exists {
-		m.updateGroupLabelRuleLocked(groupID, nil, true)
+	for groupID := range changedGroups {
+		m.updateGroupRangeCountLocked(groupID, len(m.keyRanges[groupID].KeyRanges), true)
 	}
-	m.rangeConflictsStale = true
-}
-
-// InvalidCacheByLabelRules clears the Region cache of the groups whose label rules have changed in the region labeler.
-// The scheduling service updates the region labeler and the Manager from different watchers. If the Manager is
-// updated first, lookups can still cache results computed from the old label rules.
-func (m *Manager) InvalidCacheByLabelRules(ruleIDs []string) {
-	m.Lock()
-	defer m.Unlock()
-	m.labelRuleVer.Add(1)
-	for _, ruleID := range ruleIDs {
-		if groupID, ok := strings.CutPrefix(ruleID, LabelRuleIDPrefix); ok && groupID != "" {
-			m.clearGroupCacheLocked(groupID)
-		}
-	}
+	m.reconcileRangeConflictsLocked(conflicts)
 }

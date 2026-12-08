@@ -82,7 +82,7 @@ type Watcher struct {
 	ruleManager *placement.RuleManager
 	// regionLabeler is used to manage the region label rules.
 	regionLabeler *labeler.RegionLabeler
-	// affinityManager is used to clear the Region cache of affinity groups when their label rules changed.
+	// affinityManager synchronizes affinity key ranges from region label changes.
 	affinityManager *affinity.Manager
 
 	ruleWatcher  *etcdutil.LoopWatcher
@@ -565,7 +565,7 @@ func (rw *Watcher) initializeRuleWatcher() error {
 
 func (rw *Watcher) initializeRegionLabelWatcher() error {
 	suspectKeyRanges := make([]*labeler.KeyRangeRule, 0)
-	affinityRuleIDs := make([]string, 0)
+	var affinityChanges []affinity.LabelRuleChange
 	// TODO: use txn in region labeler.
 	preEventsFn := func([]*clientv3.Event) error {
 		// It will be locked until the postEventsFn is finished.
@@ -574,21 +574,19 @@ func (rw *Watcher) initializeRegionLabelWatcher() error {
 			suspectKeyRanges[i] = nil // avoid memory leak
 		}
 		suspectKeyRanges = suspectKeyRanges[:0]
-		affinityRuleIDs = affinityRuleIDs[:0]
+		clear(affinityChanges)
+		affinityChanges = affinityChanges[:0]
 		return nil
 	}
 	recordChange := func(id string, previous, current *labeler.LabelRule) {
-		if previous == nil && current == nil {
-			return
-		}
 		if previous != nil {
 			suspectKeyRanges = append(suspectKeyRanges, previous.GetKeyRanges()...)
 		}
 		if current != nil {
 			suspectKeyRanges = append(suspectKeyRanges, current.GetKeyRanges()...)
 		}
-		if strings.HasPrefix(id, affinity.LabelRuleIDPrefix) {
-			affinityRuleIDs = append(affinityRuleIDs, id)
+		if rw.affinityManager != nil && strings.HasPrefix(id, affinity.LabelRuleIDPrefix) {
+			affinityChanges = append(affinityChanges, affinity.NewLabelRuleChange(id, current))
 		}
 	}
 	deleteFn := func(kv *mvccpb.KeyValue) error {
@@ -620,9 +618,9 @@ func (rw *Watcher) initializeRegionLabelWatcher() error {
 	postEventsFn := func([]*clientv3.Event) error {
 		rw.regionLabeler.Unlock()
 		// The affinity manager reads the region labeler while holding its own lock,
-		// so clear its cache after unlocking the labeler.
-		if rw.affinityManager != nil && len(affinityRuleIDs) > 0 {
-			rw.affinityManager.InvalidCacheByLabelRules(affinityRuleIDs)
+		// so publish ranges after unlocking the labeler.
+		if len(affinityChanges) > 0 {
+			rw.affinityManager.SyncKeyRangesBatch(affinityChanges)
 		}
 		if rw.checkerController == nil {
 			return errors.New("checker controller is nil")

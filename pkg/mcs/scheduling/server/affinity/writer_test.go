@@ -37,6 +37,7 @@ func TestTargetWriterFailures(t *testing.T) {
 		written               []string
 	}{
 		{name: "not found", status: http.StatusNotFound, body: "404 page not found", wantError: "404 Not Found 404 page not found"},
+		{name: "validation error", status: http.StatusBadRequest, body: "invalid target", wantError: "400 Bad Request invalid target"},
 		{name: "internal error", status: http.StatusInternalServerError, body: "rejected", wantError: "500 Internal Server Error rejected"},
 		{name: "unavailable", status: http.StatusServiceUnavailable, body: "rejected", wantError: "503 Service Unavailable rejected"},
 		{name: "partial commit", status: http.StatusInternalServerError, body: `{"written_group_ids":["g"],"error":"transaction failed"}`, wantError: "500 Internal Server Error", written: []string{"g"}},
@@ -81,6 +82,7 @@ func TestTargetWriterFailures(t *testing.T) {
 			re.Equal(tc.written, result.WrittenGroupIDs)
 			re.Equal(1, failures)
 			re.Equal(tc.name == "no leader", errors.Is(err, affinity.ErrTargetWriterNotReady))
+			re.Equal(tc.name == "validation error", errors.Is(err, affinity.ErrTargetWriteRejected))
 			if tc.name == "no leader" {
 				re.Zero(requests.Load())
 			}

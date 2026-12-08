@@ -17,7 +17,6 @@ package etcdutil
 import (
 	"context"
 	"crypto/tls"
-	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -480,8 +479,6 @@ type LoopWatcher struct {
 	// reconcileDeletedKeys indicates whether a full load should delete keys that
 	// existed in the previous successfully applied state but not in the snapshot.
 	reconcileDeletedKeys bool
-	// additionalDeleteKeys returns keys still tracked by the consumer after a watch deletion.
-	additionalDeleteKeys func() []string
 	// loadedKeys tracks successfully applied keys only when reconcileDeletedKeys is enabled.
 	loadedKeys map[string]struct{}
 }
@@ -1013,18 +1010,9 @@ func (lw *LoopWatcher) reconcileLoadedKeys(snapshotKeys map[string]struct{}, rev
 	if !lw.reconcileDeletedKeys {
 		return nil, nil
 	}
-	trackedKeys := lw.loadedKeys
-	if lw.additionalDeleteKeys != nil {
-		if keys := lw.additionalDeleteKeys(); len(keys) > 0 {
-			trackedKeys = maps.Clone(trackedKeys)
-			for _, key := range keys {
-				trackedKeys[key] = struct{}{}
-			}
-		}
-	}
 	var firstErr error
 	var reconciledDeletedKeys []string
-	for key := range trackedKeys {
+	for key := range lw.loadedKeys {
 		if _, ok := snapshotKeys[key]; ok {
 			continue
 		}
@@ -1187,10 +1175,4 @@ func (lw *LoopWatcher) SetReconcileDeletedKeys() {
 	lw.reconcileDeletedKeys = true
 	lw.loadedKeys = make(map[string]struct{})
 	lw.reloadOnCompaction = true
-}
-
-// SetAdditionalDeleteKeys adds keys to full-snapshot deletion reconciliation.
-// Call it with SetReconcileDeletedKeys before starting the watch loop.
-func (lw *LoopWatcher) SetAdditionalDeleteKeys(keys func() []string) {
-	lw.additionalDeleteKeys = keys
 }

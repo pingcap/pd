@@ -876,7 +876,7 @@ func TestAffinityMergeRespectsKeyspaceMetadata(t *testing.T) {
 	})
 	manager.SyncGroupFromEtcd(group)
 	re.NoError(regionLabeler.SetLabelRule(rule))
-	re.NoError(manager.SyncKeyRangesFromEtcd(rule))
+	manager.SyncKeyRangesBatch([]affinity.LabelRuleChange{affinity.NewLabelRuleChange(rule.ID, rule)})
 	re.Empty(regionLabeler.GetSplitKeys(left.TxnLeftBound, right.TxnRightBound))
 	_, err := manager.UpdateAffinityGroupPeers(group.ID, group.LeaderStoreID, group.VoterStoreIDs)
 	re.NoError(err)

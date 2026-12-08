@@ -249,7 +249,7 @@ func TestSyncLabelRuleBeforeGroup(t *testing.T) {
 	re.NoError(err)
 	parsedRule, err := labeler.NewLabelRuleFromJSON(b)
 	re.NoError(err)
-	re.NoError(manager.SyncKeyRangesFromEtcd(parsedRule))
+	manager.SyncKeyRangesBatch([]LabelRuleChange{NewLabelRuleChange(parsedRule.ID, parsedRule)})
 
 	// Group arrives after label rule.
 	manager.SyncGroupFromEtcd(&Group{ID: gkr.GroupID})
@@ -706,7 +706,7 @@ func TestSyncOverlappingAffinityRanges(t *testing.T) {
 				re.NoError(err)
 				rule, err := labeler.NewLabelRuleFromJSON(data)
 				re.NoError(err)
-				re.NoError(manager.SyncKeyRangesFromEtcd(rule))
+				manager.SyncKeyRangesBatch([]LabelRuleChange{NewLabelRuleChange(rule.ID, rule)})
 			}
 			syncGroup := func(change GroupKeyRanges) {
 				if labelFirst {
@@ -729,8 +729,6 @@ func TestSyncOverlappingAffinityRanges(t *testing.T) {
 			_, matched := manager.GetAndCacheRegionAffinityGroupState(region)
 			re.True(matched)
 
-			manager.SetLabelRuleBatchInProgress(true)
-			syncGroup(b)
 			reconcile := func(allowed bool) {
 				manager.ReconcileRangeConflicts()
 				for _, id := range []string{a.GroupID, b.GroupID} {
@@ -743,7 +741,7 @@ func TestSyncOverlappingAffinityRanges(t *testing.T) {
 					}
 				}
 			}
-			reconcile(true) // A group watcher can finish during a label batch.
+			re.True(manager.GetAffinityGroupState(a.GroupID).AffinitySchedulingAllowed)
 			group, _ := manager.GetAndCacheRegionAffinityGroupState(region)
 			re.Equal(a.GroupID, group.ID)
 
@@ -754,7 +752,7 @@ func TestSyncOverlappingAffinityRanges(t *testing.T) {
 					return
 				}
 				conflicted = true
-				manager.SetLabelRuleBatchInProgress(false)
+				syncGroup(b)
 				reconcile(false)
 			}))
 			t.Cleanup(func() { re.NoError(failpoint.Disable(lookupHook)) })
@@ -773,12 +771,12 @@ func TestSyncOverlappingAffinityRanges(t *testing.T) {
 
 			re.NoError(manager.regionLabeler.DeleteLabelRule(GetLabelRuleID(b.GroupID)))
 			deleteFirst := func() { manager.SyncGroupDeleteFromEtcd(b.GroupID) }
-			deleteSecond := func() { manager.SyncKeyRangesDeleteFromEtcd(GetLabelRuleID(b.GroupID)) }
+			deleteSecond := func() { manager.SyncKeyRangesBatch([]LabelRuleChange{{ID: GetLabelRuleID(b.GroupID)}}) }
 			if labelFirst {
 				deleteFirst, deleteSecond = deleteSecond, deleteFirst
 			}
 			deleteFirst()
-			re.False(manager.GetAffinityGroupState(a.GroupID).AffinitySchedulingAllowed)
+			re.Equal(labelFirst, manager.GetAffinityGroupState(a.GroupID).AffinitySchedulingAllowed)
 			manager.ReconcileRangeConflicts()
 			re.True(manager.GetAffinityGroupState(a.GroupID).AffinitySchedulingAllowed)
 			deleteSecond()
@@ -836,7 +834,7 @@ func TestReconcileRangeConflictsAllowsLookups(t *testing.T) {
 
 	rule := MakeLabelRule(overlap)
 	re.NoError(manager.regionLabeler.SetLabelRule(rule))
-	re.NoError(manager.SyncKeyRangesFromEtcd(rule))
+	manager.SyncKeyRangesBatch([]LabelRuleChange{NewLabelRuleChange(rule.ID, rule)})
 	manager.ReconcileRangeConflicts()
 	re.NoError(manager.DeleteAffinityGroups([]string{"conflict-b"}, true))
 	re.Equal(4, scans)
@@ -1003,10 +1001,9 @@ func TestLookupRacingWithLabelRuleChange(t *testing.T) {
 			name:   "update region labeler in scheduling service",
 			ranges: []keyutil.KeyRange{oldRange, otherRange},
 			change: func(re *require.Assertions, m *Manager) {
-				re.NoError(m.regionLabeler.SetLabelRule(MakeLabelRule(GroupKeyRanges{
-					GroupID: groupID, KeyRanges: []keyutil.KeyRange{otherRange},
-				})))
-				m.InvalidCacheByLabelRules([]string{GetLabelRuleID(groupID)})
+				rule := MakeLabelRule(GroupKeyRanges{GroupID: groupID, KeyRanges: []keyutil.KeyRange{otherRange}})
+				re.NoError(m.regionLabeler.SetLabelRule(rule))
+				m.SyncKeyRangesBatch([]LabelRuleChange{NewLabelRuleChange(rule.ID, rule)})
 			},
 		},
 	}
@@ -1050,81 +1047,6 @@ func TestLookupRacingWithLabelRuleChange(t *testing.T) {
 			re.Zero(group.AffinityRegionCount)
 			state, _ = manager.GetAndCacheRegionAffinityGroupState(region)
 			re.Nil(state, "the region is no longer covered by the group")
-		})
-	}
-}
-
-// TestInvalidCacheByLabelRules verifies that the Region cache and counts are correct after the scheduling
-// service applies a label rule change to the Manager and the region labeler, in either order.
-func TestInvalidCacheByLabelRules(t *testing.T) {
-	const groupID = "g"
-	oldRange := keyutil.KeyRange{StartKey: keyForTest([]byte("a")), EndKey: keyForTest([]byte("b"))}
-	otherRange := keyutil.KeyRange{StartKey: keyForTest([]byte("c")), EndKey: keyForTest([]byte("d"))}
-	testCases := []struct {
-		name         string
-		managerFirst bool
-	}{
-		{name: "manager first", managerFirst: true},
-		{name: "region labeler first", managerFirst: false},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			re := require.New(t)
-			ctx := t.Context()
-			store := storage.NewStorageWithMemoryBackend()
-			storeInfos := core.NewStoresInfo()
-			storeInfos.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1, Address: "s1"}, core.SetLastHeartbeatTS(time.Now())))
-			regionLabeler, err := labeler.NewRegionLabeler(ctx, store, time.Second*5)
-			re.NoError(err)
-			manager, err := NewManager(ctx, store, storeInfos, mockconfig.NewTestOptions(), regionLabeler)
-			re.NoError(err)
-
-			// syncManager applies a label rule to the Manager as the affinity label watcher does.
-			syncManager := func(ranges ...keyutil.KeyRange) {
-				b, err := json.Marshal(MakeLabelRule(GroupKeyRanges{GroupID: groupID, KeyRanges: ranges}))
-				re.NoError(err)
-				labelRule, err := labeler.NewLabelRuleFromJSON(b)
-				re.NoError(err)
-				re.NoError(manager.SyncKeyRangesFromEtcd(labelRule))
-			}
-			// syncRegionLabeler applies a label rule to the region labeler as the region label watcher does.
-			syncRegionLabeler := func(ranges ...keyutil.KeyRange) {
-				re.NoError(regionLabeler.SetLabelRule(MakeLabelRule(GroupKeyRanges{GroupID: groupID, KeyRanges: ranges})))
-				manager.InvalidCacheByLabelRules([]string{GetLabelRuleID(groupID)})
-			}
-			manager.SyncGroupFromEtcd(&Group{ID: groupID, LeaderStoreID: 1, VoterStoreIDs: []uint64{1}})
-			manager.RestoreAffinityGroup(groupID)
-			syncRegionLabeler(oldRange, otherRange)
-			syncManager(oldRange, otherRange)
-			region := generateRegionForTest(100, []uint64{1}, oldRange)
-			state, isAffinity := manager.GetAndCacheRegionAffinityGroupState(region)
-			re.NotNil(state)
-			re.True(isAffinity)
-			group := manager.GetAffinityGroupState(groupID)
-			re.Equal(1, group.RegionCount)
-			re.Equal(1, group.AffinityRegionCount)
-
-			// Remove oldRange.
-			if tc.managerFirst {
-				syncManager(otherRange)
-				state, _ = manager.GetAndCacheRegionAffinityGroupState(region)
-				re.NotNil(state, "the region labeler still has the old label rule")
-				syncRegionLabeler(otherRange)
-			} else {
-				syncRegionLabeler(otherRange)
-				state, _ = manager.GetAndCacheRegionAffinityGroupState(region)
-				re.Nil(state)
-				syncManager(otherRange)
-			}
-			manager.RLock()
-			_, cached := manager.regions[region.GetID()]
-			manager.RUnlock()
-			re.False(cached)
-			group = manager.GetAffinityGroupState(groupID)
-			re.Zero(group.RegionCount)
-			re.Zero(group.AffinityRegionCount)
-			state, _ = manager.GetAndCacheRegionAffinityGroupState(region)
-			re.Nil(state)
 		})
 	}
 }
@@ -1450,16 +1372,16 @@ func TestSyncGroupAndLabelRuleInAnyOrder(t *testing.T) {
 	}}
 	putRule := func(name string, ranges GroupKeyRanges) event {
 		return event{"put " + name, func(re *require.Assertions, m *Manager) {
-			// The affinity label watcher decodes its own copy of the rule.
+			// The label watcher delivers decoded ranges.
 			data, err := json.Marshal(MakeLabelRule(ranges))
 			re.NoError(err)
 			rule, err := labeler.NewLabelRuleFromJSON(data)
 			re.NoError(err)
-			re.NoError(m.SyncKeyRangesFromEtcd(rule))
+			m.SyncKeyRangesBatch([]LabelRuleChange{NewLabelRuleChange(rule.ID, rule)})
 		}}
 	}
 	deleteRule := event{"delete rule", func(_ *require.Assertions, m *Manager) {
-		m.SyncKeyRangesDeleteFromEtcd(GetLabelRuleID(groupID))
+		m.SyncKeyRangesBatch([]LabelRuleChange{{ID: GetLabelRuleID(groupID)}})
 	}}
 	testCases := []struct {
 		name string

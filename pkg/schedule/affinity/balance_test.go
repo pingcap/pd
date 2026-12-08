@@ -337,7 +337,7 @@ func TestCommitBalanceTargetsCancellation(t *testing.T) {
 
 func TestCommitBalanceTargetsWriterChunks(t *testing.T) {
 	for _, outcome := range []string{"success", "error", "partial", "cancel"} {
-		t.Run(outcome, func(t *testing.T) {
+		run := func(t *testing.T) {
 			test := newTargetTest(t)
 			targets, allIDs, snapshot := test.balanceTargets(etcdutil.MaxEtcdTxnOps + 1)
 			ctx, cancel := context.WithCancel(t.Context())
@@ -381,39 +381,52 @@ func TestCommitBalanceTargetsWriterChunks(t *testing.T) {
 				}
 			}
 			test.Equal(allIDs[:want], written)
-		})
+		}
+		t.Run(outcome, func(t *testing.T) { synctest.Test(t, run) })
 	}
 }
 
 func TestBalanceTargetWriterFailureMetrics(t *testing.T) {
 	for outcome, writeErr := range map[string]error{
-		"error":     errors.New("failed request"),
-		"not-ready": errors.Annotate(ErrTargetWriterNotReady, "no PD leader"),
-		"cancel":    context.Canceled,
+		"error":         errors.New("failed request"),
+		"not-ready":     errors.Annotate(ErrTargetWriterNotReady, "no PD leader"),
+		"cancel":        context.Canceled,
+		"partial-stale": errors.New("failed request after stale group"),
 	} {
-		t.Run(outcome, func(t *testing.T) {
-			test := newTargetTest(t, balanceTestGroupID)
+		run := func(t *testing.T) {
+			test := newTargetTest(t)
+			targets, ids, snapshot := test.balanceTargets(2)
+			reply := GroupTargetsResponse{StaleGroupIDs: ids[:1]}
+			if outcome != "partial-stale" {
+				test.SyncGroupFromEtcdWithRevision(test.stored(ids[1]), 10)
+				ids, reply = ids[:1], GroupTargetsResponse{}
+			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			test.useWriter(func(context.Context, []GroupTarget) (GroupTargetsResponse, error) {
+			test.useWriter(func(_ context.Context, batch []GroupTarget) (GroupTargetsResponse, error) {
+				test.Len(batch, len(ids))
+				for i, target := range batch {
+					test.Equal(ids[i], target.Expected.ID)
+				}
 				if outcome == "cancel" {
 					cancel()
 				}
-				return GroupTargetsResponse{}, writeErr
+				return reply, writeErr
 			})
 			before := testutil.ToFloat64(targetWriteFailureCounter)
-			_, err := test.CommitBalanceTargets(ctx, test.balanceSnapshot(), []*Group{test.groupTarget(balanceTestGroupID, 1, 1, 2)})
-			test.Error(err)
+			_, err := test.CommitBalanceTargets(ctx, snapshot, targets)
+			test.ErrorIs(err, writeErr)
 			want := before
-			if outcome == "error" {
+			if outcome == "error" || outcome == "partial-stale" {
 				want++
 			}
 			test.Equal(want, testutil.ToFloat64(targetWriteFailureCounter))
-		})
+		}
+		t.Run(outcome, func(t *testing.T) { synctest.Test(t, run) })
 	}
 }
 
-func TestSkippedFirstWinWritePreservesBalanceConfirmation(t *testing.T) {
+func TestBalanceWaitsForFirstWinProposal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const id = balanceTestGroupID
 		test := newTargetTest(t, id)
@@ -440,18 +453,18 @@ func TestSkippedFirstWinWritePreservesBalanceConfirmation(t *testing.T) {
 		test.Len(test.calls, 1)
 		written, err := test.CommitBalanceTargets(t.Context(), test.balanceSnapshot(), []*Group{target})
 		test.NoError(err)
-		test.Equal([]string{id}, written)
-		test.Equal(int64(11), test.groups[id].confirmedRevision)
-		confirmed := test.GetAffinityGroupState(id)
-		test.Equal(int64(10), confirmed.modRevision)
-		test.False(confirmed.AffinitySchedulingAllowed)
+		test.Empty(written)
+		test.Len(test.calls, 1)
+		test.False(test.GetAffinityGroupState(id).AffinitySchedulingAllowed)
 
 		releaseSkipped <- struct{}{}
 		synctest.Wait()
-		test.Equal(confirmed, test.GetAffinityGroupState(id))
-		test.Equal(int64(11), test.groups[id].confirmedRevision)
-		test.True(test.groups[id].awaitingTarget)
-		test.True(test.groups[id].lastSentWritten)
+		written, err = test.CommitBalanceTargets(t.Context(), test.balanceSnapshot(), []*Group{target})
+		test.NoError(err)
+		test.Equal([]string{id}, written)
+		confirmed := test.GetAffinityGroupState(id)
+		test.Equal(int64(10), confirmed.modRevision)
+		test.False(confirmed.AffinitySchedulingAllowed)
 		test.SyncGroupFromEtcdWithRevision(target, 11)
 		test.Equal(*target, test.GetAffinityGroupState(id).Group)
 		test.True(test.GetAffinityGroupState(id).AffinitySchedulingAllowed)

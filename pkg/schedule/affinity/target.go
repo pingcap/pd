@@ -29,6 +29,9 @@ import (
 // ErrTargetWriterNotReady indicates that no request could be sent yet.
 var ErrTargetWriterNotReady = errors.New("affinity target writer is not ready")
 
+// ErrTargetWriteRejected indicates that PD rejected the request before processing any targets.
+var ErrTargetWriteRejected = errors.New("affinity target write rejected")
+
 // GroupTarget is a target decided from the persisted group in Expected.
 // NOTE: This type is exported by HTTP API.
 type GroupTarget struct {
@@ -48,8 +51,9 @@ type GroupTargetsRequest struct {
 type GroupTargetsResponse struct {
 	WrittenGroupIDs        []string `json:"written_group_ids"`
 	PolicyMismatchGroupIDs []string `json:"policy_mismatch_group_ids,omitempty"`
-	// WrittenRevisions is the minimum watch revision that can supersede each
-	// confirmed target. It is omitted for storage without revisions.
+	// StaleGroupIDs lists targets whose expected revision no longer exists in PD.
+	StaleGroupIDs []string `json:"stale_group_ids,omitempty"`
+	// WrittenRevisions gives a lower bound for the revision of each confirmed CAS.
 	WrittenRevisions map[string]int64 `json:"written_revisions,omitempty"`
 	Error            string           `json:"error,omitempty"`
 }
@@ -108,7 +112,7 @@ func (m *Manager) UpdateAffinityGroupTargets(ctx context.Context, targets []Grou
 		if err := ctx.Err(); err != nil {
 			return response, err
 		}
-		written, revision, policyMismatch, err := m.updateGroupTarget(ctx, target)
+		written, revision, policyMismatch, stale, err := m.updateGroupTarget(ctx, target)
 		if err != nil {
 			return response, err
 		}
@@ -124,11 +128,14 @@ func (m *Manager) UpdateAffinityGroupTargets(ctx context.Context, targets []Grou
 		} else if policyMismatch {
 			response.PolicyMismatchGroupIDs = append(response.PolicyMismatchGroupIDs, target.Expected.ID)
 		}
+		if stale {
+			response.StaleGroupIDs = append(response.StaleGroupIDs, target.Expected.ID)
+		}
 	}
 	return response, nil
 }
 
-func (m *Manager) updateGroupTarget(ctx context.Context, target GroupTarget) (written bool, confirmedRevision int64, policyMismatch bool, err error) {
+func (m *Manager) updateGroupTarget(ctx context.Context, target GroupTarget) (written bool, confirmedRevision int64, policyMismatch, stale bool, err error) {
 	m.metaMutex.Lock()
 	defer m.metaMutex.Unlock()
 	return m.updateGroupTargetLocked(ctx, target, nil)
@@ -136,13 +143,13 @@ func (m *Manager) updateGroupTarget(ctx context.Context, target GroupTarget) (wr
 
 // updateGroupTargetLocked requires metaMutex to serialize metadata changes.
 // A non-nil observation comes from Classic patrol and can confirm a healthy target before the first store scan.
-func (m *Manager) updateGroupTargetLocked(ctx context.Context, target GroupTarget, observed *GroupState) (written bool, confirmedRevision int64, policyMismatch bool, err error) {
+func (m *Manager) updateGroupTargetLocked(ctx context.Context, target GroupTarget, observed *GroupState) (written bool, confirmedRevision int64, policyMismatch, stale bool, err error) {
 	failpoint.InjectCall("afterLockGroupTarget")
 	if err := ctx.Err(); err != nil {
-		return false, 0, false, err
+		return false, 0, false, false, err
 	}
 	if err := m.ctx.Err(); err != nil {
-		return false, 0, false, err
+		return false, 0, false, false, err
 	}
 	confirmBeforeScan := observed != nil
 	var (
@@ -163,6 +170,8 @@ func (m *Manager) updateGroupTargetLocked(ctx context.Context, target GroupTarge
 	var stored *Group
 	err = m.storage.RunInTxn(ctx, func(txn kv.Txn) error {
 		value, revision, err := m.storage.LoadAffinityGroupInTxn(txn, target.Expected.ID)
+		revisionMatches := target.ExpectedModRevision == 0 || target.ExpectedModRevision == revision
+		stale = !revisionMatches
 		if err != nil || value == "" {
 			return err
 		}
@@ -173,9 +182,8 @@ func (m *Manager) updateGroupTargetLocked(ctx context.Context, target GroupTarge
 		group.VoterStoreIDs = sortedStoreIDs(group.VoterStoreIDs)
 		stored = group
 		result := target.result()
-		revisionMatches := target.ExpectedModRevision == 0 || target.ExpectedModRevision == revision
 		switch {
-		case sameStoredGroup(group, result):
+		case revisionMatches && sameStoredGroup(group, result):
 			written = true
 			confirmedRevision = revision
 		case revisionMatches && sameStoredGroup(group, &target.Expected):
@@ -215,7 +223,7 @@ func (m *Manager) updateGroupTargetLocked(ctx context.Context, target GroupTarge
 		return nil
 	})
 	if err != nil {
-		return false, 0, false, err
+		return false, 0, false, false, err
 	}
 	if stored != nil {
 		m.Lock()
@@ -243,7 +251,7 @@ func (m *Manager) updateGroupTargetLocked(ctx context.Context, target GroupTarge
 		}
 		m.Unlock()
 	}
-	return written, confirmedRevision, policyMismatch, nil
+	return written, confirmedRevision, policyMismatch, stale, nil
 }
 
 func (t GroupTarget) result() *Group {
