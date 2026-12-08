@@ -85,11 +85,7 @@ func (m *mockTSOServiceProvider) scheduleUpdateTSOConnectionCtxs() *recoveryResu
 	m.updateConnectionCtxs(context.Background())
 	done := make(chan struct{})
 	close(done)
-	result := &recoveryResult{done: done}
-	if m.conCtxMgr.Size() == 0 {
-		result.err = errors.New("no stream available")
-	}
-	return result
+	return &recoveryResult{done: done}
 }
 
 func (m *mockTSOServiceProvider) updateConnectionCtxs(ctx context.Context) {

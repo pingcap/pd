@@ -93,7 +93,6 @@ type pendingRecovery struct {
 
 type recoveryResult struct {
 	done chan struct{}
-	err  error // Published by closing done.
 }
 
 // Cli is the implementation of the TSO client.
@@ -412,13 +411,11 @@ func (c *Cli) connectionCtxsUpdater() {
 				var retryDeadline time.Time
 				for {
 					mayRetry := retryDeadline.IsZero() || time.Now().Before(retryDeadline)
-					result.err = c.updateConnectionCtxs(ctx, &retryDeadline)
-					if result.err != context.Canceled || ctx.Err() != nil {
+					if err := c.updateConnectionCtxs(ctx, &retryDeadline); err != context.Canceled || ctx.Err() != nil {
 						return
 					}
 					// Superseded work still owes its waiters recovery for the current target.
 					if !c.allowRecoveryRetry(&retryDeadline) && !mayRetry {
-						result.err = context.DeadlineExceeded
 						return
 					}
 				}
