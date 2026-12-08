@@ -1279,12 +1279,12 @@ func isHealthyLeaderTarget(cluster sche.SchedulerCluster, store *core.StoreInfo,
 }
 
 // isTiKVStore reports whether the store runs the TiKV engine, i.e. its engine label is
-// unset or "tikv". This matches StoreInfo.IsTiKV on master, which release-8.5 lacks; unlike
+// unset, empty or "tikv". This matches StoreInfo.IsTiKV on master, which release-8.5 lacks; unlike
 // !IsTiFlash it also rejects TiFlash compute nodes.
 func isTiKVStore(store *core.StoreInfo) bool {
 	for _, l := range store.GetLabels() {
 		if l.GetKey() == core.EngineKey {
-			return l.GetValue() == core.EngineTiKV
+			return l.GetValue() == "" || l.GetValue() == core.EngineTiKV
 		}
 	}
 	return true

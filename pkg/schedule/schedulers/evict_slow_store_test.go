@@ -1625,6 +1625,23 @@ func TestEvictSlowStoreTiFlashNotAHealthyDomain(t *testing.T) {
 	re.ElementsMatch([]uint64{1, 2}, conf.evictedStores())
 }
 
+// TestIsTiKVStore checks the release-8.5 stand-in for master's StoreInfo.IsTiKV: an unset,
+// empty or "tikv" engine label is TiKV, any TiFlash engine is not.
+func TestIsTiKVStore(t *testing.T) {
+	re := require.New(t)
+	cancel, _, tc, _ := prepareSchedulersTest()
+	defer cancel()
+
+	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1"})
+	tc.AddLabelsStore(2, 0, map[string]string{"zone": "z1", core.EngineKey: ""})
+	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z1", core.EngineKey: core.EngineTiKV})
+	tc.AddLabelsStore(4, 0, map[string]string{"zone": "z1", core.EngineKey: core.EngineTiFlash})
+	tc.AddLabelsStore(5, 0, map[string]string{"zone": "z1", core.EngineKey: "tiflash_compute"})
+	for id, want := range map[uint64]bool{1: true, 2: true, 3: true, 4: false, 5: false} {
+		re.Equal(want, isTiKVStore(tc.GetStore(id)), "store %d", id)
+	}
+}
+
 // TestEvictSlowStoreReconcileAndFreeze: while draining a zone, newly-slow same-zone
 // stores are added, but a slow store appearing in another zone freezes expansion.
 func TestEvictSlowStoreReconcileAndFreeze(t *testing.T) {
