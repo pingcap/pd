@@ -225,8 +225,9 @@ type GCStateManager struct {
 	nextWatcherID uint64
 }
 
-// NewGCStateManager creates the GC state manager. A non-nil etcd client enables
-// the keyspace index and warmup. A positive migration cutoff enables on-demand
+// NewGCStateManager creates the GC state manager. Leader initialization starts
+// the keyspace index and warmup when the etcd client is non-nil and the term's
+// warmup concurrency is positive. A positive migration cutoff enables on-demand
 // transaction safe point migration.
 func NewGCStateManager(
 	store endpoint.GCStateProvider,
