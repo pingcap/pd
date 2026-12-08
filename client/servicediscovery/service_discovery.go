@@ -215,8 +215,10 @@ func (c *serviceClient) BuildGRPCTargetContext(ctx context.Context, toLeader boo
 		return ctx
 	}
 	if toLeader {
-		if leaderURL := c.getLeaderURL(); leaderURL != "" {
-			return grpcutil.BuildForwardContext(ctx, leaderURL)
+		if c.getLeaderURL != nil {
+			if leaderURL := c.getLeaderURL(); leaderURL != "" {
+				return grpcutil.BuildForwardContext(ctx, leaderURL)
+			}
 		}
 		return ctx
 	}

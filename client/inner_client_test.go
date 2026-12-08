@@ -32,6 +32,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/tsopb"
 
@@ -188,7 +189,7 @@ func (s *recoveringTSOServer) Tso(stream tsopb.TSO_TsoServer) error {
 type apiModeMembersServer struct {
 	testMembersServer
 	tsoURL           string
-	pdMode           atomic.Bool
+	serviceMode      atomic.Int32
 	minTSUnavailable atomic.Bool
 	logical          atomic.Int64
 }
@@ -200,13 +201,12 @@ func (s *apiModeMembersServer) GetMembers(ctx context.Context, req *pdpb.GetMemb
 }
 
 func (s *apiModeMembersServer) GetClusterInfo(context.Context, *pdpb.GetClusterInfoRequest) (*pdpb.GetClusterInfoResponse, error) {
-	if s.pdMode.Load() {
-		return &pdpb.GetClusterInfoResponse{ServiceModes: []pdpb.ServiceMode{pdpb.ServiceMode_PD_SVC_MODE}}, nil
+	mode := pdpb.ServiceMode(s.serviceMode.Load())
+	resp := &pdpb.GetClusterInfoResponse{ServiceModes: []pdpb.ServiceMode{mode}}
+	if mode != pdpb.ServiceMode_PD_SVC_MODE {
+		resp.TsoUrls = []string{s.tsoURL}
 	}
-	return &pdpb.GetClusterInfoResponse{
-		ServiceModes: []pdpb.ServiceMode{pdpb.ServiceMode_API_SVC_MODE},
-		TsoUrls:      []string{s.tsoURL},
-	}, nil
+	return resp, nil
 }
 
 func (s *apiModeMembersServer) GetMinTS(context.Context, *pdpb.GetMinTSRequest) (*pdpb.GetMinTSResponse, error) {
@@ -236,8 +236,12 @@ func (s *apiModeMembersServer) Tso(stream pdpb.PD_TsoServer) error {
 	}
 }
 
-func newServiceModeTestClient(t *testing.T, startInPDMode bool, opts ...opt.ClientOption) (Client, *apiModeMembersServer, *recoveringTSOServer) {
+func newServiceModeTestClient(t *testing.T, startMode pdpb.ServiceMode, modeLoopFailpoint string, opts ...opt.ClientOption) (Client, *apiModeMembersServer, *recoveringTSOServer) {
 	t.Helper()
+	modeLoopFailpoint = "github.com/tikv/pd/client/servicediscovery/" + modeLoopFailpoint
+	require.NoError(t, failpoint.Enable(modeLoopFailpoint, "return(true)"))
+	t.Cleanup(func() { require.NoError(t, failpoint.Disable(modeLoopFailpoint)) })
+
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	url := "http://" + listener.Addr().String()
@@ -246,12 +250,12 @@ func newServiceModeTestClient(t *testing.T, startInPDMode bool, opts ...opt.Clie
 	tsoServer := &recoveringTSOServer{url: url}
 	tsopb.RegisterTSOServer(server, tsoServer)
 	pdServer := &apiModeMembersServer{tsoURL: url}
-	pdServer.pdMode.Store(startInPDMode)
+	pdServer.serviceMode.Store(int32(startMode))
 	pdServer.leader.Store(&pdpb.Member{MemberId: 1, ClientUrls: []string{url}})
 	pdpb.RegisterPDServer(server, pdServer)
 	go func() { _ = server.Serve(listener) }()
 
-	opts = append(opts, opt.WithMaxErrorRetry(1))
+	opts = append(opts, opt.WithMaxErrorRetry(1), opt.WithEnableRouterClient(false))
 	cli, err := NewClientWithContext(t.Context(), "service-mode-test", []string{url}, SecurityOption{}, opts...)
 	require.NoError(t, err)
 	t.Cleanup(cli.Close)
@@ -259,7 +263,7 @@ func newServiceModeTestClient(t *testing.T, startInPDMode bool, opts ...opt.Clie
 }
 
 func TestInitialTSODiscoveryRetriesWhileAPIServiceModePersists(t *testing.T) {
-	cli, pdServer, tsoServer := newServiceModeTestClient(t, false)
+	cli, pdServer, tsoServer := newServiceModeTestClient(t, pdpb.ServiceMode_API_SVC_MODE, "fastUpdateServiceMode")
 	_, _, err := cli.GetTS(t.Context())
 	require.ErrorContains(t, err, "tso client is nil")
 	physical, _, err := cli.GetMinTS(t.Context())
@@ -281,7 +285,7 @@ func TestInitialTSODiscoveryRetriesWhileAPIServiceModePersists(t *testing.T) {
 	conn := inner.tsoSvcDiscovery.GetServingEndpointClientConn()
 	inner.RUnlock()
 	require.NotNil(t, conn)
-	pdServer.pdMode.Store(true)
+	pdServer.serviceMode.Store(int32(pdpb.ServiceMode_PD_SVC_MODE))
 	require.Eventually(t, func() bool {
 		return inner.getTSOProvider() == tsoProviderPD
 	}, 8*time.Second, 100*time.Millisecond)
@@ -290,7 +294,9 @@ func TestInitialTSODiscoveryRetriesWhileAPIServiceModePersists(t *testing.T) {
 }
 
 func TestTSOProxyKeepsClientAcrossServiceModes(t *testing.T) {
-	cli, pdServer, _ := newServiceModeTestClient(t, false, opt.WithTSOServerProxyOption(true))
+	cli, pdServer, _ := newServiceModeTestClient(t, pdpb.ServiceMode_API_SVC_MODE, "skipUpdateServiceMode", opt.WithTSOServerProxyOption(true))
+	// Keep periodic checks from changing the mode when run without failpoint instrumentation.
+	pdServer.serviceMode.Store(int32(pdpb.ServiceMode_UNKNOWN_SVC_MODE))
 	inner := cli.(*client).inner
 	proxy := inner.getTSOClient()
 	require.NotNil(t, proxy)
@@ -300,21 +306,19 @@ func TestTSOProxyKeepsClientAcrossServiceModes(t *testing.T) {
 	require.EqualValues(t, 90, physical)
 	require.NotNil(t, inner.getResourceManagerDiscovery())
 
-	pdServer.pdMode.Store(true)
-	require.Eventually(t, func() bool {
-		return inner.getResourceManagerDiscovery() == nil
-	}, 8*time.Second, 100*time.Millisecond)
+	inner.setServiceMode(pdpb.ServiceMode_PD_SVC_MODE)
+	require.Nil(t, inner.getResourceManagerDiscovery())
 	require.Same(t, proxy, inner.getTSOClient())
 
-	pdServer.pdMode.Store(false)
-	require.Eventually(t, func() bool {
-		return inner.getResourceManagerDiscovery() != nil
-	}, 8*time.Second, 100*time.Millisecond)
+	inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+	require.NotNil(t, inner.getResourceManagerDiscovery())
 	require.Same(t, proxy, inner.getTSOClient())
 }
 
 func TestGetMinTSDuringPDToAPISwitch(t *testing.T) {
-	cli, pdServer, tsoServer := newServiceModeTestClient(t, true)
+	cli, pdServer, tsoServer := newServiceModeTestClient(t, pdpb.ServiceMode_PD_SVC_MODE, "skipUpdateServiceMode")
+	// Plain go test still polls. Keep TSO discoverable while the test drives mode changes.
+	pdServer.serviceMode.Store(int32(pdpb.ServiceMode_UNKNOWN_SVC_MODE))
 	inner := cli.(*client).inner
 	classic := inner.getTSOClient()
 	require.NotNil(t, classic)
@@ -344,7 +348,6 @@ func TestGetMinTSDuringPDToAPISwitch(t *testing.T) {
 		return resume, finished
 	}
 
-	pdServer.pdMode.Store(false)
 	resume, done := startSwitch()
 	physical, _, err = cli.GetMinTS(t.Context())
 	require.NoError(t, err)
@@ -364,7 +367,6 @@ func TestGetMinTSDuringPDToAPISwitch(t *testing.T) {
 
 	tsoServer.ready.Store(true)
 	resume, done = startSwitch()
-	pdServer.pdMode.Store(true)
 	inner.setServiceMode(pdpb.ServiceMode_PD_SVC_MODE)
 	resume()
 	<-done

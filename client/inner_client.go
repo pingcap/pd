@@ -148,6 +148,7 @@ func (c *innerClient) disableRouterClient() {
 
 func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 	if newMode != pdpb.ServiceMode_PD_SVC_MODE && newMode != pdpb.ServiceMode_API_SVC_MODE {
+		log.Warn("[pd] intend to switch to unknown service mode, just return")
 		return
 	}
 	c.Lock()
@@ -219,11 +220,10 @@ func (c *innerClient) newTSOClient(mode pdpb.ServiceMode) (*tso.Cli, sd.ServiceD
 			return nil, nil
 		}
 		log.Info("[pd] tso provider changed to tso server")
-	default:
-		log.Warn("[pd] intend to switch to unknown service mode, just return")
-		return nil, nil
 	}
-	newTSOCli.Setup()
+	if newTSOCli != nil {
+		newTSOCli.Setup()
+	}
 	return newTSOCli, newTSOSvcDiscovery
 }
 

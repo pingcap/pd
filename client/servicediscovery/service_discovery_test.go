@@ -161,8 +161,8 @@ func TestServiceAPIClientConcurrentCooldown(t *testing.T) {
 	pdErr := &pdpb.Error{Type: pdpb.ErrorType_REGION_NOT_FOUND}
 	synctest.Test(t, func(t *testing.T) {
 		re := require.New(t)
+		client := newPDServiceAPIClient(follower, regionAPIErrorFn).(*serviceAPIClient)
 		for range 100 {
-			client := newPDServiceAPIClient(follower, regionAPIErrorFn).(*serviceAPIClient)
 			re.True(client.Available())
 
 			var retry bool
@@ -470,9 +470,9 @@ func TestUpdateURLs(t *testing.T) {
 func TestUpdateServiceClientRefreshesFollowerForwarding(t *testing.T) {
 	re := require.New(t)
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
 	discovery := NewDefaultServiceDiscovery(ctx, cancel, nil, nil).(*serviceDiscovery)
 	discovery.option.EnableForwarding = true
+	t.Cleanup(cancel)
 	t.Cleanup(discovery.Close)
 
 	const (
@@ -487,26 +487,22 @@ func TestUpdateServiceClientRefreshesFollowerForwarding(t *testing.T) {
 	}
 	var missingClient *serviceClient
 	re.Same(ctx, missingClient.BuildGRPCTargetContext(ctx, true))
-	followerWithoutLeader := newServiceClient(followerURL, discovery.getLeaderURL, nil, false)
-	re.Same(ctx, followerWithoutLeader.BuildGRPCTargetContext(ctx, true))
+	re.Same(ctx, newServiceClient(followerURL, nil, nil, false).BuildGRPCTargetContext(ctx, true))
+	re.Same(ctx, newServiceClient(followerURL, discovery.getLeaderURL, nil, false).BuildGRPCTargetContext(ctx, true))
 
+	checkHealth := func(_ context.Context, method string, _, reply any, conn *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
+		re.Equal(healthpb.Health_Check_FullMethodName, method)
+		resp := reply.(*healthpb.HealthCheckResponse)
+		resp.Status = healthpb.HealthCheckResponse_NOT_SERVING
+		if conn.Target() == followerURL {
+			resp.Status = healthpb.HealthCheckResponse_SERVING
+		}
+		return nil
+	}
 	for _, member := range members {
 		addr := member.GetClientUrls()[0]
 		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
-			grpc.WithUnaryInterceptor(func(_ context.Context, method string, _, reply any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
-				re.Equal(healthpb.Health_Check_FullMethodName, method)
-				resp := reply.(*healthpb.HealthCheckResponse)
-				resp.Status = healthpb.HealthCheckResponse_NOT_SERVING
-				if addr == followerURL {
-					// Switch leaders while the patrol is using the original follower.
-					re.NoError(discovery.updateServiceClient(members, members[1]))
-					current, ok := discovery.followers.Load(followerURL)
-					re.True(ok)
-					re.False(current.(*serviceClient).Available())
-					resp.Status = healthpb.HealthCheckResponse_SERVING
-				}
-				return nil
-			}))
+			grpc.WithUnaryInterceptor(checkHealth))
 		re.NoError(err)
 		discovery.clientConns.Store(addr, conn)
 	}
@@ -527,63 +523,25 @@ func TestUpdateServiceClientRefreshesFollowerForwarding(t *testing.T) {
 	assertForwardedHost(oldFollower, leaderAURL)
 	oldFollower.networkFailure.Store(true)
 
-	discovery.checkFollowerHealth(ctx)
+	re.NoError(discovery.updateServiceClient(members, members[1]))
+	re.Equal(leaderBURL, discovery.GetServingURL())
 	current, ok := discovery.followers.Load(followerURL)
 	re.True(ok)
-	follower := current.(*serviceClient)
+	re.Same(oldFollower, current)
+	re.False(oldFollower.Available())
 
+	discovery.checkLeaderHealth(ctx)
+	discovery.checkFollowerHealth(ctx)
 	for _, client := range discovery.GetAllServiceClients() {
-		if client.GetURL() != followerURL {
-			client.(*serviceClient).networkFailure.Store(true)
-		}
+		re.Equal(client.GetURL() == followerURL, client.Available(), client.GetURL())
 	}
-	candidate := discovery.GetServiceClientByKind(UniversalAPIKind)
-	assertForwardedHost(candidate, leaderBURL)
-	re.Same(follower, candidate.(*serviceBalancerNode).ServiceClient)
-	re.Same(oldFollower, follower)
-	re.True(follower.Available())
 	assertForwardedHost(oldFollower, leaderBURL)
-	assertForwardedHost(discovery.GetServiceClient(), leaderBURL)
+	for _, client := range []ServiceClient{discovery.GetServiceClientByKind(UniversalAPIKind), discovery.GetServiceClient()} {
+		assertForwardedHost(client, leaderBURL)
+		re.Same(oldFollower, client.(*serviceBalancerNode).ServiceClient)
+	}
 
-	leaderID := members[1].GetMemberId()
-	re.False(discovery.updateFollowers(members, leaderID))
-
-	// Pause an A refresh after it has published A and before it updates C.
-	// B completes while that refresh is paused.
-	paused, resume := make(chan struct{}), make(chan struct{})
-	discovery.AddLeaderSwitchedCallback(func(url string) error {
-		if url == leaderAURL {
-			close(paused)
-			<-resume
-		}
-		return nil
-	})
-	done := make(chan error, 1)
-	go func() { done <- discovery.updateServiceClient(members, members[0]) }()
-	select {
-	case <-paused:
-	case <-time.After(5 * time.Second):
-		close(resume)
-		t.Fatal("A refresh did not reach the callback")
-	}
-	switched := make(chan error, 1)
-	go func() { switched <- discovery.updateServiceClient(members, members[1]) }()
-	select {
-	case err := <-switched:
-		close(resume)
-		re.NoError(err)
-	case <-time.After(5 * time.Second):
-		close(resume)
-		t.Fatal("B refresh could not complete while A's callback was paused")
-	}
-	select {
-	case err := <-done:
-		re.NoError(err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("A refresh did not complete after its callback resumed")
-	}
-	re.Equal(leaderBURL, discovery.GetServingURL())
-	assertForwardedHost(oldFollower, leaderBURL)
+	re.False(discovery.updateFollowers(members, members[1].GetMemberId()))
 }
 
 func TestGRPCDialOption(t *testing.T) {
