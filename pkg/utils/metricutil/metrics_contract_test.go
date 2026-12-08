@@ -142,6 +142,8 @@ func prometheusViolations(fset *token.FileSet, files []*ast.File) []string {
 			continue
 		}
 		collectors := metricImportName(file, prometheusImportPath+"/collectors")
+		// Track local bindings by declaration position so shadowed names stay distinct.
+		defaultRegisterers := make(map[token.Pos]bool)
 		metricCall := func(expr ast.Expr, pattern *regexp.Regexp) *ast.CallExpr {
 			call, ok := ast.Unparen(expr).(*ast.CallExpr)
 			if ok && pattern.MatchString(metricSelector(call.Fun, prometheus)) {
@@ -157,7 +159,7 @@ func prometheusViolations(fset *token.FileSet, files []*ast.File) []string {
 				if !ok {
 					break
 				}
-				if prometheusRegistration(sel, prometheus, "MustRegister") {
+				if prometheusRegistration(sel, prometheus, "MustRegister", defaultRegisterers) {
 					for _, arg := range node.Args {
 						if id, ok := ast.Unparen(arg).(*ast.Ident); ok {
 							if id := global(id); id != nil {
@@ -166,7 +168,7 @@ func prometheusViolations(fset *token.FileSet, files []*ast.File) []string {
 						}
 					}
 				}
-				if prometheusRegistration(sel, prometheus, "Register") && !registersGoCollector(node, collectors) {
+				if prometheusRegistration(sel, prometheus, "Register", defaultRegisterers) && !registersGoCollector(node, collectors) {
 					report(node.Pos(), "use MustRegister instead of Register")
 				}
 				name := metricSelector(sel, prometheus)
@@ -187,19 +189,33 @@ func prometheusViolations(fset *token.FileSet, files []*ast.File) []string {
 			case *ast.ValueSpec:
 				for i, value := range node.Values {
 					id := node.Names[i]
-					if globals[id.Name] == id && metricCall(value, metricConstructor) != nil {
-						constructed[id] = struct{}{}
+					if globals[id.Name] == id {
+						if metricCall(value, metricConstructor) != nil {
+							constructed[id] = struct{}{}
+						}
+					} else if pos := metricBindingPosition(id); pos.IsValid() && len(node.Names) == len(node.Values) {
+						defaultRegisterers[pos] = isDefaultRegisterer(value, prometheus, defaultRegisterers)
 					}
 				}
 			case *ast.AssignStmt:
-				if node.Tok == token.ASSIGN && len(node.Lhs) == len(node.Rhs) {
+				// Resolve all values before updating any of the assigned bindings.
+				defaults := make([]bool, len(node.Lhs))
+				if len(node.Lhs) == len(node.Rhs) {
 					for i, value := range node.Rhs {
-						id, ok := ast.Unparen(node.Lhs[i]).(*ast.Ident)
-						if ok && metricCall(value, metricConstructor) != nil {
-							if id := global(id); id != nil {
-								constructed[id] = struct{}{}
-							}
+						defaults[i] = isDefaultRegisterer(value, prometheus, defaultRegisterers)
+					}
+				}
+				for i, target := range node.Lhs {
+					id, ok := ast.Unparen(target).(*ast.Ident)
+					if !ok {
+						continue
+					}
+					if name := global(id); name != nil {
+						if node.Tok == token.ASSIGN && len(node.Lhs) == len(node.Rhs) && metricCall(node.Rhs[i], metricConstructor) != nil {
+							constructed[name] = struct{}{}
 						}
+					} else if pos := metricBindingPosition(id); pos.IsValid() {
+						defaultRegisterers[pos] = defaults[i]
 					}
 				}
 			}
@@ -235,9 +251,31 @@ func metricSelector(expr ast.Expr, importName string) string {
 	return ""
 }
 
-func prometheusRegistration(sel *ast.SelectorExpr, importName, method string) bool {
-	return metricSelector(sel, importName) == method ||
-		(sel.Sel.Name == method && metricSelector(sel.X, importName) == "DefaultRegisterer")
+func metricBindingPosition(id *ast.Ident) token.Pos {
+	if id.Obj == nil {
+		return token.NoPos
+	}
+	return id.Obj.Pos()
+}
+
+func prometheusRegistration(sel *ast.SelectorExpr, importName, method string, defaultRegisterers map[token.Pos]bool) bool {
+	return sel.Sel.Name == method &&
+		(metricSelector(sel, importName) == method || isDefaultRegisterer(sel.X, importName, defaultRegisterers))
+}
+
+func isDefaultRegisterer(expr ast.Expr, importName string, defaultRegisterers map[token.Pos]bool) bool {
+	switch expr := ast.Unparen(expr).(type) {
+	case *ast.Ident:
+		return defaultRegisterers[metricBindingPosition(expr)]
+	case *ast.SelectorExpr:
+		return metricSelector(expr, importName) == "DefaultRegisterer"
+	case *ast.CallExpr:
+		switch metricSelector(expr.Fun, importName) {
+		case "WrapRegistererWith", "WrapRegistererWithPrefix":
+			return len(expr.Args) == 2 && isDefaultRegisterer(expr.Args[1], importName, defaultRegisterers)
+		}
+	}
+	return false
 }
 
 // PromHandler replaces the default Go collector and handles registration errors.
@@ -345,6 +383,7 @@ func isUnboundedMetricLabel(label string) bool {
 
 func TestPrometheusMetricsContractSnippets(t *testing.T) {
 	const imports = "package sample\nimport p \"" + prometheusImportPath + "\"\n"
+	const counter = "var count = p.NewCounter(p.CounterOpts{Namespace: \"pd\"})"
 	tests := []struct {
 		name, source, registration, violation string
 	}{
@@ -368,6 +407,62 @@ func TestPrometheusMetricsContractSnippets(t *testing.T) {
 		{name: "shadowed registration", source: "var count = p.NewCounter(p.CounterOpts{Namespace: \"pd\"}); func f(count p.Counter) { p.MustRegister(count) }", violation: "count must be passed to MustRegister"},
 		{name: "registered in another file", source: "const ns = \"pd\"; var count = p.NewCounter(p.CounterOpts{Namespace: ns, Name: \"count_total\"})", registration: "func init() { p.MustRegister(count) }"},
 		{name: "registered via default registerer", source: "var count = p.NewCounter(p.CounterOpts{Namespace: \"pd\"})", registration: "func init() { p.DefaultRegisterer.MustRegister(count) }"},
+		{
+			name:   "registerer wrapped after declaration",
+			source: counter,
+			registration: `func init() {
+				reg := p.DefaultRegisterer
+				reg = p.WrapRegistererWith(p.Labels{"a": "b"}, reg)
+				reg.MustRegister(count)
+			}`,
+		},
+		{
+			name:   "registerer initialized with prefix",
+			source: counter,
+			registration: `func init() {
+				reg := p.WrapRegistererWithPrefix("x_", p.DefaultRegisterer)
+				reg.MustRegister(count)
+			}`,
+		},
+		{
+			name:         "direct wrapped default registerer",
+			source:       counter,
+			registration: `func init() { p.WrapRegistererWith(p.Labels{"a": "b"}, p.DefaultRegisterer).MustRegister(count) }`,
+		},
+		{
+			name:   "wrapped registerer parameter",
+			source: counter,
+			registration: `func f(reg p.Registerer) {
+				reg = p.WrapRegistererWith(p.Labels{"a": "b"}, reg)
+				reg.MustRegister(count)
+			}`,
+			violation: "count must be passed to MustRegister",
+		},
+		{
+			name:   "default registerer reassigned to custom registerer",
+			source: counter,
+			registration: `func f(custom p.Registerer) {
+				reg := p.DefaultRegisterer
+				reg = custom
+				reg.MustRegister(count)
+			}`,
+			violation: "count must be passed to MustRegister",
+		},
+		{
+			name: "register via default registerer variable",
+			source: `func f() error {
+				reg := p.DefaultRegisterer
+				return reg.Register(nil)
+			}`,
+			violation: "use MustRegister",
+		},
+		{
+			name: "register replacement Go collector via default registerer variable",
+			registration: "import c \"" + prometheusImportPath + "/collectors\"\n" + `func f() error {
+				reg := p.WrapRegistererWith(nil, p.DefaultRegisterer)
+				return reg.Register(c.NewGoCollector())
+			}`,
+		},
 		{name: "local metrics and descriptors", source: "var desc = p.NewDesc(\"x\", \"x\", nil, nil); func f() { var local = p.NewGauge(p.GaugeOpts{Namespace: \"pd\"}); _ = local }"},
 	}
 	for _, tt := range tests {
