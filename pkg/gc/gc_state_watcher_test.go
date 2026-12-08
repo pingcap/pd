@@ -793,18 +793,25 @@ func TestGCStateWatcherRemovesDisabledKeyspace(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("initial warmup did not finish")
 	}
+
+	const disabledKeyspaceID uint32 = 2
+	_, err := manager.AdvanceTxnSafePoint(disabledKeyspaceID, 10, time.Now())
+	require.NoError(t, err)
+	_, cached := manager.gcStateCache.load(disabledKeyspaceID)
+	require.True(t, cached)
+
 	w, err := manager.WatchGCStates(ctx, true)
 	require.NoError(t, err)
 	defer w.Close()
 
 	_, err = manager.keyspaceManager.UpdateKeyspaceState("ks2", keyspacepb.KeyspaceState_DISABLED, time.Now().Unix())
 	require.NoError(t, err)
-	committed, err := client.Get(ctx, keypath.KeyspaceMetaPath(2))
+	committed, err := client.Get(ctx, keypath.KeyspaceMetaPath(disabledKeyspaceID))
 	require.NoError(t, err)
 	entries, _, err := index.snapshotAtLeast(ctx, committed.Header.Revision)
 	require.NoError(t, err)
 	for _, entry := range entries {
-		require.NotEqual(t, uint32(2), entry.id)
+		require.NotEqual(t, disabledKeyspaceID, entry.id)
 	}
 
 	changes, err := w.RecvBatch(1)
@@ -812,7 +819,9 @@ func TestGCStateWatcherRemovesDisabledKeyspace(t *testing.T) {
 	require.Len(t, changes, 1)
 	id, removed := changes[0].RemovedKeyspaceID()
 	require.True(t, removed)
-	require.Equal(t, uint32(2), id)
+	require.Equal(t, disabledKeyspaceID, id)
+	_, cached = manager.gcStateCache.load(disabledKeyspaceID)
+	require.False(t, cached)
 
 	// Later non-enabled updates, including a keyspace absent from the initial
 	// index, must not repeat removals. Deleting another indexed keyspace gives
