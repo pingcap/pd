@@ -1229,29 +1229,82 @@ func enableGroupEviction(re *require.Assertions, tc *mockcluster.Cluster, es Sch
 	es.(*evictSlowStoreScheduler).conf.EnableGroupEviction = true
 }
 
+type groupEvictionTestOptions struct {
+	zones                []string
+	racks                []string
+	regions              []groupEvictionRegion
+	slowScores           map[uint64]uint64
+	transientRecoveryGap bool
+}
+
+type groupEvictionRegion struct {
+	id        uint64
+	leader    uint64
+	followers []uint64
+}
+
+func enableTransientRecoveryGap(t *testing.T, re *require.Assertions) {
+	t.Helper()
+	const name = "github.com/tikv/pd/pkg/schedule/schedulers/transientRecoveryGap"
+	re.NoError(failpoint.Enable(name, "return(true)"))
+	t.Cleanup(func() {
+		re.NoError(failpoint.Disable(name))
+	})
+}
+
+// newGroupEvictionEnv defaults to two slow stores sharing z1 and a healthy store
+// in each of z2 and z3. Each slow store leads one region replicated across all three zones.
+func newGroupEvictionEnv(t *testing.T, re *require.Assertions, opts groupEvictionTestOptions) (*mockcluster.Cluster, *evictSlowStoreScheduler) {
+	t.Helper()
+	cancel, _, tc, oc := prepareSchedulersTest()
+	t.Cleanup(cancel)
+	if opts.transientRecoveryGap {
+		enableTransientRecoveryGap(t, re)
+	}
+
+	if opts.zones == nil {
+		opts.zones = []string{"z1", "z1", "z2", "z3"}
+	}
+	for i, zone := range opts.zones {
+		id := uint64(i + 1)
+		labels := map[string]string{"host": "h" + strconv.Itoa(i+1)}
+		if zone != "" {
+			labels["zone"] = zone
+		}
+		if opts.racks != nil {
+			labels["rack"] = opts.racks[i]
+		}
+		tc.AddLabelsStore(id, 0, labels)
+	}
+	if opts.regions == nil {
+		opts.regions = []groupEvictionRegion{{1, 1, []uint64{3, 4}}, {2, 2, []uint64{3, 4}}}
+	}
+	for _, region := range opts.regions {
+		tc.AddLeaderRegion(region.id, region.leader, region.followers...)
+	}
+
+	es := createTestEvictSlowStoreScheduler(re, oc).(*evictSlowStoreScheduler)
+	if opts.racks == nil {
+		enableGroupEviction(re, tc, es, "zone", "zone", "host")
+	} else {
+		enableGroupEviction(re, tc, es, "rack", "zone", "rack", "host")
+	}
+	if opts.slowScores == nil {
+		opts.slowScores = map[uint64]uint64{1: 100, 2: 100}
+	}
+	for id, score := range opts.slowScores {
+		setStoreSlowScore(tc, id, score)
+	}
+	return tc, es
+}
+
 // TestEvictSlowStoreSameZoneGroup: two slow stores sharing a zone are both evicted.
 func TestEvictSlowStoreSameZoneGroup(t *testing.T) {
 	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/schedulers/transientRecoveryGap", "return(true)"))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/schedulers/transientRecoveryGap"))
-	}()
-
-	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1", "host": "h1"})
-	tc.AddLabelsStore(2, 0, map[string]string{"zone": "z1", "host": "h2"})
-	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z2", "host": "h3"})
-	tc.AddLabelsStore(4, 0, map[string]string{"zone": "z3", "host": "h4"})
-	tc.AddLeaderRegion(1, 1, 3, 4)
-	tc.AddLeaderRegion(2, 2, 3, 4)
-
-	es := createTestEvictSlowStoreScheduler(re, oc)
-	enableGroupEviction(re, tc, es, "zone", "zone", "host")
-	conf := es.(*evictSlowStoreScheduler).conf
-
-	setStoreSlowScore(tc, 1, 100)
-	setStoreSlowScore(tc, 2, 100)
+	tc, es := newGroupEvictionEnv(t, re, groupEvictionTestOptions{
+		transientRecoveryGap: true,
+	})
+	conf := es.conf
 
 	ops, _ := es.Schedule(tc, false)
 	re.Len(ops, 2)
@@ -1263,23 +1316,12 @@ func TestEvictSlowStoreSameZoneGroup(t *testing.T) {
 // TestEvictSlowStoreCrossZoneNoEvict: slow stores spanning two zones evict nothing.
 func TestEvictSlowStoreCrossZoneNoEvict(t *testing.T) {
 	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-
-	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1", "host": "h1"})
-	tc.AddLabelsStore(2, 0, map[string]string{"zone": "z1", "host": "h2"})
-	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z2", "host": "h3"})
-	tc.AddLabelsStore(4, 0, map[string]string{"zone": "z3", "host": "h4"})
-	tc.AddLeaderRegion(1, 1, 3, 4)
-	tc.AddLeaderRegion(2, 3, 1, 4)
-
-	es := createTestEvictSlowStoreScheduler(re, oc)
-	enableGroupEviction(re, tc, es, "zone", "zone", "host")
-	conf := es.(*evictSlowStoreScheduler).conf
-
 	// One slow store in z1, another in z2.
-	setStoreSlowScore(tc, 1, 100)
-	setStoreSlowScore(tc, 3, 100)
+	tc, es := newGroupEvictionEnv(t, re, groupEvictionTestOptions{
+		regions:    []groupEvictionRegion{{1, 1, []uint64{3, 4}}, {2, 3, []uint64{1, 4}}},
+		slowScores: map[uint64]uint64{1: 100, 3: 100},
+	})
+	conf := es.conf
 
 	ops, _ := es.Schedule(tc, false)
 	re.Empty(ops)
@@ -1425,26 +1467,11 @@ func TestEvictSlowStoreGroupEvictionPersisted(t *testing.T) {
 // "zone,rack,host" makes "zone,rack" the domain; two stores sharing both are evicted together.
 func TestEvictSlowStoreMultiLevelMatch(t *testing.T) {
 	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/schedulers/transientRecoveryGap", "return(true)"))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/schedulers/transientRecoveryGap"))
-	}()
-
-	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1", "rack": "r1", "host": "h1"})
-	tc.AddLabelsStore(2, 0, map[string]string{"zone": "z1", "rack": "r1", "host": "h2"})
-	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z2", "rack": "r2", "host": "h3"})
-	tc.AddLabelsStore(4, 0, map[string]string{"zone": "z3", "rack": "r3", "host": "h4"})
-	tc.AddLeaderRegion(1, 1, 3, 4)
-	tc.AddLeaderRegion(2, 2, 3, 4)
-
-	es := createTestEvictSlowStoreScheduler(re, oc)
-	enableGroupEviction(re, tc, es, "rack", "zone", "rack", "host")
-	conf := es.(*evictSlowStoreScheduler).conf
-
-	setStoreSlowScore(tc, 1, 100)
-	setStoreSlowScore(tc, 2, 100)
+	tc, es := newGroupEvictionEnv(t, re, groupEvictionTestOptions{
+		racks:                []string{"r1", "r1", "r2", "r3"},
+		transientRecoveryGap: true,
+	})
+	conf := es.conf
 
 	es.Schedule(tc, false)
 	re.ElementsMatch([]uint64{1, 2}, conf.evictedStores())
@@ -1454,22 +1481,10 @@ func TestEvictSlowStoreMultiLevelMatch(t *testing.T) {
 // but different racks are NOT a single domain, so no group eviction.
 func TestEvictSlowStoreMultiLevelDiffer(t *testing.T) {
 	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-
-	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1", "rack": "r1", "host": "h1"})
-	tc.AddLabelsStore(2, 0, map[string]string{"zone": "z1", "rack": "r2", "host": "h2"})
-	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z2", "rack": "r3", "host": "h3"})
-	tc.AddLabelsStore(4, 0, map[string]string{"zone": "z3", "rack": "r4", "host": "h4"})
-	tc.AddLeaderRegion(1, 1, 3, 4)
-	tc.AddLeaderRegion(2, 2, 3, 4)
-
-	es := createTestEvictSlowStoreScheduler(re, oc)
-	enableGroupEviction(re, tc, es, "rack", "zone", "rack", "host")
-	conf := es.(*evictSlowStoreScheduler).conf
-
-	setStoreSlowScore(tc, 1, 100)
-	setStoreSlowScore(tc, 2, 100)
+	tc, es := newGroupEvictionEnv(t, re, groupEvictionTestOptions{
+		racks: []string{"r1", "r2", "r3", "r4"},
+	})
+	conf := es.conf
 
 	ops, _ := es.Schedule(tc, false)
 	re.Empty(ops)
@@ -1482,23 +1497,12 @@ func TestEvictSlowStoreMultiLevelDiffer(t *testing.T) {
 // prefix. Comparing only the isolation-level label would wrongly group them.
 func TestEvictSlowStoreSameIsolationValueDifferentPrefix(t *testing.T) {
 	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-
 	// Stores 1 and 2 both have rack=r1 but live in different zones.
-	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1", "rack": "r1", "host": "h1"})
-	tc.AddLabelsStore(2, 0, map[string]string{"zone": "z2", "rack": "r1", "host": "h2"})
-	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z3", "rack": "r2", "host": "h3"})
-	tc.AddLabelsStore(4, 0, map[string]string{"zone": "z4", "rack": "r3", "host": "h4"})
-	tc.AddLeaderRegion(1, 1, 3, 4)
-	tc.AddLeaderRegion(2, 2, 3, 4)
-
-	es := createTestEvictSlowStoreScheduler(re, oc)
-	enableGroupEviction(re, tc, es, "rack", "zone", "rack", "host")
-	conf := es.(*evictSlowStoreScheduler).conf
-
-	setStoreSlowScore(tc, 1, 100)
-	setStoreSlowScore(tc, 2, 100)
+	tc, es := newGroupEvictionEnv(t, re, groupEvictionTestOptions{
+		zones: []string{"z1", "z2", "z3", "z4"},
+		racks: []string{"r1", "r1", "r2", "r3"},
+	})
+	conf := es.conf
 
 	ops, _ := es.Schedule(tc, false)
 	re.Empty(ops)
@@ -1580,22 +1584,10 @@ func TestGroupIsolationLabels(t *testing.T) {
 // TestEvictSlowStoreMissingLabel: a slow store missing an isolation label is never grouped.
 func TestEvictSlowStoreMissingLabel(t *testing.T) {
 	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-
-	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1", "host": "h1"})
-	tc.AddLabelsStore(2, 0, map[string]string{"host": "h2"}) // no zone label
-	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z2", "host": "h3"})
-	tc.AddLabelsStore(4, 0, map[string]string{"zone": "z3", "host": "h4"})
-	tc.AddLeaderRegion(1, 1, 3, 4)
-	tc.AddLeaderRegion(2, 2, 3, 4)
-
-	es := createTestEvictSlowStoreScheduler(re, oc)
-	enableGroupEviction(re, tc, es, "zone", "zone", "host")
-	conf := es.(*evictSlowStoreScheduler).conf
-
-	setStoreSlowScore(tc, 1, 100)
-	setStoreSlowScore(tc, 2, 100)
+	tc, es := newGroupEvictionEnv(t, re, groupEvictionTestOptions{
+		zones: []string{"z1", "", "z2", "z3"},
+	})
+	conf := es.conf
 
 	ops, _ := es.Schedule(tc, false)
 	re.Empty(ops)
@@ -1606,22 +1598,12 @@ func TestEvictSlowStoreMissingLabel(t *testing.T) {
 // absorb a zone drain blocks group eviction.
 func TestEvictSlowStoreInsufficientHealthyZones(t *testing.T) {
 	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-
 	// Only z1 (slow) and z2 exist; draining z1 leaves a single healthy zone.
-	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1", "host": "h1"})
-	tc.AddLabelsStore(2, 0, map[string]string{"zone": "z1", "host": "h2"})
-	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z2", "host": "h3"})
-	tc.AddLeaderRegion(1, 1, 3)
-	tc.AddLeaderRegion(2, 2, 3)
-
-	es := createTestEvictSlowStoreScheduler(re, oc)
-	enableGroupEviction(re, tc, es, "zone", "zone", "host")
-	conf := es.(*evictSlowStoreScheduler).conf
-
-	setStoreSlowScore(tc, 1, 100)
-	setStoreSlowScore(tc, 2, 100)
+	tc, es := newGroupEvictionEnv(t, re, groupEvictionTestOptions{
+		zones:   []string{"z1", "z1", "z2"},
+		regions: []groupEvictionRegion{{1, 1, []uint64{3}}, {2, 2, []uint64{3}}},
+	})
+	conf := es.conf
 
 	ops, _ := es.Schedule(tc, false)
 	re.Empty(ops)
@@ -1666,28 +1648,15 @@ func TestEvictSlowStoreTiFlashNotAHealthyDomain(t *testing.T) {
 // stores are added, but a slow store appearing in another zone freezes expansion.
 func TestEvictSlowStoreReconcileAndFreeze(t *testing.T) {
 	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/schedulers/transientRecoveryGap", "return(true)"))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/schedulers/transientRecoveryGap"))
-	}()
+	tc, es := newGroupEvictionEnv(t, re, groupEvictionTestOptions{
+		zones:                []string{"z1", "z1", "z2", "z3", "z1"},
+		regions:              []groupEvictionRegion{{1, 1, []uint64{3, 4}}, {2, 2, []uint64{3, 4}}, {5, 5, []uint64{3, 4}}},
+		slowScores:           map[uint64]uint64{1: 100},
+		transientRecoveryGap: true,
+	})
+	conf := es.conf
 
-	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1", "host": "h1"})
-	tc.AddLabelsStore(2, 0, map[string]string{"zone": "z1", "host": "h2"})
-	tc.AddLabelsStore(5, 0, map[string]string{"zone": "z1", "host": "h5"})
-	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z2", "host": "h3"})
-	tc.AddLabelsStore(4, 0, map[string]string{"zone": "z3", "host": "h4"})
-	tc.AddLeaderRegion(1, 1, 3, 4)
-	tc.AddLeaderRegion(2, 2, 3, 4)
-	tc.AddLeaderRegion(5, 5, 3, 4)
-
-	es := createTestEvictSlowStoreScheduler(re, oc)
-	enableGroupEviction(re, tc, es, "zone", "zone", "host")
-	conf := es.(*evictSlowStoreScheduler).conf
-
-	// Step 1: only store 1 slow → single-store eviction.
-	setStoreSlowScore(tc, 1, 100)
+	// Step 1: only store 1 is slow, so it is evicted on its own.
 	es.Schedule(tc, false)
 	re.ElementsMatch([]uint64{1}, conf.evictedStores())
 
@@ -1708,26 +1677,11 @@ func TestEvictSlowStoreReconcileAndFreeze(t *testing.T) {
 // store has recovered.
 func TestEvictSlowStoreGroupRecovery(t *testing.T) {
 	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/schedulers/transientRecoveryGap", "return(true)"))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/schedulers/transientRecoveryGap"))
-	}()
+	tc, es := newGroupEvictionEnv(t, re, groupEvictionTestOptions{
+		transientRecoveryGap: true,
+	})
+	conf := es.conf
 
-	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1", "host": "h1"})
-	tc.AddLabelsStore(2, 0, map[string]string{"zone": "z1", "host": "h2"})
-	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z2", "host": "h3"})
-	tc.AddLabelsStore(4, 0, map[string]string{"zone": "z3", "host": "h4"})
-	tc.AddLeaderRegion(1, 1, 3, 4)
-	tc.AddLeaderRegion(2, 2, 3, 4)
-
-	es := createTestEvictSlowStoreScheduler(re, oc)
-	enableGroupEviction(re, tc, es, "zone", "zone", "host")
-	conf := es.(*evictSlowStoreScheduler).conf
-
-	setStoreSlowScore(tc, 1, 100)
-	setStoreSlowScore(tc, 2, 100)
 	es.Schedule(tc, false)
 	re.ElementsMatch([]uint64{1, 2}, conf.evictedStores())
 
@@ -1750,27 +1704,16 @@ func TestEvictSlowStoreGroupRecovery(t *testing.T) {
 // topology has too few healthy zones to absorb the whole zone being drained.
 func TestEvictSlowStoreReconcileInsufficientZones(t *testing.T) {
 	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/schedulers/transientRecoveryGap", "return(true)"))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/schedulers/transientRecoveryGap"))
-	}()
-
 	// Only two zones: z1 (slow) and z2. Draining all of z1 leaves a single healthy zone.
-	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1", "host": "h1"})
-	tc.AddLabelsStore(2, 0, map[string]string{"zone": "z1", "host": "h2"})
-	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z2", "host": "h3"})
-	tc.AddLeaderRegion(1, 1, 3)
-	tc.AddLeaderRegion(2, 2, 3)
+	tc, es := newGroupEvictionEnv(t, re, groupEvictionTestOptions{
+		zones:                []string{"z1", "z1", "z2"},
+		regions:              []groupEvictionRegion{{1, 1, []uint64{3}}, {2, 2, []uint64{3}}},
+		slowScores:           map[uint64]uint64{1: 100},
+		transientRecoveryGap: true,
+	})
+	conf := es.conf
 
-	es := createTestEvictSlowStoreScheduler(re, oc)
-	enableGroupEviction(re, tc, es, "zone", "zone", "host")
-	conf := es.(*evictSlowStoreScheduler).conf
-
-	// Store 1 slow → single-store path evicts it (no domain guard on single-store path,
-	// matching the pre-existing behavior).
-	setStoreSlowScore(tc, 1, 100)
+	// Store 1 is slow, so the single-store path evicts it without checking domains.
 	es.Schedule(tc, false)
 	re.ElementsMatch([]uint64{1}, conf.evictedStores())
 
@@ -1786,26 +1729,11 @@ func TestEvictSlowStoreReconcileInsufficientZones(t *testing.T) {
 // evicted is dropped from the group; the remaining stores keep draining.
 func TestEvictSlowStoreRemovedMidDrain(t *testing.T) {
 	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/schedulers/transientRecoveryGap", "return(true)"))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/schedulers/transientRecoveryGap"))
-	}()
+	tc, es := newGroupEvictionEnv(t, re, groupEvictionTestOptions{
+		transientRecoveryGap: true,
+	})
+	conf := es.conf
 
-	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1", "host": "h1"})
-	tc.AddLabelsStore(2, 0, map[string]string{"zone": "z1", "host": "h2"})
-	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z2", "host": "h3"})
-	tc.AddLabelsStore(4, 0, map[string]string{"zone": "z3", "host": "h4"})
-	tc.AddLeaderRegion(1, 1, 3, 4)
-	tc.AddLeaderRegion(2, 2, 3, 4)
-
-	es := createTestEvictSlowStoreScheduler(re, oc)
-	enableGroupEviction(re, tc, es, "zone", "zone", "host")
-	conf := es.(*evictSlowStoreScheduler).conf
-
-	setStoreSlowScore(tc, 1, 100)
-	setStoreSlowScore(tc, 2, 100)
 	es.Schedule(tc, false)
 	re.ElementsMatch([]uint64{1, 2}, conf.evictedStores())
 
@@ -1825,26 +1753,11 @@ func TestEvictSlowStoreRemovedMidDrain(t *testing.T) {
 // store, so a single recovery fully clears the slow-evicted state.
 func TestEvictSlowStoreGroupIdempotent(t *testing.T) {
 	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/schedulers/transientRecoveryGap", "return(true)"))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/schedulers/transientRecoveryGap"))
-	}()
+	tc, es := newGroupEvictionEnv(t, re, groupEvictionTestOptions{
+		transientRecoveryGap: true,
+	})
+	conf := es.conf
 
-	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1", "host": "h1"})
-	tc.AddLabelsStore(2, 0, map[string]string{"zone": "z1", "host": "h2"})
-	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z2", "host": "h3"})
-	tc.AddLabelsStore(4, 0, map[string]string{"zone": "z3", "host": "h4"})
-	tc.AddLeaderRegion(1, 1, 3, 4)
-	tc.AddLeaderRegion(2, 2, 3, 4)
-
-	es := createTestEvictSlowStoreScheduler(re, oc)
-	enableGroupEviction(re, tc, es, "zone", "zone", "host")
-	conf := es.(*evictSlowStoreScheduler).conf
-
-	setStoreSlowScore(tc, 1, 100)
-	setStoreSlowScore(tc, 2, 100)
 	es.Schedule(tc, false)
 	re.ElementsMatch([]uint64{1, 2}, conf.evictedStores())
 
@@ -2085,24 +1998,12 @@ func requireSlowMarkCleared(re *require.Assertions, tc *mockcluster.Cluster, ids
 // group is not released early because the recovery clock restarts.
 func TestEvictSlowStoreExpandsDuringRecoveryWindow(t *testing.T) {
 	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
+	tc, es := newGroupEvictionEnv(t, re, groupEvictionTestOptions{
+		zones:   []string{"z1", "z1", "z1", "z2", "z3"},
+		regions: []groupEvictionRegion{{1, 1, []uint64{4, 5}}, {2, 2, []uint64{4, 5}}, {3, 3, []uint64{4, 5}}},
+	})
+	conf := es.conf
 
-	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1", "host": "h1"})
-	tc.AddLabelsStore(2, 0, map[string]string{"zone": "z1", "host": "h2"})
-	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z1", "host": "h3"})
-	tc.AddLabelsStore(4, 0, map[string]string{"zone": "z2", "host": "h4"})
-	tc.AddLabelsStore(5, 0, map[string]string{"zone": "z3", "host": "h5"})
-	for id := uint64(1); id <= 3; id++ {
-		tc.AddLeaderRegion(id, id, 4, 5)
-	}
-
-	es := createTestEvictSlowStoreScheduler(re, oc)
-	enableGroupEviction(re, tc, es, "zone", "zone", "host")
-	conf := es.(*evictSlowStoreScheduler).conf
-
-	setStoreSlowScore(tc, 1, 100)
-	setStoreSlowScore(tc, 2, 100)
 	es.Schedule(tc, false)
 	re.ElementsMatch([]uint64{1, 2}, conf.evictedStores())
 
@@ -2201,24 +2102,12 @@ func backdateRecoveryClock(conf *evictSlowStoreSchedulerConfig) {
 // the group being released at once.
 func TestEvictSlowStoreRecoveryWindowRestartsAfterGroupAdd(t *testing.T) {
 	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
+	tc, es := newGroupEvictionEnv(t, re, groupEvictionTestOptions{
+		zones:   []string{"z1", "z1", "z1", "z2", "z3"},
+		regions: []groupEvictionRegion{{1, 1, []uint64{4, 5}}, {2, 2, []uint64{4, 5}}, {3, 3, []uint64{4, 5}}},
+	})
+	conf := es.conf
 
-	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1", "host": "h1"})
-	tc.AddLabelsStore(2, 0, map[string]string{"zone": "z1", "host": "h2"})
-	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z1", "host": "h3"})
-	tc.AddLabelsStore(4, 0, map[string]string{"zone": "z2", "host": "h4"})
-	tc.AddLabelsStore(5, 0, map[string]string{"zone": "z3", "host": "h5"})
-	for id := uint64(1); id <= 3; id++ {
-		tc.AddLeaderRegion(id, id, 4, 5)
-	}
-
-	es := createTestEvictSlowStoreScheduler(re, oc)
-	enableGroupEviction(re, tc, es, "zone", "zone", "host")
-	conf := es.(*evictSlowStoreScheduler).conf
-
-	setStoreSlowScore(tc, 1, 100)
-	setStoreSlowScore(tc, 2, 100)
 	es.Schedule(tc, false)
 	re.ElementsMatch([]uint64{1, 2}, conf.evictedStores())
 
@@ -2281,20 +2170,7 @@ func TestEvictSlowStoreRecoveryWindowRestartsAfterReEvict(t *testing.T) {
 // domain whose only store was just paused would still admit a group drain.
 func TestEvictSlowStoreHealthyDomainsUseLiveStores(t *testing.T) {
 	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
-
-	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1", "host": "h1"})
-	tc.AddLabelsStore(2, 0, map[string]string{"zone": "z1", "host": "h2"})
-	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z2", "host": "h3"})
-	tc.AddLabelsStore(4, 0, map[string]string{"zone": "z3", "host": "h4"})
-	tc.AddLeaderRegion(1, 1, 3, 4)
-	tc.AddLeaderRegion(2, 2, 3, 4)
-
-	es := createTestEvictSlowStoreScheduler(re, oc).(*evictSlowStoreScheduler)
-	enableGroupEviction(re, tc, es, "zone", "zone", "host")
-	setStoreSlowScore(tc, 1, 100)
-	setStoreSlowScore(tc, 2, 100)
+	tc, es := newGroupEvictionEnv(t, re, groupEvictionTestOptions{})
 
 	// The snapshot is taken first; store 4, the only store in z3, is then paused as network
 	// detection would do earlier in the same Schedule call. Only z2 can take leaders.
@@ -2395,19 +2271,10 @@ func TestEvictSlowStoreHealthyDomainsMatchVoterRule(t *testing.T) {
 // Schedule call is already marked and must not be added to the disk group again.
 func TestEvictSlowStoreExpansionSeesLiveMarks(t *testing.T) {
 	re := require.New(t)
-	cancel, _, tc, oc := prepareSchedulersTest()
-	defer cancel()
+	tc, es := newGroupEvictionEnv(t, re, groupEvictionTestOptions{
+		slowScores: map[uint64]uint64{1: 100},
+	})
 
-	tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1", "host": "h1"})
-	tc.AddLabelsStore(2, 0, map[string]string{"zone": "z1", "host": "h2"})
-	tc.AddLabelsStore(3, 0, map[string]string{"zone": "z2", "host": "h3"})
-	tc.AddLabelsStore(4, 0, map[string]string{"zone": "z3", "host": "h4"})
-	tc.AddLeaderRegion(1, 1, 3, 4)
-	tc.AddLeaderRegion(2, 2, 3, 4)
-
-	es := createTestEvictSlowStoreScheduler(re, oc).(*evictSlowStoreScheduler)
-	enableGroupEviction(re, tc, es, "zone", "zone", "host")
-	setStoreSlowScore(tc, 1, 100)
 	es.scheduleDiskSlowStore(tc)
 	re.Equal([]uint64{1}, es.conf.evictedStores())
 
