@@ -95,7 +95,7 @@ func (c *Cli) GetRegion(ctx context.Context, key []byte, opts ...opt.GetRegionOp
 
 // GetRegionWithOp gets a region using pre-resolved options.
 func (c *Cli) GetRegionWithOp(ctx context.Context, key []byte, op opt.GetRegionOp) (*Region, error) {
-	if !c.available() {
+	if !c.canRoute(op) {
 		return nil, errQueryRegionUnimplemented
 	}
 	req := c.newRequest(ctx, op)
@@ -118,7 +118,7 @@ func (c *Cli) GetPrevRegion(ctx context.Context, key []byte, opts ...opt.GetRegi
 
 // GetPrevRegionWithOp gets the previous region using pre-resolved options.
 func (c *Cli) GetPrevRegionWithOp(ctx context.Context, key []byte, op opt.GetRegionOp) (*Region, error) {
-	if !c.available() {
+	if !c.canRoute(op) {
 		return nil, errQueryRegionUnimplemented
 	}
 	req := c.newRequest(ctx, op)
@@ -141,7 +141,7 @@ func (c *Cli) GetRegionByID(ctx context.Context, regionID uint64, opts ...opt.Ge
 
 // GetRegionByIDWithOp gets a region by ID using pre-resolved options.
 func (c *Cli) GetRegionByIDWithOp(ctx context.Context, regionID uint64, op opt.GetRegionOp) (*Region, error) {
-	if !c.available() {
+	if !c.canRoute(op) {
 		return nil, errQueryRegionUnimplemented
 	}
 	req := c.newRequest(ctx, op)
