@@ -49,8 +49,6 @@ var (
 	AlreadyExist CancelReasonType = "already exist"
 	// AdminStop is the cancel reason when the operator is stopped by admin.
 	AdminStop CancelReasonType = "admin stop"
-	// NotPrepared is the cancel reason when automatic scheduling is not ready.
-	NotPrepared CancelReasonType = "not prepared"
 	// NotInRunningState is the cancel reason when the operator is not in running state.
 	NotInRunningState CancelReasonType = "not in running state"
 	// Timeout is the cancel reason when the operator is timeout.
@@ -316,11 +314,6 @@ func (o *Operator) RunningTime() time.Duration {
 		return time.Since(o.GetStartTime())
 	}
 	return 0
-}
-
-// ExecutionTime returns running time excluding automatic scheduling pauses.
-func (o *Operator) ExecutionTime() time.Duration {
-	return o.status.runningTime()
 }
 
 // IsEnd checks if the operator is at and end status.

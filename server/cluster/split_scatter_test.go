@@ -39,15 +39,12 @@ import (
 	"github.com/tikv/pd/pkg/cache"
 	"github.com/tikv/pd/pkg/codec"
 	"github.com/tikv/pd/pkg/core"
-	coreconstant "github.com/tikv/pd/pkg/core/constant"
 	mcsserver "github.com/tikv/pd/pkg/mcs/scheduling/server"
 	mcsconfig "github.com/tikv/pd/pkg/mcs/scheduling/server/config"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/member"
 	"github.com/tikv/pd/pkg/mock/mockid"
 	sc "github.com/tikv/pd/pkg/schedule/config"
-	sche "github.com/tikv/pd/pkg/schedule/core"
-	"github.com/tikv/pd/pkg/schedule/handler"
 	"github.com/tikv/pd/pkg/schedule/hbstream"
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/schedule/operator"
@@ -56,113 +53,6 @@ import (
 	"github.com/tikv/pd/pkg/unsaferecovery"
 	"github.com/tikv/pd/pkg/utils/testutil"
 )
-
-type adminOperatorTestServer struct{ *RaftCluster }
-
-func (s adminOperatorTestServer) GetCluster() sche.SchedulerCluster { return s.RaftCluster }
-
-func TestAdminOperatorProgressDuringCacheRecollection(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		re := require.New(t)
-		cluster, _ := newSplitScatterTestCluster(t)
-		co := cluster.GetCoordinator()
-		region := cluster.GetRegion(100)
-		other := newSplitScatterRegion(101, []byte("m"), nil, 0)
-		re.NoError(cluster.putRegion(other))
-		automatic := operator.NewTestOperator(other.GetID(), other.GetRegionEpoch(), operator.OpLeader,
-			operator.TransferLeader{FromStore: 1, ToStore: 2})
-		re.True(co.GetOperatorController().AddOperator(automatic))
-		streams := co.GetHeartbeatStreams()
-		re.NotNil(streams.PopMsg())
-		cluster.ResetRegionCache()
-		re.NoError(cluster.HandleRegionHeartbeat(region))
-		cluster.UpdateAllStoreStatus()
-		re.False(co.ShouldRun())
-		h := handler.NewHandler(adminOperatorTestServer{cluster})
-		status, _, err := h.HandleOperatorCreation(map[string]any{"name": "transfer-peer",
-			"region_id": float64(region.GetID()), "from_store_id": float64(2), "to_store_id": float64(4)})
-		re.NoError(err)
-		re.Equal(200, status)
-		op := co.GetOperatorController().GetOperator(region.GetID())
-		re.NotNil(op)
-		add, ok := op.Step(0).(operator.AddLearner)
-		re.True(ok)
-		re.NotNil(streams.PopMsg())
-		time.Sleep(6 * time.Second)
-		co.GetOperatorController().PushOperators(co.RecordOpStepWithTTL)
-		re.NotNil(streams.PopMsg(), "manual notifier retries must pass a paused automatic operator")
-		re.Same(automatic, co.GetOperatorController().GetOperator(other.GetID()),
-			"an unrecollected automatic Region must not cancel its operator")
-		re.Nil(streams.PopMsg())
-		updated := region.Clone(core.WithAddPeer(&metapb.Peer{Id: add.PeerID, StoreId: add.ToStore,
-			Role: metapb.PeerRole_Learner}), core.WithIncConfVer(), core.SetSource(core.Heartbeat))
-		re.NoError(cluster.HandleRegionHeartbeat(updated))
-		message, ok := streams.PopMsg().(*pdpb.RegionHeartbeatResponse)
-		re.True(ok)
-		re.NotNil(message.GetChangePeer(), "the admitted manual operation must advance immediately")
-		re.Equal(add.PeerID, message.GetChangePeer().GetPeer().GetId())
-		re.Equal(metapb.PeerRole_Voter, message.GetChangePeer().GetPeer().GetRole())
-		re.False(co.GetPrepareChecker().IsPrepared())
-	})
-}
-
-func TestBulkSplitProgressDuringCacheRecollection(t *testing.T) {
-	for _, prepared := range []bool{true, false} {
-		t.Run(fmt.Sprintf("prepared_%t", prepared), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				re := require.New(t)
-				cluster, _ := newSplitScatterTestCluster(t)
-				co := cluster.GetCoordinator()
-				region := cluster.GetRegion(100)
-				if !prepared {
-					cluster.ResetRegionCache()
-					re.NoError(cluster.HandleRegionHeartbeat(region))
-					cluster.UpdateAllStoreStatus()
-					re.False(co.ShouldRun())
-				}
-				ctx, cancel := context.WithCancel(t.Context())
-				done := make(chan struct{})
-				type splitResult struct {
-					response *handler.SplitRegionsResponse
-					err      error
-				}
-				results := make(chan splitResult, 1)
-				defer func() {
-					cancel()
-					<-done
-				}()
-				go func() {
-					defer close(done)
-					h := handler.NewHandler(adminOperatorTestServer{cluster})
-					response, err := h.SplitRegions(ctx, []string{"67"}, 0)
-					results <- splitResult{response, err}
-				}()
-				synctest.Wait()
-				op := co.GetOperatorController().GetOperator(region.GetID())
-				re.NotNil(op, "the bulk split API must admit a recollected target Region")
-				re.Equal(coreconstant.Medium, op.GetPriorityLevel(), "bulk splitting must retain its original priority")
-				re.NotZero(op.Kind() & operator.OpSplit)
-				streams := co.GetHeartbeatStreams()
-				message, ok := streams.PopMsg().(*pdpb.RegionHeartbeatResponse)
-				re.True(ok)
-				re.Equal(pdpb.CheckPolicy_USEKEY, message.GetSplitRegion().GetPolicy())
-				re.Equal([][]byte{[]byte("g")}, message.GetSplitRegion().GetKeys())
-				time.Sleep(6 * time.Second)
-				co.GetOperatorController().PushOperators(co.RecordOpStepWithTTL)
-				re.NotNil(streams.PopMsg(), "a lost bulk split command must be retried")
-				co.GetOperatorController().Dispatch(region, operator.DispatchFromHeartBeat, co.RecordOpStepWithTTL)
-				re.NotNil(streams.PopMsg(), "a heartbeat must also retry the manual split")
-				re.NoError(cluster.HandleRegionHeartbeat(region.Clone(core.WithEndKey([]byte("g")), core.WithIncVersion())))
-				re.NoError(cluster.HandleRegionHeartbeat(newSplitScatterRegion(102, []byte("g"), []byte("m"), 0)))
-				result := <-results
-				re.NoError(result.err)
-				re.Equal(100, result.response.ProcessedPercentage)
-				re.Contains(result.response.NewRegionsID, uint64(102))
-				re.Equal(prepared, co.GetPrepareChecker().IsPrepared())
-			})
-		})
-	}
-}
 
 type rejectedSplitIDAllocator struct {
 	*mockid.IDAllocator
@@ -686,7 +576,7 @@ func TestResetPreparedWaitsForRemovingStoreRegions(t *testing.T) {
 	re.True(cluster.GetCoordinator().ShouldRun())
 }
 
-func TestResetPreparedPausesExistingOperatorHeartbeatDispatch(t *testing.T) {
+func TestResetPreparedPreservesExistingHeartbeatDispatch(t *testing.T) {
 	re := require.New(t)
 	cluster, _ := newSplitScatterTestCluster(t)
 	region := cluster.GetRegion(100)
@@ -700,59 +590,8 @@ func TestResetPreparedPausesExistingOperatorHeartbeatDispatch(t *testing.T) {
 
 	re.NoError(cluster.HandleRegionHeartbeat(region))
 	re.False(coordinator.GetPrepareChecker().IsPrepared())
-	re.Nil(streams.PopMsg())
+	re.NotNil(streams.PopMsg(), "cache recollection must not freeze an existing operator")
 	re.Same(op, cluster.GetOperatorController().GetOperator(region.GetID()))
-
-	cluster.SetPrepared()
-	re.NoError(cluster.HandleRegionHeartbeat(region))
-	re.NotNil(streams.PopMsg())
-}
-
-func TestResetPreparedRevalidatesRetainedOperators(t *testing.T) {
-	for _, changed := range []bool{false, true} {
-		t.Run(fmt.Sprintf("metadata_changed_%t", changed), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				re := require.New(t)
-				cluster, _ := newSplitScatterTestCluster(t)
-				region := newSplitScatterRegion(100, nil, nil, 0)
-				re.NoError(cluster.HandleRegionHeartbeat(region))
-				coordinator := cluster.GetCoordinator()
-				streams := coordinator.GetHeartbeatStreams()
-				op := operator.NewTestOperator(region.GetID(), region.GetRegionEpoch(), operator.OpReplica,
-					operator.RemovePeer{FromStore: 2, PeerID: region.GetStorePeer(2).GetId()})
-				re.True(cluster.GetOperatorController().AddOperator(op))
-				re.NotNil(streams.PopMsg())
-
-				cluster.ResetRegionCache()
-				synctest.Sleep(6 * time.Second)
-				coordinator.GetOperatorController().PushOperators(coordinator.RecordOpStepWithTTL)
-				re.Same(op, cluster.GetOperatorController().GetOperator(region.GetID()))
-				re.Nil(streams.PopMsg())
-
-				if changed {
-					region = region.Clone(core.WithIncConfVer(),
-						core.WithRole(region.GetStorePeer(3).GetId(), metapb.PeerRole_Learner),
-						core.SetSource(core.Heartbeat))
-				}
-				re.NoError(cluster.HandleRegionHeartbeat(region))
-				re.Nil(streams.PopMsg())
-				cluster.UpdateAllStoreStatus()
-				re.True(coordinator.ShouldRun())
-				coordinator.GetOperatorController().PushOperators(coordinator.RecordOpStepWithTTL)
-				if changed {
-					re.Nil(streams.PopMsg(), "an unrelated confver change must cancel the retained command")
-					re.Nil(cluster.GetOperatorController().GetOperator(region.GetID()))
-					re.Equal(operator.CANCELED, op.Status())
-					return
-				}
-				message, ok := streams.PopMsg().(*pdpb.RegionHeartbeatResponse)
-				re.True(ok)
-				re.NotNil(message.GetChangePeer())
-				re.Equal(region.GetStorePeer(2), message.GetChangePeer().GetPeer())
-				re.Same(op, cluster.GetOperatorController().GetOperator(region.GetID()))
-			})
-		})
-	}
 }
 
 func TestHandleAskBatchSplitSchedulesSplitScatterInPatrol(t *testing.T) {

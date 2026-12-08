@@ -33,19 +33,15 @@ import (
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
-	"github.com/tikv/pd/pkg/schedule/affinity"
-	"github.com/tikv/pd/pkg/schedule/config"
 	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/hbstream"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/schedulers"
 	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/storage"
-	"github.com/tikv/pd/pkg/utils/keyutil"
-	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 )
 
-func TestPushOperatorsWaitsForPreparation(t *testing.T) {
+func TestExistingOperatorsContinueDuringPreparation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		re := require.New(t)
 		cluster := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
@@ -54,191 +50,27 @@ func TestPushOperatorsWaitsForPreparation(t *testing.T) {
 		region := cluster.AddLeaderRegion(1, 1, 2)
 		streams := hbstream.NewTestHeartbeatStreams(t.Context(), cluster, false)
 		defer streams.Close()
-		coordinator := NewCoordinator(t.Context(), cluster, streams)
-		defer coordinator.Stop()
-		coordinator.GetPrepareChecker().SetPrepared()
+		co := NewCoordinator(t.Context(), cluster, streams)
+		defer co.Stop()
+		checker, oc := co.GetPrepareChecker(), co.GetOperatorController()
+		checker.SetPrepared()
 		op := operator.NewTestOperator(region.GetID(), region.GetRegionEpoch(), operator.OpLeader,
 			operator.TransferLeader{FromStore: 1, ToStore: 2})
-		re.True(coordinator.GetOperatorController().AddOperator(op))
+		op.LimitTimeout(4 * time.Second)
+		re.True(oc.AddOperator(op))
 		re.NotNil(streams.PopMsg())
 
-		coordinator.GetPrepareChecker().ResetPreparedAndRun(cluster.ResetRegionCache)
-		// Make the existing operator eligible for its next periodic push.
+		checker.ResetPreparedAndRun(cluster.ResetRegionCache)
+		cluster.PutRegion(region)
+		re.False(oc.RunIfPrepared(func() { t.Error("a new scheduling decision ran during preparation") }))
+		oc.Dispatch(region, operator.DispatchFromHeartBeat, co.RecordOpStepWithTTL)
+		re.NotNil(streams.PopMsg(), "existing heartbeat dispatch retains master's behavior")
 		time.Sleep(3 * time.Second)
-		coordinator.GetOperatorController().PushOperators(coordinator.RecordOpStepWithTTL)
-		re.Same(op, coordinator.GetOperatorController().GetOperator(region.GetID()))
-		re.Nil(streams.PopMsg())
-		cluster.PutRegion(region)
-		coordinator.GetOperatorController().PushOperators(coordinator.RecordOpStepWithTTL)
-		re.Nil(streams.PopMsg())
-
-		coordinator.GetPrepareChecker().SetPrepared()
-		coordinator.GetOperatorController().PushOperators(coordinator.RecordOpStepWithTTL)
-		re.NotNil(streams.PopMsg(), "a due operator must resume after preparation")
-	})
-}
-
-func TestOperatorAdmissionDuringPreparation(t *testing.T) {
-	for _, waiting := range []bool{false, true} {
-		t.Run(fmt.Sprintf("waiting_%t", waiting), func(t *testing.T) {
-			re := require.New(t)
-			cluster := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
-			cluster.AddLeaderStore(1, 0)
-			cluster.AddLeaderStore(2, 0)
-			region := cluster.AddLeaderRegion(1, 1, 2)
-			streams := hbstream.NewTestHeartbeatStreams(t.Context(), cluster, false)
-			defer streams.Close()
-			co := NewCoordinator(t.Context(), cluster, streams)
-			defer co.Stop()
-			oc := co.GetOperatorController()
-			add := func(op *operator.Operator) bool {
-				if waiting {
-					return oc.AddWaitingOperator(op) == 1
-				}
-				return oc.AddOperator(op)
-			}
-			for _, kind := range []operator.OpKind{operator.OpLeader, operator.OpAdmin} {
-				op := operator.NewTestOperator(region.GetID(), region.GetRegionEpoch(), kind,
-					operator.TransferLeader{FromStore: 1, ToStore: 2})
-				re.Equal(kind == operator.OpAdmin, add(op))
-				if kind == operator.OpAdmin {
-					re.NotNil(streams.PopMsg())
-					re.Same(op, oc.GetOperator(region.GetID()))
-				} else {
-					re.Nil(streams.PopMsg())
-					re.Nil(oc.GetOperator(region.GetID()))
-					re.False(op.HasStarted())
-				}
-			}
-		})
-	}
-}
-
-func TestOperatorTimeoutExcludesPreparation(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		re := require.New(t)
-		cluster := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
-		cluster.AddLeaderStore(1, 0)
-		cluster.AddLeaderStore(2, 0)
-		region := cluster.AddLeaderRegion(1, 1, 2)
-		streams := hbstream.NewTestHeartbeatStreams(t.Context(), cluster, false)
-		defer streams.Close()
-		co := NewCoordinator(t.Context(), cluster, streams)
-		defer co.Stop()
-		prepared := co.GetPrepareChecker()
-		prepared.SetPrepared()
-		op := operator.NewTestOperator(region.GetID(), region.GetRegionEpoch(), operator.OpLeader,
-			operator.TransferLeader{FromStore: 1, ToStore: 2})
-		op.LimitTimeout(3 * time.Second)
-		re.True(co.GetOperatorController().AddOperator(op))
-		started := op.GetStartTime()
-		re.NotNil(streams.PopMsg())
-		for range 2 {
-			time.Sleep(time.Second)
-			elapsed := op.RunningTime()
-			prepared.ResetPrepared()
-			time.Sleep(time.Minute)
-			re.Equal(elapsed+time.Minute, op.RunningTime(), "wall-time diagnostics still include the pause")
-			re.False(op.CheckTimeout())
-			re.Equal(started, op.GetStartTime(), "status timestamps retain their wall time")
-			prepared.SetPrepared()
-			prepared.SetPrepared()
-			co.GetOperatorController().PushOperators(co.RecordOpStepWithTTL)
-			re.NotNil(streams.PopMsg(), "a due operator can retry immediately after preparation")
-		}
+		oc.PushOperators(co.RecordOpStepWithTTL)
+		re.NotNil(streams.PopMsg(), "existing notifier retries retain master's behavior")
 		time.Sleep(time.Second)
-		re.Equal(2*time.Minute+3*time.Second, op.RunningTime())
-		re.True(op.CheckTimeout(), "the active execution timeout remains bounded")
-	})
-}
-
-func TestAffinitySplitResumesAfterCacheRecollection(t *testing.T) {
-	if kerneltype.IsNextGen() {
-		t.Skip("affinity pre-splitting is only used in Classic")
-	}
-	synctest.Test(t, func(t *testing.T) {
-		re := require.New(t)
-		cluster := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
-		cluster.SetAffinityScheduleLimit(4)
-		cluster.SetEnableUseJointConsensus(false)
-		cluster.SetMaxMergeRegionSize(0)
-		cluster.SetMaxAffinityMergeRegionSize(0)
-		for id := uint64(1); id <= 5; id++ {
-			cluster.AddRegionStore(id, 10)
-			cluster.SetStoreUp(id)
-		}
-		storeConfig := &config.StoreConfig{RegionMaxSize: "24MiB", RegionSplitSize: "16MiB", RegionSplitKeys: 160000}
-		storeConfig.Adjust()
-		cluster.SetStoreConfig(storeConfig)
-		region := cluster.AddLeaderRegion(1, 1, 2, 3).Clone(
-			core.WithStartKey([]byte("a")), core.WithEndKey([]byte("z")),
-			core.WithReplacePeerStore(3, 4), core.SetApproximateSize(64), core.SetSource(core.Heartbeat))
-		cluster.PutRegion(region)
-		manager := cluster.GetAffinityManager()
-		re.NoError(manager.CreateAffinityGroups([]affinity.GroupKeyRanges{{GroupID: "split",
-			KeyRanges: []keyutil.KeyRange{{StartKey: []byte("a"), EndKey: []byte("z")}},
-		}}))
-		_, err := manager.UpdateAffinityGroupPeers("split", 1, []uint64{1, 2, 3})
-		re.NoError(err)
-		streams := hbstream.NewTestHeartbeatStreams(t.Context(), cluster, false)
-		defer streams.Close()
-		co := NewCoordinator(t.Context(), cluster, streams)
-		defer co.Stop()
-		co.GetPrepareChecker().SetPrepared()
-		advance := func(duration time.Duration) {
-			for duration > 0 {
-				interval := min(duration, 5*time.Second)
-				time.Sleep(interval)
-				for _, store := range cluster.GetStores() {
-					cluster.SetStoreLastHeartbeatInterval(store.GetID(), 0)
-				}
-				duration -= interval
-			}
-		}
-		advance(2 * time.Minute)
-		ops := co.GetCheckerController().CheckRegion(region)
-		re.Len(ops, 1)
-		split := ops[0]
-		re.Equal("affinity-split-region", split.Desc())
-		re.Equal(1, co.GetOperatorController().AddWaitingOperator(split))
-		re.NotNil(streams.PopMsg(), "simulate the first SCAN being lost")
-		co.GetPrepareChecker().ResetPreparedAndRun(cluster.ResetRegionCache)
-		cluster.PutRegion(region)
-		cluster.UpdateAllStoreStatus()
-		advance(35 * time.Second)
-		re.False(co.ShouldRun(), "the remaining key ranges have not reported")
-		co.GetOperatorController().Dispatch(region, operator.DispatchFromHeartBeat, co.RecordOpStepWithTTL)
-		co.GetOperatorController().PushOperators(co.RecordOpStepWithTTL)
-		re.Nil(streams.PopMsg())
-		re.False(split.CheckTimeout())
-		for _, bounds := range []struct {
-			id         uint64
-			start, end []byte
-		}{
-			{2, nil, []byte("a")}, {3, []byte("z"), nil},
-		} {
-			peers := []*metapb.Peer{{Id: bounds.id*10 + 1, StoreId: 1},
-				{Id: bounds.id*10 + 2, StoreId: 2}, {Id: bounds.id*10 + 4, StoreId: 4}}
-			cluster.PutRegion(core.NewRegionInfo(&metapb.Region{Id: bounds.id, StartKey: bounds.start,
-				EndKey: bounds.end, Peers: peers}, peers[0], core.SetSource(core.Heartbeat)))
-		}
-		cluster.UpdateAllStoreStatus()
-		re.True(co.ShouldRun())
-		co.GetOperatorController().PushOperators(co.RecordOpStepWithTTL)
-		re.NotNil(streams.PopMsg(), "retry the SCAN after recollection instead of timing it out")
-		re.Equal(operator.STARTED, split.Status())
-		re.Empty(co.GetCheckerController().CheckRegion(region))
-		advance(29 * time.Second)
-		co.GetOperatorController().PushOperators(co.RecordOpStepWithTTL)
-		re.Equal(operator.STARTED, split.Status())
-		re.NotNil(streams.PopMsg())
-		advance(time.Second)
-		co.GetOperatorController().PushOperators(co.RecordOpStepWithTTL)
-		re.Equal(operator.TIMEOUT, split.Status())
-		re.Nil(streams.PopMsg())
-		ops = co.GetCheckerController().CheckRegion(region)
-		re.Len(ops, 1)
-		re.Equal("affinity-move-region", ops[0].Desc(), "fallback remains available after 30 active seconds")
+		re.True(op.CheckTimeout(), "preparation must not extend the existing execution timeout")
+		re.False(checker.IsPrepared())
 	})
 }
 
@@ -545,7 +377,7 @@ func TestRunIfPreparedDoesNotWaitForReset(t *testing.T) {
 	case ran := <-result:
 		require.False(t, ran)
 	case <-time.After(time.Second):
-		t.Fatal("dispatch waited for the cache reset")
+		t.Fatal("scheduling decision waited for the cache reset")
 	}
 }
 
@@ -602,142 +434,82 @@ func TestResetPreparedAndRunFencesPrepareCheck(t *testing.T) {
 }
 
 func TestResetPreparedClearsStorePreparation(t *testing.T) {
-	for _, collected := range []int{9, 10} {
-		t.Run(fmt.Sprintf("%d regions collected", collected), func(t *testing.T) {
-			re := require.New(t)
-			cluster := core.NewBasicCluster()
-			cluster.PutStore(core.NewStoreInfo(
-				&metapb.Store{Id: 1, NodeState: metapb.NodeState_Serving},
-				core.SetStoreStats(&pdpb.StoreStats{RegionCount: 10}),
-			))
-			regions := make([]*core.RegionInfo, 0, 10)
-			for i := range 10 {
-				start, end := []byte{byte(i)}, []byte{byte(i + 1)}
-				if i == 0 {
-					start = nil
-				}
-				if i == 9 {
-					end = nil
-				}
-				region := core.NewTestRegionInfo(uint64(i+1), 1, start, end, core.SetSource(core.Heartbeat))
-				regions = append(regions, region)
-				if i < collected {
-					cluster.PutRegion(region)
-				}
-			}
-			cluster.UpdateAllStoreStatus()
-			checker := newPrepareChecker(func() (int, error) { return 10, nil })
-			re.Equal(collected == 10, checker.check(cluster))
-			re.True(checker.AreStoresPrepared())
-
-			checker.ResetPreparedAndRun(cluster.ResetRegionCache)
-			re.False(checker.IsPrepared())
-			re.False(checker.AreStoresPrepared())
-			re.False(checker.check(cluster))
-			re.False(checker.AreStoresPrepared())
-
-			for _, region := range regions {
-				cluster.PutRegion(region)
-			}
-			cluster.UpdateAllStoreStatus()
-			re.True(checker.check(cluster))
-			re.True(checker.AreStoresPrepared())
-		})
-	}
-}
-
-func TestStorePreparationPreservesStoreStates(t *testing.T) {
-	for _, state := range []metapb.NodeState{
-		metapb.NodeState_Preparing,
-		metapb.NodeState_Serving,
-		metapb.NodeState_Removing,
-		metapb.NodeState_Removed,
-	} {
-		t.Run(state.String(), func(t *testing.T) {
-			re := require.New(t)
-			cluster := core.NewBasicCluster()
-			cluster.PutStore(core.NewStoreInfo(
-				&metapb.Store{Id: 1, NodeState: metapb.NodeState_Serving},
-				core.SetStoreStats(&pdpb.StoreStats{RegionCount: 9}),
-			))
-			cluster.PutStore(core.NewStoreInfo(
-				&metapb.Store{Id: 2, NodeState: state},
-				core.SetStoreStats(&pdpb.StoreStats{RegionCount: 1}),
-			))
-			regions := make([]*core.RegionInfo, 0, 10)
-			for i := range 10 {
-				storeID := uint64(1)
-				if i == 9 {
-					storeID = 2
-				}
-				regions = append(regions, core.NewTestRegionInfo(
-					uint64(i+1), storeID, []byte{byte(i)}, []byte{byte(i + 1)}, core.SetSource(core.Heartbeat),
-				))
-			}
-			checker := newPrepareChecker(func() (int, error) { return 10, nil })
-			for range 2 {
-				for _, region := range regions[:9] {
-					cluster.PutRegion(region)
-				}
-				cluster.UpdateAllStoreStatus()
-				re.False(checker.check(cluster))
-				re.Equal(state == metapb.NodeState_Removing || state == metapb.NodeState_Removed, checker.AreStoresPrepared())
-				checker.ResetPreparedAndRun(cluster.ResetRegionCache)
-				re.False(checker.AreStoresPrepared())
-			}
-		})
-	}
-}
-
-func TestResetPreparedWithStaleStoreReport(t *testing.T) {
-	for _, state := range []metapb.NodeState{
-		metapb.NodeState_Preparing,
-		metapb.NodeState_Serving,
-		metapb.NodeState_Removing,
-	} {
-		for _, disconnected := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s_disconnected_%t", state, disconnected), func(t *testing.T) {
+	for _, state := range []metapb.NodeState{metapb.NodeState_Preparing, metapb.NodeState_Serving,
+		metapb.NodeState_Removing, metapb.NodeState_Removed} {
+		for _, collected := range []int{9, 10} {
+			t.Run(fmt.Sprintf("%s_collected_%d", state, collected), func(t *testing.T) {
 				re := require.New(t)
 				cluster := core.NewBasicCluster()
-				for i, reported := range []uint32{2, 2, 2, 1} {
-					cluster.PutStore(core.NewStoreInfo(
-						&metapb.Store{Id: uint64(i + 1), NodeState: metapb.NodeState_Serving},
-						core.SetStoreStats(&pdpb.StoreStats{RegionCount: reported}),
-						core.SetLastHeartbeatTS(time.Now()),
-					))
+				cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1, NodeState: metapb.NodeState_Serving},
+					core.SetStoreStats(&pdpb.StoreStats{RegionCount: 9})))
+				cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: 2, NodeState: state},
+					core.SetStoreStats(&pdpb.StoreStats{RegionCount: 1})))
+				var regions []*core.RegionInfo
+				for i := range 10 {
+					start, end := []byte{byte(i)}, []byte{byte(i + 1)}
+					if i == 0 {
+						start = nil
+					}
+					if i == 9 {
+						end = nil
+					}
+					storeID := uint64(1)
+					if i == 9 {
+						storeID = 2
+					}
+					regions = append(regions, core.NewTestRegionInfo(uint64(i+1), storeID, start, end, core.SetSource(core.Heartbeat)))
 				}
-				store := cluster.GetStore(2).Clone(core.SetNodeState(state))
-				if disconnected {
-					store = store.Clone(core.SetLastHeartbeatTS(time.Now().Add(-time.Hour)))
+				checker := newPrepareChecker(func() (int, error) { return 10, nil })
+				for range 2 {
+					for _, region := range regions[:collected] {
+						cluster.PutRegion(region)
+					}
+					cluster.UpdateAllStoreStatus()
+					re.Equal(collected == 10, checker.check(cluster))
+					re.Equal(collected == 10 || state == metapb.NodeState_Removing || state == metapb.NodeState_Removed,
+						checker.AreStoresPrepared())
+					checker.ResetPreparedAndRun(cluster.ResetRegionCache)
+					re.False(checker.IsPrepared())
+					re.False(checker.AreStoresPrepared())
+					re.False(checker.check(cluster))
+					re.False(checker.AreStoresPrepared())
 				}
-				cluster.PutStore(store)
-				checker := newPrepareChecker(func() (int, error) { return cluster.GetTotalRegionCount(), nil })
-				checker.SetPrepared()
-				checker.ResetPreparedAndRun(cluster.ResetRegionCache)
-
-				leader := &metapb.Peer{Id: 11, StoreId: 1}
-				cluster.PutRegion(core.NewRegionInfo(&metapb.Region{
-					Id: 1, EndKey: []byte("m"),
-					Peers: []*metapb.Peer{leader, {Id: 12, StoreId: 2}, {Id: 13, StoreId: 3}},
-				}, leader, core.SetSource(core.Heartbeat)))
+				for _, region := range regions {
+					cluster.PutRegion(region)
+				}
 				cluster.UpdateAllStoreStatus()
-				re.False(checker.check(cluster), "a missing range must keep scheduling paused")
-
-				leader = &metapb.Peer{Id: 21, StoreId: 1}
-				cluster.PutRegion(core.NewRegionInfo(&metapb.Region{
-					Id: 2, StartKey: []byte("m"),
-					Peers: []*metapb.Peer{leader, {Id: 23, StoreId: 3}, {Id: 24, StoreId: 4}},
-				}, leader, core.SetSource(core.Heartbeat)))
-				cluster.UpdateAllStoreStatus()
-				re.Empty(cluster.GetRangeHoles())
-				re.Equal(1, cluster.GetStoreRegionCount(2))
-				re.Equal(uint32(2), cluster.GetStore(2).GetStoreStats().GetRegionCount())
-				// Relax full scheduling readiness without changing the original
-				// Preparing/Serving store-preparation threshold.
-				re.Equal(state == metapb.NodeState_Removing,
-					areStoreRegionsCollected(cluster, core.CollectFactor, false))
-				re.Equal(state == metapb.NodeState_Removing || disconnected, checker.check(cluster))
+				re.True(checker.check(cluster))
+				re.True(checker.AreStoresPrepared())
 			})
+		}
+	}
+}
+
+func TestPrepareCheckerStoreReports(t *testing.T) {
+	for _, state := range []metapb.NodeState{metapb.NodeState_Preparing, metapb.NodeState_Serving,
+		metapb.NodeState_Removing, metapb.NodeState_Removed} {
+		for _, disconnected := range []bool{false, true} {
+			for _, reset := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s_disconnected_%t_reset_%t", state, disconnected, reset), func(t *testing.T) {
+					re := require.New(t)
+					cluster := core.NewBasicCluster()
+					heartbeat := time.Now()
+					if disconnected {
+						heartbeat = heartbeat.Add(-time.Hour)
+					}
+					cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1, NodeState: state},
+						core.SetStoreStats(&pdpb.StoreStats{RegionCount: 2}), core.SetLastHeartbeatTS(heartbeat)))
+					checker := newPrepareChecker(func() (int, error) { return cluster.GetTotalRegionCount(), nil })
+					if reset {
+						checker.ResetPreparedAndRun(cluster.ResetRegionCache)
+					}
+					cluster.PutRegion(core.NewTestRegionInfo(1, 1, nil, nil, core.SetSource(core.Heartbeat)))
+					cluster.UpdateAllStoreStatus()
+					ignored := state == metapb.NodeState_Removing || state == metapb.NodeState_Removed
+					re.Equal(ignored, areStoreRegionsCollected(cluster, core.CollectFactor, false))
+					re.Equal(ignored || reset && disconnected, checker.check(cluster))
+				})
+			}
 		}
 	}
 }
@@ -776,30 +548,6 @@ func TestResetPreparedWaitsForRegionIndexes(t *testing.T) {
 	re.False(checker.check(cluster), "collected indexes without published store counts are insufficient")
 	cluster.UpdateAllStoreStatus()
 	re.True(checker.check(cluster))
-}
-
-func TestPrepareCheckerPreservesStartupStoreRules(t *testing.T) {
-	for _, state := range []metapb.NodeState{metapb.NodeState_Preparing, metapb.NodeState_Serving,
-		metapb.NodeState_Removing, metapb.NodeState_Removed} {
-		for _, disconnected := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s_disconnected_%t", state, disconnected), func(t *testing.T) {
-				re := require.New(t)
-				cluster := core.NewBasicCluster()
-				heartbeat := time.Now()
-				if disconnected {
-					heartbeat = heartbeat.Add(-time.Hour)
-				}
-				cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1, NodeState: state},
-					core.SetStoreStats(&pdpb.StoreStats{RegionCount: 2}), core.SetLastHeartbeatTS(heartbeat)))
-				region := core.NewTestRegionInfo(1, 1, nil, nil, core.SetSource(core.Heartbeat))
-				cluster.PutRegion(region)
-				cluster.UpdateAllStoreStatus()
-				checker := newPrepareChecker(func() (int, error) { return cluster.GetTotalRegionCount(), nil })
-				re.Equal(state == metapb.NodeState_Removing || state == metapb.NodeState_Removed,
-					checker.check(cluster), "startup must retain master's reported-count rules")
-			})
-		}
-	}
 }
 
 type preparationTestScheduler struct {
@@ -883,78 +631,5 @@ func TestSchedulerHaltCheckDoesNotBlockPreparationReset(t *testing.T) {
 		re.Zero(tc.GetTotalRegionCount())
 	case <-time.After(5 * time.Second):
 		t.Fatal("cache reset blocked on the scheduler's halt check")
-	}
-}
-
-func TestDispatchWithStaleRegionSnapshotAfterReset(t *testing.T) {
-	for _, scenario := range []string{"add learner", "transfer leader", "new operator"} {
-		t.Run(scenario, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				re := require.New(t)
-				cluster := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
-				cluster.AddLeaderStore(1, 1)
-				cluster.AddRegionStore(2, 0)
-				cluster.AddRegionStore(3, 0)
-				region := cluster.AddLeaderRegion(1, 1).Clone(
-					core.SetRegionConfVer(5), core.SetRegionVersion(5),
-				)
-				region = core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
-					Region: region.GetMeta(), Leader: region.GetLeader(), Term: 1,
-				}, 0)
-				steps := []operator.OpStep{
-					operator.AddLearner{ToStore: 2, PeerID: 42},
-					operator.PromoteLearner{ToStore: 2, PeerID: 42},
-					operator.TransferLeader{FromStore: 1, ToStore: 2},
-				}
-				updated := region.Clone(
-					core.WithAddPeer(&metapb.Peer{Id: 42, StoreId: 2, Role: metapb.PeerRole_Learner}),
-					core.WithIncConfVer(),
-				)
-				if scenario == "transfer leader" {
-					region = region.Clone(core.WithAddPeer(&metapb.Peer{Id: 42, StoreId: 2}))
-					updated = core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
-						Region: region.GetMeta(), Leader: region.GetStorePeer(2), Term: 2,
-					}, 0)
-					steps = []operator.OpStep{
-						operator.TransferLeader{FromStore: 1, ToStore: 2},
-						operator.RemovePeer{FromStore: 1, PeerID: region.GetStorePeer(1).GetId()},
-					}
-				}
-				cluster.PutRegion(region)
-				stream := hbstream.NewTestHeartbeatStreams(t.Context(), cluster, false)
-				defer stream.Close()
-				co := NewCoordinator(t.Context(), cluster, stream)
-				t.Cleanup(co.Stop)
-				co.GetPrepareChecker().SetPrepared()
-				controller := co.GetOperatorController()
-				op := operator.NewTestOperator(region.GetID(), region.GetRegionEpoch(), operator.OpRegion, steps...)
-				re.True(controller.AddOperator(op))
-
-				co.GetPrepareChecker().ResetPreparedAndRun(cluster.ResetRegionCache)
-				cluster.PutRegion(region)
-				co.GetPrepareChecker().SetPrepared()
-				snapshot := region
-
-				// A heartbeat advances progress after the notifier has read its snapshot.
-				cluster.PutRegion(updated)
-				controller.Dispatch(updated, operator.DispatchFromHeartBeat, nil)
-				re.Equal(operator.STARTED, op.Status())
-				if scenario == "new operator" {
-					re.True(controller.RemoveOperator(op))
-					op = operator.NewTestOperator(updated.GetID(), updated.GetRegionEpoch(), operator.OpRegion,
-						operator.AddLearner{ToStore: 3, PeerID: 43})
-					re.True(controller.AddOperator(op))
-				}
-				messages := stream.MsgLength()
-				controller.Dispatch(snapshot, operator.DispatchFromNotifierQueue, nil)
-				re.Same(op, controller.GetOperator(region.GetID()), "an obsolete snapshot must not cancel the current operator")
-				re.Equal(operator.STARTED, op.Status())
-				re.Equal(messages, stream.MsgLength(), "an obsolete snapshot must not send a command")
-
-				controller.Dispatch(updated, operator.DispatchFromNotifierQueue, nil)
-				re.Same(op, controller.GetOperator(region.GetID()))
-				re.Equal(messages+1, stream.MsgLength(), "current metadata must still allow dispatch")
-			})
-		})
 	}
 }

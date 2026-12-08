@@ -339,7 +339,9 @@ func TestRegionHeartbeatsDoNotWaitForPrepareCount(t *testing.T) {
 	default:
 	}
 	re.Equal(int64(6), cluster.GetRegion(region.GetID()).GetApproximateSize())
-	re.Nil(streams.PopMsg(), "unprepared heartbeats must not dispatch the existing operator")
+	re.NotNil(streams.PopMsg(), "existing operator dispatch must not wait for metadata recollection")
+	re.NotNil(streams.PopMsg())
+	re.Nil(streams.PopMsg())
 	re.Same(op, coordinator.GetOperatorController().GetOperator(region.GetID()))
 
 	// This fixture does not run the background subtree updater.
@@ -349,7 +351,7 @@ func TestRegionHeartbeatsDoNotWaitForPrepareCount(t *testing.T) {
 	<-checkDone
 	re.True(coordinator.ShouldRun())
 	re.NoError(cluster.HandleRegionHeartbeat(region))
-	re.NotNil(streams.PopMsg(), "dispatch must resume after preparation")
+	re.NotNil(streams.PopMsg(), "dispatch remains available after preparation")
 }
 
 func TestRegionHeartbeatRecoversAffinitySplitAfterSchedulingResumes(t *testing.T) {

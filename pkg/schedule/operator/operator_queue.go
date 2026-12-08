@@ -61,8 +61,7 @@ func (opn *operatorQueue) Pop() any {
 
 type concurrentHeapOpQueue struct {
 	sync.Mutex
-	heap      operatorQueue
-	adminHeap operatorQueue
+	heap operatorQueue
 }
 
 func newConcurrentHeapOpQueue() *concurrentHeapOpQueue {
@@ -72,31 +71,21 @@ func newConcurrentHeapOpQueue() *concurrentHeapOpQueue {
 func (ch *concurrentHeapOpQueue) len() int {
 	ch.Lock()
 	defer ch.Unlock()
-	return len(ch.heap) + len(ch.adminHeap)
+	return len(ch.heap)
 }
 
 func (ch *concurrentHeapOpQueue) push(x *operatorWithTime) {
 	ch.Lock()
 	defer ch.Unlock()
-	queue := &ch.heap
-	if x.op.SchedulerKind() == OpAdmin {
-		queue = &ch.adminHeap
-	}
-	heap.Push(queue, x)
+	heap.Push(&ch.heap, x)
 }
 
-// pop selects only manual notifications during preparation. When prepared, both
-// heaps participate in the original time ordering.
-func (ch *concurrentHeapOpQueue) pop(prepared bool) (*operatorWithTime, bool) {
+func (ch *concurrentHeapOpQueue) pop() (*operatorWithTime, bool) {
 	ch.Lock()
 	defer ch.Unlock()
-	queue := &ch.adminHeap
-	if prepared && len(ch.heap) > 0 &&
-		(len(ch.adminHeap) == 0 || ch.heap[0].time.Before(ch.adminHeap[0].time)) {
-		queue = &ch.heap
-	}
-	if len(*queue) == 0 {
+	if len(ch.heap) == 0 {
 		return nil, false
 	}
-	return heap.Pop(queue).(*operatorWithTime), true
+	x := heap.Pop(&ch.heap).(*operatorWithTime)
+	return x, true
 }

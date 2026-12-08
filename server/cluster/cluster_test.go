@@ -3524,7 +3524,6 @@ func TestBasic(t *testing.T) {
 
 	tc, co, cleanup := prepare(nil, nil, nil, re)
 	defer cleanup()
-	co.GetPrepareChecker().SetPrepared()
 	oc := co.GetOperatorController()
 
 	re.NoError(tc.addLeaderRegion(1, 1))
@@ -3739,7 +3738,6 @@ func TestCheckRegion(t *testing.T) {
 	tc, co, cleanup := prepare(nil, nil, nil, re)
 	hbStreams, opt := co.GetHeartbeatStreams(), tc.opt
 	defer cleanup()
-	co.GetPrepareChecker().SetPrepared()
 
 	re.NoError(tc.addRegionStore(4, 4))
 	re.NoError(tc.addRegionStore(3, 3))
@@ -3761,7 +3759,6 @@ func TestCheckRegion(t *testing.T) {
 
 	tc = newTestCluster(ctx, re, opt)
 	co = schedule.NewCoordinator(ctx, tc.RaftCluster, hbStreams)
-	co.GetPrepareChecker().SetPrepared()
 
 	re.NoError(tc.addRegionStore(4, 4))
 	re.NoError(tc.addRegionStore(3, 3))
@@ -3783,7 +3780,6 @@ func TestCheckRegionWithScheduleDeny(t *testing.T) {
 
 	tc, co, cleanup := prepare(nil, nil, nil, re)
 	defer cleanup()
-	co.GetPrepareChecker().SetPrepared()
 
 	re.NoError(tc.addRegionStore(4, 4))
 	re.NoError(tc.addRegionStore(3, 3))
@@ -3828,7 +3824,6 @@ func TestCheckerIsBusy(t *testing.T) {
 		cfg.MergeScheduleLimit = 10
 	}, nil, nil, re)
 	defer cleanup()
-	co.GetPrepareChecker().SetPrepared()
 
 	re.NoError(tc.addRegionStore(1, 0))
 	num := 1 + typeutil.MaxUint64(tc.opt.GetReplicaScheduleLimit(), tc.opt.GetMergeScheduleLimit())
@@ -3859,7 +3854,6 @@ func TestMergeRegionCancelOneOperator(t *testing.T) {
 	re := require.New(t)
 	tc, co, cleanup := prepare(nil, nil, nil, re)
 	defer cleanup()
-	co.GetPrepareChecker().SetPrepared()
 
 	source := core.NewRegionInfo(
 		&metapb.Region{
@@ -5630,7 +5624,6 @@ func TestOperatorCount(t *testing.T) {
 
 	tc, co, cleanup := prepare(nil, nil, nil, re)
 	defer cleanup()
-	co.GetPrepareChecker().SetPrepared()
 	oc := co.GetOperatorController()
 	re.Equal(uint64(0), oc.OperatorCount(operator.OpLeader))
 	re.Equal(uint64(0), oc.OperatorCount(operator.OpRegion))
@@ -5667,7 +5660,6 @@ func TestStoreOverloaded(t *testing.T) {
 
 		tc, co, cleanup := prepare(nil, nil, nil, re)
 		defer cleanup()
-		co.GetPrepareChecker().SetPrepared()
 		oc := co.GetOperatorController()
 		lb, err := schedulers.CreateScheduler(types.BalanceRegionScheduler, oc, tc.storage, schedulers.ConfigSliceDecoder(types.BalanceRegionScheduler, []string{"", ""}))
 		re.NoError(err)
@@ -5726,7 +5718,6 @@ func TestStoreOverloadedWithReplace(t *testing.T) {
 
 	tc, co, cleanup := prepare(nil, nil, nil, re)
 	defer cleanup()
-	co.GetPrepareChecker().SetPrepared()
 	oc := co.GetOperatorController()
 	lb, err := schedulers.CreateScheduler(types.BalanceRegionScheduler, oc, tc.storage, schedulers.ConfigSliceDecoder(types.BalanceRegionScheduler, []string{"", ""}))
 	re.NoError(err)
@@ -5764,7 +5755,6 @@ func TestDownStoreLimit(t *testing.T) {
 
 	tc, co, cleanup := prepare(nil, nil, nil, re)
 	defer cleanup()
-	co.GetPrepareChecker().SetPrepared()
 	oc := co.GetOperatorController()
 	rc := co.GetCheckerController().GetRuleChecker()
 
@@ -5830,7 +5820,6 @@ func TestController(t *testing.T) {
 
 	tc, co, cleanup := prepare(nil, nil, nil, re)
 	defer cleanup()
-	co.GetPrepareChecker().SetPrepared()
 	oc := co.GetOperatorController()
 
 	re.NoError(tc.addLeaderRegion(1, 1))

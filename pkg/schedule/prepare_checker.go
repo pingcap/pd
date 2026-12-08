@@ -41,48 +41,51 @@ func newPrepareChecker(totalRegionCountFn func() (int, error)) *prepareChecker {
 
 // check reports whether cluster information has been collected.
 func (checker *prepareChecker) check(c *core.BasicCluster) bool {
-	return checker.Check(func(afterReset bool) bool {
-		if time.Since(checker.start) > CollectTimeout {
-			return true
-		}
-		notLoadedFromRegionsCnt := c.GetNotFromStorageRegionsCnt()
-		totalRegionCount, err := checker.totalRegionCountFn()
-		if err != nil {
-			return false
-		}
-		// Store preparation retains its Preparing/Serving filter and 90% latch.
-		if !checker.storesPrepared && float64(totalRegionCount)*core.CollectFactor <= float64(notLoadedFromRegionsCnt) {
-			checker.storesPrepared = areStoreRegionsCollected(c, core.CollectFactor, false)
-		}
-		// Wait for all regions so incomplete leader counts do not trigger premature balancing.
-		if notLoadedFromRegionsCnt < totalRegionCount {
-			return false
-		}
-		if !areStoreRegionsCollected(c, 1, afterReset) {
-			return false
-		}
-		// Establish full key coverage before checking its leaders and store counts.
-		if afterReset && (notLoadedFromRegionsCnt == 0 || c.HasRangeHoles()) {
-			return false
-		}
-		// Synced metadata can be complete while some leaders are still unknown.
-		if !c.IsRegionLeaderPrepared() {
-			return false
-		}
-		// Wait for the background refresher to publish the collected Region and
-		// leader counts. Size and flow updates can continue during preparation.
-		for _, store := range c.GetStores() {
-			if store.IsRemoved() {
-				continue
-			}
-			leaders, regions, _, _, _, _, _ := c.GetStoreStats(store.GetID())
-			if store.GetLeaderCount() != leaders || store.GetRegionCount() != regions {
-				return false
-			}
-		}
-		log.Info("not loaded from storage region number is satisfied, finish prepare checker", zap.Int("not-from-storage-region", notLoadedFromRegionsCnt), zap.Int("total-region", totalRegionCount))
+	return checker.Check(func(afterReset bool) bool { return checker.checkCollected(c, afterReset) })
+}
+
+// checkCollected runs under the preparation lock.
+func (checker *prepareChecker) checkCollected(c *core.BasicCluster, afterReset bool) bool {
+	if time.Since(checker.start) > CollectTimeout {
 		return true
-	})
+	}
+	notLoadedFromRegionsCnt := c.GetNotFromStorageRegionsCnt()
+	totalRegionCount, err := checker.totalRegionCountFn()
+	if err != nil {
+		return false
+	}
+	// Store preparation retains its Preparing/Serving filter and 90% latch.
+	if !checker.storesPrepared && float64(totalRegionCount)*core.CollectFactor <= float64(notLoadedFromRegionsCnt) {
+		checker.storesPrepared = areStoreRegionsCollected(c, core.CollectFactor, false)
+	}
+	// Wait for all regions so incomplete leader counts do not trigger premature balancing.
+	if notLoadedFromRegionsCnt < totalRegionCount {
+		return false
+	}
+	if !areStoreRegionsCollected(c, 1, afterReset) {
+		return false
+	}
+	// Establish full key coverage before checking its leaders and store counts.
+	if afterReset && (notLoadedFromRegionsCnt == 0 || c.HasRangeHoles()) {
+		return false
+	}
+	// Synced metadata can be complete while some leaders are still unknown.
+	if !c.IsRegionLeaderPrepared() {
+		return false
+	}
+	// Wait for the background refresher to publish the collected Region and
+	// leader counts. Size and flow updates can continue during preparation.
+	for _, store := range c.GetStores() {
+		if store.IsRemoved() {
+			continue
+		}
+		leaders, regions, _, _, _, _, _ := c.GetStoreStats(store.GetID())
+		if store.GetLeaderCount() != leaders || store.GetRegionCount() != regions {
+			return false
+		}
+	}
+	log.Info("not loaded from storage region number is satisfied, finish prepare checker", zap.Int("not-from-storage-region", notLoadedFromRegionsCnt), zap.Int("total-region", totalRegionCount))
+	return true
 }
 
 func areStoreRegionsCollected(c *core.BasicCluster, factor float64, includeRemoving bool) bool {
@@ -122,11 +125,6 @@ func (checker *prepareChecker) IsPrepared() bool {
 // RunIfPrepared runs fn while readiness remains valid.
 func (checker *prepareChecker) RunIfPrepared(fn func()) bool {
 	return checker != nil && checker.Preparation.RunIfPrepared(fn)
-}
-
-// RunWithPreparedState runs fn with a readiness snapshot while excluding reset.
-func (checker *prepareChecker) RunWithPreparedState(fn func(prepared, afterReset bool)) bool {
-	return checker != nil && checker.Preparation.RunWithPreparedState(fn)
 }
 
 // ResetPrepared pauses scheduling until cluster information is collected again.

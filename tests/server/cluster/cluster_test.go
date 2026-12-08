@@ -1638,7 +1638,6 @@ func TestOfflineStoreLimit(t *testing.T) {
 
 	oc := rc.GetOperatorController()
 	opt := rc.GetOpts()
-	rc.SetPrepared()
 	opt.SetAllStoresLimit(storelimit.RemovePeer, 1)
 	// only can add 5 remove peer operators on store 1
 	for i := uint64(1); i <= 5; i++ {
@@ -1733,7 +1732,6 @@ func TestUpgradeStoreLimit(t *testing.T) {
 	err = leaderServer.Run()
 	re.NoError(err)
 
-	rc.SetPrepared()
 	oc := rc.GetOperatorController()
 	// only can add 5 remove peer operators on store 1
 	for i := uint64(1); i <= 5; i++ {

@@ -819,7 +819,6 @@ func (suite *serverTestSuite) TestStoreLimit() {
 	// Additional wait to ensure config watcher is ready
 	waitForConfigWatcherReady(re, tc)
 
-	tc.GetPrimaryServer().GetCluster().SetPrepared()
 	oc := tc.GetPrimaryServer().GetCluster().GetCoordinator().GetOperatorController()
 	leaderServer := suite.pdLeader.GetServer()
 	conf := leaderServer.GetReplicationConfig().Clone()
