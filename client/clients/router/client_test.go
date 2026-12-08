@@ -767,3 +767,87 @@ func TestDispatcherCooldownDrainAndRouterServiceEligibility(t *testing.T) {
 		re.True(errs.IsUnimplemented(<-unimpReq.done))
 	})
 }
+
+type mockClientConnsDiscovery struct {
+	sd.ServiceDiscovery
+	conns *sync.Map
+}
+
+func (m *mockClientConnsDiscovery) GetClientConns() *sync.Map { return m.conns }
+
+func TestUpdateConnectionGCsNonLeaderStreamsDuringLeaderCooldown(t *testing.T) {
+	t.Run("non-leader stream is canceled when leader rolls back to URL in cooldown", func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+
+		client := &Cli{
+			ctx:       ctx,
+			option:    opt.NewOption(),
+			conCtxMgr: cctx.NewManager[pdpb.PD_QueryRegionClient](),
+		}
+		client.leaderURL.Store("http://legacy-b")
+		re.True(client.markUnsupported("http://legacy-b"))
+
+		streamCtx, streamCancel := context.WithCancel(ctx)
+		re.True(client.conCtxMgr.Store(streamCtx, streamCancel, "http://upgraded-a", &queryRegionTestStream{}))
+
+		client.updateConnection(ctx)
+		re.False(client.conCtxMgr.Exist("http://upgraded-a"))
+		re.ErrorIs(streamCtx.Err(), context.Canceled)
+		re.False(client.conCtxMgr.Exist("http://legacy-b"))
+	})
+
+	t.Run("follower-handle mode also cancels open streams when leader rolls back to cooldown URL", func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+
+		var conns sync.Map
+		conns.Store("http://upgraded-a", &grpc.ClientConn{})
+		conns.Store("http://legacy-b", &grpc.ClientConn{})
+
+		option := opt.NewOption()
+		option.SetEnableFollowerHandle(true)
+		client := &Cli{
+			ctx:          ctx,
+			option:       option,
+			svcDiscovery: &mockClientConnsDiscovery{ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil), conns: &conns},
+			conCtxMgr:    cctx.NewManager[pdpb.PD_QueryRegionClient](),
+		}
+		client.leaderURL.Store("http://legacy-b")
+		re.True(client.markUnsupported("http://legacy-b"))
+
+		streamCtx, streamCancel := context.WithCancel(ctx)
+		re.True(client.conCtxMgr.Store(streamCtx, streamCancel, "http://upgraded-a", &queryRegionTestStream{}))
+
+		client.updateConnection(ctx)
+		re.False(client.conCtxMgr.Exist("http://upgraded-a"))
+		re.ErrorIs(streamCtx.Err(), context.Canceled)
+		re.False(client.conCtxMgr.Exist("http://legacy-b"))
+	})
+
+	t.Run("sendToPD releases unsupported follower stream without dispatching", func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+
+		req := newTestRequest(ctx, opt.WithAllowFollowerHandle())
+		req.id = 7
+		client := newQueryRegionTestClient(t, []*Request{req})
+		client.ctx = ctx
+		client.option = opt.NewOption()
+		client.option.SetEnableFollowerHandle(true)
+		client.conCtxMgr = cctx.NewManager[pdpb.PD_QueryRegionClient]()
+		client.leaderURL.Store(queryRegionTestLeaderURL)
+
+		const followerURL = "follower"
+		followerCtx, followerCancel := context.WithCancel(ctx)
+		re.True(client.conCtxMgr.Store(followerCtx, followerCancel, followerURL, &queryRegionTestStream{}))
+		re.True(client.markUnsupported(followerURL))
+
+		processFn, streamURL, retry := client.sendToPD(ctx, false)
+		re.True(retry)
+		re.Nil(processFn)
+		re.Empty(streamURL)
+		re.False(client.conCtxMgr.Exist(followerURL))
+		re.ErrorIs(followerCtx.Err(), context.Canceled)
+	})
+}

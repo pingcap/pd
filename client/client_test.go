@@ -704,9 +704,13 @@ func TestQueryRegionUpgradeAndRollbackRecovery(t *testing.T) {
 			return callErr == nil && res.Meta.GetId() == 2 && newPD.queryRegionFrameCount.Load() >= 1
 		}, 2*time.Second, 10*time.Millisecond)
 
-		// 3. Roll back to oldPD: fast-paths back to unary while oldPD is still in cooldown.
+		// 3. Roll back to oldPD: fast-paths back to unary while oldPD is still in cooldown,
+		// and releases newPD's non-leader stream rather than skipping GC.
 		unaryBefore := oldPD.getRegionCount.Load()
 		switchLeader(0, oldPD.url)
+		re.Eventually(func() bool {
+			return newPD.queryRegionActive.Load() == 0
+		}, 2*time.Second, 10*time.Millisecond)
 		r, err = cli.GetRegion(ctx, []byte("b"))
 		re.NoError(err)
 		re.Equal(uint64(2), r.Meta.GetId())
