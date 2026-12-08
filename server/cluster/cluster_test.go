@@ -52,6 +52,7 @@ import (
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/id"
 	"github.com/tikv/pd/pkg/keyspace"
+	keyspaceconstant "github.com/tikv/pd/pkg/keyspace/constant"
 	mcsconstant "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/mock/mockhbstream"
@@ -6486,7 +6487,8 @@ func TestBoundaryLookupDuringSchedulingControllerReinit(t *testing.T) {
 	// still look up boundaries while the next session replaces the controller.
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		ids := &keyspace.IDRange{Start: 1, End: 1}
+		const id = keyspaceconstant.StartKeyspaceID
+		ids := &keyspace.IDRange{Start: id, End: id}
 		_, _, ready := cluster.GetKeyspaceBoundaryIDs(nil, ids, 1, true)
 		assert.False(t, ready)
 	})
