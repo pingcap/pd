@@ -445,6 +445,7 @@ func registerMetrics() {
 	prometheus.MustRegister(TSORetryCount)
 	prometheus.MustRegister(TSOBatchSendLatency)
 	prometheus.MustRegister(RequestForwarded)
+	prometheus.MustRegister(OngoingRequestCountGauge)
 	prometheus.MustRegister(EstimateTSOLatencyGauge)
 	prometheus.MustRegister(CircuitBreakerCounters)
 	prometheus.MustRegister(QueryRegionBestBatchSize)
