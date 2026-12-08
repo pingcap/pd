@@ -8,8 +8,10 @@
 - `client/`, `tools/`, and `tests/integrations/` use `make -C <module> gotest` with
   `GOTEST_ARGS='./... -run ^TestFoo$ -count=1'`.
 - For `testify/suite`, use `-v -run '^TestCheckerTestSuite$/^TestAPI$'`.
-- `failpoint.Enable` only affects later calls at the injection site. Disable manual failpoints
-  with `make failpoint-disable` before editing or committing.
+- Runtime `failpoint.Enable` affects later calls at the injection site. Pair it with
+  `defer failpoint.Disable`.
+- After rewriting sources with `make failpoint-enable`, run `make failpoint-disable` before
+  editing or committing.
 
 ## Build and lint
 

@@ -289,7 +289,13 @@ func registersGoCollector(call *ast.CallExpr, collectors string) bool {
 
 func metricValue(expr ast.Expr, globals map[string]*ast.Ident, constValues map[string]ast.Expr) ast.Expr {
 	expr = ast.Unparen(expr)
+	visited := make(map[*ast.Ident]struct{})
+resolve:
 	for id, ok := expr.(*ast.Ident); ok; id, ok = expr.(*ast.Ident) {
+		if _, seen := visited[id]; seen {
+			break
+		}
+		visited[id] = struct{}{}
 		obj := id.Obj
 		if global := globals[id.Name]; global != nil && (obj == nil || obj == global.Obj) {
 			if value := constValues[id.Name]; value != nil {
@@ -301,16 +307,29 @@ func metricValue(expr ast.Expr, globals map[string]*ast.Ident, constValues map[s
 		if obj == nil {
 			break
 		}
-		spec, ok := obj.Decl.(*ast.ValueSpec)
-		if !ok || len(spec.Names) != len(spec.Values) {
-			break
-		}
-		for i, name := range spec.Names {
-			if name.Name == id.Name {
-				expr = ast.Unparen(spec.Values[i])
+		switch stmt := obj.Decl.(type) {
+		case *ast.ValueSpec:
+			if len(stmt.Names) != len(stmt.Values) {
 				break
 			}
+			for i, name := range stmt.Names {
+				if name.Name == id.Name {
+					expr = ast.Unparen(stmt.Values[i])
+					continue resolve
+				}
+			}
+		case *ast.AssignStmt:
+			if stmt.Tok != token.DEFINE || len(stmt.Lhs) != len(stmt.Rhs) {
+				break
+			}
+			for i, lhs := range stmt.Lhs {
+				if name, ok := lhs.(*ast.Ident); ok && name.Name == id.Name {
+					expr = ast.Unparen(stmt.Rhs[i])
+					continue resolve
+				}
+			}
 		}
+		break
 	}
 	return expr
 }
@@ -393,12 +412,23 @@ func TestPrometheusMetricsContractSnippets(t *testing.T) {
 		{name: "missing namespace", source: "var _ = p.CounterOpts{Name: \"count\"}", violation: "non-empty Namespace"},
 		{name: "missing namespace in sibling file", registration: "var _ = p.CounterOpts{Name: \"count\"}", violation: "non-empty Namespace"},
 		{name: "empty namespace", source: "const ns = \"\"; var _ = p.GaugeOpts{Namespace: ns}", violation: "non-empty Namespace"},
+		{name: "short declaration namespace", source: `func f() { namespace := "pd"; _ = p.GaugeOpts{Namespace: namespace, Name: "count"} }`},
 		{name: "invalid name", source: "var _ = p.HistogramOpts{Namespace: \"pd\", Name: \"Bad-Name\"}", violation: "snake_case"},
 		{name: "const name in another file", source: "var _ = p.HistogramOpts{Namespace: \"pd\", Name: name}", registration: "const (first = \"bad-\" + \"name\"; name)", violation: "snake_case"},
 		{name: "unbounded label", source: "func f() { p.NewSummaryVec(p.SummaryOpts{Namespace: \"pd\"}, []string{\"request_id\"}) }", violation: "unbounded metric label request_id"},
 		{name: "unbounded label variable", source: "var labels = []string{\"region_id\"}; func f() { p.NewGaugeVec(p.GaugeOpts{Namespace: \"pd\"}, labels) }", violation: "unbounded metric label region_id"},
+		{
+			name:      "short declaration labels",
+			source:    `func f() { labels := []string{"region_id"}; _ = p.NewGaugeVec(p.GaugeOpts{Namespace: "pd", Name: "count"}, labels) }`,
+			violation: "unbounded metric label region_id",
+		},
 		{name: "const label", source: "const label = \"peer\"+\"_id\"; var labels = []string{label}; func f() { p.NewGaugeVec(p.GaugeOpts{Namespace: \"pd\"}, labels) }", violation: "unbounded metric label peer_id"},
 		{name: "unbounded const labels key", source: "var _ = p.GaugeOpts{Namespace: \"pd\", ConstLabels: labels}", registration: "const key = \"request\"+\"_id\"; var labels = p.Labels{\"role\": \"pd\", key: \"sample\"}", violation: "unbounded metric label request_id"},
+		{
+			name:      "short declaration const labels",
+			source:    `func f() { labels := p.Labels{"request_id": "x"}; _ = p.GaugeOpts{Namespace: "pd", Name: "count", ConstLabels: labels} }`,
+			violation: "unbounded metric label request_id",
+		},
 		{name: "unregistered declaration", source: "var count = p.NewCounter(p.CounterOpts{Namespace: \"pd\"})", violation: "count must be passed to MustRegister"},
 		{name: "unregistered declaration in sibling file", registration: "var count = p.NewCounter(p.CounterOpts{Namespace: \"pd\"})", violation: "count must be passed to MustRegister"},
 		{name: "unregistered assignment", source: "var count p.Gauge; func f() { count = p.NewGauge(p.GaugeOpts{Namespace: \"pd\"}) }", violation: "count must be passed to MustRegister"},
