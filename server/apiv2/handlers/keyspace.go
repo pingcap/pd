@@ -64,7 +64,7 @@ type CreateKeyspaceParams struct {
 //	@Produce	json
 //	@Success	200	{object}	KeyspaceMeta
 //	@Failure	400	{string}	string	"The input is invalid or violates the keyspace GC policy."
-//	@Failure	409	{string}	string	"The creation conflicts with another metadata update."
+//	@Failure	409	{string}	string	"The keyspace already exists or conflicts with another metadata update."
 //	@Failure	500	{string}	string	"PD server failed to proceed the request."
 //	@Router		/keyspaces [post]
 func CreateKeyspace(c *gin.Context) {
@@ -108,7 +108,7 @@ type CreateKeyspaceByIDParams struct {
 //	@Produce	json
 //	@Success	200	{object}	KeyspaceMeta
 //	@Failure	400	{string}	string	"The input is invalid or violates the keyspace GC policy."
-//	@Failure	409	{string}	string	"The creation conflicts with another metadata update."
+//	@Failure	409	{string}	string	"The keyspace already exists or conflicts with another metadata update."
 //	@Failure	500	{string}	string	"PD server failed to proceed the request."
 //	@Router		/keyspaces/id [post]
 func CreateKeyspaceByID(c *gin.Context) {
@@ -365,7 +365,7 @@ func UpdateKeyspaceConfig(c *gin.Context) {
 // keyspaceConfigErrorStatus keeps creation and config-update policy responses consistent.
 func keyspaceConfigErrorStatus(err error) int {
 	switch {
-	case goerrors.Is(err, errs.ErrKeyspaceConfigPreconditionFailed), goerrors.Is(err, errs.ErrEtcdTxnConflict):
+	case goerrors.Is(err, errs.ErrKeyspaceExists), goerrors.Is(err, errs.ErrKeyspaceIDExists), goerrors.Is(err, errs.ErrKeyspaceConfigPreconditionFailed), goerrors.Is(err, errs.ErrEtcdTxnConflict):
 		return http.StatusConflict
 	case goerrors.Is(err, errs.ErrKeyspaceGCConfigInvalid), goerrors.Is(err, errs.ErrKeyspaceGCModeMismatch),
 		goerrors.Is(err, errs.ErrKeyspaceGCModeImmutable), goerrors.Is(err, errs.ErrKeyspaceLegacyGCConfigUnsupported),

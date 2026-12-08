@@ -221,6 +221,9 @@ var (
 	// ErrKeyspaceExists indicates target keyspace already exists.
 	// It's used when creating a new keyspace.
 	ErrKeyspaceExists = errors.Normalize("keyspace already exists", errors.RFCCodeText("PD:keyspace:ErrKeyspaceExists"))
+	// ErrKeyspaceIDExists indicates a keyspace with the target ID already exists.
+	// It's used when creating a new keyspace to distinguish an ID collision from a name collision.
+	ErrKeyspaceIDExists = errors.Normalize("keyspace ID already exists", errors.RFCCodeText("PD:keyspace:ErrKeyspaceIDExists"))
 	// ErrKeyspaceGroupExists indicates target keyspace group already exists.
 	ErrKeyspaceGroupExists = errors.Normalize("keyspace group already exists", errors.RFCCodeText("PD:keyspace:ErrKeyspaceGroupExists"))
 	// ErrKeyspaceNotInKeyspaceGroup is used to indicate target keyspace is not in this keyspace group.
