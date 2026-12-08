@@ -843,30 +843,39 @@ func (suite *evictSlowStoreTestSuite) TestEvictSlowStorePrepare() {
 	suite.es.PrepareConfig(suite.tc)
 }
 
-// TestEvictSlowStorePrepareFailureUndoneByCleanConfig: PrepareConfig applies every mark it
-// can and reports the failures; the CleanConfig that Controller.AddScheduler and
-// AddSchedulerHandler run on that failure then undoes each mark exactly once.
-func (suite *evictSlowStoreTestSuite) TestEvictSlowStorePrepareFailureUndoneByCleanConfig() {
+// TestEvictSlowStorePrepareFailureRollsBack: the Controller does not call CleanConfig when
+// PrepareConfig fails, so PrepareConfig undoes its own marks. A handler that
+// AddSchedulerHandler leaves registered is cleaned on removal without undoing them again.
+func (suite *evictSlowStoreTestSuite) TestEvictSlowStorePrepareFailureRollsBack() {
 	re := suite.Require()
-	es2, ok := suite.es.(*evictSlowStoreScheduler)
-	re.True(ok)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	newScheduler := func() Scheduler {
+		s, err := CreateScheduler(types.EvictSlowStoreScheduler, suite.oc, storage.NewStorageWithMemoryBackend(),
+			ConfigSliceDecoder(types.EvictSlowStoreScheduler, []string{}), nil)
+		re.NoError(err)
+		es, ok := s.(*evictSlowStoreScheduler)
+		re.True(ok)
+		// Store 5 is not in the cluster, so pausing and evicting it fails.
+		re.NoError(es.conf.setEvictedStoresAndPersist([]uint64{1, 2}))
+		es.conf.PausedNetworkSlowStores = []uint64{3, 5}
+		es.conf.EvictedNetworkSlowStores = []uint64{5}
+		return s
+	}
+	requireUnmarked := func() {
+		requireSlowMarkCleared(re, suite.tc, 1, 2)
+		re.True(suite.tc.GetStore(3).AllowLeaderTransfer())
+	}
 
-	// Store 5 is not in the cluster, so pausing and evicting it fails.
-	re.NoError(es2.conf.setEvictedStoresAndPersist([]uint64{1, 2}))
-	es2.conf.PausedNetworkSlowStores = []uint64{3, 5}
-	es2.conf.EvictedNetworkSlowStores = []uint64{5}
-	re.Error(suite.es.PrepareConfig(suite.tc))
-	re.True(suite.tc.GetStore(1).EvictedAsSlowStore())
-	re.True(suite.tc.GetStore(2).EvictedAsSlowStore())
-	re.False(suite.tc.GetStore(3).AllowLeaderTransfer())
+	controller := NewController(ctx, suite.tc, storage.NewStorageWithMemoryBackend(), suite.oc)
+	re.Error(controller.AddScheduler(newScheduler()))
+	requireUnmarked()
 
-	suite.es.CleanConfig(suite.tc)
-	requireSlowMarkCleared(re, suite.tc, 1, 2)
-	// The pause on store 3 is released exactly once.
-	re.True(suite.tc.GetStore(3).AllowLeaderTransfer())
-	re.NoError(suite.tc.PauseLeaderTransfer(3))
-	re.False(suite.tc.GetStore(3).AllowLeaderTransfer())
-	suite.tc.ResumeLeaderTransfer(3)
+	handler := newScheduler()
+	re.Error(controller.AddSchedulerHandler(handler))
+	requireUnmarked()
+	re.NoError(controller.RemoveSchedulerHandler(handler.GetName()))
+	requireUnmarked()
 }
 
 // TestEvictSlowStoreCleanConfigReleasesMarksOnPersistFailure: the final cleanup releases
@@ -879,13 +888,11 @@ func (suite *evictSlowStoreTestSuite) TestEvictSlowStoreCleanConfigReleasesMarks
 	re.True(ok)
 	const persistFail = "github.com/tikv/pd/pkg/schedule/schedulers/persistFail"
 
-	re.NoError(es2.conf.setEvictedStoresAndPersist([]uint64{999, 1, 2}))
-	re.NoError(failpoint.Enable(persistFail, "return(true)"))
-	// Pruning 999 cannot be persisted, so 999 stays in the set and prepare fails; 1 and 2
-	// are still marked and CleanConfig, as run by the controller, must release them.
-	re.Error(suite.es.PrepareConfig(suite.tc))
+	re.NoError(es2.conf.setEvictedStoresAndPersist([]uint64{1, 2}))
+	re.NoError(suite.es.PrepareConfig(suite.tc))
 	re.True(suite.tc.GetStore(1).EvictedAsSlowStore())
 	re.True(suite.tc.GetStore(2).EvictedAsSlowStore())
+	re.NoError(failpoint.Enable(persistFail, "return(true)"))
 	suite.es.CleanConfig(suite.tc)
 	re.Empty(es2.conf.evictedStores())
 	requireSlowMarkCleared(re, suite.tc, 1, 2)

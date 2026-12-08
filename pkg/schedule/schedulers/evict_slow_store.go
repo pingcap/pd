@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -555,6 +556,9 @@ type evictSlowStoreScheduler struct {
 	// evictLeaderNext is the index in getStores() at which the next schedulerEvictLeader
 	// call starts. Schedule runs on a single goroutine, so it needs no lock.
 	evictLeaderNext int
+	// prepareUndone is set when a failed PrepareConfig undid its own marks, so CleanConfig
+	// must not undo them again.
+	prepareUndone atomic.Bool
 }
 
 // ServeHTTP implements the http.Handler interface.
@@ -646,23 +650,39 @@ func (s *evictSlowStoreScheduler) ReloadConfig() error {
 // SlowStoreEvicted, abort Controller.AddScheduler, and keep the scheduler from ever reaching
 // reconcileDiskSlowStoreGroup, which is what drops such ids at runtime.
 //
-// It is best effort and does not roll back: every mark is attempted and the errors are
-// returned together. When PrepareConfig fails, Controller.AddScheduler and
-// AddSchedulerHandler call CleanConfig, which undoes every mark for the configured set.
-// A mark only fails when the store is not found, and undoing a missing store is a no-op,
-// so that one CleanConfig keeps the slow-evicted and pause counters balanced. Rolling back
-// here as well would undo the successful marks twice.
+// Every mark is attempted and the errors are returned together. On release-8.5,
+// Controller.AddScheduler does not call CleanConfig when PrepareConfig fails, so on failure
+// PrepareConfig undoes the marks and pauses it applied itself and sets prepareUndone. That
+// stops CleanConfig, which AddSchedulerHandler's still-registered handler runs on removal,
+// from undoing them a second time.
 func (s *evictSlowStoreScheduler) PrepareConfig(cluster sche.SchedulerCluster) error {
-	var errs []error
-	var gone []uint64
+	var (
+		errs    []error
+		gone    []uint64
+		evicted []uint64 // stores this call marked as slow-evicted
+		paused  []uint64 // stores whose leader transfer this call paused
+	)
+	defer func() {
+		if len(errs) == 0 {
+			s.prepareUndone.Store(false)
+			return
+		}
+		for _, storeID := range evicted {
+			cluster.SlowStoreRecovered(storeID)
+		}
+		for _, storeID := range paused {
+			cluster.ResumeLeaderTransfer(storeID)
+		}
+		s.prepareUndone.Store(true)
+	}()
 	for _, storeID := range s.conf.evictedStores() {
 		if store := cluster.GetStore(storeID); store == nil || store.IsRemoved() {
 			gone = append(gone, storeID)
 		}
 	}
 	if len(gone) > 0 {
-		// If this persist fails, the ids stay in the set; marking them below is then a no-op
-		// failure for a missing store, or a mark CleanConfig undoes for a removed one.
+		// If this persist fails, the ids stay in the set and PrepareConfig fails, so the
+		// marks below are undone.
 		removed, err := s.conf.removeEvictedAndPersist(gone)
 		if err != nil {
 			errs = append(errs, err)
@@ -675,24 +695,34 @@ func (s *evictSlowStoreScheduler) PrepareConfig(cluster sche.SchedulerCluster) e
 	for _, storeID := range s.conf.evictedStores() {
 		if err := cluster.SlowStoreEvicted(storeID); err != nil {
 			errs = append(errs, err)
+			continue
 		}
+		evicted = append(evicted, storeID)
 	}
 	for _, storeID := range s.conf.getPausedNetworkSlowStores() {
 		s.conf.networkSlowStoreRecoverStartAts[storeID] = nil
 		if err := cluster.PauseLeaderTransfer(storeID); err != nil {
 			errs = append(errs, err)
+			continue
 		}
+		paused = append(paused, storeID)
 	}
 	for _, storeID := range s.conf.getEvictNetworkSlowStores() {
 		if err := cluster.SlowStoreEvicted(storeID); err != nil {
 			errs = append(errs, err)
+			continue
 		}
+		evicted = append(evicted, storeID)
 	}
 	return errors.Join(errs...)
 }
 
 // CleanConfig implements the Scheduler interface.
 func (s *evictSlowStoreScheduler) CleanConfig(cluster sche.SchedulerCluster) {
+	if s.prepareUndone.Load() {
+		// The failed PrepareConfig already undid its marks.
+		return
+	}
 	s.cleanupEvictLeader(cluster, true)
 	networkSlowStores := s.conf.getPausedNetworkSlowStores()
 	s.conf.Lock()
