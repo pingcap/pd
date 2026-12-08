@@ -35,11 +35,14 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/mcs/discovery"
 	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/syncutil"
@@ -673,6 +676,52 @@ func (suite *keyspaceGroupManagerTestSuite) TestHandleTSORequestWithWrongMembers
 	_, keyspaceGroupBelongTo, err = mgr.HandleTSORequest(suite.ctx, 100, 1, 1)
 	re.Error(err)
 	re.Equal(uint32(1), keyspaceGroupBelongTo)
+
+	const defaultGroup = constant.DefaultKeyspaceGroupID
+	const configuredDefaultID uint32 = 101
+	for _, tc := range []struct {
+		name   string
+		id     uint32
+		config map[string]string
+	}{
+		{name: "configured_default", id: configuredDefaultID, config: map[string]string{"tso_keyspace_group_id": "0"}},
+		{name: "configured_group_7", id: 102, config: map[string]string{"tso_keyspace_group_id": "7"}},
+		{name: "legacy", id: 103},
+	} {
+		suite.Run(tc.name, func() {
+			re := suite.Require()
+			re.NoError(mgr.storage.RunInTxn(suite.ctx, func(txn kv.Txn) error {
+				return mgr.storage.SaveKeyspaceMeta(txn, &keyspacepb.KeyspaceMeta{
+					Id: tc.id, Name: tc.name, State: keyspacepb.KeyspaceState_ENABLED, Config: tc.config,
+				})
+			}))
+			member, memberErr := mgr.GetMember(tc.id, defaultGroup)
+			ts, group, tsoErr := mgr.HandleTSORequest(suite.ctx, tc.id, defaultGroup, 1)
+			re.Equal(defaultGroup, group)
+			if tc.config != nil {
+				re.ErrorIs(memberErr, errs.ErrKeyspaceNotAssigned)
+				re.Nil(member)
+				re.ErrorIs(tsoErr, errs.ErrKeyspaceNotAssigned)
+				re.Zero(ts)
+				return
+			}
+			re.NoError(memberErr)
+			re.True(member.IsServing())
+			re.NoError(tsoErr)
+			re.Positive(ts.Physical)
+		})
+	}
+
+	re.NoError(addKeyspaceGroupAssignment(suite.ctx, suite.etcdClient, defaultGroup,
+		[]string{mgr.tsoServiceID.ServiceAddr}, []int{0}, []uint32{0, 1, 2, configuredDefaultID}))
+	testutil.Eventually(re, func() bool {
+		member, err := mgr.GetMember(configuredDefaultID, defaultGroup)
+		return err == nil && member.IsServing()
+	}, testutil.WithWaitFor(5*time.Second), testutil.WithTickInterval(50*time.Millisecond))
+	ts, group, err := mgr.HandleTSORequest(suite.ctx, configuredDefaultID, defaultGroup, 1)
+	re.NoError(err)
+	re.Equal(defaultGroup, group)
+	re.Positive(ts.Physical)
 }
 
 type etcdEvent struct {

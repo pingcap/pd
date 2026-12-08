@@ -436,52 +436,58 @@ func (m *GroupManager) UpdateKeyspaceForGroup(userKind endpoint.UserKind, groupI
 		return err
 	}
 
+	m.injectExternalAllocNode()
+	m.Lock()
+	defer m.Unlock()
+	var kg *endpoint.KeyspaceGroup
+	if err := m.store.RunInTxn(m.ctx, func(txn kv.Txn) (err error) {
+		kg, err = m.updateKeyspaceForGroupTxn(txn, userKind, uint32(id), keyspaceID, mutation)
+		return err
+	}); err != nil {
+		return err
+	}
+	m.groups[userKind].Put(kg)
+	return nil
+}
+
+func (m *GroupManager) injectExternalAllocNode() {
 	failpoint.Inject("externalAllocNode", func(val failpoint.Value) {
 		failpointOnce.Do(func() {
 			addrs := val.(string)
 			_ = m.SetNodesForKeyspaceGroup(constant.DefaultKeyspaceGroupID, strings.Split(addrs, ","))
 		})
 	})
-	m.Lock()
-	defer m.Unlock()
-	return m.updateKeyspaceForGroupLocked(userKind, id, keyspaceID, mutation)
 }
 
-func (m *GroupManager) updateKeyspaceForGroupLocked(userKind endpoint.UserKind, groupID uint64, keyspaceID uint32, mutation int) error {
-	kg := m.groups[userKind].Get(uint32(groupID))
-	if kg == nil {
-		return errs.ErrKeyspaceGroupNotExists.FastGenByArgs(uint32(groupID))
+// updateKeyspaceForGroupTxn stages a membership change with the group manager locked.
+func (m *GroupManager) updateKeyspaceForGroupTxn(txn kv.Txn, userKind endpoint.UserKind, groupID, keyspaceID uint32, mutation int) (*endpoint.KeyspaceGroup, error) {
+	kg, err := m.store.LoadKeyspaceGroup(txn, groupID)
+	if err != nil {
+		return nil, err
+	}
+	if kg == nil || endpoint.StringUserKind(kg.UserKind) != userKind {
+		return nil, errs.ErrKeyspaceGroupNotExists.FastGenByArgs(groupID)
 	}
 	if kg.IsSplitting() {
-		return errs.ErrKeyspaceGroupInSplit.FastGenByArgs(uint32(groupID))
+		return nil, errs.ErrKeyspaceGroupInSplit.FastGenByArgs(groupID)
 	}
 	if kg.IsMerging() {
-		return errs.ErrKeyspaceGroupInMerging.FastGenByArgs(uint32(groupID))
+		return nil, errs.ErrKeyspaceGroupInMerging.FastGenByArgs(groupID)
 	}
 
-	changed := false
-
+	previousSize := len(kg.Keyspaces)
 	switch mutation {
 	case opAdd:
 		if !slice.Contains(kg.Keyspaces, keyspaceID) {
 			kg.Keyspaces = append(kg.Keyspaces, keyspaceID)
-			changed = true
 		}
 	case opDelete:
-		lenOfKeyspaces := len(kg.Keyspaces)
 		kg.Keyspaces = slice.Remove(kg.Keyspaces, keyspaceID)
-		if lenOfKeyspaces != len(kg.Keyspaces) {
-			changed = true
-		}
 	}
-
-	if changed {
-		if err := m.saveKeyspaceGroups([]*endpoint.KeyspaceGroup{kg}, true); err != nil {
-			return err
-		}
-		m.groups[userKind].Put(kg)
+	if len(kg.Keyspaces) == previousSize {
+		return kg, nil
 	}
-	return nil
+	return kg, m.store.SaveKeyspaceGroup(txn, kg)
 }
 
 // UpdateKeyspaceGroup updates the keyspace group.

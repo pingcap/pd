@@ -38,6 +38,8 @@ const (
 	// DefaultKeyspaceGroupID is the default key space group id.
 	// We also reserved 0 for the keyspace group for the same purpose.
 	DefaultKeyspaceGroupID = uint32(0)
+	// TSOKeyspaceGroupIDKey records the initial TSO group assignment in keyspace config.
+	TSOKeyspaceGroupIDKey = "tso_keyspace_group_id"
 )
 
 // only for next gen
