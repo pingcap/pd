@@ -114,6 +114,18 @@ func (c *Manager[T]) GC(condition func(url string) bool) {
 	c.gcLocked(condition)
 }
 
+// Evict removes all connection contexts for which shouldEvict returns true.
+// shouldEvict is evaluated under the manager write lock before onEvict and Cancel.
+func (c *Manager[T]) Evict(shouldEvict func(url string, stream T) bool) {
+	c.Lock()
+	defer c.Unlock()
+	for url, cc := range c.connectionCtxs {
+		if shouldEvict(url, cc.Stream) {
+			c.evictLocked(url)
+		}
+	}
+}
+
 func (c *Manager[T]) gcLocked(condition func(url string) bool) {
 	for url := range c.connectionCtxs {
 		if condition(url) {

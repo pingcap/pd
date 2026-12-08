@@ -56,12 +56,47 @@ const (
 	defaultRouterProbeTimeout        = 3 * time.Second
 )
 
-var errQueryRegionUnimplemented = status.Error(codes.Unimplemented, "query region is unimplemented")
-
-type (
-	urlSet          map[string]struct{}
-	compatCancelKey struct{}
+var (
+	errQueryRegionUnimplemented = status.Error(codes.Unimplemented, "query region is unimplemented")
+	errRouterStreamEvicted      = errors.New("router stream evicted")
 )
+
+type urlSet map[string]struct{}
+
+type streamEvictReason uint32
+
+const (
+	streamEvictNone streamEvictReason = iota
+	streamEvictCompat
+	streamEvictTopology
+)
+
+type pdStream struct {
+	pdpb.PD_QueryRegionClient
+	evictReason atomic.Uint32
+}
+
+func newPDStream(stream pdpb.PD_QueryRegionClient) *pdStream {
+	return &pdStream{PD_QueryRegionClient: stream}
+}
+
+func (s *pdStream) markEvicted(reason streamEvictReason) {
+	s.evictReason.CompareAndSwap(uint32(streamEvictNone), uint32(reason))
+}
+
+func (s *pdStream) getEvictReason() streamEvictReason {
+	return streamEvictReason(s.evictReason.Load())
+}
+
+func newPDConnectionCtxManager() *cctx.Manager[*pdStream] {
+	return cctx.NewManagerWithEvictHook(func(s *pdStream) {
+		s.markEvicted(streamEvictTopology)
+	})
+}
+
+func isStreamCanceledErr(err error) bool {
+	return errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled
+}
 
 // Region contains information of a region's meta and its peers.
 type Region struct {
@@ -193,7 +228,7 @@ type Cli struct {
 	// leaderURL is the URL of the router leader.
 	leaderURL atomic.Value
 	// conCtxMgr is used to store the context of the router stream connection(s).
-	conCtxMgr *cctx.Manager[pdpb.PD_QueryRegionClient]
+	conCtxMgr *cctx.Manager[*pdStream]
 	// updateConnectionCh is used to trigger the connection update actively.
 	updateConnectionCh chan struct{}
 
@@ -230,7 +265,7 @@ func NewClient(
 		cancel:             cancel,
 		svcDiscovery:       svcDiscovery,
 		option:             option,
-		conCtxMgr:          cctx.NewManager[pdpb.PD_QueryRegionClient](),
+		conCtxMgr:          newPDConnectionCtxManager(),
 		updateConnectionCh: make(chan struct{}, 1),
 		probeNotifyCh:      make(chan struct{}, 1),
 		msConCtxMgr:        cctx.NewManager[routerpb.Router_QueryRegionClient](),
@@ -268,7 +303,7 @@ func NewClient(
 	return c
 }
 
-func (c *Cli) newRequest(ctx context.Context, opts ...opt.GetRegionOption) *Request {
+func (c *Cli) newRequest(ctx context.Context, op opt.GetRegionOp) *Request {
 	req := c.reqPool.Get().(*Request)
 	req.requestCtx = ctx
 	req.clientCtx = c.ctx
@@ -276,16 +311,11 @@ func (c *Cli) newRequest(ctx context.Context, opts ...opt.GetRegionOption) *Requ
 	req.key = nil
 	req.prevKey = nil
 	req.id = 0
-	req.options = nil
+	req.options = op
 	req.region = nil
 	// Initialize the runtime fields.
 	req.start = time.Now()
 	req.pool = c.reqPool
-	// Apply the options.
-	req.options = &opt.GetRegionOp{}
-	for _, opt := range opts {
-		opt(req.options)
-	}
 
 	return req
 }
@@ -389,6 +419,11 @@ func (c *Cli) updateLeaderURL(url string) error {
 		return nil
 	}
 	c.leaderURL.Store(url)
+	if !c.available() {
+		// Evict streams immediately so rollback fallback is never delayed even if
+		// connectionDaemon is currently probing a slow or unreachable PD member.
+		c.releaseUnsupportedStreams()
+	}
 	c.scheduleUpdateConnection()
 
 	log.Info("[router] switch the router leader serving url",
@@ -533,12 +568,12 @@ func (c *Cli) clearUnsupported(url string) bool {
 	}
 }
 
-func (c *Cli) activePDURLs() map[string]struct{} {
+func (c *Cli) activePDURLs() urlSet {
 	clients := c.svcDiscovery.GetAllServiceClients()
 	if len(clients) == 0 {
 		return nil
 	}
-	urls := make(map[string]struct{}, len(clients)+1)
+	urls := make(urlSet, len(clients)+1)
 	for _, sc := range clients {
 		if sc == nil {
 			continue
@@ -556,64 +591,71 @@ func (c *Cli) activePDURLs() map[string]struct{} {
 	return urls
 }
 
-func (c *Cli) newPDStreamContext(ctx context.Context, url string) (streamCtx context.Context, storeCancel, rawCancel context.CancelFunc) {
-	cctx, cancel := context.WithCancel(ctx)
-	compatCanceled := new(atomic.Bool)
-	streamCtx = context.WithValue(cctx, compatCancelKey{}, compatCanceled)
-	storeCancel = func() {
-		if !c.available() || !c.supportsQueryRegion(url) {
-			compatCanceled.Store(true)
-		}
-		cancel()
-	}
-	return streamCtx, storeCancel, cancel
-}
-
-func (c *Cli) isCompatStreamCanceled(streamCtx context.Context, streamURL string) bool {
-	if c.ctx.Err() != nil || streamCtx.Err() == nil {
-		return false
-	}
-	if flag, ok := streamCtx.Value(compatCancelKey{}).(*atomic.Bool); ok {
-		return flag.Load()
-	}
-	return !c.available() || !c.supportsQueryRegion(streamURL)
-}
-
 func (c *Cli) releaseUnsupportedStreams() {
-	c.conCtxMgr.GC(func(url string) bool {
-		return !c.available() || !c.supportsQueryRegion(url)
+	c.conCtxMgr.Evict(func(url string, stream *pdStream) bool {
+		if !c.available() || !c.supportsQueryRegion(url) {
+			stream.markEvicted(streamEvictCompat)
+			return true
+		}
+		return false
 	})
 }
 
-func (c *Cli) probeUnsupportedPD(ctx context.Context) {
+func (c *Cli) probeUnsupportedPD(ctx context.Context) bool {
 	set := c.unsupportedPDURLs.Load()
 	if set == nil {
-		return
+		return false
 	}
 	leaderURL := c.getLeaderURL()
 	activeURLs := c.activePDURLs()
 	conns := c.getAllClientConns()
+	recovered := false
 
-	for url := range *set {
-		if ctx.Err() != nil {
-			return
-		}
-		_, isActive := activeURLs[url]
-		if url != leaderURL && len(activeURLs) > 0 && !isActive {
-			c.clearUnsupported(url)
-			continue
-		}
+	probeURL := func(url string, isLeader bool) {
 		conn := conns[url]
 		if conn == nil {
-			continue
+			return
 		}
 		if c.probePDQueryRegion(ctx, conn) {
 			if c.clearUnsupported(url) {
+				recovered = true
 				log.Info("[router] server supports QueryRegion now, resuming router stream",
 					zap.String("stream-url", url))
+				if isLeader {
+					// Open the recovered leader stream immediately so a slow or
+					// unreachable unsupported follower does not delay leader routing.
+					c.ensurePDStream(ctx, url, conn, true)
+				}
 			}
 		}
 	}
+
+	// Probe the current leader first so leader recovery is never stalled behind
+	// an unreachable unsupported follower.
+	if len(leaderURL) > 0 {
+		if _, ok := (*set)[leaderURL]; ok {
+			if ctx.Err() != nil {
+				return recovered
+			}
+			probeURL(leaderURL, true)
+		}
+	}
+
+	for url := range *set {
+		if url == leaderURL {
+			continue
+		}
+		if ctx.Err() != nil {
+			return recovered
+		}
+		_, isActive := activeURLs[url]
+		if len(activeURLs) > 0 && !isActive {
+			c.clearUnsupported(url)
+			continue
+		}
+		probeURL(url, false)
+	}
+	return recovered
 }
 
 func (c *Cli) probePDQueryRegion(ctx context.Context, conn *grpc.ClientConn) bool {
@@ -624,20 +666,38 @@ func (c *Cli) probePDQueryRegion(ctx context.Context, conn *grpc.ClientConn) boo
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 
+	clusterID := c.svcDiscovery.GetClusterID()
 	pdCli := pdpb.NewPDClient(conn)
+	// Gate on GetMembers first so releases predating QueryRegion's IsClosed()
+	// guard never receive a QueryRegion data frame while s.cluster is still nil.
+	membersResp, err := pdCli.GetMembers(probeCtx, &pdpb.GetMembersRequest{})
+	if err != nil || membersResp.GetHeader().GetError() != nil ||
+		membersResp.GetHeader().GetClusterId() != clusterID {
+		return false
+	}
+	// Send an empty QueryRegion frame to verify method support, ClusterID,
+	// leader RaftCluster readiness (else NOT_BOOTSTRAPPED), and follower
+	// RegionSyncer readiness (else REGION_NOT_FOUND).
 	stream, err := pdCli.QueryRegion(probeCtx)
 	if err != nil {
 		return false
 	}
-	_ = stream.CloseSend()
-	if _, err = stream.Recv(); !errors.Is(err, io.EOF) {
+	probeReq := &pdpb.QueryRegionRequest{
+		Header: &pdpb.RequestHeader{ClusterId: clusterID},
+	}
+	if err := stream.Send(probeReq); err != nil {
 		return false
 	}
-	// Confirm the upgraded server has finished initializing RaftCluster before
-	// routing live streams, protecting releases where QueryRegion predates IsClosed().
-	resp, err := pdCli.GetMembers(probeCtx, &pdpb.GetMembersRequest{})
-	return err == nil && resp.GetHeader().GetError() == nil &&
-		resp.GetHeader().GetClusterId() == c.svcDiscovery.GetClusterID()
+	resp, err := stream.Recv()
+	if err != nil || resp.GetHeader().GetError() != nil ||
+		resp.GetHeader().GetClusterId() != clusterID {
+		return false
+	}
+	if err := stream.CloseSend(); err != nil {
+		return false
+	}
+	_, err = stream.Recv()
+	return errors.Is(err, io.EOF)
 }
 
 // scheduleUpdateConnection is used to schedule an update to the connection(s).
@@ -711,9 +771,12 @@ func (c *Cli) connectionDaemon() {
 			resetBackoff = true
 		}
 
-		c.probeUnsupportedPD(updaterCtx)
+		hadUnsupported := c.unsupportedPDURLs.Load() != nil
 		c.updateConnection(updaterCtx)
 		c.updateMsConnection(updaterCtx)
+		if hadUnsupported && c.probeUnsupportedPD(updaterCtx) {
+			c.updateConnection(updaterCtx)
+		}
 		syncTicker(resetBackoff, fromTick)
 	}
 }
@@ -764,32 +827,21 @@ func (c *Cli) updateMsConnection(ctx context.Context) {
 }
 
 func (c *Cli) ensurePDStream(ctx context.Context, url string, cc *grpc.ClientConn, isLeader bool) {
-	unchangedMsg := "[router] the router node remains unchanged"
-	createErrMsg := "[router] failed to create the router stream connection"
-	existsMsg := "[router] already exists router stream connection"
-	establishedMsg := "[router] successfully established the router stream connection"
-	if isLeader {
-		unchangedMsg = "[router] the router leader remains unchanged"
-		createErrMsg = "[router] failed to create the leader router stream connection"
-		existsMsg = "[router] already exists leader router stream connection"
-		establishedMsg = "[router] successfully established the leader router stream connection"
-	}
-
-	if !c.available() {
+	if !c.available() || !c.supportsQueryRegion(url) {
 		c.releaseUnsupportedStreams()
 		return
 	}
-	if !c.supportsQueryRegion(url) {
-		c.conCtxMgr.Release(url)
-		return
-	}
 	if c.conCtxMgr.Exist(url) {
-		log.Debug(unchangedMsg, zap.String("url", url))
+		if isLeader {
+			log.Debug("[router] the router leader remains unchanged", zap.String("url", url))
+		} else {
+			log.Debug("[router] the router node remains unchanged", zap.String("url", url))
+		}
 		return
 	}
 
-	cctx, storeCancel, rawCancel := c.newPDStreamContext(ctx, url)
-	stream, err := pdpb.NewPDClient(cc).QueryRegion(cctx)
+	cctx, cancel := context.WithCancel(ctx)
+	rawStream, err := pdpb.NewPDClient(cc).QueryRegion(cctx)
 	if err != nil {
 		if errs.IsUnimplemented(err) {
 			if c.markUnsupported(url) {
@@ -797,32 +849,45 @@ func (c *Cli) ensurePDStream(ctx context.Context, url string, cc *grpc.ClientCon
 					zap.String("stream-url", url),
 					errs.ZapError(err))
 			}
-			rawCancel()
-			c.conCtxMgr.Release(url)
-			if !c.available() {
-				c.releaseUnsupportedStreams()
-			}
+			cancel()
+			c.releaseUnsupportedStreams()
 			return
 		}
-		log.Error(createErrMsg, errs.ZapError(err))
-		rawCancel()
+		if isLeader {
+			log.Error("[router] failed to create the leader router stream connection", errs.ZapError(err))
+		} else {
+			log.Error("[router] failed to create the router stream connection", errs.ZapError(err))
+		}
+		cancel()
 		return
 	}
-	if stream == nil {
-		log.Warn(createErrMsg)
-		rawCancel()
+	if rawStream == nil {
+		if isLeader {
+			log.Warn("[router] failed to create the leader router stream connection")
+		} else {
+			log.Warn("[router] failed to create the router stream connection")
+		}
+		cancel()
 		return
 	}
-	if !c.conCtxMgr.Store(cctx, storeCancel, url, stream) {
-		log.Info(existsMsg, zap.String("url", url))
-		rawCancel()
+	if !c.conCtxMgr.Store(cctx, cancel, url, newPDStream(rawStream)) {
+		if isLeader {
+			log.Info("[router] already exists leader router stream connection", zap.String("url", url))
+		} else {
+			log.Info("[router] already exists router stream connection", zap.String("url", url))
+		}
+		cancel()
 		return
 	}
 	if !c.available() || !c.supportsQueryRegion(url) {
 		c.releaseUnsupportedStreams()
 		return
 	}
-	log.Info(establishedMsg, zap.String("url", url))
+	if isLeader {
+		log.Info("[router] successfully established the leader router stream connection", zap.String("url", url))
+	} else {
+		log.Info("[router] successfully established the router stream connection", zap.String("url", url))
+	}
 }
 
 // updateConnection is used to get the leader client connection and update the connection context if it does not exist before.
@@ -842,53 +907,79 @@ func (c *Cli) updateConnection(ctx context.Context) {
 		}
 	}
 	// If enabled the follower handle, we need to update the follower router stream connections as well.
+	var conns map[string]*grpc.ClientConn
 	if c.option.GetEnableFollowerHandle() {
-		conns := c.getAllClientConns()
-		if len(conns) == 0 {
+		clients := c.svcDiscovery.GetAllServiceClients()
+		conns = c.getAllClientConns()
+		if len(clients) > 0 {
+			for _, sc := range clients {
+				if !c.available() {
+					c.releaseUnsupportedStreams()
+					return
+				}
+				if sc == nil {
+					continue
+				}
+				u := sc.GetURL()
+				if len(u) == 0 || u == c.getLeaderURL() {
+					continue
+				}
+				conn := sc.GetClientConn()
+				if conn == nil {
+					conn = conns[u]
+				}
+				if conn == nil {
+					continue
+				}
+				c.ensurePDStream(ctx, u, conn, false)
+			}
+		} else if len(conns) == 0 {
 			log.Warn("[router] no router node found")
 			return
+		} else {
+			for u, conn := range conns {
+				if !c.available() {
+					c.releaseUnsupportedStreams()
+					return
+				}
+				if u == c.getLeaderURL() {
+					continue
+				}
+				c.ensurePDStream(ctx, u, conn, false)
+			}
 		}
-		activeURLs := c.activePDURLs()
-		isRetiredFollower := func(url string) bool {
-			if len(activeURLs) == 0 || url == c.getLeaderURL() {
-				return false
-			}
-			_, ok := activeURLs[url]
-			return !ok
+	}
+	var (
+		activeLoaded bool
+		activeURLs   urlSet
+	)
+	c.conCtxMgr.Evict(func(url string, stream *pdStream) bool {
+		if !c.available() || !c.supportsQueryRegion(url) {
+			stream.markEvicted(streamEvictCompat)
+			return true
 		}
-		// Add the missing follower router stream connections.
-		for url, conn := range conns {
-			if !c.available() {
-				c.releaseUnsupportedStreams()
-				return
-			}
-			if isRetiredFollower(url) {
-				c.conCtxMgr.Release(url)
-				continue
-			}
-			c.ensurePDStream(ctx, url, conn, false)
+		if url == c.getLeaderURL() {
+			return false
 		}
-		// Remove the stale follower router stream connections.
-		c.conCtxMgr.GC(func(url string) bool {
-			if !c.supportsQueryRegion(url) || isRetiredFollower(url) {
-				return true
-			}
-			if _, ok := conns[url]; !ok {
+		if !c.option.GetEnableFollowerHandle() {
+			log.Info("[router] release the non-leader router stream connection", zap.String("url", url))
+			return true
+		}
+		if !activeLoaded {
+			activeURLs = c.activePDURLs()
+			activeLoaded = true
+		}
+		if len(activeURLs) > 0 {
+			if _, ok := activeURLs[url]; !ok {
 				log.Info("[router] release the stale router stream connection", zap.String("url", url))
 				return true
 			}
-			return false
-		})
-	} else {
-		// GC all the follower router stream connections.
-		c.conCtxMgr.GC(func(url string) bool {
-			if url != c.getLeaderURL() {
-				log.Info("[router] release the non-leader router stream connection", zap.String("url", url))
-				return true
-			}
-			return false
-		})
-	}
+		} else if _, ok := conns[url]; !ok {
+			log.Info("[router] release the stale router stream connection", zap.String("url", url))
+			return true
+		}
+		return false
+	})
 	// TODO: support the forwarding mechanism for the router client.
 }
 
@@ -1025,7 +1116,7 @@ func (c *Cli) sendToPD(ctx context.Context, forceLeader bool) (processFn, string
 		})
 	}
 
-	var connectionCtx *cctx.ConnectionCtx[pdpb.PD_QueryRegionClient]
+	var connectionCtx *cctx.ConnectionCtx[*pdStream]
 	if allowFollowerHandle {
 		connectionCtx = c.conCtxMgr.RandomlyPick()
 		failpoint.Inject("forceUseFollower", func(val failpoint.Value) {
@@ -1051,21 +1142,28 @@ func (c *Cli) sendToPD(ctx context.Context, forceLeader bool) (processFn, string
 	}
 	streamURL := connectionCtx.StreamURL
 	isFollower := streamURL != c.getLeaderURL()
-	streamCtx := connectionCtx.Ctx
+	retryOnLeader := isFollower && !forceLeader
 	stream := connectionCtx.Stream
-	send := func(req *pdpb.QueryRegionRequest) error {
-		err := stream.Send(req)
-		if err != nil && c.isCompatStreamCanceled(streamCtx, streamURL) {
+	translateErr := func(err error) error {
+		if err == nil || c.ctx.Err() != nil || !isStreamCanceledErr(err) {
+			return err
+		}
+		switch stream.getEvictReason() {
+		case streamEvictCompat:
 			return errQueryRegionUnimplemented
+		case streamEvictTopology:
+			if retryOnLeader {
+				return errRouterStreamEvicted
+			}
 		}
 		return err
 	}
+	send := func(req *pdpb.QueryRegionRequest) error {
+		return translateErr(stream.Send(req))
+	}
 	recv := func() (*pdpb.QueryRegionResponse, error) {
 		resp, err := stream.Recv()
-		if err != nil && c.isCompatStreamCanceled(streamCtx, streamURL) {
-			return nil, errQueryRegionUnimplemented
-		}
-		return resp, err
+		return resp, translateErr(err)
 	}
 	return func() ([]*Request, error) {
 		return c.processRequestsInner(
@@ -1182,6 +1280,14 @@ func (c *Cli) processRequestsInner(
 				err = recvErr
 			}
 		}
+		if errors.Is(err, errRouterStreamEvicted) {
+			missingRequests := make([]*Request, 0, len(requests))
+			c.batchController.FinishCollectedRequests(
+				requestFinisher(nil, &missingRequests),
+				nil,
+			)
+			return missingRequests, nil
+		}
 		if !errs.IsUnimplemented(err) {
 			metrics.RequestFailedDurationQueryRegion.Observe(time.Since(start).Seconds())
 		}
@@ -1192,6 +1298,14 @@ func (c *Cli) processRequestsInner(
 	)
 	resp, err := recv()
 	if err != nil {
+		if errors.Is(err, errRouterStreamEvicted) {
+			missingRequests := make([]*Request, 0, len(requests))
+			c.batchController.FinishCollectedRequests(
+				requestFinisher(nil, &missingRequests),
+				nil,
+			)
+			return missingRequests, nil
+		}
 		if !errs.IsUnimplemented(err) {
 			metrics.RequestFailedDurationQueryRegion.Observe(time.Since(start).Seconds())
 		}
@@ -1264,11 +1378,11 @@ func (c *Cli) handleProcessRequestError(
 				c.msConCtxMgr.Release(streamURL)
 			}
 		} else {
-			if len(streamURL) > 0 && err != errQueryRegionUnimplemented {
-				c.conCtxMgr.Release(streamURL)
-			}
 			if !c.available() {
 				c.releaseUnsupportedStreams()
+			} else if len(streamURL) > 0 && err != errQueryRegionUnimplemented {
+				c.releaseUnsupportedStreams()
+				c.conCtxMgr.Release(streamURL)
 			}
 		}
 		return true

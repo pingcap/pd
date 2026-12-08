@@ -915,9 +915,15 @@ func (c *serviceDiscovery) updateMember() error {
 				continue
 			}
 		}
-		c.updateURLs(members.GetMembers())
+		urlsChanged := c.updateURLs(members.GetMembers())
 
-		return c.updateServiceClient(members.GetMembers(), members.GetLeader())
+		err = c.updateServiceClient(members.GetMembers(), members.GetLeader())
+		if urlsChanged {
+			// Notify members-changed listeners after updateServiceClient publishes
+			// updated followers and GetAllServiceClients().
+			c.callbacks.onMembersChanged()
+		}
+		return err
 	}
 	return errs.ErrClientGetMember.FastGenByArgs()
 }
@@ -994,7 +1000,7 @@ func (c *serviceDiscovery) getMembers(ctx context.Context, url string, timeout t
 	}
 }
 
-func (c *serviceDiscovery) updateURLs(members []*pdpb.Member) {
+func (c *serviceDiscovery) updateURLs(members []*pdpb.Member) bool {
 	urls := make([]string, 0, len(members))
 	for _, m := range members {
 		urls = append(urls, m.GetClientUrls()...)
@@ -1004,12 +1010,11 @@ func (c *serviceDiscovery) updateURLs(members []*pdpb.Member) {
 	oldURLs := c.GetServiceURLs()
 	// the url list is same.
 	if reflect.DeepEqual(oldURLs, urls) {
-		return
+		return false
 	}
 	c.urls.Store(urls)
-	// Run callbacks to reflect the membership changes in the leader and followers.
-	c.callbacks.onMembersChanged()
 	log.Info("[pd] update member urls", zap.Strings("old-sorted-urls", oldURLs), zap.Strings("new-sorted-urls", urls))
+	return true
 }
 
 func (c *serviceDiscovery) switchLeader(url string) (bool, error) {

@@ -137,11 +137,24 @@ func TestEvictHook(t *testing.T) {
 	ctx4, cancel4 := context.WithCancel(context.Background())
 	re.True(manager.CleanAllAndStore(ctx4, cancel4, "url4", 4))
 	re.Error(ctx2.Err())
-	re.Equal([]int{1, 3, 2}, evicted)
+	ctx6 := store("url6", 6, false)
+	var seenStream int
+	manager.Evict(func(url string, stream int) bool {
+		if url == "url6" {
+			seenStream = stream
+			return true
+		}
+		return false
+	})
+	re.Equal(6, seenStream)
+	re.Error(ctx6.Err())
+	re.False(manager.Exist("url6"))
+	re.True(manager.Exist("url4"))
+	re.Equal([]int{1, 3, 2, 6}, evicted)
 	// Release and ReleaseAll do not evict connections.
 	store("url5", 5, false)
 	manager.Release("url5")
 	manager.ReleaseAll()
 	re.Error(ctx4.Err())
-	re.Equal([]int{1, 3, 2}, evicted)
+	re.Equal([]int{1, 3, 2, 6}, evicted)
 }
