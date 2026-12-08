@@ -73,14 +73,15 @@ type Progress struct {
 
 // Reset resets the progress manager.
 func (m *Manager) Reset() {
+	m.Lock()
+	defer m.Unlock()
+
 	storesProgressGauge.Reset()
 	storesSpeedGauge.Reset()
 	storesETAGauge.Reset()
 
-	m.Lock()
-	defer m.Unlock()
-
 	m.progresses = make(map[uint64]*progressIndicator)
+	m.completedProgress = make(map[uint64]*progressIndicator)
 }
 
 // SetPatrolRegionsDurationGetter sets the patrol regions duration getter.

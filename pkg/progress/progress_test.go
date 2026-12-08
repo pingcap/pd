@@ -198,6 +198,10 @@ func TestOnlineAndOffline(t *testing.T) {
 	re.Equal(1.0, p.ProgressPercent)
 	re.Equal(0.0, p.LeftSecond)
 	re.Equal(90.0, p.CurrentSpeed)
+
+	m.Reset()
+	re.Nil(m.GetProgressByStoreID(store.GetID()))
+	re.Empty(m.completedProgress)
 }
 
 func TestDynamicPatrolRegionsDuration(t *testing.T) {
