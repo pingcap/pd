@@ -30,11 +30,15 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/mock/mockid"
+	"github.com/tikv/pd/pkg/schedule/core"
+	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
@@ -107,6 +111,128 @@ func (suite *keyspaceTestSuite) SetupSuite() {
 func (suite *keyspaceTestSuite) TearDownSuite() {
 	re := suite.Require()
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/keyspace/skipSplitRegion"))
+}
+
+type creationCluster struct {
+	core.ClusterInformer
+	getLabeler func() *labeler.RegionLabeler
+}
+
+func (c creationCluster) GetRegionLabeler() *labeler.RegionLabeler {
+	return c.getLabeler()
+}
+
+func TestCreateKeyspaceAssignment(t *testing.T) {
+	_, client, cleanup := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer cleanup()
+
+	for _, tc := range []struct {
+		name string
+		id   uint32
+		byID bool
+		fail bool
+	}{
+		{name: "allocated", id: 1},
+		{name: "explicit", id: 2, byID: true},
+		{name: "missing_group", id: 3, byID: true, fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			store := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
+			kgm := NewKeyspaceGroupManager(ctx, store, nil)
+			re.NoError(kgm.Bootstrap(ctx))
+			groupID := tc.id + 10
+			re.NoError(kgm.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{{ID: groupID, UserKind: endpoint.Standard.String()}}))
+			regionLabeler, err := labeler.NewRegionLabeler(ctx, store, time.Hour)
+			re.NoError(err)
+
+			started, resume := make(chan struct{}), make(chan struct{})
+			result := make(chan error, 1)
+			cluster := creationCluster{getLabeler: func() *labeler.RegionLabeler {
+				close(started)
+				<-resume
+				return regionLabeler
+			}}
+			manager := NewKeyspaceManager(ctx, store, cluster, mockid.NewIDAllocator(), &mockConfig{}, kgm)
+			go func() {
+				config := map[string]string{UserKindKey: endpoint.Standard.String()}
+				if tc.byID {
+					_, err := manager.CreateKeyspaceByID(&CreateKeyspaceByIDRequest{ID: &tc.id, Name: tc.name, Config: config})
+					result <- err
+					return
+				}
+				_, err := manager.CreateKeyspace(&CreateKeyspaceRequest{Name: tc.name, Config: config})
+				result <- err
+			}()
+			released := false
+			defer func() {
+				if !released {
+					close(resume)
+					<-result
+				}
+			}()
+			select {
+			case <-started:
+			case err := <-result:
+				close(resume)
+				released = true
+				t.Fatalf("creation returned before region splitting: %v", err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("creation did not reach region splitting")
+			}
+
+			meta, err := manager.LoadKeyspace(tc.name)
+			re.NoError(err)
+			re.Equal(tc.id, meta.GetId())
+			re.Equal(keyspacepb.KeyspaceState_DISABLED, meta.GetState())
+			group, err := kgm.GetKeyspaceGroupByID(groupID)
+			re.NoError(err)
+			re.NotContains(group.Keyspaces, tc.id)
+
+			_, err = manager.UpdateKeyspaceState(tc.name, keyspacepb.KeyspaceState_ENABLED, 1)
+			re.ErrorContains(err, "is being created")
+			_, err = manager.UpdateKeyspaceStateByID(tc.id, keyspacepb.KeyspaceState_ENABLED, 1)
+			re.ErrorContains(err, "is being created")
+			_, err = manager.UpdateKeyspaceConfig(tc.name, []*Mutation{{Op: OpPut, Key: testConfig1, Value: "changed"}})
+			re.ErrorContains(err, "is being created")
+
+			if tc.fail {
+				_, err = kgm.DeleteKeyspaceGroupByID(groupID)
+				re.NoError(err)
+			}
+			close(resume)
+			released = true
+			err = <-result
+
+			if tc.fail {
+				re.ErrorIs(err, errs.ErrKeyspaceGroupNotExists)
+				_, err = manager.LoadKeyspace(tc.name)
+				re.ErrorIs(err, errs.ErrKeyspaceNotFound)
+				_, err = manager.LoadKeyspaceByID(tc.id)
+				re.ErrorIs(err, errs.ErrKeyspaceNotFound)
+				re.Nil(regionLabeler.GetLabelRule(getRegionLabelID(tc.id)))
+				return
+			}
+			re.NoError(err)
+			meta, err = manager.LoadKeyspace(tc.name)
+			re.NoError(err)
+			re.Equal(keyspacepb.KeyspaceState_ENABLED, meta.GetState())
+			re.NotContains(meta.GetConfig(), testConfig1)
+			re.NotNil(regionLabeler.GetLabelRule(getRegionLabelID(tc.id)))
+			group, err = kgm.GetKeyspaceGroupByID(groupID)
+			re.NoError(err)
+			re.Contains(group.Keyspaces, tc.id)
+			metaKV, err := client.Get(ctx, keypath.KeyspaceMetaPath(tc.id))
+			re.NoError(err)
+			groupKV, err := client.Get(ctx, keypath.KeyspaceGroupIDPath(groupID))
+			re.NoError(err)
+			re.Len(metaKV.Kvs, 1)
+			re.Len(groupKV.Kvs, 1)
+			re.Equal(metaKV.Kvs[0].ModRevision, groupKV.Kvs[0].ModRevision)
+		})
+	}
 }
 
 func makeCreateKeyspaceRequests(count int) []*CreateKeyspaceRequest {
@@ -621,6 +747,12 @@ func (suite *keyspaceTestSuite) TestPatrolKeyspaceAssignment() {
 	re.NoError(err)
 	re.NotNil(defaultKeyspaceGroup)
 	re.NotContains(defaultKeyspaceGroup.Keyspaces, uint32(111))
+	// A disabled keyspace with creation in progress is skipped even without an assignment.
+	const creatingID = uint32(112)
+	re.NoError(suite.manager.saveNewKeyspace(&keyspacepb.KeyspaceMeta{
+		Id: creatingID, Name: "112", State: keyspacepb.KeyspaceState_DISABLED,
+	}))
+	suite.manager.creatingKeyspaces.Store(creatingID, struct{}{})
 	// Patrol the keyspace assignment.
 	err = suite.manager.PatrolKeyspaceAssignment(0, 0)
 	re.NoError(err)
@@ -629,6 +761,10 @@ func (suite *keyspaceTestSuite) TestPatrolKeyspaceAssignment() {
 	re.NoError(err)
 	re.NotNil(defaultKeyspaceGroup)
 	re.Contains(defaultKeyspaceGroup.Keyspaces, uint32(111))
+	re.NotContains(defaultKeyspaceGroup.Keyspaces, creatingID)
+	meta, err := suite.manager.LoadKeyspaceByID(creatingID)
+	re.NoError(err)
+	re.NotContains(meta.GetConfig(), TSOKeyspaceGroupIDKey)
 }
 
 func (suite *keyspaceTestSuite) TestPatrolKeyspaceAssignmentInBatch() {
