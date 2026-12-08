@@ -41,6 +41,7 @@ import (
 
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
+	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/server/config"
@@ -82,7 +83,7 @@ func TestGCMigrationNativeReadCosts(t *testing.T) {
 		// A cold load costs one batch read. Subsequent cache hits cost none.
 		manager.gcStateCache.remove(1)
 		for range 5 {
-			_, err := manager.GetGCState(1, true)
+			_, err := manager.GetGCState(t.Context(), 1, true)
 			require.NoError(t, err)
 		}
 		require.Equal(t, reads+1, pairReads.Load())
@@ -131,17 +132,17 @@ func TestGCMigrationStartup(t *testing.T) {
 	require.Equal(t, put.Header.Revision, cutoff)
 	upgraded := NewGCStateManager(provider, *native.getConfig(), native.keyspaceManager, native.metaServiceGroupManager, client, cutoff)
 	defer upgraded.CloseBarrierMetrics()
-	_, err = upgraded.GetGCState(2, true)
+	_, err = upgraded.GetGCState(ctx, 2, true)
 	require.ErrorIs(t, err, errs.ErrNotLeader)
 	stop := upgraded.OnNodeBecomesLeader()
 	defer stop()
-	state, err := upgraded.GetGCState(2, true)
+	state, err := upgraded.GetGCState(ctx, 2, true)
 	require.NoError(t, err)
 	require.EqualValues(t, 42, state.TxnSafePoint)
 	_, revision := readLocalTxnSafePoint(t, upgraded, 2)
 	require.Greater(t, revision, put.Header.Revision)
 	stop()
-	_, err = upgraded.GetGCState(2, true)
+	_, err = upgraded.GetGCState(ctx, 2, true)
 	require.ErrorIs(t, err, errs.ErrNotLeader)
 }
 
@@ -260,6 +261,85 @@ func TestGCMigrationConcurrentTakeover(t *testing.T) {
 	txn, rev := readLocalTxnSafePoint(t, manager, 1)
 	require.EqualValues(t, 350, txn)
 	require.Equal(t, advancedRevision, rev)
+}
+
+func TestGCMigrationBarrierReadCancellation(t *testing.T) {
+	const id = uint32(1)
+	for _, tc := range []struct {
+		name    string
+		matches func(any) bool
+	}{
+		{"revision read", func(req any) bool {
+			key := keypath.GCStateRevisionPath()
+			switch r := req.(type) {
+			case *etcdserverpb.RangeRequest:
+				return string(r.Key) == key
+			case *etcdserverpb.TxnRequest:
+				return len(r.Compare) == 0 && txnReadsKey(r, key)
+			}
+			return false
+		}},
+		{"migration commit", func(req any) bool {
+			txn, ok := req.(*etcdserverpb.TxnRequest)
+			return ok && len(txn.Compare) > 0 && slices.ContainsFunc(txn.Success, func(op *etcdserverpb.RequestOp) bool {
+				return string(op.GetRequestPut().GetKey()) == keypath.TxnSafePointPath(id)
+			})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var armed atomic.Bool
+			var storageCtx context.Context
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			defer close(release)
+			m, _, _, _ := newGCMigrationFixture(t, 1, nil, func(cfg *clientv3.Config) {
+				cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+					if tc.matches(req) && armed.CompareAndSwap(true, false) {
+						storageCtx = ctx
+						close(entered)
+						select {
+						case <-ctx.Done():
+							return ctx.Err()
+						case <-release:
+							return errors.New("test finished")
+						}
+					}
+					return invoke(ctx, method, req, reply, cc, opts...)
+				}))
+			})
+			armed.Store(true)
+			read := func(ctx context.Context, scope uint32) <-chan error {
+				done := make(chan error, 1)
+				go func() {
+					_, _, err := m.GetGCStateWithGlobalGCBarriers(ctx, scope, false)
+					done <- err
+				}()
+				return done
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			caller := read(ctx, id)
+			gcWarmupWait(t, entered)
+			// The migration holds the manager write lock. Cancellation must also let
+			// a barrier read on an independent scope acquire its read lock.
+			other := read(t.Context(), constant.NullKeyspaceID)
+			cancel()
+			gcWarmupWait(t, storageCtx.Done())
+			require.ErrorIs(t, storageCtx.Err(), context.Canceled)
+			select {
+			case err := <-caller:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-time.After(5 * time.Second):
+				t.Fatal("canceled migration did not return")
+			}
+			select {
+			case err := <-other:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("canceled migration did not release the manager lock")
+			}
+		})
+	}
 }
 
 func TestGCMigrationFullBatchAmbiguousFinalCommit(t *testing.T) {
@@ -452,7 +532,7 @@ func TestGCMigrationSameBackend(t *testing.T) {
 
 	readRevision := func(id uint32) int64 {
 		t.Helper()
-		state, err := manager.GetGCState(id, true)
+		state, err := manager.GetGCState(ctx, id, true)
 		require.NoError(t, err)
 		require.EqualValues(t, 10, state.TxnSafePoint)
 		_, revision := readLocalTxnSafePoint(t, manager, id)
@@ -493,7 +573,7 @@ func TestGCMigrationGroupConfigChangedBeforeCommit(t *testing.T) {
 	defer release()
 	done := make(chan error, 1)
 	go func() {
-		_, err := manager.GetGCState(1, true)
+		_, err := manager.GetGCState(ctx, 1, true)
 		done <- err
 	}()
 	gcWarmupWait(t, reached)
@@ -518,7 +598,7 @@ func TestGCMigrationGroupConfigChangedBeforeCommit(t *testing.T) {
 	require.False(t, published)
 
 	require.NoError(t, manager.metaServiceGroupManager.UpdateGroupsSafely(ctx, aliases, nil, func() error { return nil }, nil))
-	state, err := manager.GetGCState(1, true)
+	state, err := manager.GetGCState(ctx, 1, true)
 	require.NoError(t, err)
 	require.EqualValues(t, 101, state.TxnSafePoint)
 	_, revision = readLocalTxnSafePoint(t, manager, 1)
@@ -527,7 +607,7 @@ func TestGCMigrationGroupConfigChangedBeforeCommit(t *testing.T) {
 	// A confirmed scope also survives a cache miss with its source offline.
 	require.NoError(t, manager.metaServiceGroupManager.Close())
 	for range 2 {
-		state, err = manager.GetGCState(1, true)
+		state, err = manager.GetGCState(ctx, 1, true)
 		require.NoError(t, err)
 		require.EqualValues(t, 101, state.TxnSafePoint)
 		manager.gcStateCache.remove(1)

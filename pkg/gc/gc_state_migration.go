@@ -310,7 +310,7 @@ func (m *GCStateManager) commitTxnSafePointMigration(ctx context.Context, genera
 	// The source T stays frozen during migration. If this generation retires
 	// before etcd commits, a successful CAS still installs a valid migration
 	// result. A competing write to T changes its revision and rejects this CAS.
-	err := m.gcMetaStorage.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+	err := m.gcMetaStorage.RunInGCStateTransactionWithContext(ctx, func(wb *endpoint.GCStateWriteBatch) error {
 		if groupID != "" {
 			if err := wb.ExpectConfigRevision(configRevision); err != nil {
 				return err

@@ -16,9 +16,11 @@ package endpoint
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/pingcap/errors"
 
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
@@ -58,10 +60,8 @@ func (p GCStateProvider) LoadGCSafePointPairs(ctx context.Context, keyspaceIDs [
 			return nil, errors.Errorf("duplicate keyspace ID %d in GC safe point batch", id)
 		}
 		seen[id] = struct{}{}
-		ops = append(ops,
-			kv.RawTxnOp{Key: keypath.TxnSafePointPath(id), OpType: kv.RawTxnOpGet},
-			kv.RawTxnOp{Key: keypath.GCSafePointPath(id), OpType: kv.RawTxnOpGet},
-		)
+		pair := gcSafePointReadOps(id)
+		ops = append(ops, pair[:]...)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -79,32 +79,162 @@ func (p GCStateProvider) LoadGCSafePointPairs(ctx context.Context, keyspaceIDs [
 	}
 	results := make([]GCSafePointReadResult, len(keyspaceIDs))
 	for i, id := range keyspaceIDs {
-		var values [2]kv.KeyValuePair
-		for j := range values {
-			item := response.Responses[2*i+j].KeyValuePairs
-			if len(item) == 0 {
-				continue
-			}
-			key := ops[2*i+j].Key
-			if len(item) != 1 || item[0].Key != key || item[0].ModRevision <= 0 {
-				return nil, errors.Errorf("invalid GC safe point read response for key %q", key)
-			}
-			values[j] = item[0]
-		}
-		result := &results[i]
-		result.KeyspaceID = id
-		txn := values[0]
-		result.TxnSafePointRevision = txn.ModRevision
-		result.TxnSafePointEmpty = txn.Key != "" && txn.Value == ""
-		result.TxnSafePoint, result.Err = decodeTxnSafePoint(txn.Value)
-		if result.Err != nil {
-			continue
-		}
-		if id == constant.NullKeyspaceID {
-			result.GCSafePoint, result.Err = decodeUnifiedGCSafePoint(values[1].Value)
-		} else {
-			result.GCSafePoint, result.Err = decodeKeyspaceGCSafePoint(values[1].Value)
+		start := i * 2
+		results[i], err = decodeGCSafePointPair(id, ops[start:start+2], response.Responses[start:start+2])
+		if err != nil {
+			return nil, err
 		}
 	}
 	return results, nil
+}
+
+func gcSafePointReadOps(keyspaceID uint32) [2]kv.RawTxnOp {
+	return [2]kv.RawTxnOp{
+		{Key: keypath.TxnSafePointPath(keyspaceID), OpType: kv.RawTxnOpGet},
+		{Key: keypath.GCSafePointPath(keyspaceID), OpType: kv.RawTxnOpGet},
+	}
+}
+
+// Malformed point-read responses fail the transaction. Malformed stored values
+// are reported on the individual scope so a batch can return its other results.
+func decodeGCSafePointPair(keyspaceID uint32, ops []kv.RawTxnOp, responses []kv.RawTxnResponseItem) (GCSafePointReadResult, error) {
+	var values [2]kv.KeyValuePair
+	for i := range values {
+		item := responses[i].KeyValuePairs
+		if len(item) == 0 {
+			continue
+		}
+		if len(item) != 1 || item[0].Key != ops[i].Key || item[0].ModRevision <= 0 {
+			return GCSafePointReadResult{}, errors.Errorf("invalid GC safe point read response for key %q", ops[i].Key)
+		}
+		values[i] = item[0]
+	}
+	txn := values[0]
+	result := GCSafePointReadResult{
+		KeyspaceID:           keyspaceID,
+		TxnSafePointRevision: txn.ModRevision,
+		TxnSafePointEmpty:    txn.Key != "" && txn.Value == "",
+	}
+	result.TxnSafePoint, result.Err = decodeTxnSafePoint(txn.Value)
+	if result.Err != nil {
+		return result, nil
+	}
+	if keyspaceID == constant.NullKeyspaceID {
+		result.GCSafePoint, result.Err = decodeUnifiedGCSafePoint(values[1].Value)
+	} else {
+		result.GCSafePoint, result.Err = decodeKeyspaceGCSafePoint(values[1].Value)
+	}
+	return result, nil
+}
+
+// GCStateSnapshot contains the persisted safe points and requested barriers from one etcd snapshot.
+type GCStateSnapshot struct {
+	TxnSafePoint     uint64
+	GCSafePoint      uint64
+	GCBarriers       []*GCBarrier
+	GlobalGCBarriers []*GlobalGCBarrier
+}
+
+// LoadGCStateSnapshot reads one GC scope and its requested barriers in a single linearizable transaction.
+// The local barrier list omits the legacy gc_worker service safe point.
+func (p GCStateProvider) LoadGCStateSnapshot(ctx context.Context, keyspaceID uint32, includeLocal, includeGlobal bool) (GCStateSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return GCStateSnapshot{}, err
+	}
+	pair := gcSafePointReadOps(keyspaceID)
+	ops := make([]kv.RawTxnOp, 0, 4)
+	ops = append(ops, pair[:]...)
+	if includeLocal {
+		ops = append(ops, kv.RawTxnOp{Key: keypath.GCBarrierPrefix(keyspaceID), EndKey: "\x00", OpType: kv.RawTxnOpGetRange})
+	}
+	if includeGlobal {
+		ops = append(ops, kv.RawTxnOp{Key: keypath.GlobalGCBarrierPrefix(), EndKey: "\x00", OpType: kv.RawTxnOpGetRange})
+	}
+	txn, err := p.storage.createRawTxnWithContext(ctx)
+	if err != nil {
+		return GCStateSnapshot{}, err
+	}
+	response, err := txn.Then(ops...).Commit()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return GCStateSnapshot{}, ctxErr
+	}
+	if err != nil {
+		return GCStateSnapshot{}, err
+	}
+	if !response.Succeeded || len(response.Responses) != len(ops) {
+		return GCStateSnapshot{}, errs.ErrEtcdTxnResponse.GenWithStackByArgs("invalid GC state snapshot response")
+	}
+	safePoints, err := decodeGCSafePointPair(keyspaceID, pair[:], response.Responses[:2])
+	if err != nil {
+		return GCStateSnapshot{}, err
+	}
+	if safePoints.Err != nil {
+		return GCStateSnapshot{}, safePoints.Err
+	}
+	snapshot := GCStateSnapshot{TxnSafePoint: safePoints.TxnSafePoint, GCSafePoint: safePoints.GCSafePoint}
+	barrierResponses := response.Responses[2:]
+	if includeLocal {
+		snapshot.GCBarriers, err = decodeLocalGCBarrierRange(ctx, barrierResponses[0])
+		if err != nil {
+			return GCStateSnapshot{}, err
+		}
+		barrierResponses = barrierResponses[1:]
+	}
+	if includeGlobal {
+		snapshot.GlobalGCBarriers, err = decodeGlobalGCBarrierRange(ctx, barrierResponses[0])
+		if err != nil {
+			return GCStateSnapshot{}, err
+		}
+	}
+	return snapshot, nil
+}
+
+func decodeLocalGCBarrierRange(ctx context.Context, response kv.RawTxnResponseItem) ([]*GCBarrier, error) {
+	if len(response.KeyValuePairs) == 0 {
+		return nil, nil
+	}
+	barriers := make([]*GCBarrier, 0, len(response.KeyValuePairs))
+	for _, pair := range response.KeyValuePairs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		serviceSafePoint, err := decodeGCBarrierValue[*ServiceSafePoint](pair.Value)
+		if err != nil {
+			return nil, err
+		}
+		if serviceSafePoint == nil {
+			return nil, errors.New("invalid null GC barrier value")
+		}
+		if serviceSafePoint.ServiceID == keypath.GCWorkerServiceSafePointID {
+			continue
+		}
+		barriers = append(barriers, gcBarrierFromServiceSafePoint(serviceSafePoint))
+	}
+	return barriers, nil
+}
+
+func decodeGlobalGCBarrierRange(ctx context.Context, response kv.RawTxnResponseItem) ([]*GlobalGCBarrier, error) {
+	if len(response.KeyValuePairs) == 0 {
+		return nil, nil
+	}
+	barriers := make([]*GlobalGCBarrier, 0, len(response.KeyValuePairs))
+	for _, pair := range response.KeyValuePairs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		barrier, err := decodeGCBarrierValue[*GlobalGCBarrier](pair.Value)
+		if err != nil {
+			return nil, err
+		}
+		barriers = append(barriers, barrier)
+	}
+	return barriers, nil
+}
+
+func decodeGCBarrierValue[T any](value string) (T, error) {
+	var barrier T
+	if err := json.Unmarshal([]byte(value), &barrier); err != nil {
+		return barrier, errs.ErrJSONUnmarshal.Wrap(err).GenWithStackByArgs()
+	}
+	return barrier, nil
 }

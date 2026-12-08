@@ -507,8 +507,31 @@ func (p GCStateProvider) CompatibleLoadTiDBMinStartTS(keyspaceID uint32) (string
 // In the transaction, reads can be performed on the GCStateProvider as usual, while writes should only be performed
 // through the GCStateWriteBatch.
 func (p GCStateProvider) RunInGCStateTransaction(f func(wb *GCStateWriteBatch) error) error {
+	return runInGCStateTransaction(p.storage.Load, p.storage.createRawTxn, f)
+}
+
+// RunInGCStateTransactionWithContext binds the revision read and commit to ctx.
+// Callers must also pass ctx to any storage reads performed by f.
+func (p GCStateProvider) RunInGCStateTransactionWithContext(ctx context.Context, f func(wb *GCStateWriteBatch) error) error {
+	loadRevision := func(key string) (string, error) {
+		value, _, err := p.storage.loadValueWithRevision(ctx, key)
+		return value, err
+	}
+	createTxn := func() (kv.RawTxn, error) { return p.storage.createRawTxnWithContext(ctx) }
+	err := runInGCStateTransaction(loadRevision, createTxn, f)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return err
+}
+
+func runInGCStateTransaction(
+	loadRevision func(string) (string, error),
+	createTxn func() (kv.RawTxn, error),
+	f func(*GCStateWriteBatch) error,
+) error {
 	revisionKey := keypath.GCStateRevisionPath()
-	currentRevision, err := p.storage.Load(revisionKey)
+	currentRevision, err := loadRevision(revisionKey)
 	if err != nil {
 		return errors.AddStack(err)
 	}
@@ -556,7 +579,7 @@ func (p GCStateProvider) RunInGCStateTransaction(f func(wb *GCStateWriteBatch) e
 		})
 	}
 
-	txn, err := p.storage.createRawTxn()
+	txn, err := createTxn()
 	if err != nil {
 		return errors.AddStack(err)
 	}

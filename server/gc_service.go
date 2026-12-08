@@ -877,14 +877,19 @@ func (s *GrpcServer) GetGCState(ctx context.Context, request *pdpb.GetGCStateReq
 	keyspaceID := getKeyspaceID(request.GetKeyspaceScope())
 	if request.GetIncludeGlobalGcBarriers() {
 		gcState, globalGCBarriers, err = s.gcStateManager.GetGCStateWithGlobalGCBarriers(
+			ctx,
 			keyspaceID,
 			request.GetExcludeGcBarriers(),
 		)
 	} else {
 		gcState, err = s.gcStateManager.GetGCState(
+			ctx,
 			keyspaceID,
 			request.GetExcludeGcBarriers(),
 		)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, status.FromContextError(ctxErr).Err()
 	}
 	if err != nil {
 		if errors.Is(err, errs.ErrNotLeader) {

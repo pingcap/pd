@@ -126,7 +126,7 @@ func (suite *keyspaceTestSuite) TestMetadataModeOnCreate() {
 					meta, err = suite.manager.CreateKeyspace(&keyspace.CreateKeyspaceRequest{Name: name})
 				}
 				re.NoError(err)
-				loaded, err := suite.manager.LoadKeyspaceByID(meta.GetId())
+				loaded, err := suite.manager.LoadKeyspaceByID(suite.T().Context(), meta.GetId())
 				re.NoError(err)
 				re.Equal(mode, loaded.GetConfig()[keyspace.RegionBoundType])
 				if byID && mode == "raw" {

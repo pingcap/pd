@@ -358,6 +358,7 @@ func newClient(tlsConfig *tls.Config, endpoints []string, opts ...CreateEtcdClie
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+	failpoint.InjectCall("configureEtcdClient", &cfg)
 	client, err := clientv3.New(cfg)
 	return client, err
 }
