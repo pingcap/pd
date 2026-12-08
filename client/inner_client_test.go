@@ -290,7 +290,9 @@ func TestInitialTSODiscoveryRetriesWhileAPIServiceModePersists(t *testing.T) {
 		return inner.getTSOProvider() == tsoProviderPD
 	}, 8*time.Second, 100*time.Millisecond)
 	require.Nil(t, inner.getResourceManagerDiscovery())
-	require.Equal(t, connectivity.Shutdown, conn.GetState())
+	require.Eventually(t, func() bool {
+		return conn.GetState() == connectivity.Shutdown
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 func TestTSOProxyKeepsClientAcrossServiceModes(t *testing.T) {
@@ -375,6 +377,69 @@ func TestGetMinTSDuringPDToAPISwitch(t *testing.T) {
 	physical, _, err = cli.GetMinTS(t.Context())
 	require.NoError(t, err)
 	require.EqualValues(t, 100, physical)
+}
+
+type pausedCloseServiceDiscovery struct {
+	sd.ServiceDiscovery
+	closing chan struct{}
+	resume  chan struct{}
+}
+
+func (s *pausedCloseServiceDiscovery) Close() {
+	close(s.closing)
+	<-s.resume
+	s.ServiceDiscovery.Close()
+}
+
+func TestTSORequestsWhileReplacedDiscoveryCloses(t *testing.T) {
+	cli, pdServer, tsoServer := newServiceModeTestClient(t, pdpb.ServiceMode_PD_SVC_MODE, "skipUpdateServiceMode")
+	// Keep TSO discoverable while driving the client-side switches explicitly.
+	pdServer.serviceMode.Store(int32(pdpb.ServiceMode_UNKNOWN_SVC_MODE))
+	tsoServer.ready.Store(true)
+	inner := cli.(*client).inner
+	inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
+	require.Equal(t, tsoProviderTSOServer, inner.getTSOProvider())
+
+	inner.Lock()
+	oldClient := inner.tsoClient
+	discovery := &pausedCloseServiceDiscovery{
+		ServiceDiscovery: inner.tsoSvcDiscovery,
+		closing:          make(chan struct{}),
+		resume:           make(chan struct{}),
+	}
+	inner.tsoSvcDiscovery = discovery
+	inner.Unlock()
+
+	switched := make(chan struct{})
+	go func() {
+		defer close(switched)
+		inner.setServiceMode(pdpb.ServiceMode_PD_SVC_MODE)
+	}()
+	t.Cleanup(func() {
+		close(discovery.resume)
+		<-switched
+	})
+	select {
+	case <-discovery.closing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("replaced TSO discovery did not start closing")
+	}
+	require.True(t, oldClient.IsClosed())
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, _, err := cli.GetTSAsync(ctx).Wait()
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+		require.Positive(t, pdServer.logical.Load(), "request must use the new PD TSO client")
+	case <-ctx.Done():
+		t.Fatal("new TSO request blocked while the replaced discovery was closing")
+	}
 }
 
 func TestClientMetricsRegistration(t *testing.T) {

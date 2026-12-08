@@ -37,8 +37,10 @@ import (
 	"google.golang.org/grpc/metadata"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/meta_storagepb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
+	"github.com/tikv/pd/client/clients/metastorage"
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/opt"
 	"github.com/tikv/pd/client/pkg/utils/grpcutil"
@@ -575,4 +577,58 @@ func TestExecWithBackoffLimitsCalls(t *testing.T) {
 		re.Error(err)
 		re.Equal(max(maxRetryTimes, 1), calls)
 	}
+}
+
+type blockingMetaStorage struct {
+	metastorage.Client
+	started chan struct{}
+}
+
+func (m *blockingMetaStorage) Get(ctx context.Context, _ []byte, _ ...opt.MetaStorageOption) (*meta_storagepb.GetResponse, error) {
+	m.started <- struct{}{}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestTSOMembershipRefreshCanceledWithDispatcher(t *testing.T) {
+	discoveryCtx, closeDiscovery := context.WithCancel(t.Context())
+	defer closeDiscovery()
+	base := NewDefaultServiceDiscovery(discoveryCtx, closeDiscovery, nil, nil).(*serviceDiscovery)
+	const pdURL = "http://localhost:2379"
+	conn, err := grpc.NewClient("passthrough:///pd", grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithUnaryInterceptor(func(_ context.Context, method string, _, reply any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
+			if method != "/pdpb.PD/GetClusterInfo" {
+				return errors.New("unexpected PD method")
+			}
+			reply.(*pdpb.GetClusterInfoResponse).ServiceModes = []pdpb.ServiceMode{pdpb.ServiceMode_PD_SVC_MODE}
+			return nil
+		}))
+	require.NoError(t, err)
+	t.Cleanup(base.Close)
+	base.clientConns.Store(pdURL, conn)
+	base.leader.Store(&serviceClient{url: pdURL, conn: conn})
+
+	storage := &blockingMetaStorage{started: make(chan struct{}, 1)}
+	discovery := NewTSOServiceDiscovery(discoveryCtx, storage, base, 0, nil, nil, opt.NewOption())
+	t.Cleanup(discovery.Close)
+	dispatcherCtx, closeDispatcher := context.WithCancel(discoveryCtx)
+	defer closeDispatcher()
+	finished := make(chan error, 1)
+	go func() {
+		finished <- CheckMemberChangedWithContext(dispatcherCtx, discovery)
+	}()
+
+	select {
+	case <-storage.started:
+	case <-time.After(time.Second):
+		t.Fatal("TSO discovery did not start the metadata lookup")
+	}
+	closeDispatcher()
+	select {
+	case err := <-finished:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("metadata lookup did not stop with the old dispatcher")
+	}
+	require.NoError(t, discoveryCtx.Err())
 }

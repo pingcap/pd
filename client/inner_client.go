@@ -54,6 +54,9 @@ type innerClient struct {
 
 	// For service mode switching.
 	serviceModeKeeper
+	// Replacements are registered under the service-mode lock so shutdown can
+	// wait for them before closing shared PD discovery.
+	tsoRetirement sync.WaitGroup
 
 	// For internal usage.
 	updateTokenConnectionCh chan struct{}
@@ -170,8 +173,9 @@ func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 	}
 	c.Lock()
 	if c.ctx.Err() == nil && c.serviceMode == newMode && !c.hasMatchingTSOClientLocked(newMode) {
-		c.replaceTSOClientLocked(newTSOCli, newTSOSvcDiscovery)
+		oldClient, oldDiscovery := c.replaceTSOClientLocked(newTSOCli, newTSOSvcDiscovery)
 		c.Unlock()
+		c.closeReplacedTSOClient(oldClient, oldDiscovery)
 		return
 	}
 	c.Unlock()
@@ -227,20 +231,21 @@ func (c *innerClient) newTSOClient(mode pdpb.ServiceMode) (*tso.Cli, sd.ServiceD
 	return newTSOCli, newTSOSvcDiscovery
 }
 
-func (c *innerClient) replaceTSOClientLocked(newTSOCli *tso.Cli, newTSOSvcDiscovery sd.ServiceDiscovery) {
-	// Replace the old TSO client.
-	oldTSOClient := c.tsoClient
+func (c *innerClient) replaceTSOClientLocked(newTSOCli *tso.Cli, newTSOSvcDiscovery sd.ServiceDiscovery) (*tso.Cli, sd.ServiceDiscovery) {
+	oldClient, oldDiscovery := c.tsoClient, c.tsoSvcDiscovery
 	c.tsoClient = newTSOCli
-	oldTSOClient.Close()
-	// Replace the old TSO service discovery if needed.
-	oldTSOSvcDiscovery := c.tsoSvcDiscovery
-	// If newTSOSvcDiscovery is nil, that's expected, as it means we are switching to non-microservice env and
-	// no tso microservice discovery is needed.
 	c.tsoSvcDiscovery = newTSOSvcDiscovery
-	// Close the old TSO service discovery safely after both the old client and service discovery are replaced.
-	if oldTSOSvcDiscovery != nil {
-		// We are switching from microservice env to non-microservice env, so delete the old tso microservice discovery.
-		oldTSOSvcDiscovery.Close()
+	oldClient.CancelForReplacement()
+	c.tsoRetirement.Add(1)
+	return oldClient, oldDiscovery
+}
+
+func (c *innerClient) closeReplacedTSOClient(oldClient *tso.Cli, oldDiscovery sd.ServiceDiscovery) {
+	defer c.tsoRetirement.Done()
+	// Stop connection updates before closing the old discovery's connections.
+	oldClient.Close()
+	if oldDiscovery != nil {
+		oldDiscovery.Close()
 	}
 }
 
@@ -340,6 +345,9 @@ func (c *innerClient) close() {
 	c.wg.Wait()
 
 	c.serviceModeKeeper.close()
+	// The client context is canceled and close has passed through the
+	// service-mode lock, so no more TSO replacements can be registered.
+	c.tsoRetirement.Wait()
 	c.serviceDiscovery.Close()
 
 	if c.tokenDispatcher != nil {
@@ -500,8 +508,7 @@ func (c *innerClient) redispatchTSORequest(ctx context.Context, onDispatch func(
 	if err := c.ctx.Err(); err != nil {
 		return 0, 0, false, errors.WithStack(err)
 	}
-	// Mode switches discover and set up TSO clients outside the write lock.
-	// Retry if the lock is busy, for example during replacement or ResetTSOClient.
+	// Do not block a retry on the mode lock, for example during ResetTSOClient.
 	if !c.TryRLock() {
 		return 0, 0, true, nil
 	}

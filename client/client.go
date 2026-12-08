@@ -429,11 +429,20 @@ func (c *client) Close() {
 
 // ResetTSOClient resets the TSO client, only for test.
 func (c *client) ResetTSOClient() {
-	c.inner.Lock()
-	defer c.inner.Unlock()
-	if tsoClient, discovery := c.inner.newTSOClient(c.inner.serviceMode); tsoClient != nil {
-		c.inner.replaceTSOClientLocked(tsoClient, discovery)
+	inner := c.inner
+	inner.Lock()
+	if inner.ctx.Err() != nil {
+		inner.Unlock()
+		return
 	}
+	tsoClient, discovery := inner.newTSOClient(inner.serviceMode)
+	if tsoClient == nil {
+		inner.Unlock()
+		return
+	}
+	oldClient, oldDiscovery := inner.replaceTSOClientLocked(tsoClient, discovery)
+	inner.Unlock()
+	inner.closeReplacedTSOClient(oldClient, oldDiscovery)
 }
 
 // GetClusterID returns the ClusterID.

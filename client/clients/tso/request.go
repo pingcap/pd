@@ -22,6 +22,7 @@ import (
 
 	"github.com/pingcap/errors"
 
+	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/metrics"
 )
 
@@ -68,6 +69,29 @@ func (req *Request) TryDone(err error) {
 	}
 }
 
+// tsoClientContextError preserves the replacement error without changing the
+// error from other context cancellations.
+func tsoClientContextError(ctx context.Context) error {
+	err := ctx.Err()
+	if err != nil && context.Cause(ctx) == errs.ErrClientTSOStreamClosed {
+		return errs.ErrClientTSOStreamClosed
+	}
+	return err
+}
+
+// completionError uses the owning client's close reason when a batch or stream
+// is canceled during shutdown or replacement.
+func (req *Request) completionError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if closeErr := tsoClientContextError(req.clientCtx); closeErr != nil &&
+		(isCanceledErr(err) || errs.ErrClientTSOStreamClosed.Equal(err)) {
+		return closeErr
+	}
+	return err
+}
+
 // Wait will block until the TSO result is ready.
 func (req *Request) Wait() (physical int64, logical int64, err error) {
 	return req.waitCtx(req.requestCtx)
@@ -83,6 +107,11 @@ func (req *Request) waitCtx(ctx context.Context) (physical int64, logical int64,
 	case err = <-req.done:
 		defer req.pool.Put(req)
 		defer trace.StartRegion(req.requestCtx, "pdclient.tsoReqDone").End()
+		if err != nil && errs.ErrClientTSOStreamClosed.Equal(err) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return 0, 0, errors.WithStack(ctxErr)
+			}
+		}
 		err = errors.WithStack(err)
 		now := time.Now()
 		if err != nil {
@@ -97,7 +126,10 @@ func (req *Request) waitCtx(ctx context.Context) (physical int64, logical int64,
 	case <-ctx.Done():
 		return 0, 0, errors.WithStack(ctx.Err())
 	case <-req.clientCtx.Done():
-		return 0, 0, errors.WithStack(req.clientCtx.Err())
+		if err := ctx.Err(); err != nil {
+			return 0, 0, errors.WithStack(err)
+		}
+		return 0, 0, errors.WithStack(tsoClientContextError(req.clientCtx))
 	}
 }
 

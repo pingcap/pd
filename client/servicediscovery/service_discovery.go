@@ -147,6 +147,19 @@ type ServiceDiscovery interface {
 	AddMembersChangedCallback(cb func())
 }
 
+// CheckMemberChangedWithContext refreshes membership for a cancelable client
+// operation. Implementations without context-aware refresh keep their existing
+// behavior.
+func CheckMemberChangedWithContext(ctx context.Context, discovery ServiceDiscovery) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if discovery, ok := discovery.(interface{ refreshMembers(context.Context) error }); ok {
+		return discovery.refreshMembers(ctx)
+	}
+	return discovery.CheckMemberChanged()
+}
+
 // ServiceClient is an interface that defines a set of operations for a raw PD gRPC client to specific PD server.
 type ServiceClient interface {
 	// GetURL returns the client url of the PD/etcd server.
@@ -694,14 +707,14 @@ func (*serviceDiscovery) GetKeyspaceGroupID() uint32 {
 }
 
 // DiscoverMicroservice discovers the microservice with the specified type and returns the server urls.
-func (c *serviceDiscovery) discoverMicroservice(svcType serviceType) (urls []string, err error) {
+func (c *serviceDiscovery) discoverMicroservice(ctx context.Context, svcType serviceType) (urls []string, err error) {
 	switch svcType {
 	case pdService:
 		urls = c.GetServiceURLs()
 	case tsoService:
 		leaderURL := c.getLeaderURL()
 		if len(leaderURL) > 0 {
-			clusterInfo, err := c.getClusterInfo(c.ctx, leaderURL, c.option.Timeout)
+			clusterInfo, err := c.getClusterInfo(ctx, leaderURL, c.option.Timeout)
 			if err != nil {
 				log.Error("[pd] failed to get cluster info",
 					zap.String("leader-url", leaderURL), errs.ZapError(err))
@@ -900,8 +913,15 @@ func (c *serviceDiscovery) checkServiceModeChanged() error {
 }
 
 func (c *serviceDiscovery) updateMember() error {
+	return c.refreshMembers(c.ctx)
+}
+
+func (c *serviceDiscovery) refreshMembers(ctx context.Context) error {
 	for _, url := range c.GetServiceURLs() {
-		members, err := c.getMembers(c.ctx, url, UpdateMemberTimeout)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		members, err := c.getMembers(ctx, url, UpdateMemberTimeout)
 		// Check the cluster ID.
 		updatedClusterID := members.GetHeader().GetClusterId()
 		if err == nil && updatedClusterID != c.clusterID {
@@ -913,20 +933,14 @@ func (c *serviceDiscovery) updateMember() error {
 		if err == nil && (members.GetLeader() == nil || len(members.GetLeader().GetClientUrls()) == 0) {
 			err = errs.ErrClientGetLeader.FastGenByArgs("leader url doesn't exist")
 		}
-		// Failed to get members
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err != nil {
-			log.Info("[pd] cannot update member from this url",
-				zap.String("url", url),
-				errs.ZapError(err))
-			select {
-			case <-c.ctx.Done():
-				return errors.WithStack(err)
-			default:
-				continue
-			}
+			log.Info("[pd] cannot update member from this url", zap.String("url", url), errs.ZapError(err))
+			continue
 		}
 		c.updateURLs(members.GetMembers())
-
 		return c.updateServiceClient(members.GetMembers(), members.GetLeader())
 	}
 	return errs.ErrClientGetMember.FastGenByArgs()
@@ -943,7 +957,11 @@ func (c *serviceDiscovery) getClusterInfo(ctx context.Context, url string, timeo
 	defer func() { metrics.InternalCmdDurationGetClusterInfo.Observe(time.Since(start).Seconds()) }()
 	key := "GetClusterInfo-" + url
 	r := c.flight.DoChan(key, func() (any, error) {
-		return pdpb.NewPDClient(cc).GetClusterInfo(ctx, &pdpb.GetClusterInfoRequest{})
+		// An obsolete dispatcher must be able to stop waiting without
+		// canceling the shared RPC for other service discovery callers.
+		rpcCtx, cancel := context.WithTimeout(c.ctx, timeout)
+		defer cancel()
+		return pdpb.NewPDClient(cc).GetClusterInfo(rpcCtx, &pdpb.GetClusterInfoRequest{})
 	})
 	select {
 	case res := <-r:
@@ -979,7 +997,9 @@ func (c *serviceDiscovery) getMembers(ctx context.Context, url string, timeout t
 	defer func() { metrics.InternalCmdDurationGetMembers.Observe(time.Since(start).Seconds()) }()
 	key := "GetMembers-" + url
 	r := c.flight.DoChan(key, func() (any, error) {
-		return pdpb.NewPDClient(cc).GetMembers(ctx, &pdpb.GetMembersRequest{})
+		rpcCtx, cancel := context.WithTimeout(c.ctx, timeout)
+		defer cancel()
+		return pdpb.NewPDClient(cc).GetMembers(rpcCtx, &pdpb.GetMembersRequest{})
 	})
 	select {
 	case res := <-r:
