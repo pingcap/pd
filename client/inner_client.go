@@ -154,6 +154,9 @@ func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 	c.Lock()
 	if c.serviceMode != newMode {
 		c.serviceMode = newMode
+		if c.option.UseTSOServerProxy && c.tsoClient != nil {
+			c.tsoClient.ResetStreams()
+		}
 		log.Info("[pd] service mode changed", zap.String("new-mode", newMode.String()))
 	}
 	c.resetResourceManagerDiscoveryLocked(newMode)
@@ -163,7 +166,7 @@ func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 		return
 	}
 
-	// Discovery can retry for several minutes. Leave the current clients usable until it succeeds.
+	// Discovery can retry for several minutes. Keep the current TSO client until it succeeds.
 	newTSOCli, newTSOSvcDiscovery := c.newTSOClient(newMode)
 	if newTSOCli == nil {
 		return
@@ -313,25 +316,12 @@ func (c *innerClient) cancelTokenConnection() {
 	c.tokenConnectionMu.Unlock()
 }
 
-type tsoProvider int
-
-const (
-	tsoProviderPD tsoProvider = iota
-	tsoProviderTSOServer
-)
-
-func (c *innerClient) getTSOProvider() tsoProvider {
-	c.RLock()
-	defer c.RUnlock()
-	if c.tsoSvcDiscovery != nil {
-		return tsoProviderTSOServer
-	}
-	return tsoProviderPD
-}
-
 func (c *innerClient) getTSOClient() *tso.Cli {
 	c.RLock()
 	defer c.RUnlock()
+	if !c.hasMatchingTSOClientLocked(c.serviceMode) {
+		return nil
+	}
 	return c.tsoClient
 }
 
@@ -467,7 +457,7 @@ func (c *innerClient) dispatchTSORequestWithRetry(ctx context.Context) tso.TSFut
 		// Get the tsoClient each time, as it may be initialized or switched during the process.
 		tsoClient := c.getTSOClient()
 		if tsoClient == nil {
-			err = errs.ErrClientGetTSO.FastGenByArgs("tso client is nil")
+			err = errs.ErrClientGetTSO.FastGenByArgs("tso client is nil or does not match the service mode")
 			continue
 		}
 		req, retryable, err = dispatchTSOAttempt(ctx, tsoClient, req)
@@ -505,11 +495,12 @@ func (c *innerClient) redispatchTSORequest(ctx context.Context, onDispatch func(
 	if !c.TryRLock() {
 		return 0, 0, true, nil
 	}
-	cli := c.tsoClient
-	c.RUnlock()
-	if cli == nil {
+	if !c.hasMatchingTSOClientLocked(c.serviceMode) {
+		c.RUnlock()
 		return 0, 0, true, nil
 	}
+	cli := c.tsoClient
+	c.RUnlock()
 	failpoint.InjectCall("beforeRedispatchTSORequest", ctx)
 	onDispatch()
 	req, dispatchRetryable, dispatchErr := dispatchTSOAttempt(ctx, cli, nil)

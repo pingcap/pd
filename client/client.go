@@ -485,7 +485,9 @@ func (c *client) UpdateOption(option opt.DynamicOption, value any) error {
 		if !ok {
 			return errors.New("[pd] invalid value type for EnableTSOFollowerProxy option, it should be bool")
 		}
-		if c.inner.getTSOProvider() != tsoProviderPD && enable {
+		c.inner.RLock()
+		defer c.inner.RUnlock()
+		if enable && c.inner.serviceMode == pdpb.ServiceMode_API_SVC_MODE && !c.inner.option.UseTSOServerProxy {
 			return errors.New("[pd] tso follower proxy is only supported when PD provides TSO")
 		}
 		c.inner.option.SetEnableTSOFollowerProxy(enable)

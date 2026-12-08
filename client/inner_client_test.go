@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/pdpb"
@@ -188,10 +189,11 @@ func (s *recoveringTSOServer) Tso(stream tsopb.TSO_TsoServer) error {
 
 type apiModeMembersServer struct {
 	testMembersServer
-	tsoURL           string
-	serviceMode      atomic.Int32
-	minTSUnavailable atomic.Bool
-	logical          atomic.Int64
+	tsoURL            string
+	serviceMode       atomic.Int32
+	minTSUnavailable  atomic.Bool
+	logical           atomic.Int64
+	proxiedTSOStarted atomic.Pointer[chan struct{}]
 }
 
 func (s *apiModeMembersServer) GetMembers(ctx context.Context, req *pdpb.GetMembersRequest) (*pdpb.GetMembersResponse, error) {
@@ -219,15 +221,26 @@ func (s *apiModeMembersServer) GetMinTS(context.Context, *pdpb.GetMinTSRequest) 
 }
 
 func (s *apiModeMembersServer) Tso(stream pdpb.PD_TsoServer) error {
+	physical := int64(100)
+	if pdpb.ServiceMode(s.serviceMode.Load()) == pdpb.ServiceMode_API_SVC_MODE {
+		physical = 99
+	}
 	for {
 		req, err := stream.Recv()
 		if err != nil {
 			return err
 		}
+		if physical == 99 {
+			if started := s.proxiedTSOStarted.Swap(nil); started != nil {
+				close(*started)
+				<-stream.Context().Done()
+				return stream.Context().Err()
+			}
+		}
 		if err := stream.Send(&pdpb.TsoResponse{
 			Count: req.GetCount(),
 			Timestamp: &pdpb.Timestamp{
-				Physical: 100,
+				Physical: physical,
 				Logical:  s.logical.Add(int64(req.GetCount())),
 			},
 		}); err != nil {
@@ -242,9 +255,8 @@ func newServiceModeTestClient(t *testing.T, startMode pdpb.ServiceMode, modeLoop
 	require.NoError(t, failpoint.Enable(modeLoopFailpoint, "return(true)"))
 	t.Cleanup(func() { require.NoError(t, failpoint.Disable(modeLoopFailpoint)) })
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	url := "http://" + listener.Addr().String()
+	listener := bufconn.Listen(1 << 20)
+	const url = "http://127.0.0.1:1"
 	server := grpc.NewServer()
 	t.Cleanup(server.Stop)
 	tsoServer := &recoveringTSOServer{url: url}
@@ -255,7 +267,10 @@ func newServiceModeTestClient(t *testing.T, startMode pdpb.ServiceMode, modeLoop
 	pdpb.RegisterPDServer(server, pdServer)
 	go func() { _ = server.Serve(listener) }()
 
-	opts = append(opts, opt.WithMaxErrorRetry(1), opt.WithEnableRouterClient(false))
+	opts = append(opts, opt.WithMaxErrorRetry(1), opt.WithEnableRouterClient(false),
+		opt.WithGRPCDialOptions(grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		})))
 	cli, err := NewClientWithContext(t.Context(), "service-mode-test", []string{url}, SecurityOption{}, opts...)
 	require.NoError(t, err)
 	t.Cleanup(cli.Close)
@@ -287,7 +302,9 @@ func TestInitialTSODiscoveryRetriesWhileAPIServiceModePersists(t *testing.T) {
 	require.NotNil(t, conn)
 	pdServer.serviceMode.Store(int32(pdpb.ServiceMode_PD_SVC_MODE))
 	require.Eventually(t, func() bool {
-		return inner.getTSOProvider() == tsoProviderPD
+		inner.RLock()
+		defer inner.RUnlock()
+		return inner.serviceMode == pdpb.ServiceMode_PD_SVC_MODE && inner.hasMatchingTSOClientLocked(inner.serviceMode)
 	}, 8*time.Second, 100*time.Millisecond)
 	require.Nil(t, inner.getResourceManagerDiscovery())
 	require.Equal(t, connectivity.Shutdown, conn.GetState())
@@ -295,24 +312,44 @@ func TestInitialTSODiscoveryRetriesWhileAPIServiceModePersists(t *testing.T) {
 
 func TestTSOProxyKeepsClientAcrossServiceModes(t *testing.T) {
 	cli, pdServer, _ := newServiceModeTestClient(t, pdpb.ServiceMode_API_SVC_MODE, "skipUpdateServiceMode", opt.WithTSOServerProxyOption(true))
-	// Keep periodic checks from changing the mode when run without failpoint instrumentation.
-	pdServer.serviceMode.Store(int32(pdpb.ServiceMode_UNKNOWN_SVC_MODE))
 	inner := cli.(*client).inner
 	proxy := inner.getTSOClient()
 	require.NotNil(t, proxy)
-	require.Equal(t, tsoProviderPD, inner.getTSOProvider())
 	physical, _, err := cli.GetMinTS(t.Context())
 	require.NoError(t, err)
 	require.EqualValues(t, 90, physical)
 	require.NotNil(t, inner.getResourceManagerDiscovery())
 
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	physical, _, err = cli.GetTS(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 99, physical)
+	started := make(chan struct{})
+	pdServer.proxiedTSOStarted.Store(&started)
+	pending := cli.GetTSAsync(ctx)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("no request reached the API-mode stream")
+	}
+	pdServer.serviceMode.Store(int32(pdpb.ServiceMode_PD_SVC_MODE))
 	inner.setServiceMode(pdpb.ServiceMode_PD_SVC_MODE)
 	require.Nil(t, inner.getResourceManagerDiscovery())
 	require.Same(t, proxy, inner.getTSOClient())
+	physical, _, err = cli.GetTS(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 100, physical)
+	physical, _, err = pending.Wait()
+	require.NoError(t, err)
+	require.EqualValues(t, 100, physical)
 
+	pdServer.serviceMode.Store(int32(pdpb.ServiceMode_API_SVC_MODE))
 	inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
 	require.NotNil(t, inner.getResourceManagerDiscovery())
 	require.Same(t, proxy, inner.getTSOClient())
+	require.NoError(t, cli.UpdateOption(opt.EnableTSOFollowerProxy, true))
+	require.NoError(t, cli.UpdateOption(opt.EnableTSOFollowerProxy, false))
 }
 
 func TestGetMinTSDuringPDToAPISwitch(t *testing.T) {
@@ -352,11 +389,20 @@ func TestGetMinTSDuringPDToAPISwitch(t *testing.T) {
 	physical, _, err = cli.GetMinTS(t.Context())
 	require.NoError(t, err)
 	require.EqualValues(t, 90, physical)
-	require.Same(t, classic, inner.getTSOClient())
+	_, _, err = cli.GetTS(t.Context())
+	require.ErrorContains(t, err, "does not match the service mode")
+	_, _, err = cli.GetTSAsync(t.Context()).Wait()
+	require.ErrorContains(t, err, "does not match the service mode")
+	_, _, tryAgain, err := inner.redispatchTSORequest(t.Context(), func() { t.Error("redispatched to the classic TSO client") })
+	require.NoError(t, err)
+	require.True(t, tryAgain)
+	require.ErrorContains(t, cli.UpdateOption(opt.EnableTSOFollowerProxy, true), "only supported when PD provides TSO")
+	require.False(t, inner.option.GetEnableTSOFollowerProxy())
+	require.NoError(t, cli.UpdateOption(opt.EnableTSOFollowerProxy, false))
 
 	resume()
 	<-done
-	require.Same(t, classic, inner.getTSOClient())
+	require.False(t, classic.IsClosed())
 	physical, _, err = cli.GetMinTS(t.Context())
 	require.NoError(t, err)
 	require.EqualValues(t, 90, physical)
