@@ -49,8 +49,9 @@ type Request struct {
 	region *Region
 
 	// Runtime fields.
-	start time.Time
-	pool  *sync.Pool
+	start           time.Time
+	pool            *sync.Pool
+	topologyRetried bool
 }
 
 func (req *Request) tryDone(err error) {

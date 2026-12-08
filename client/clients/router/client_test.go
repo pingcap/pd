@@ -1311,7 +1311,7 @@ func TestTopologyEvictionSendSideAndRetryBounds(t *testing.T) {
 		re.ErrorIs(<-expiredReq.done, context.Canceled)
 	})
 
-	t.Run("forceLeader batch does not retry infinitely on second topology eviction", func(t *testing.T) {
+	t.Run("forceLeader batch retries once on first topology eviction and stops on second", func(t *testing.T) {
 		re := require.New(t)
 		ctx := t.Context()
 
@@ -1322,20 +1322,47 @@ func TestTopologyEvictionSendSideAndRetryBounds(t *testing.T) {
 		c.option = opt.NewOption()
 		c.conCtxMgr = newPDConnectionCtxManager()
 		c.msConCtxMgr = cctx.NewManager[routerpb.Router_QueryRegionClient]()
-		c.leaderURL.Store("leaderB")
+		c.leaderURL.Store("leaderA")
 
-		streamCtx, streamCancel := context.WithCancel(ctx)
-		pdStr := newPDStream(&contextBoundTestStream{ctx: streamCtx})
-		re.True(c.conCtxMgr.Store(streamCtx, streamCancel, "leaderB", pdStr))
+		streamACtx, streamACancel := context.WithCancel(ctx)
+		pdStrA := newPDStream(&contextBoundTestStream{ctx: streamACtx})
+		re.True(c.conCtxMgr.Store(streamACtx, streamACancel, "leaderA", pdStrA))
 
+		// First topology eviction on a forceLeader batch (e.g. after a follower miss)
+		// consumes the 1-hop topology retry budget instead of failing immediately.
 		process, url, retry := c.sendToPD(ctx, true)
 		re.False(retry)
-		re.Equal("leaderB", url)
+		re.Equal("leaderA", url)
 
-		c.conCtxMgr.Evict(func(u string, _ *pdStream) bool { return u == "leaderB" })
+		c.conCtxMgr.Evict(func(u string, _ *pdStream) bool { return u == "leaderA" })
 		retryReqs, err := process()
-		re.Empty(retryReqs)
-		re.Equal(codes.Canceled, status.Code(err))
+		re.NoError(err)
+		re.Len(retryReqs, 1)
+		re.Same(req, retryReqs[0])
+		re.True(req.topologyRetried)
+
+		// Second topology eviction on the same request does not retry again and
+		// finishes the caller with codes.Canceled.
+		c2 := newQueryRegionTestClient(t, retryReqs)
+		c2.ctx = ctx
+		c2.option = opt.NewOption()
+		c2.conCtxMgr = newPDConnectionCtxManager()
+		c2.msConCtxMgr = cctx.NewManager[routerpb.Router_QueryRegionClient]()
+		c2.leaderURL.Store("leaderB")
+
+		streamBCtx, streamBCancel := context.WithCancel(ctx)
+		pdStrB := newPDStream(&contextBoundTestStream{ctx: streamBCtx})
+		re.True(c2.conCtxMgr.Store(streamBCtx, streamBCancel, "leaderB", pdStrB))
+
+		process2, url2, retry2 := c2.sendToPD(ctx, true)
+		re.False(retry2)
+		re.Equal("leaderB", url2)
+
+		c2.conCtxMgr.Evict(func(u string, _ *pdStream) bool { return u == "leaderB" })
+		retryReqs2, err2 := process2()
+		re.NoError(err2)
+		re.Empty(retryReqs2)
+		re.Equal(codes.Canceled, status.Code(<-req.done))
 	})
 }
 
@@ -1491,5 +1518,63 @@ func TestProbeUnsupportedPDRechecksLeaderMidPassAndEnsureErrors(t *testing.T) {
 		client.ensurePDStream(ctx, queryRegionTestLeaderURL, raceConn, true)
 		re.False(client.conCtxMgr.Exist(queryRegionTestLeaderURL))
 		re.False(client.available())
+	})
+
+	t.Run("concurrent updateConnection does not evict newly added follower using older snapshot", func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+
+		const (
+			leaderURL       = "http://127.0.0.1:24100"
+			followerBURL    = "http://127.0.0.1:24101"
+			followerCURL    = "http://127.0.0.1:24102"
+			retiredFollower = "http://127.0.0.1:24103"
+		)
+
+		discovery := &probeTestServiceDiscovery{
+			ServiceDiscovery: sd.NewMockServiceDiscovery(nil, nil),
+			urls:             []string{leaderURL, followerBURL},
+		}
+		option := opt.NewOption()
+		option.SetEnableFollowerHandle(true)
+		client := &Cli{
+			ctx:          ctx,
+			option:       option,
+			svcDiscovery: discovery,
+			conCtxMgr:    newPDConnectionCtxManager(),
+		}
+		t.Cleanup(client.conCtxMgr.ReleaseAll)
+		client.leaderURL.Store(leaderURL)
+
+		leaderConn := newInterceptorConn(t, "leader", nil, func() (grpc.ClientStream, error) {
+			return &probeInterceptorStream{}, nil
+		})
+		followerCConn := newInterceptorConn(t, "followerC", nil, func() (grpc.ClientStream, error) {
+			return &probeInterceptorStream{}, nil
+		})
+		var nested atomic.Bool
+		followerBConn := newInterceptorConn(t, "followerB", nil, func() (grpc.ClientStream, error) {
+			if nested.CompareAndSwap(false, true) {
+				// Discovery adds followerC and a second refresh registers its stream
+				// before the first updateConnection reaches Evict.
+				discovery.urls = []string{leaderURL, followerBURL, followerCURL}
+				discovery.clientConns.Store(followerCURL, followerCConn)
+				client.updateConnection(ctx)
+			}
+			return &probeInterceptorStream{}, nil
+		})
+		discovery.clientConns.Store(leaderURL, leaderConn)
+		discovery.clientConns.Store(followerBURL, followerBConn)
+
+		retiredCtx, retiredCancel := context.WithCancel(ctx)
+		re.True(client.conCtxMgr.Store(retiredCtx, retiredCancel, retiredFollower, newPDStream(&queryRegionTestStream{})))
+
+		client.updateConnection(ctx)
+		re.True(client.conCtxMgr.Exist(leaderURL))
+		re.True(client.conCtxMgr.Exist(followerBURL))
+		re.True(client.conCtxMgr.Exist(followerCURL))
+		re.NoError(client.conCtxMgr.GetConnectionCtx(followerCURL).Ctx.Err())
+		re.False(client.conCtxMgr.Exist(retiredFollower))
+		re.ErrorIs(retiredCtx.Err(), context.Canceled)
 	})
 }

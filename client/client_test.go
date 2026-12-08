@@ -902,6 +902,10 @@ func TestGetRegionAppliesOptionsOnceAcrossAllPaths(t *testing.T) {
 				cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv.url}, SecurityOption{})
 				re.NoError(err)
 				t.Cleanup(cli.Close)
+				// Wait for the initial daemon stream open to settle before measuring discovery vs fast path.
+				re.Eventually(func() bool {
+					return srv.queryRegionOpenCount.Load() >= 1
+				}, 2*time.Second, 10*time.Millisecond)
 
 				// 1. First-discovery Unimplemented stream -> unary fallback.
 				var discoveryCalls atomic.Int32
@@ -912,6 +916,9 @@ func TestGetRegionAppliesOptionsOnceAcrossAllPaths(t *testing.T) {
 				re.Equal(uint64(7), r.Buckets.GetVersion())
 				re.Positive(srv.queryRegionOpenCount.Load())
 				re.Equal(int32(1), tc.unaryCount(srv))
+				// Block background recovery probes at GetMembers so a slow CI stall cannot
+				// inflate queryRegionOpenCount during the fast-path assertion below.
+				srv.serverNotStarted.Store(true)
 				openAfterDiscovery := srv.queryRegionOpenCount.Load()
 
 				// 2. Known-unsupported fast path -> unary fallback without opening a new stream.
@@ -929,113 +936,148 @@ func TestGetRegionAppliesOptionsOnceAcrossAllPaths(t *testing.T) {
 }
 
 func TestQueryRegionRollbackNotStalledByHangingUnsupportedProbe(t *testing.T) {
-	re := require.New(t)
-	re.NoError(failpoint.Enable("github.com/tikv/pd/client/clients/router/fastUpdateConnectionInterval", "return(true)"))
-	t.Cleanup(func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/client/clients/router/fastUpdateConnectionInterval"))
-	})
-	ctx := t.Context()
+	for _, tc := range []struct {
+		name               string
+		targetSupported    bool
+		markTargetOldFirst bool
+		expectTargetStream bool
+	}{
+		{
+			name:               "rollback to known-unsupported old PD",
+			targetSupported:    false,
+			markTargetOldFirst: true,
+			expectTargetStream: false,
+		},
+		{
+			name:               "supported failover to upgraded leader B",
+			targetSupported:    true,
+			markTargetOldFirst: false,
+			expectTargetStream: true,
+		},
+		{
+			name:               "first-time rollback to untried legacy PD",
+			targetSupported:    false,
+			markTargetOldFirst: false,
+			expectTargetStream: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			re.NoError(failpoint.Enable("github.com/tikv/pd/client/clients/router/fastUpdateConnectionInterval", "return(true)"))
+			t.Cleanup(func() {
+				re.NoError(failpoint.Disable("github.com/tikv/pd/client/clients/router/fastUpdateConnectionInterval"))
+			})
+			ctx := t.Context()
 
-	servers, setLeader := startMockCompatibilityPDCluster(t, false, false, true)
-	blackholedOldPD, responsiveOldPD, upgradedPD := servers[0], servers[1], servers[2]
+			servers, setLeader := startMockCompatibilityPDCluster(t, false, tc.targetSupported, true)
+			blackholedOldPD, targetPD, upgradedPD := servers[0], servers[1], servers[2]
 
-	cli, err := NewClientWithContext(
-		ctx,
-		caller.TestComponent,
-		[]string{blackholedOldPD.url, responsiveOldPD.url, upgradedPD.url},
-		SecurityOption{},
-	)
-	re.NoError(err)
-	t.Cleanup(cli.Close)
+			cli, err := NewClientWithContext(
+				ctx,
+				caller.TestComponent,
+				[]string{blackholedOldPD.url, targetPD.url, upgradedPD.url},
+				SecurityOption{},
+			)
+			re.NoError(err)
+			t.Cleanup(cli.Close)
 
-	// 1. Mark both old PDs unsupported.
-	r, err := cli.GetRegion(ctx, []byte("b"))
-	re.NoError(err)
-	re.Equal(uint64(2), r.Meta.GetId())
+			// 1. Mark blackholedOldPD (and optionally targetPD) unsupported.
+			r, err := cli.GetRegion(ctx, []byte("b"))
+			re.NoError(err)
+			re.Equal(uint64(2), r.Meta.GetId())
 
-	setLeader(1)
-	re.NoError(cli.GetServiceDiscovery().CheckMemberChanged())
-	r, err = cli.GetRegion(ctx, []byte("b"))
-	re.NoError(err)
-	re.Equal(uint64(2), r.Meta.GetId())
+			if tc.markTargetOldFirst {
+				setLeader(1)
+				re.NoError(cli.GetServiceDiscovery().CheckMemberChanged())
+				r, err = cli.GetRegion(ctx, []byte("b"))
+				re.NoError(err)
+				re.Equal(uint64(2), r.Meta.GetId())
+			}
 
-	// 2. Switch to upgradedPD so stream routing is active.
-	setLeader(2)
-	re.NoError(cli.GetServiceDiscovery().CheckMemberChanged())
-	re.Eventually(func() bool {
-		res, callErr := cli.GetRegion(ctx, []byte("b"))
-		return callErr == nil && res.Meta.GetId() == 2 && upgradedPD.queryRegionFrameCount.Load() >= 1
-	}, 2*time.Second, 10*time.Millisecond)
+			// 2. Switch to upgradedPD so stream routing is active.
+			setLeader(2)
+			re.NoError(cli.GetServiceDiscovery().CheckMemberChanged())
+			re.Eventually(func() bool {
+				res, callErr := cli.GetRegion(ctx, []byte("b"))
+				return callErr == nil && res.Meta.GetId() == 2 && upgradedPD.queryRegionFrameCount.Load() >= 1
+			}, 2*time.Second, 10*time.Millisecond)
 
-	// 3. Block blackholedOldPD's QueryRegion probe and wait until a live probe is
-	// actively wedged inside connectionDaemon before starting the rollback deadline.
-	probeEntered := make(chan struct{})
-	probeRelease := make(chan struct{})
-	var probeEnteredOnce sync.Once
-	var probeReleaseOnce sync.Once
-	releaseProbe := func() { probeReleaseOnce.Do(func() { close(probeRelease) }) }
-	t.Cleanup(releaseProbe)
-	hangFn := func(streamCtx context.Context) error {
-		probeEnteredOnce.Do(func() { close(probeEntered) })
-		select {
-		case <-probeRelease:
-		case <-streamCtx.Done():
-			return streamCtx.Err()
-		}
-		return status.Error(codes.Unimplemented, "unknown method QueryRegion for service pdpb.PD")
+			// 3. Block blackholedOldPD's QueryRegion probe and wait until a live probe is
+			// actively wedged inside connectionDaemon before starting the tight caller deadline.
+			probeEntered := make(chan struct{})
+			probeRelease := make(chan struct{})
+			var probeEnteredOnce sync.Once
+			var probeReleaseOnce sync.Once
+			releaseProbe := func() { probeReleaseOnce.Do(func() { close(probeRelease) }) }
+			t.Cleanup(releaseProbe)
+			hangFn := func(streamCtx context.Context) error {
+				probeEnteredOnce.Do(func() { close(probeEntered) })
+				select {
+				case <-probeRelease:
+				case <-streamCtx.Done():
+					return streamCtx.Err()
+				}
+				return status.Error(codes.Unimplemented, "unknown method QueryRegion for service pdpb.PD")
+			}
+			blackholedOldPD.onQueryRegionOpen.Store(&hangFn)
+			select {
+			case <-probeEntered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for probe to block on blackholedOldPD")
+			}
+
+			// 4. Park an in-flight batch on upgradedPD with a tight caller deadline (< 3s probe timeout).
+			enteredRecv := make(chan struct{})
+			var enteredOnce sync.Once
+			recvHook := func(stream pdpb.PD_QueryRegionServer, _ *pdpb.QueryRegionRequest) error {
+				enteredOnce.Do(func() { close(enteredRecv) })
+				<-stream.Context().Done()
+				return stream.Context().Err()
+			}
+			upgradedPD.onQueryRegionRecv.Store(&recvHook)
+
+			inFlightDone := make(chan error, 1)
+			go func() {
+				callCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+				defer cancel()
+				res, callErr := cli.GetRegion(callCtx, []byte("b"))
+				if callErr != nil {
+					inFlightDone <- callErr
+					return
+				}
+				if res == nil || res.Meta.GetId() != 2 {
+					inFlightDone <- fmt.Errorf("unexpected region: %+v", res)
+					return
+				}
+				inFlightDone <- nil
+			}()
+
+			select {
+			case <-enteredRecv:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for in-flight batch on upgradedPD")
+			}
+
+			// 5. Switch leadership to targetPD while the probe to blackholedOldPD is still
+			// blocked: leader-change handling must not wait behind the hanging probe, so the
+			// in-flight lookup completes before its 500ms deadline expires.
+			setLeader(1)
+			re.NoError(cli.GetServiceDiscovery().CheckMemberChanged())
+
+			select {
+			case callErr := <-inFlightDone:
+				re.NoError(callErr)
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for leader-change recovery")
+			}
+			if tc.expectTargetStream {
+				re.Positive(targetPD.queryRegionFrameCount.Load())
+			} else {
+				re.Positive(targetPD.getRegionCount.Load())
+			}
+			releaseProbe()
+		})
 	}
-	blackholedOldPD.onQueryRegionOpen.Store(&hangFn)
-	select {
-	case <-probeEntered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for probe to block on blackholedOldPD")
-	}
-
-	// 4. Park an in-flight batch on upgradedPD with a tight caller deadline (< 3s probe timeout).
-	enteredRecv := make(chan struct{})
-	var enteredOnce sync.Once
-	recvHook := func(stream pdpb.PD_QueryRegionServer, _ *pdpb.QueryRegionRequest) error {
-		enteredOnce.Do(func() { close(enteredRecv) })
-		<-stream.Context().Done()
-		return stream.Context().Err()
-	}
-	upgradedPD.onQueryRegionRecv.Store(&recvHook)
-
-	inFlightDone := make(chan error, 1)
-	go func() {
-		callCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		defer cancel()
-		res, callErr := cli.GetRegion(callCtx, []byte("b"))
-		if callErr != nil {
-			inFlightDone <- callErr
-			return
-		}
-		if res == nil || res.Meta.GetId() != 2 {
-			inFlightDone <- fmt.Errorf("unexpected region: %+v", res)
-			return
-		}
-		inFlightDone <- nil
-	}()
-
-	select {
-	case <-enteredRecv:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for in-flight batch on upgradedPD")
-	}
-
-	// 5. Roll back to responsiveOldPD while the probe to blackholedOldPD is still blocked:
-	// updateLeaderURL must evict upgradedPD's stream immediately so the in-flight call
-	// falls back before its 500ms deadline expires.
-	setLeader(1)
-	re.NoError(cli.GetServiceDiscovery().CheckMemberChanged())
-
-	select {
-	case callErr := <-inFlightDone:
-		re.NoError(callErr)
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for rollback fallback")
-	}
-	releaseProbe()
 }
 
 func TestQueryRegionFollowerWithoutRegionSyncerRecoversOnLeaderPromotion(t *testing.T) {
@@ -1173,11 +1215,18 @@ func TestQueryRegionLeaderTopologyEvictionRetriesOnNewLeader(t *testing.T) {
 		name                 string
 		enableFollowerHandle bool
 		removeOldLeader      bool
+		startOnFollowerMiss  bool
 	}{
 		{
 			name:                 "follower handle enabled and old leader removed",
 			enableFollowerHandle: true,
 			removeOldLeader:      true,
+		},
+		{
+			name:                 "follower miss retried on removed old leader recovers on new leader",
+			enableFollowerHandle: true,
+			removeOldLeader:      true,
+			startOnFollowerMiss:  true,
 		},
 		{
 			name:                 "follower handle disabled and old leader demoted",
@@ -1195,7 +1244,7 @@ func TestQueryRegionLeaderTopologyEvictionRetriesOnNewLeader(t *testing.T) {
 			ctx := t.Context()
 
 			servers, _ := startMockCompatibilityPDCluster(t, true, true, true)
-			oldLeader, newLeader := servers[0], servers[1]
+			oldLeader, newLeader, follower := servers[0], servers[1], servers[2]
 
 			var clientOpts []opt.ClientOption
 			if tc.enableFollowerHandle {
@@ -1204,6 +1253,21 @@ func TestQueryRegionLeaderTopologyEvictionRetriesOnNewLeader(t *testing.T) {
 			cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{oldLeader.url}, SecurityOption{}, clientOpts...)
 			re.NoError(err)
 			t.Cleanup(cli.Close)
+
+			var lookupOpts []opt.GetRegionOption
+			if tc.startOnFollowerMiss {
+				re.Eventually(func() bool {
+					return follower.queryRegionActive.Load() > 0
+				}, 2*time.Second, 5*time.Millisecond)
+				onMiss := func(stream pdpb.PD_QueryRegionServer, _ *pdpb.QueryRegionRequest) error {
+					return stream.Send(&pdpb.QueryRegionResponse{Header: follower.responseHeader()})
+				}
+				follower.onQueryRegionRecv.Store(&onMiss)
+				const forceFollower = "github.com/tikv/pd/client/clients/router/forceUseFollower"
+				re.NoError(failpoint.Enable(forceFollower, fmt.Sprintf("return(%q)", follower.url)))
+				t.Cleanup(func() { re.NoError(failpoint.Disable(forceFollower)) })
+				lookupOpts = append(lookupOpts, opt.WithAllowFollowerHandle())
+			}
 
 			entered := make(chan struct{})
 			var enteredOnce sync.Once
@@ -1220,7 +1284,7 @@ func TestQueryRegionLeaderTopologyEvictionRetriesOnNewLeader(t *testing.T) {
 			}
 			resultCh := make(chan callResult, 1)
 			go func() {
-				r, callErr := cli.GetRegion(ctx, []byte("b"))
+				r, callErr := cli.GetRegion(ctx, []byte("b"), lookupOpts...)
 				resultCh <- callResult{region: r, err: callErr}
 			}()
 
@@ -1229,12 +1293,15 @@ func TestQueryRegionLeaderTopologyEvictionRetriesOnNewLeader(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("timed out waiting for in-flight lookup to reach old leader")
 			}
+			if tc.startOnFollowerMiss {
+				re.Equal(int32(1), follower.queryRegionFrameCount.Load())
+			}
 
 			// Promote newLeader and optionally remove oldLeader from cluster membership
-			// while the leader-only lookup is still in flight on oldLeader.
-			nextMembers := []*pdpb.Member{oldLeader.member, newLeader.member, servers[2].member}
+			// while the lookup is still in flight on oldLeader.
+			nextMembers := []*pdpb.Member{oldLeader.member, newLeader.member, follower.member}
 			if tc.removeOldLeader {
-				nextMembers = []*pdpb.Member{newLeader.member, servers[2].member}
+				nextMembers = []*pdpb.Member{newLeader.member, follower.member}
 			}
 			for _, srv := range servers {
 				srv.mu.Lock()
