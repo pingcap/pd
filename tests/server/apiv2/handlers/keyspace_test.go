@@ -34,6 +34,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
 	"go.uber.org/zap"
 
@@ -41,6 +42,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/log"
 
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
@@ -193,6 +195,99 @@ func (suite *keyspaceTestSuite) TestCreateLoadKeyspace() {
 	re.Equal(keyspacepb.KeyspaceState_ENABLED, bootstrapKeyspace.State)
 }
 
+func (suite *keyspaceTestSuite) TestCreateKeyspaceRejectsStateAndConfigUpdatesDuringSplit() {
+	srv := suite.server.GetServer()
+	manager := srv.GetKeyspaceManager()
+	cfg := srv.GetPersistOptions().GetKeyspaceConfig().Clone()
+	cfg.WaitRegionSplit = false
+	srv.UpdateKeyspaceConfig(cfg)
+
+	re := suite.Require()
+	const skipSplit = "github.com/tikv/pd/pkg/keyspace/skipSplitRegion"
+	const beforeCommit = "github.com/tikv/pd/pkg/storage/kv/beforeTxnCommit"
+	re.NoError(failpoint.Disable(skipSplit))
+	defer func() { re.NoError(failpoint.Enable(skipSplit, "return(true)")) }()
+	labelPrefix := keypath.RegionLabelKeyPath(constant.RegionLabelIDPrefix)
+	for _, params := range []*handlers.CreateKeyspaceByIDParams{
+		{Name: "allocated-id", Config: map[string]string{"test": "value"}},
+		{Name: "explicit-id", ID: new(uint32(100)), Config: map[string]string{"test": "value"}},
+	} {
+		suite.Run(params.Name, func() {
+			re := suite.Require()
+			ctx, cancel := context.WithTimeout(suite.T().Context(), 10*time.Second)
+			defer cancel()
+			ready := make(chan struct{})
+			resume, release := context.WithCancel(ctx)
+			re.NoError(failpoint.EnableCall(beforeCommit, func(ops []clientv3.Op) {
+				for _, op := range ops {
+					if op.IsPut() && strings.HasPrefix(string(op.KeyBytes()), labelPrefix) {
+						close(ready)
+						<-resume.Done()
+						return
+					}
+				}
+			}))
+			defer func() { re.NoError(failpoint.Disable(beforeCommit)) }()
+			defer release()
+			var body []byte
+			var code int
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				body, code, err = PostKeyspace(ctx, suite.server, params)
+				done <- err
+			}()
+			select {
+			case <-ready:
+			case err := <-done:
+				suite.T().Fatalf("create returned HTTP %d before the region label write: %s (%v)", code, body, err)
+			case <-ctx.Done():
+				suite.T().Fatal("create never reached the region label write")
+			}
+			meta := mustLoadKeyspaces(re, suite.server, params.Name)
+			re.Equal(keyspacepb.KeyspaceState_DISABLED, meta.GetState())
+			re.Equal("value", meta.GetConfig()["test"])
+
+			url := suite.server.GetAddr() + keyspacesPrefix + "/" + params.Name + "/state"
+			re.NoError(testutil.CheckPutJSON(tests.TestDialClient, url, []byte(`{"state":"enabled"}`),
+				testutil.Status(re, http.StatusBadRequest), testutil.StringContain(re, "keyspace creation is in progress")))
+			_, err := manager.UpdateKeyspaceStateByID(meta.GetId(), keyspacepb.KeyspaceState_ARCHIVED, 0)
+			re.ErrorIs(err, errs.ErrIllegalOperation)
+
+			patch := map[string]*string{"test": new("updated")}
+			for _, preconditions := range []map[string]*string{nil, {"test": new("value")}, {"test": nil}} {
+				status, body, _ := tryUpdateKeyspaceConfig(re, suite.server, params.Name, &handlers.UpdateConfigParams{
+					Config: patch, Preconditions: preconditions,
+				})
+				re.Equal(http.StatusBadRequest, status, body)
+				re.Contains(body, "keyspace creation is in progress")
+			}
+			re.Equal(meta, mustLoadKeyspaces(re, suite.server, params.Name))
+
+			release()
+			select {
+			case err := <-done:
+				re.NoError(err)
+				re.Equal(http.StatusOK, code, string(body))
+			case <-ctx.Done():
+				re.NoError(ctx.Err())
+			}
+			var created handlers.KeyspaceMeta
+			re.NoError(json.Unmarshal(body, &created))
+			re.Equal(keyspacepb.KeyspaceState_ENABLED, created.GetState())
+			re.Equal("value", created.GetConfig()["test"])
+			status, response, _ := tryUpdateKeyspaceConfig(re, suite.server, params.Name, &handlers.UpdateConfigParams{
+				Config: patch, Preconditions: map[string]*string{"test": nil},
+			})
+			re.Equal(http.StatusConflict, status, response)
+			labelID := keyspace.MakeTxnLabelRule(meta.GetId()).ID
+			re.NotNil(srv.GetRaftCluster().GetRegionLabeler().GetLabelRule(labelID))
+			success, _ := sendUpdateStateRequest(re, suite.server, params.Name, &handlers.UpdateStateParam{State: "disabled"})
+			re.True(success)
+		})
+	}
+}
+
 func auditMetricCounts(re *require.Assertions) map[string]float64 {
 	families, err := prometheus.DefaultGatherer.Gather()
 	re.NoError(err)
@@ -337,6 +432,11 @@ func (suite *keyspaceTestSuite) TestCreateLoadKeyspaceByID() {
 func (suite *keyspaceTestSuite) TestUpdateKeyspaceConfig() {
 	re := suite.Require()
 	keyspaces := mustMakeTestKeyspaces(re, suite.server, 10)
+	status, body, _ := tryUpdateKeyspaceConfig(re, suite.server, keyspaces[0].Name, &handlers.UpdateConfigParams{
+		Config: map[string]*string{keyspace.TSOKeyspaceGroupIDKey: new("4294967296")},
+	})
+	re.Equal(http.StatusBadRequest, status, body)
+	re.Contains(body, "the keyspace group id is invalid")
 	for _, created := range keyspaces {
 		config1val := "300"
 		updateRequest := &handlers.UpdateConfigParams{
@@ -352,6 +452,8 @@ func (suite *keyspaceTestSuite) TestUpdateKeyspaceConfig() {
 
 func (suite *keyspaceTestSuite) TestUpdateKeyspaceConfigPreconditions() {
 	re := suite.Require()
+	missingStatus, missingBody, _ := tryUpdateKeyspaceConfig(re, suite.server, "missing_keyspace", &handlers.UpdateConfigParams{})
+	re.Equal(http.StatusNotFound, missingStatus, missingBody)
 	created := MustCreateKeyspace(re, suite.server, &handlers.CreateKeyspaceParams{
 		Name:   "test_keyspace_cas",
 		Config: map[string]string{},

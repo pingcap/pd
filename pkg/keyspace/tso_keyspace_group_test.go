@@ -978,9 +978,10 @@ func (suite *keyspaceGroupTestSuite) TestRemoveKeyspacesFromGroupUsesBoundedTran
 
 	result := <-resultCh
 	re.NoError(result.err)
-	// Three removal transactions plus one group-membership transaction for each
-	// concurrently created keyspace.
-	re.Equal(int32(5), countingStore.runInTxnCount.Load())
+	// Three removal transactions run through the group store. The two
+	// concurrent creates save the group in their keyspace transactions.
+	re.Equal(int32(3), countingStore.runInTxnCount.Load())
+	re.Equal(5, countingStore.saveGroupCount)
 	for _, keyspaceID := range keyspaceIDs {
 		re.NotContains(result.group.Keyspaces, keyspaceID)
 		_, err := suite.kg.LoadKeyspaceByID(keyspaceID)

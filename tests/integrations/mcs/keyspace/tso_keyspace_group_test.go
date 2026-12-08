@@ -28,20 +28,28 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
+	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/opt"
 	bs "github.com/tikv/pd/pkg/basicserver"
+	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/storage/kv"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/tempurl"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/tsoutil"
@@ -56,6 +64,7 @@ func TestMain(m *testing.M) {
 }
 
 const (
+	skipSplitRegion      = "github.com/tikv/pd/pkg/keyspace/skipSplitRegion"
 	keyspaceGroupsPrefix = "/pd/api/v2/tso/keyspace-groups"
 )
 
@@ -75,7 +84,7 @@ func TestKeyspaceGroupTestSuite(t *testing.T) {
 func (suite *keyspaceGroupTestSuite) SetupTest() {
 	re := suite.Require()
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/keyspace/acceleratedAllocNodes", `return(true)`))
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/keyspace/skipSplitRegion", "return(true)"))
+	re.NoError(failpoint.Enable(skipSplitRegion, "return(true)"))
 	ctx, cancel := context.WithCancel(context.Background())
 	suite.ctx = ctx
 	cluster, err := tests.NewTestClusterWithKeyspaceGroup(suite.ctx, 1)
@@ -96,7 +105,7 @@ func (suite *keyspaceGroupTestSuite) TearDownTest() {
 	suite.cleanupFunc()
 	suite.cluster.Destroy()
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/keyspace/acceleratedAllocNodes"))
-	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/keyspace/skipSplitRegion"))
+	re.NoError(failpoint.Disable(skipSplitRegion))
 }
 
 // getTSOServerURLs gets the TSO server URLs from PD, mimicking the client's getTSOServer logic
@@ -369,6 +378,214 @@ func (suite *keyspaceGroupTestSuite) TestSetNodes() {
 	}
 	_, code = suite.trySetNodesForKeyspaceGroup(re, id, params)
 	re.Equal(http.StatusBadRequest, code)
+}
+
+func (suite *keyspaceGroupTestSuite) TestCreateKeyspaceRejectsConcurrentReassignment() {
+	srv := suite.server.GetServer()
+	manager, groups := srv.GetKeyspaceManager(), srv.GetKeyspaceGroupManager()
+	etcd, regions := suite.server.GetEtcdClient(), srv.GetBasicCluster()
+	const groupKey = keyspace.TSOKeyspaceGroupIDKey
+	const source, target, splitMember uint32 = 7, 8, 150
+	const groupID = "7"
+	standard := endpoint.Standard.String()
+	id := uint32(100)
+	for _, name := range []string{"source-deleted", "split-timeout", "group-split"} {
+		suite.Run(name, func() {
+			re := suite.Require()
+			ctx, cancel := context.WithTimeout(suite.T().Context(), 10*time.Second)
+			defer cancel()
+			group, err := groups.GetKeyspaceGroupByID(source)
+			re.NoError(err)
+			if group == nil {
+				re.NoError(groups.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{{
+					ID: source, UserKind: standard,
+					Members: make([]endpoint.KeyspaceGroupMember, mcs.DefaultKeyspaceGroupReplicaCount),
+				}}))
+			}
+			if name == "group-split" {
+				handlersutil.MustCreateKeyspaceByID(re, suite.server, &handlers.CreateKeyspaceByIDParams{
+					ID: new(splitMember), Name: "split-member", Config: map[string]string{keyspace.UserKindKey: standard},
+				})
+			}
+			cfg := srv.GetKeyspaceConfig()
+			cfg.WaitRegionSplit, cfg.WaitRegionSplitTimeout.Duration = true, 5*time.Second
+			if name == "split-timeout" {
+				cfg.WaitRegionSplitTimeout.Duration = 500 * time.Millisecond
+			}
+			srv.UpdateKeyspaceConfig(cfg)
+			re.NoError(failpoint.Disable(skipSplitRegion))
+			defer func() { re.NoError(failpoint.Enable(skipSplitRegion, "return(true)")) }()
+
+			var body []byte
+			var code int
+			var request sync.WaitGroup
+			request.Go(func() {
+				body, code, err = handlersutil.PostKeyspace(ctx, suite.server, &handlers.CreateKeyspaceByIDParams{
+					ID: &id, Name: name, Config: map[string]string{keyspace.UserKindKey: standard},
+				})
+			})
+			defer request.Wait()
+
+			labelID := keyspace.MakeTxnLabelRule(id).ID
+			labeler := srv.GetRaftCluster().GetRegionLabeler()
+			testutil.Eventually(re, func() bool { return labeler.GetLabelRule(labelID) != nil }, testutil.WithTickInterval(10*time.Millisecond))
+			pending, loadErr := manager.LoadKeyspace(name)
+			re.NoError(loadErr)
+			re.Equal(keyspacepb.KeyspaceState_DISABLED, pending.GetState())
+			re.Equal(groupID, pending.GetConfig()[groupKey])
+			state, loadErr := manager.GetKeyspaceStateByID(id)
+			re.NoError(loadErr)
+			re.Equal(keyspacepb.KeyspaceState_DISABLED, state)
+
+			switch name {
+			case "group-split":
+				handlersutil.MustSplitKeyspaceGroup(re, suite.server, source, &handlers.SplitKeyspaceGroupByIDParams{
+					NewID: target, StartKeyspaceID: id, EndKeyspaceID: splitMember,
+				})
+				handlersutil.MustFinishSplitKeyspaceGroup(re, suite.server, target)
+				url := suite.backendEndpoints + "/pd/api/v2/keyspaces/" + name + "/config"
+				re.NoError(testutil.CheckPatchJSON(tests.TestDialClient, url, fmt.Appendf(nil, `{"config":{%q:"8"}}`, groupKey),
+					testutil.Status(re, http.StatusBadRequest), testutil.StringContain(re, "keyspace creation is in progress")))
+			case "source-deleted":
+				handlersutil.MustDeleteKeyspaceGroup(re, suite.server, source)
+			}
+			if name != "split-timeout" {
+				bounds := keyspace.MakeRegionBound(id)
+				regions.PutRegion(core.NewRegionInfo(&metapb.Region{Id: 101, StartKey: bounds.TxnLeftBound, EndKey: bounds.TxnRightBound}, nil))
+				regions.PutRegion(core.NewRegionInfo(&metapb.Region{Id: 102, StartKey: bounds.TxnRightBound}, nil))
+				suite.T().Cleanup(func() {
+					regions.RemoveRegionIfExist(101)
+					regions.RemoveRegionIfExist(102)
+				})
+			}
+			request.Wait()
+			re.NoError(err)
+			if name == "group-split" {
+				re.Equal(http.StatusOK, code, string(body))
+				var created handlers.KeyspaceMeta
+				re.NoError(json.Unmarshal(body, &created))
+				re.Equal(keyspacepb.KeyspaceState_ENABLED, created.GetState())
+				re.Equal(pending.GetConfig(), created.GetConfig())
+				for groupID, member := range map[uint32]uint32{source: id, target: splitMember} {
+					group, err := groups.GetKeyspaceGroupByID(groupID)
+					re.NoError(err)
+					re.Equal([]uint32{member}, group.Keyspaces)
+				}
+				txn, err := etcd.Txn(ctx).Then(clientv3.OpGet(keypath.KeyspaceMetaPath(id)), clientv3.OpGet(keypath.KeyspaceGroupIDPath(source))).Commit()
+				re.NoError(err)
+				metaKVs, groupKVs := txn.Responses[0].GetResponseRange().Kvs, txn.Responses[1].GetResponseRange().Kvs
+				re.Len(metaKVs, 1)
+				re.Len(groupKVs, 1)
+				re.Equal(metaKVs[0].ModRevision, groupKVs[0].ModRevision)
+				return
+			}
+
+			re.Equal(http.StatusInternalServerError, code, string(body))
+			if name == "split-timeout" {
+				re.Contains(string(body), errs.ErrRegionSplitTimeout.Error())
+			} else {
+				re.Contains(string(body), errs.ErrKeyspaceGroupNotExists.FastGenByArgs(source).Error())
+			}
+			for _, path := range []string{keypath.KeyspaceIDPath(name), keypath.KeyspaceMetaPath(id), keypath.RegionLabelKeyPath(labelID)} {
+				value, err := etcdutil.GetValue(etcd, path)
+				re.NoError(err)
+				re.Nil(value, path)
+			}
+			re.Nil(labeler.GetLabelRule(labelID))
+			re.False(manager.KeyspaceExist(id))
+			_, err = manager.GetKeyspaceStateByID(id)
+			re.ErrorIs(err, errs.ErrKeyspaceNotFound)
+			_, err = groups.GetGroupByKeyspaceID(id)
+			re.ErrorIs(err, errs.ErrKeyspaceNotInAnyKeyspaceGroup)
+		})
+	}
+}
+
+func (suite *keyspaceGroupTestSuite) TestCreateKeyspaceRepairsLegacyAssignment() {
+	re, ctx := suite.Require(), suite.ctx
+	srv := suite.server.GetServer()
+	const groupID, splitSource, splitTarget = uint32(1), uint32(2), uint32(3)
+	standard := endpoint.Standard.String()
+	node, cleanup := tests.StartSingleTSOTestServer(ctx, re, suite.backendEndpoints, tempurl.Alloc())
+	defer cleanup()
+	secondNode, cleanupSecond := tests.StartSingleTSOTestServer(ctx, re, suite.backendEndpoints, tempurl.Alloc())
+	defer cleanupSecond()
+	members := []endpoint.KeyspaceGroupMember{{Address: node.GetAddr()}, {Address: secondNode.GetAddr()}}
+	groups := srv.GetKeyspaceGroupManager()
+	re.NoError(groups.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{
+		{ID: groupID, UserKind: standard, Members: members},
+		{ID: splitSource, UserKind: standard, Keyspaces: []uint32{100, 130}, Members: members},
+	}))
+	store := srv.GetStorage()
+	seedOrphan := func(keyspaceID uint32) string {
+		name := fmt.Sprintf("legacy-orphan-%d", keyspaceID)
+		meta := &keyspacepb.KeyspaceMeta{
+			Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: keyspaceID}, Name: name,
+			State:  keyspacepb.KeyspaceState_ENABLED,
+			Config: map[string]string{keyspace.TSOKeyspaceGroupIDKey: "1", keyspace.UserKindKey: standard},
+		}
+		re.NoError(store.RunInTxn(ctx, func(txn kv.Txn) error {
+			if err := store.SaveKeyspaceID(txn, keyspaceID, name); err != nil {
+				return err
+			}
+			return store.SaveKeyspaceMeta(txn, meta)
+		}))
+		_, err := groups.GetGroupByKeyspaceID(keyspaceID)
+		re.ErrorIs(err, errs.ErrKeyspaceNotInAnyKeyspaceGroup)
+		return name
+	}
+	tsoGroups := node.GetKeyspaceGroupManager()
+	testutil.Eventually(re, func() bool {
+		_, _, actualGroupID, _, err := tsoGroups.FindGroupByKeyspaceID(ctx, 151)
+		return err == nil && actualGroupID == constant.DefaultKeyspaceGroupID
+	})
+	checkAssignment := func(keyspaceID uint32, name string) {
+		testutil.Eventually(re, func() bool {
+			_, _, actualGroupID, _, err := tsoGroups.FindGroupByKeyspaceID(ctx, keyspaceID)
+			return err == nil && actualGroupID == groupID
+		})
+		resp, err := tests.TestDialClient.Get(suite.server.GetAddr() + "/pd/api/v2/keyspaces/" + name + "?force_refresh_group_id=true")
+		re.NoError(err)
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		re.NoError(err)
+		re.Equal(http.StatusOK, resp.StatusCode, string(body))
+		var loaded handlers.KeyspaceMeta
+		re.NoError(json.Unmarshal(body, &loaded))
+		re.Equal("1", loaded.GetConfig()[keyspace.TSOKeyspaceGroupIDKey])
+
+		client := utils.SetupClientWithKeyspaceID(ctx, re, keyspaceID, []string{suite.backendEndpoints})
+		defer client.Close()
+		utils.WaitForTSOServiceAvailable(ctx, re, client)
+		physical, logical, err := client.GetTS(ctx)
+		re.NoError(err)
+		re.NotZero(tsoutil.ComposeTS(physical, logical))
+	}
+
+	const orphanA, orphanB = uint32(150), uint32(220)
+	nameA, nameB := seedOrphan(orphanA), seedOrphan(orphanB)
+	for _, keyspaceID := range []uint32{orphanA, orphanB} {
+		_, _, _, _, err := tsoGroups.FindGroupByKeyspaceID(ctx, keyspaceID)
+		re.ErrorIs(err, errs.ErrKeyspaceNotAssigned)
+	}
+	srv.GetKeyspaceManager().ResetKeyspaceAssignmentPatrol()
+	handlersutil.MustSplitKeyspaceGroup(re, suite.server, splitSource, &handlers.SplitKeyspaceGroupByIDParams{
+		NewID: splitTarget, StartKeyspaceID: 100, EndKeyspaceID: 120,
+	})
+	checkAssignment(orphanA, nameA)
+	checkAssignment(orphanB, nameB)
+
+	const restartOrphan = uint32(320)
+	restartName := seedOrphan(restartOrphan)
+	member := srv.GetMember()
+	oldTerm, ok := member.GetLeadership().CaptureTerm()
+	re.True(ok)
+	member.Resign()
+	testutil.Eventually(re, func() bool {
+		term, ok := member.GetLeadership().CaptureTerm()
+		return ok && term.LeaseID() != oldTerm.LeaseID() && suite.server.IsLeader() && srv.GetRaftCluster() != nil
+	})
+	checkAssignment(restartOrphan, restartName)
 }
 
 func (suite *keyspaceGroupTestSuite) TestDefaultKeyspaceGroup() {
@@ -748,7 +965,7 @@ func (suite *keyspaceGroupTestSuite) TestUpdateMemberWhenRecovery() {
 	tests.WaitForPrimaryServing(re, map[string]bs.Server{newNode.GetAddr(): newNode})
 	testutil.Eventually(re, func() bool {
 		_, group, groupID, revision, err :=
-			newNode.GetKeyspaceGroupManager().FindGroupByKeyspaceID(setup.keyspaceID)
+			newNode.GetKeyspaceGroupManager().FindGroupByKeyspaceID(suite.ctx, setup.keyspaceID)
 		return err == nil && group != nil && groupID == keyspaceGroupID && revision > 0 &&
 			newNode.IsKeyspaceServingByGroup(setup.keyspaceID, keyspaceGroupID)
 	}, testutil.WithWaitFor(30*time.Second), testutil.WithTickInterval(100*time.Millisecond))
