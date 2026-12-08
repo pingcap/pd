@@ -31,7 +31,7 @@ func (f *HotPeerCache) getReadHotPeerStats(minHotDegree int) map[uint64][]*HotPe
 	var projected map[*HotPeerStat]*HotPeerStat
 	defaultAntiCount := f.kind.DefaultAntiCount()
 	reconcile := func() {
-		for i, region := range f.cluster.GetRegionsByIDsInto(regionIDs, regionBuffer[:0]) {
+		for i, region := range f.cluster.LoadRegionsByIDsInto(regionIDs, regionBuffer[:0]) {
 			regionID := regionIDs[i]
 			previous := f.readRegions[regionID]
 			if region != nil && previous.meta != nil && previous.meta == region.GetMeta() && previous.leaderStoreID == region.GetLeader().GetStoreId() {
@@ -121,7 +121,7 @@ func (f *HotPeerCache) refreshReadMetadataForStores(storeIDs, extraIDs []uint64)
 		regionIDs = append(regionIDs, regionID)
 	}
 	f.readMetadataIDs = regionIDs[:0]
-	regions := f.cluster.GetRegionsByIDsInto(regionIDs, f.readMetadataRegions)
+	regions := f.cluster.LoadRegionsByIDsInto(regionIDs, f.readMetadataRegions)
 	f.readMetadataRegions = regions[:0]
 	defer clear(regions)
 	for i, region := range regions {
@@ -164,7 +164,7 @@ func (f *HotPeerCache) refreshReadThresholds(storeID uint64, refreshed map[uint6
 		if len(regionIDs) == 0 {
 			return
 		}
-		for i, region := range f.cluster.GetRegionsByIDs(regionIDs) {
+		for i, region := range f.cluster.LoadRegionsByIDsInto(regionIDs, nil) {
 			refreshed[regionIDs[i]] = region
 			stat := f.getOldHotPeerStat(regionIDs[i], storeID)
 			role := readRoleForRegion(stat.sampledLeader, stat.peerID, storeID, region)

@@ -111,7 +111,7 @@ func (w *HotCache) enqueueReadTask(task func(cache *HotPeerCache), cost int64) b
 // CheckRegionFlowAsync checks expired write items and write flow asynchronously.
 // Read-cache consumers refresh metadata from the accepted root cache.
 func (w *HotCache) CheckRegionFlowAsync(region *core.RegionInfo) {
-	w.CheckRegionFlowWithOriginAsync(region, w.writeCache.cluster.GetRegion(region.GetID()))
+	w.CheckRegionFlowWithOriginAsync(region, w.writeCache.cluster.LoadRegion(region.GetID()))
 }
 
 // CheckRegionFlowWithOriginAsync uses the previous region snapshot from heartbeat
@@ -242,7 +242,7 @@ func (w *HotCache) IsRegionHot(region *core.RegionInfo, minHotDegree int) bool {
 		retWrite <- cache.isRegionHotWithAnyPeers(region, minHotDegree)
 	}
 	checkRegionHotReadTask := func(cache *HotPeerCache) {
-		cache.refreshReadRegion(region.GetID(), cache.cluster.GetRegion(region.GetID()))
+		cache.refreshReadRegion(region.GetID(), cache.cluster.LoadRegion(region.GetID()))
 		retRead <- cache.isRegionHotWithAnyPeers(region, minHotDegree)
 	}
 	succ1 := w.CheckWriteAsync(checkRegionHotWriteTask)
@@ -267,7 +267,7 @@ func (w *HotCache) GetHotPeerStat(kind utils.RWType, regionID, storeID uint64) *
 	ret := make(chan *HotPeerStat, 1)
 	getHotPeerStatTask := func(cache *HotPeerCache) {
 		if kind == utils.Read {
-			cache.refreshReadRegion(regionID, cache.cluster.GetRegion(regionID))
+			cache.refreshReadRegion(regionID, cache.cluster.LoadRegion(regionID))
 		}
 		ret <- cache.getHotPeerStat(regionID, storeID)
 	}

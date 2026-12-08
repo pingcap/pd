@@ -570,7 +570,7 @@ const (
 )
 
 // remove removes an item from the subtree rooted at this node.
-func (n *node[T]) remove(item T, minItems int, typ toRemove) (_ T, _ bool) {
+func (n *node[T]) remove(item T, minItems int, typ toRemove, match func(T) bool) (_ T, _ bool) {
 	var i int
 	var found bool
 	switch typ {
@@ -586,6 +586,12 @@ func (n *node[T]) remove(item T, minItems int, typ toRemove) (_ T, _ bool) {
 		i = 0
 	case removeItem:
 		i, found = n.items.find(item)
+		if found && match != nil {
+			if !match(n.items[i]) {
+				return
+			}
+			match = nil
+		}
 		if len(n.children) == 0 {
 			if found {
 				return n.items.removeAt(i), true
@@ -597,7 +603,7 @@ func (n *node[T]) remove(item T, minItems int, typ toRemove) (_ T, _ bool) {
 	}
 	// If we get to here, we have children.
 	if len(n.children[i].items) <= minItems {
-		return n.growChildAndRemove(i, item, minItems, typ)
+		return n.growChildAndRemove(i, item, minItems, typ, match)
 	}
 	child := n.mutableChild(i)
 	// Either we had enough items to begin with, or we've done some
@@ -615,11 +621,11 @@ func (n *node[T]) remove(item T, minItems int, typ toRemove) (_ T, _ bool) {
 		// predecessor of item i (the rightmost leaf of our immediate left child)
 		// and set it into where we pulled the item from.
 		var zero T
-		n.items[i], outb = child.remove(zero, minItems, removeMax)
+		n.items[i], outb = child.remove(zero, minItems, removeMax, nil)
 	} else {
 		// Final recursive call.  Once we're here, we know that the item isn't in this
 		// node and that the child is big enough to remove from.
-		out, outb = child.remove(item, minItems, typ)
+		out, outb = child.remove(item, minItems, typ, match)
 	}
 	if outb {
 		n.indices.addAt(i, -1)
@@ -651,7 +657,7 @@ func (n *node[T]) remove(item T, minItems int, typ toRemove) (_ T, _ bool) {
 // We then simply redo our remove call, and the second time (regardless of
 // whether we're in case 1 or 2), we'll have enough items and can guarantee
 // that we hit case A.
-func (n *node[T]) growChildAndRemove(i int, item T, minItems int, typ toRemove) (T, bool) {
+func (n *node[T]) growChildAndRemove(i int, item T, minItems int, typ toRemove, match func(T) bool) (T, bool) {
 	if i > 0 && len(n.children[i-1].items) > minItems {
 		// Steal from left child
 		child := n.mutableChild(i)
@@ -697,7 +703,7 @@ func (n *node[T]) growChildAndRemove(i int, item T, minItems int, typ toRemove) 
 		n.indices.merge(i)
 		n.cow.freeNode(mergeChild)
 	}
-	return n.remove(item, minItems, typ)
+	return n.remove(item, minItems, typ, match)
 }
 
 type direction int
@@ -780,6 +786,35 @@ func (n *node[T]) iterate(dir direction, start, stop *T, includeStart bool, hit 
 		}
 	}
 	return hit, true
+}
+
+// ascendFromFloor finds the starting item and continues the traversal using
+// the same search path. previous is the closest candidate from an ancestor.
+func (n *node[T]) ascendFromFloor(pivot T, previous *T, iter ItemIteratorG[T]) bool {
+	i, found := n.items.find(pivot)
+	if !found {
+		if i > 0 {
+			previous = &n.items[i-1]
+		}
+		if len(n.children) > 0 {
+			if !n.children[i].ascendFromFloor(pivot, previous, iter) {
+				return false
+			}
+		} else if previous != nil && !iter(*previous) {
+			return false
+		}
+	}
+	for ; i < len(n.items); i++ {
+		if !iter(n.items[i]) {
+			return false
+		}
+		if len(n.children) > 0 {
+			if _, ok := n.children[i+1].iterate(ascend, nil, nil, false, false, iter); !ok {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // BTreeG is a generic implementation of a B-Tree.
@@ -912,29 +947,35 @@ func (t *BTreeG[T]) ReplaceOrInsert(item T) (_ T, _ bool) {
 // Delete removes an item equal to the passed in item from the tree, returning
 // it.  If no such item exists, returns (zeroValue, false).
 func (t *BTreeG[T]) Delete(item T) (T, bool) {
-	return t.deleteItem(item, removeItem)
+	return t.deleteItem(item, removeItem, nil)
+}
+
+// DeleteIf removes an equal item only if match accepts it. The predicate is
+// called once for an existing item and is not called when the item is absent.
+func (t *BTreeG[T]) DeleteIf(item T, match func(T) bool) (T, bool) {
+	return t.deleteItem(item, removeItem, match)
 }
 
 // DeleteMin removes the smallest item in the tree and returns it.
 // If no such item exists, returns (zeroValue, false).
 func (t *BTreeG[T]) DeleteMin() (T, bool) {
 	var zero T
-	return t.deleteItem(zero, removeMin)
+	return t.deleteItem(zero, removeMin, nil)
 }
 
 // DeleteMax removes the largest item in the tree and returns it.
 // If no such item exists, returns (zeroValue, false).
 func (t *BTreeG[T]) DeleteMax() (T, bool) {
 	var zero T
-	return t.deleteItem(zero, removeMax)
+	return t.deleteItem(zero, removeMax, nil)
 }
 
-func (t *BTreeG[T]) deleteItem(item T, typ toRemove) (_ T, _ bool) {
+func (t *BTreeG[T]) deleteItem(item T, typ toRemove, match func(T) bool) (_ T, _ bool) {
 	if t.root == nil || len(t.root.items) == 0 {
 		return
 	}
 	t.root = t.root.mutableFor(t.cow)
-	out, found := t.root.remove(item, t.minItems(), typ)
+	out, found := t.root.remove(item, t.minItems(), typ, match)
 	if len(t.root.items) == 0 && len(t.root.children) > 0 {
 		oldroot := t.root
 		t.root = t.root.children[0]
@@ -971,6 +1012,15 @@ func (t *BTreeG[T]) AscendGreaterOrEqual(pivot T, iterator ItemIteratorG[T]) {
 		return
 	}
 	t.root.iterate(ascend, &pivot, nil, true, false, iterator)
+}
+
+// AscendFromFloor starts at the greatest item less than or equal to pivot,
+// or the first item if none exists, and visits later items in ascending order.
+// Iteration stops when iterator returns false.
+func (t *BTreeG[T]) AscendFromFloor(pivot T, iterator ItemIteratorG[T]) {
+	if t.root != nil {
+		t.root.ascendFromFloor(pivot, nil, iterator)
+	}
 }
 
 // Ascend calls the iterator for every value in the tree within the range

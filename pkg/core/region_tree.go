@@ -135,21 +135,15 @@ func (t *regionTree) notFromStorageRegionsCount() int {
 
 // GetOverlaps returns the range items that has some intersections with the given items.
 func (t *regionTree) overlaps(item *regionItem) []*RegionInfo {
-	// note that Find() gets the last item that is less or equal than the item.
-	// in the case: |_______a_______|_____b_____|___c___|
-	// new item is     |______d______|
-	// Find() will return RangeItem of item_a
-	// and both startKey of item_a and item_b are less than endKey of item_d,
-	// thus they are regarded as overlapped items.
-	result := t.find(item)
-	if result == nil {
-		result = item
-	}
-	endKey := item.GetEndKey()
+	startKey, endKey := item.GetStartKey(), item.GetEndKey()
 	var overlaps []*RegionInfo
-	t.tree.AscendGreaterOrEqual(result, func(i *regionItem) bool {
+	t.tree.AscendFromFloor(item, func(i *regionItem) bool {
 		if len(endKey) > 0 && bytes.Compare(endKey, i.GetStartKey()) <= 0 {
 			return false
+		}
+		// The predecessor can end before this range when the tree has a gap.
+		if end := i.GetEndKey(); len(end) > 0 && bytes.Compare(end, startKey) <= 0 {
+			return true
 		}
 		overlaps = append(overlaps, i.RegionInfo)
 		return true
@@ -246,8 +240,10 @@ func (t *regionTree) remove(region *RegionInfo) {
 		return
 	}
 	item := &regionItem{RegionInfo: region}
-	result := t.find(item)
-	if result == nil || result.GetID() != region.GetID() {
+	result, removed := t.tree.DeleteIf(item, func(current *regionItem) bool {
+		return current.GetID() == region.GetID()
+	})
+	if !removed {
 		return
 	}
 
@@ -261,7 +257,6 @@ func (t *regionTree) remove(region *RegionInfo) {
 	if !region.LoadedFromStorage() {
 		t.notFromStorageRegionsCnt--
 	}
-	t.tree.Delete(item)
 }
 
 // search returns a region that contains the key.

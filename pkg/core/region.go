@@ -1117,11 +1117,19 @@ func (l *RWLockStats) RUnlock() {
 	l.RWMutex.RUnlock()
 }
 
+// regionEntry keeps the locked tree view and its independently published frame
+// together. Only the root cache needs atomic publication; subtrees keep using
+// their existing lock.
+type regionEntry struct {
+	regionItem
+	current atomic.Pointer[RegionInfo]
+}
+
 // RegionsInfo for export
 type RegionsInfo struct {
 	t            RWLockStats
 	tree         *regionTree
-	regions      map[uint64]*regionItem // regionID -> regionInfo
+	regions      map[uint64]*regionEntry // writers and legacy readers hold t
 	st           RWLockStats
 	subRegions   map[uint64]*regionItem // regionID -> regionInfo
 	leaders      map[uint64]*regionTree // storeID -> sub regionTree
@@ -1130,14 +1138,15 @@ type RegionsInfo struct {
 	witnesses    map[uint64]*regionTree // storeID -> sub regionTree
 	pendingPeers map[uint64]*regionTree // storeID -> sub regionTree
 	// This tree is used to check the overlaps among all the subtrees.
-	overlapTree *regionTree
+	overlapTree     *regionTree
+	regionReadIndex atomic.Pointer[regionIndex] // shares root items; independent ID reads
 }
 
 // NewRegionsInfo creates RegionsInfo with tree, regions, leaders and followers
 func NewRegionsInfo() *RegionsInfo {
-	return &RegionsInfo{
+	r := &RegionsInfo{
 		tree:         newRegionTreeWithCountRef(),
-		regions:      make(map[uint64]*regionItem),
+		regions:      make(map[uint64]*regionEntry),
 		subRegions:   make(map[uint64]*regionItem),
 		leaders:      make(map[uint64]*regionTree),
 		followers:    make(map[uint64]*regionTree),
@@ -1146,6 +1155,12 @@ func NewRegionsInfo() *RegionsInfo {
 		pendingPeers: make(map[uint64]*regionTree),
 		overlapTree:  newRegionTreeWithCountRef(),
 	}
+	r.resetRegionReadIndex()
+	return r
+}
+
+func (r *RegionsInfo) resetRegionReadIndex() {
+	r.regionReadIndex.Store(newRegionIndex())
 }
 
 // GetRegion returns the RegionInfo with regionID
@@ -1163,10 +1178,46 @@ func (r *RegionsInfo) getRegionLocked(regionID uint64) *RegionInfo {
 	return nil
 }
 
+// LoadRegion returns the current accepted Region without acquiring the root lock.
+// The returned RegionInfo remains immutable when a later heartbeat replaces it.
+func (r *RegionsInfo) LoadRegion(regionID uint64) *RegionInfo {
+	index := r.regionReadIndex.Load()
+	if index == nil {
+		return nil
+	}
+	if item, ok := index.load(regionID); ok {
+		return item.current.Load()
+	}
+	return nil
+}
+
+func (r *RegionsInfo) getRegionItem(regionID uint64) *regionEntry {
+	return r.regions[regionID]
+}
+
+// LoadRegionsByIDsInto loads each ID independently without acquiring the root
+// lock. Results preserve input order, including nil entries for missing IDs.
+// It replaces dst's contents and reuses its capacity. The result is not an
+// atomic snapshot across Regions.
+func (r *RegionsInfo) LoadRegionsByIDsInto(ids []uint64, dst []*RegionInfo) []*RegionInfo {
+	dst = dst[:0]
+	if cap(dst) < len(ids) {
+		dst = make([]*RegionInfo, 0, len(ids))
+	}
+	for _, id := range ids {
+		dst = append(dst, r.LoadRegion(id))
+	}
+	return dst
+}
+
 // CheckAndPutRegion checks if the region is valid to put, if valid then put.
 func (r *RegionsInfo) CheckAndPutRegion(region *RegionInfo) []*RegionInfo {
 	r.t.Lock()
-	origin := r.getRegionLocked(region.GetID())
+	item := r.getRegionItem(region.GetID())
+	var origin *RegionInfo
+	if item != nil {
+		origin = item.RegionInfo
+	}
 	var ols []*RegionInfo
 	if origin == nil || !bytes.Equal(origin.GetStartKey(), region.GetStartKey()) || !bytes.Equal(origin.GetEndKey(), region.GetEndKey()) {
 		ols = r.tree.overlaps(&regionItem{RegionInfo: region})
@@ -1178,7 +1229,7 @@ func (r *RegionsInfo) CheckAndPutRegion(region *RegionInfo) []*RegionInfo {
 		r.t.Unlock()
 		return []*RegionInfo{region}
 	}
-	origin, overlaps, rangeChanged := r.setRegionLocked(region, true, ols...)
+	origin, overlaps, rangeChanged := r.setRegionLocked(region, item, true, ols...)
 	r.t.Unlock()
 	r.UpdateSubTree(region, origin, overlaps, rangeChanged)
 	return overlaps
@@ -1203,7 +1254,11 @@ func (r *RegionsInfo) AtomicCheckAndPutRegion(ctx *MetaProcessContext, region *R
 	tracer := ctx.Tracer
 	r.t.Lock()
 	var ols []*RegionInfo
-	origin := r.getRegionLocked(region.GetID())
+	item := r.getRegionItem(region.GetID())
+	var origin *RegionInfo
+	if item != nil {
+		origin = item.RegionInfo
+	}
 	if origin == nil || !bytes.Equal(origin.GetStartKey(), region.GetStartKey()) || !bytes.Equal(origin.GetEndKey(), region.GetEndKey()) {
 		ols = r.tree.overlaps(&regionItem{RegionInfo: region})
 	}
@@ -1215,7 +1270,7 @@ func (r *RegionsInfo) AtomicCheckAndPutRegion(ctx *MetaProcessContext, region *R
 		return nil, err
 	}
 	tracer.OnValidateRegionFinished()
-	origin, overlaps, rangeChanged := r.setRegionLocked(region, true, ols...)
+	origin, overlaps, rangeChanged := r.setRegionLocked(region, item, true, ols...)
 	r.t.Unlock()
 	tracer.OnSetRegionFinished()
 	r.UpdateSubTree(region, origin, overlaps, rangeChanged)
@@ -1229,7 +1284,11 @@ func (r *RegionsInfo) CheckAndPutRootTree(ctx *MetaProcessContext, region *Regio
 	tracer := ctx.Tracer
 	r.t.Lock()
 	var ols []*RegionInfo
-	origin := r.getRegionLocked(region.GetID())
+	item := r.getRegionItem(region.GetID())
+	var origin *RegionInfo
+	if item != nil {
+		origin = item.RegionInfo
+	}
 	if origin == nil || !bytes.Equal(origin.GetStartKey(), region.GetStartKey()) || !bytes.Equal(origin.GetEndKey(), region.GetEndKey()) {
 		ols = r.tree.overlaps(&regionItem{RegionInfo: region})
 	}
@@ -1241,7 +1300,7 @@ func (r *RegionsInfo) CheckAndPutRootTree(ctx *MetaProcessContext, region *Regio
 		return nil, err
 	}
 	tracer.OnValidateRegionFinished()
-	_, overlaps, _ := r.setRegionLocked(region, true, ols...)
+	_, overlaps, _ := r.setRegionLocked(region, item, true, ols...)
 	r.t.Unlock()
 	tracer.OnSetRegionFinished()
 	return overlaps, nil
@@ -1342,7 +1401,7 @@ func (r *RegionsInfo) updateSubTreeLocked(rangeChanged bool, overlaps []*RegionI
 		}
 	}
 	// Reinsert the region into all subtrees.
-	item := &regionItem{region}
+	item := &regionItem{RegionInfo: region}
 	r.subRegions[region.GetID()] = item
 	r.overlapTree.update(item, false)
 	// Add leaders and followers.
@@ -1415,57 +1474,47 @@ func check(region, origin *RegionInfo, overlaps []*RegionInfo) error {
 func (r *RegionsInfo) SetRegion(region *RegionInfo) (*RegionInfo, []*RegionInfo, bool) {
 	r.t.Lock()
 	defer r.t.Unlock()
-	return r.setRegionLocked(region, false)
+	return r.setRegionLocked(region, r.getRegionItem(region.GetID()), false)
 }
 
-func (r *RegionsInfo) setRegionLocked(region *RegionInfo, withOverlaps bool, ol ...*RegionInfo) (*RegionInfo, []*RegionInfo, bool) {
-	var (
-		item   *regionItem // Pointer to the *RegionInfo of this ID.
-		origin *RegionInfo
-	)
-	rangeChanged := true // This Region is new, or its range has changed.
+func (r *RegionsInfo) setRegionLocked(region *RegionInfo, item *regionEntry, withOverlaps bool, ol ...*RegionInfo) (*RegionInfo, []*RegionInfo, bool) {
+	if item != nil && item.rangeEqualsTo(region) {
+		origin := item.RegionInfo
+		r.tree.updateStat(origin, region)
+		item.RegionInfo = region
+		item.current.Store(region)
+		return origin, nil, false
+	}
+	return r.setRegionRangeLocked(region, item, withOverlaps, ol...)
+}
 
-	if item = r.regions[region.GetID()]; item != nil {
-		// If this ID already exists, use the existing regionItem and pick out the origin.
+func (r *RegionsInfo) setRegionRangeLocked(region *RegionInfo, item *regionEntry, withOverlaps bool, ol ...*RegionInfo) (*RegionInfo, []*RegionInfo, bool) {
+	var origin *RegionInfo
+	if item != nil {
 		origin = item.RegionInfo
-		rangeChanged = !origin.rangeEqualsTo(region)
-		if rangeChanged {
-			// Delete itself in regionTree so that overlaps will not contain itself.
-			// Because the regionItem is reused, there is no need to delete it in the regionMap.
-			idx := -1
-			for i, o := range ol {
-				if o.GetID() == region.GetID() {
-					idx = i
-					break
-				}
+		// Remove the old range while keeping this ID's shared entry.
+		for i, overlap := range ol {
+			if overlap.GetID() == region.GetID() {
+				ol = slices.Delete(ol, i, i+1)
+				break
 			}
-			if idx >= 0 {
-				ol = slices.Delete(ol, idx, idx+1)
-			}
-			r.tree.remove(origin)
-			// Update the RegionInfo in the regionItem.
-			item.RegionInfo = region
-		} else {
-			// If the range is not changed, only the statistical on the regionTree needs to be updated.
-			r.tree.updateStat(origin, region)
-			// Update the RegionInfo in the regionItem.
-			item.RegionInfo = region
-			return origin, nil, rangeChanged
 		}
+		r.tree.remove(origin)
+		item.RegionInfo = region
 	} else {
-		// If this ID does not exist, generate a new regionItem and save it in the regionMap.
-		item = &regionItem{RegionInfo: region}
+		item = &regionEntry{RegionInfo: region}
 		r.regions[region.GetID()] = item
 	}
-	var overlaps []*RegionInfo
-	if rangeChanged {
-		overlaps = r.tree.update(item, withOverlaps, ol...)
-		for _, old := range overlaps {
-			delete(r.regions, old.GetID())
-		}
+	overlaps := r.tree.update(&item.regionItem, withOverlaps, ol...)
+	for _, old := range overlaps {
+		delete(r.regions, old.GetID())
+		r.regionReadIndex.Load().delete(old.GetID())
 	}
-	// return rangeChanged to prevent duplicated calculation
-	return origin, overlaps, rangeChanged
+	item.current.Store(region)
+	if origin == nil {
+		r.regionReadIndex.Load().store(region.GetID(), item)
+	}
+	return origin, overlaps, true
 }
 
 // UpdateSubTree updates the subtree.
@@ -1531,6 +1580,7 @@ func (r *RegionsInfo) RemoveRegion(region *RegionInfo) {
 	// Remove from tree and regions.
 	r.tree.remove(region)
 	delete(r.regions, region.GetID())
+	r.regionReadIndex.Load().delete(region.GetID())
 }
 
 // ResetRegionCache resets the regions info.
@@ -1540,7 +1590,8 @@ func (r *RegionsInfo) ResetRegionCache() {
 	r.st.Lock()
 	defer r.st.Unlock()
 	r.tree = newRegionTreeWithCountRef()
-	r.regions = make(map[uint64]*regionItem)
+	r.regions = make(map[uint64]*regionEntry)
+	r.resetRegionReadIndex()
 	failpoint.InjectCall("afterResetRegionRoot")
 	r.subRegions = make(map[uint64]*regionItem)
 	r.leaders = make(map[uint64]*regionTree)

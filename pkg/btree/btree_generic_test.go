@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 	"testing"
@@ -264,6 +265,46 @@ func ExampleBTreeG() {
 	// len:        8
 }
 
+func TestDeleteIfG(t *testing.T) {
+	for _, degree := range []int{2, 32, 64} {
+		t.Run(fmt.Sprintf("degree-%d", degree), func(t *testing.T) {
+			tr := NewG[Int](degree)
+			for _, value := range perm(257) {
+				tr.ReplaceOrInsert(value)
+			}
+			clone := tr.Clone()
+			for _, value := range perm(257) {
+				before := all(tr)
+				calls := 0
+				_, removed := tr.DeleteIf(value, func(Int) bool {
+					calls++
+					return false
+				})
+				assertEq(t, "rejected removal", removed, false)
+				assertEq(t, "one predicate call", calls, 1)
+				assertEq(t, "rejected contents", all(tr), before)
+				got, removed := tr.DeleteIf(value, func(current Int) bool {
+					calls++
+					return current == value
+				})
+				assertEq(t, "accepted removal", removed, true)
+				assertEq(t, "removed value", got, value)
+				assertEq(t, "one accepted predicate call", calls, 2)
+				tr.DeleteIf(value, func(Int) bool {
+					t.Fatal("absent keys must not call the predicate")
+					return true
+				})
+				assertEq(t, "length after removal", tr.Len(), len(before)-1)
+				assertEq(t, "subtree lengths", tr.getRootLength(), tr.Len())
+				for i, item := range all(tr) {
+					assertEq(t, "item index", tr.GetAt(i), item)
+				}
+				assertEq(t, "clone contents", all(clone), rang(257))
+			}
+		})
+	}
+}
+
 func TestDeleteMinG(t *testing.T) {
 	tr := NewG[Int](3)
 	for _, v := range perm(100) {
@@ -423,6 +464,45 @@ func TestAscendGreaterOrEqualG(t *testing.T) {
 	})
 	if want := rang(100)[40:51]; !reflect.DeepEqual(got, want) {
 		t.Fatalf("ascendrange:\n got: %v\nwant: %v", got, want)
+	}
+}
+
+func TestAscendFromFloorG(t *testing.T) {
+	for _, degree := range []int{2, 32, 64} {
+		for _, count := range []int{0, 1, 2, 17, 129, 260} {
+			t.Run(fmt.Sprintf("degree-%d/items-%d", degree, count), func(t *testing.T) {
+				tr := NewG[Int](degree)
+				items := make([]Int, count)
+				for i := range items {
+					items[i] = Int(2*i + 1)
+					tr.ReplaceOrInsert(items[i])
+				}
+				for pivot := Int(0); pivot <= Int(2*count+2); pivot++ {
+					start := sort.Search(len(items), func(i int) bool { return items[i] >= pivot })
+					if start > 0 && (start == len(items) || items[start] != pivot) {
+						start--
+					}
+					for _, limit := range []int{0, 1, 7, count + 1} {
+						var got []Int
+						tr.AscendFromFloor(pivot, func(value Int) bool {
+							if len(got) == limit {
+								return false
+							}
+							got = append(got, value)
+							return true
+						})
+						end := start + limit
+						if end > len(items) {
+							end = len(items)
+						}
+						want := items[start:end]
+						if !slices.Equal(got, want) {
+							t.Fatalf("pivot %d limit %d: got %v, want %v", pivot, limit, got, want)
+						}
+					}
+				}
+			})
+		}
 	}
 }
 

@@ -636,7 +636,7 @@ func (c *Cluster) HandleStoreHeartbeat(heartbeat *schedulingpb.StoreHeartbeatReq
 	for i, peerStat := range stats.GetPeerStats() {
 		regionIDs[i] = peerStat.GetRegionId()
 	}
-	regions := c.GetRegionsByIDs(regionIDs)
+	regions := c.LoadRegionsByIDsInto(regionIDs, nil)
 	samples := make([]statistics.ReadPeerSample, 0, len(stats.GetPeerStats()))
 	for i, peerStat := range stats.GetPeerStats() {
 		regionID := peerStat.GetRegionId()

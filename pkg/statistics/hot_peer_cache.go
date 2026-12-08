@@ -868,7 +868,7 @@ func (f *HotPeerCache) sweepColdPeers(limit int) {
 			continue
 		}
 		// A live region must not be evicted even if its peer was marked cold.
-		if f.cluster.GetRegion(key.regionID) != nil {
+		if f.cluster.LoadRegion(key.regionID) != nil {
 			f.coldPeerSweepQueue.MoveToBack(element)
 			continue
 		}
