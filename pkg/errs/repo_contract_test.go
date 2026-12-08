@@ -102,11 +102,20 @@ func TestRepoHygieneAndContracts(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, tracked)
 	paths := strings.Split(strings.TrimSuffix(string(tracked), "\x00"), "\x00")
+	existingPaths := make([]string, 0, len(paths))
+	for _, path := range paths {
+		_, err := root.Stat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		require.NoError(t, err)
+		existingPaths = append(existingPaths, path)
+	}
 
 	t.Run("tracked text", func(t *testing.T) {
 		openConflict := []byte(strings.Repeat("<", 7) + " ")
 		closeConflict := []byte(strings.Repeat(">", 7) + " ")
-		for _, path := range paths {
+		for _, path := range existingPaths {
 			info, err := root.Stat(path)
 			require.NoError(t, err)
 			if !info.Mode().IsRegular() {
@@ -129,11 +138,11 @@ func TestRepoHygieneAndContracts(t *testing.T) {
 	})
 
 	t.Run("failpoint residue", func(t *testing.T) {
-		checkFailpointResidue(t, root, paths)
+		checkFailpointResidue(t, root, existingPaths)
 	})
 
 	t.Run("Markdown", func(t *testing.T) {
-		for _, path := range paths {
+		for _, path := range existingPaths {
 			if !strings.HasSuffix(path, ".md") {
 				continue
 			}
@@ -274,7 +283,7 @@ const markdownDestination = `(?:<([^<>\n]+)>|((?:[^\s()<>\\]|\\[()\\]|\([^\s()]*
 
 var (
 	markdownInlineLink   = regexp.MustCompile(`\[[^\[\]\n]*\]\([ \t]*` + markdownDestination + `(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\)`)
-	markdownReferenceDef = regexp.MustCompile(`(?m)^ {0,3}\[[^\[\]\n]+\]:[ \t]*` + markdownDestination + `(?:[ \t]+.*)?[ \t]*$`)
+	markdownReferenceDef = regexp.MustCompile(`(?m)^ {0,3}\[[^\^\[\]\n][^\[\]\n]*\]:[ \t]*` + markdownDestination + `(?:[ \t]+.*)?[ \t]*$`)
 )
 
 func markdownLinkTargets(data string) []string {
@@ -334,6 +343,7 @@ func TestMarkdownLinkTargets(t *testing.T) {
 		"[`option`](guide.md)",
 		"[doc][ref]",
 		"[ref]: <dir with spaces/ref.md> \"Title\"",
+		"[^1]: This is a footnote with [a link](note.md).",
 		"![diagram](asset(1).svg)",
 		"`[inline example](missing.md)`",
 		"``[inline example](missing.md) ` ``",
@@ -348,5 +358,5 @@ func TestMarkdownLinkTargets(t *testing.T) {
 		"~~~~",
 		"[doc](final.md \"Title\")",
 	}, "\n")
-	require.ElementsMatch(t, []string{"../README.md#setup", "guide.md", "dir with spaces/ref.md", "asset(1).svg", "final.md"}, markdownLinkTargets(data))
+	require.ElementsMatch(t, []string{"../README.md#setup", "guide.md", "dir with spaces/ref.md", "note.md", "asset(1).svg", "final.md"}, markdownLinkTargets(data))
 }
