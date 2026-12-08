@@ -1200,8 +1200,30 @@ func TestRemoteTargetWatchAndReplyOrdering(t *testing.T) {
 					}
 					target := test.groupTarget(id, 2, 1, 2, 3)
 					events, proposals := []*Group{target, nil, initial}, []*Group{target}
+					var region *core.RegionInfo
+					var affinityVer uint64
+					assertCachedAffinity := func(want bool) {
+						t.Helper()
+						// The same Region pointer and affinity version keep the lookup on the cache hit path.
+						cached, ok := test.regions[region.GetID()]
+						test.True(ok)
+						test.Same(region, cached.region)
+						test.Equal(affinityVer, cached.affinityVer)
+						test.True(cached.isAffinity)
+						state, isAffinity := test.GetRegionAffinityGroupState(region)
+						test.NotNil(state)
+						test.Same(cached.groupInfo, state.groupInfoPtr)
+						test.Equal(affinityVer, state.affinityVer)
+						test.Equal(want, state.AffinitySchedulingAllowed)
+						test.Equal(want, isAffinity)
+					}
 					if unchanged {
-						test.True(test.GetAffinityGroupState(id).AffinitySchedulingAllowed)
+						test.NoError(test.UpdateAffinityGroupKeyRanges([]GroupKeyRanges{{GroupID: id, KeyRanges: []keyutil.KeyRange{targetTestRange}}}, nil))
+						region = targetRegion(1, 2, 3)
+						state, isAffinity := test.GetAndCacheRegionAffinityGroupState(region)
+						test.True(isAffinity)
+						affinityVer = state.affinityVer
+						assertCachedAffinity(true)
 						proposals = []*Group{initial, target}
 					}
 					test.useWriter(func(ctx context.Context, targets []GroupTarget) (GroupTargetsResponse, error) {
@@ -1210,7 +1232,13 @@ func TestRemoteTargetWatchAndReplyOrdering(t *testing.T) {
 						test.False(test.GetAffinityGroupState(id).AffinitySchedulingAllowed)
 						if unchanged {
 							test.Equal(proposals[len(test.calls)-1], targets[0].result())
-							return pd.UpdateAffinityGroupTargets(ctx, targets)
+							test.NotNil(test.groups[id].awaitingTarget)
+							assertCachedAffinity(false)
+							result, err := pd.UpdateAffinityGroupTargets(ctx, targets)
+							if len(test.calls) == 1 {
+								test.Equal(revision, result.WrittenRevisions[id])
+							}
+							return result, err
 						}
 						for i, group := range events[:beforeReply] {
 							if group == nil {
@@ -1234,6 +1262,7 @@ func TestRemoteTargetWatchAndReplyOrdering(t *testing.T) {
 						if unchanged && i == 0 {
 							test.assertWatchedTarget(*initial, revision, true)
 							test.Nil(test.groups[id].awaitingTarget)
+							assertCachedAffinity(true)
 						}
 					}
 					if beforeReply == 0 || unchanged {
