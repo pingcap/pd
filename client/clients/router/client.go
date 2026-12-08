@@ -625,34 +625,38 @@ func (c *Cli) updateMsConnection(ctx context.Context) {
 // updateConnection is used to get the leader client connection and update the connection context if it does not exist before.
 func (c *Cli) updateConnection(ctx context.Context) {
 	leaderAvailable := c.available()
+	var (
+		cc  *grpc.ClientConn
+		url string
+	)
 	if leaderAvailable {
-		cc, url := c.getLeaderClientConn()
-		if cc == nil || len(url) == 0 {
-			log.Warn("[router] got an invalid leader client connection", zap.String("url", url))
-		} else if !c.supportsQueryRegion(url) {
-			log.Debug("[router] skip leader router stream connection during cooldown", zap.String("url", url))
-		} else if c.conCtxMgr.Exist(url) {
-			log.Debug("[router] the router leader remains unchanged", zap.String("url", url))
-		} else {
-			cctx, cancel := context.WithCancel(ctx)
-			stream, err := pdpb.NewPDClient(cc).QueryRegion(cctx)
-			if err != nil {
-				log.Error("[router] failed to create the leader router stream connection", errs.ZapError(err))
-			}
-			// Store the stream connection context if it is successfully created.
-			if stream != nil {
-				if !c.conCtxMgr.Store(cctx, cancel, url, stream) {
-					log.Info("[router] already exists leader router stream connection", zap.String("url", url))
-					cancel()
-				} else if !c.supportsQueryRegion(url) {
-					c.conCtxMgr.Release(url)
-				} else {
-					log.Info("[router] successfully established the leader router stream connection", zap.String("url", url))
-				}
-			} else {
-				log.Warn("[router] failed to create the leader router stream connection")
+		cc, url = c.getLeaderClientConn()
+	}
+	if !leaderAvailable || !c.supportsQueryRegion(url) {
+		log.Debug("[router] skip leader router stream connection during cooldown", zap.String("url", url))
+	} else if cc == nil || len(url) == 0 {
+		log.Warn("[router] got an invalid leader client connection", zap.String("url", url))
+	} else if c.conCtxMgr.Exist(url) {
+		log.Debug("[router] the router leader remains unchanged", zap.String("url", url))
+	} else {
+		cctx, cancel := context.WithCancel(ctx)
+		stream, err := pdpb.NewPDClient(cc).QueryRegion(cctx)
+		if err != nil {
+			log.Error("[router] failed to create the leader router stream connection", errs.ZapError(err))
+		}
+		// Store the stream connection context if it is successfully created.
+		if stream != nil {
+			if !c.conCtxMgr.Store(cctx, cancel, url, stream) {
+				log.Info("[router] already exists leader router stream connection", zap.String("url", url))
 				cancel()
+			} else if !c.supportsQueryRegion(url) {
+				c.conCtxMgr.Release(url)
+			} else {
+				log.Info("[router] successfully established the leader router stream connection", zap.String("url", url))
 			}
+		} else {
+			log.Warn("[router] failed to create the leader router stream connection")
+			cancel()
 		}
 	}
 	// If enabled the follower handle, we need to update the follower router stream connections as well.
@@ -662,39 +666,40 @@ func (c *Cli) updateConnection(ctx context.Context) {
 			log.Warn("[router] no router node found")
 			return
 		}
-		if leaderAvailable {
-			// Add the missing follower router stream connections.
-			for url, conn := range conns {
+		// Add the missing follower router stream connections.
+		for url, conn := range conns {
+			if !leaderAvailable {
+				break
+			}
+			if !c.supportsQueryRegion(url) {
+				continue
+			}
+			if c.conCtxMgr.Exist(url) {
+				log.Debug("[router] the router node remains unchanged", zap.String("url", url))
+				continue
+			}
+			cctx, cancel := context.WithCancel(ctx)
+			stream, err := pdpb.NewPDClient(conn).QueryRegion(cctx)
+			if err != nil {
+				log.Error("[router] failed to create the router stream connection", errs.ZapError(err))
+				cancel()
+				continue
+			}
+			// Store the stream connection context if it is successfully created.
+			if stream != nil {
+				if !c.conCtxMgr.Store(cctx, cancel, url, stream) {
+					log.Info("[router] already exists router stream connection", zap.String("url", url))
+					cancel()
+					continue
+				}
 				if !c.supportsQueryRegion(url) {
+					c.conCtxMgr.Release(url)
 					continue
 				}
-				if c.conCtxMgr.Exist(url) {
-					log.Debug("[router] the router node remains unchanged", zap.String("url", url))
-					continue
-				}
-				cctx, cancel := context.WithCancel(ctx)
-				stream, err := pdpb.NewPDClient(conn).QueryRegion(cctx)
-				if err != nil {
-					log.Error("[router] failed to create the router stream connection", errs.ZapError(err))
-					cancel()
-					continue
-				}
-				// Store the stream connection context if it is successfully created.
-				if stream != nil {
-					if !c.conCtxMgr.Store(cctx, cancel, url, stream) {
-						log.Info("[router] already exists router stream connection", zap.String("url", url))
-						cancel()
-						continue
-					}
-					if !c.supportsQueryRegion(url) {
-						c.conCtxMgr.Release(url)
-						continue
-					}
-					log.Info("[router] successfully established the router stream connection", zap.String("url", url))
-				} else {
-					log.Warn("[router] failed to create the router stream connection")
-					cancel()
-				}
+				log.Info("[router] successfully established the router stream connection", zap.String("url", url))
+			} else {
+				log.Warn("[router] failed to create the router stream connection")
+				cancel()
 			}
 		}
 		// Remove the stale follower router stream connections.
