@@ -270,18 +270,8 @@ func (s *state) checkGroupMerge(
 	return errs.ErrKeyspaceGroupIsMerging.FastGenByArgs(groupID)
 }
 
-// getKeyspaceGroupMetaWithCheck returns the keyspace group meta of the given keyspace.
-// It also checks if the keyspace is served by the given keyspace group. If not, it returns the meta
-// of the keyspace group to which the keyspace currently belongs and returns NotServed (by the given
-// keyspace group) error. If the keyspace doesn't belong to any keyspace group, it returns the
-// NotAssigned error, which could happen because loading keyspace group meta isn't atomic when there is
-// keyspace movement between keyspace groups.
-func (s *state) getKeyspaceGroupMetaWithCheck(
-	keyspaceID, keyspaceGroupID uint32,
-) (*Allocator, *endpoint.KeyspaceGroup, uint32, uint64, error) {
-	s.RLock()
-	defer s.RUnlock()
-
+// lookupKeyspaceGroupLocked checks the requested group and the watched assignment.
+func (s *state) lookupKeyspaceGroupLocked(keyspaceID, keyspaceGroupID uint32) (*Allocator, *endpoint.KeyspaceGroup, uint32, uint64, error) {
 	if allocator := s.allocators[keyspaceGroupID]; allocator != nil {
 		kg := s.kgs[keyspaceGroupID]
 		if kg != nil {
@@ -300,21 +290,47 @@ func (s *state) getKeyspaceGroupMetaWithCheck(
 		return nil, s.kgs[kgid], kgid, s.modRevision, genNotServedErr(errs.ErrGetAllocator, keyspaceGroupID)
 	}
 
-	// The keyspace doesn't belong to any keyspace group but the keyspace has been assigned to a
-	// keyspace group before, which means the keyspace group hasn't initialized yet.
-	if keyspaceGroupID != constant.DefaultKeyspaceGroupID {
-		return nil, nil, keyspaceGroupID, s.modRevision, errs.ErrKeyspaceNotAssigned.FastGenByArgs(keyspaceID)
+	return nil, nil, keyspaceGroupID, s.modRevision, nil
+}
+
+// getKeyspaceGroupMetaWithCheck resolves the serving group and checks whether an
+// unknown keyspace can fall back to the default group.
+func (kgm *KeyspaceGroupManager) getKeyspaceGroupMetaWithCheck(
+	ctx context.Context, keyspaceID, keyspaceGroupID uint32,
+) (*Allocator, *endpoint.KeyspaceGroup, uint32, uint64, error) {
+	s := &kgm.state
+	s.RLock()
+	allocator, group, groupID, revision, err := s.lookupKeyspaceGroupLocked(keyspaceID, keyspaceGroupID)
+	if allocator != nil || err != nil {
+		s.RUnlock()
+		return allocator, group, groupID, revision, err
+	}
+	if keyspaceGroupID != constant.DefaultKeyspaceGroupID || s.allocators[constant.DefaultKeyspaceGroupID] == nil {
+		s.RUnlock()
+		return nil, nil, groupID, revision, errs.ErrKeyspaceNotAssigned.FastGenByArgs(keyspaceID)
 	}
 
-	// For migrating the existing keyspaces which have no keyspace group assigned as configured
-	// in the keyspace meta. All these keyspaces will be served by the default keyspace group.
-	if s.allocators[constant.DefaultKeyspaceGroupID] == nil {
-		return nil, nil, constant.DefaultKeyspaceGroupID, s.modRevision,
-			errs.ErrKeyspaceNotAssigned.FastGenByArgs(keyspaceID)
+	if keyspaceID != constant.NullKeyspaceID {
+		s.RUnlock()
+		meta, _, readErr := kgm.storage.LoadKeyspaceMetaWithRevision(ctx, keyspaceID)
+		s.RLock()
+		// The watch may have delivered the assignment during the point read.
+		allocator, group, groupID, revision, err = s.lookupKeyspaceGroupLocked(keyspaceID, keyspaceGroupID)
+		if allocator != nil || err != nil {
+			s.RUnlock()
+			return allocator, group, groupID, revision, err
+		}
+		if readErr != nil {
+			s.RUnlock()
+			return nil, nil, groupID, revision, readErr
+		}
+		if _, assigned := meta.GetConfig()[constant.TSOKeyspaceGroupIDKey]; assigned || s.allocators[groupID] == nil {
+			s.RUnlock()
+			return nil, nil, groupID, revision, errs.ErrKeyspaceNotAssigned.FastGenByArgs(keyspaceID)
+		}
 	}
-	return s.allocators[constant.DefaultKeyspaceGroupID],
-		s.kgs[constant.DefaultKeyspaceGroupID],
-		constant.DefaultKeyspaceGroupID, s.modRevision, nil
+	defer s.RUnlock()
+	return s.allocators[groupID], s.kgs[groupID], groupID, s.modRevision, nil
 }
 
 func (s *state) getNextPrimaryToReset(
@@ -1083,7 +1099,7 @@ func (kgm *KeyspaceGroupManager) FindGroupByKeyspaceID(
 	keyspaceID uint32,
 ) (*Allocator, *endpoint.KeyspaceGroup, uint32, uint64, error) {
 	curAllocator, curKeyspaceGroup, curKeyspaceGroupID, modRevision, err :=
-		kgm.getKeyspaceGroupMetaWithCheck(keyspaceID, constant.DefaultKeyspaceGroupID)
+		kgm.getKeyspaceGroupMetaWithCheck(kgm.ctx, keyspaceID, constant.DefaultKeyspaceGroupID)
 	if err != nil {
 		return nil, curKeyspaceGroup, curKeyspaceGroupID, modRevision, err
 	}
@@ -1097,7 +1113,7 @@ func (kgm *KeyspaceGroupManager) GetMember(
 	if err := checkKeySpaceGroupID(keyspaceGroupID); err != nil {
 		return nil, err
 	}
-	allocator, _, _, _, err := kgm.getKeyspaceGroupMetaWithCheck(keyspaceID, keyspaceGroupID)
+	allocator, _, _, _, err := kgm.getKeyspaceGroupMetaWithCheck(kgm.ctx, keyspaceID, keyspaceGroupID)
 	if err != nil {
 		return nil, err
 	}
@@ -1155,7 +1171,7 @@ func (kgm *KeyspaceGroupManager) HandleTSORequest(
 	if err := checkKeySpaceGroupID(keyspaceGroupID); err != nil {
 		return pdpb.Timestamp{}, keyspaceGroupID, err
 	}
-	allocator, _, curKeyspaceGroupID, _, err := kgm.getKeyspaceGroupMetaWithCheck(keyspaceID, keyspaceGroupID)
+	allocator, _, curKeyspaceGroupID, _, err := kgm.getKeyspaceGroupMetaWithCheck(ctx, keyspaceID, keyspaceGroupID)
 	if err != nil {
 		return pdpb.Timestamp{}, curKeyspaceGroupID, err
 	}

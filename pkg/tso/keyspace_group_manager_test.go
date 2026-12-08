@@ -37,6 +37,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
@@ -569,47 +570,122 @@ func (suite *keyspaceGroupManagerTestSuite) TestGetKeyspaceGroupMetaWithCheck() 
 	re.NoError(err)
 
 	// Should be able to get the allocators for the default/null keyspace and keyspace 1, 2 in keyspace group 0.
-	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(constant.DefaultKeyspaceID, 0)
+	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, constant.DefaultKeyspaceID, 0)
 	re.NoError(err)
 	re.Equal(constant.DefaultKeyspaceGroupID, kgid)
 	re.NotNil(allocator)
 	re.NotNil(kg)
-	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(constant.NullKeyspaceID, 0)
+	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, constant.NullKeyspaceID, 0)
 	re.NoError(err)
 	re.Equal(constant.DefaultKeyspaceGroupID, kgid)
 	re.NotNil(allocator)
 	re.NotNil(kg)
-	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(1, 0)
+	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, 1, 0)
 	re.NoError(err)
 	re.Equal(constant.DefaultKeyspaceGroupID, kgid)
 	re.NotNil(allocator)
 	re.NotNil(kg)
-	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(2, 0)
+	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, 2, 0)
 	re.NoError(err)
 	re.Equal(constant.DefaultKeyspaceGroupID, kgid)
 	re.NotNil(allocator)
 	re.NotNil(kg)
 	// Should still succeed even keyspace 3 isn't explicitly assigned to any
 	// keyspace group. It will be assigned to the default keyspace group.
-	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(3, 0)
+	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, 3, 0)
 	re.NoError(err)
 	re.Equal(constant.DefaultKeyspaceGroupID, kgid)
 	re.NotNil(allocator)
 	re.NotNil(kg)
 	// Should succeed and get the meta of keyspace group 0, because keyspace 0
 	// belongs to group 0, though the specified group 1 doesn't exist.
-	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(constant.DefaultKeyspaceID, 1)
+	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, constant.DefaultKeyspaceID, 1)
 	re.NoError(err)
 	re.Equal(constant.DefaultKeyspaceGroupID, kgid)
 	re.NotNil(allocator)
 	re.NotNil(kg)
 	// Should fail because keyspace 3 isn't explicitly assigned to any keyspace
 	// group, and the specified group isn't the default keyspace group.
-	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(3, 100)
+	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, 3, 100)
 	re.Error(err)
 	re.Equal(uint32(100), kgid)
 	re.Nil(allocator)
 	re.Nil(kg)
+
+}
+
+// keyspaceMetaReadKV backs the endpoint's point-read transaction with in-memory KV.
+type keyspaceMetaReadKV struct {
+	kv.Base
+}
+
+func (store keyspaceMetaReadKV) CreateRawTxnWithContext(ctx context.Context) kv.RawTxn {
+	return &keyspaceMetaReadTxn{ctx: ctx, store: store.Base}
+}
+
+type keyspaceMetaReadTxn struct {
+	kv.RawTxn
+	ctx   context.Context
+	store kv.Base
+	ops   []kv.RawTxnOp
+}
+
+func (txn *keyspaceMetaReadTxn) Then(ops ...kv.RawTxnOp) kv.RawTxn {
+	txn.ops = append(txn.ops, ops...)
+	return txn
+}
+
+func (txn *keyspaceMetaReadTxn) Commit() (kv.RawTxnResponse, error) {
+	if err := txn.ctx.Err(); err != nil {
+		return kv.RawTxnResponse{}, err
+	}
+	if len(txn.ops) != 1 || txn.ops[0].OpType != kv.RawTxnOpGet {
+		return kv.RawTxnResponse{}, errors.New("expected one point read")
+	}
+	key := txn.ops[0].Key
+	value, err := txn.store.Load(key)
+	if err != nil {
+		return kv.RawTxnResponse{}, err
+	}
+	var item kv.RawTxnResponseItem
+	if value != "" {
+		item.KeyValuePairs = []kv.KeyValuePair{{Key: key, Value: value, ModRevision: 1}}
+	}
+	return kv.RawTxnResponse{Succeeded: true, Responses: []kv.RawTxnResponseItem{item}}, nil
+}
+
+func TestDefaultGroupFallbackChecksKeyspaceMeta(t *testing.T) {
+	mgr := &KeyspaceGroupManager{
+		ctx:     t.Context(),
+		storage: endpoint.NewStorageEndpoint(keyspaceMetaReadKV{Base: kv.NewMemoryKV()}, nil),
+	}
+	mgr.allocators[constant.DefaultKeyspaceGroupID] = &Allocator{}
+	for _, tc := range []struct {
+		name   string
+		config map[string]string
+		want   error
+	}{
+		{name: "legacy", config: map[string]string{"other": "value"}},
+		{name: "configured-default", config: map[string]string{constant.TSOKeyspaceGroupIDKey: "0"}, want: errs.ErrKeyspaceNotAssigned},
+		{name: "configured-other", config: map[string]string{constant.TSOKeyspaceGroupIDKey: "5"}, want: errs.ErrKeyspaceNotAssigned},
+		{name: "configured-empty", config: map[string]string{constant.TSOKeyspaceGroupIDKey: ""}, want: errs.ErrKeyspaceNotAssigned},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			const id = uint32(12345)
+			meta := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id}, Config: tc.config}
+			re.NoError(mgr.storage.RunInTxn(t.Context(), func(txn kv.Txn) error { return mgr.storage.SaveKeyspaceMeta(txn, meta) }))
+			allocator, _, groupID, _, err := mgr.FindGroupByKeyspaceID(id)
+			re.Equal(constant.DefaultKeyspaceGroupID, groupID)
+			if tc.want != nil {
+				re.ErrorIs(err, tc.want)
+				re.Nil(allocator)
+			} else {
+				re.NoError(err)
+				re.NotNil(allocator)
+			}
+		})
+	}
 }
 
 // TestDefaultMembershipRestriction tests the restriction of bootstrap keyspace always
@@ -649,7 +725,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestDefaultMembershipRestriction() {
 	re.NoError(err)
 
 	// Should be able to get the allocator for keyspace 0 in keyspace group 0.
-	allocator, kg, kgid, modRevision, err = mgr.getKeyspaceGroupMetaWithCheck(
+	allocator, kg, kgid, modRevision, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx,
 		constant.DefaultKeyspaceID, constant.DefaultKeyspaceGroupID)
 	re.NoError(err)
 	re.Equal(constant.DefaultKeyspaceGroupID, kgid)
@@ -672,7 +748,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestDefaultMembershipRestriction() {
 	// Behavior differs between Classic and NextGen modes
 	if kerneltype.IsNextGen() {
 		// In NextGen mode, keyspace 0 should be allowed to move to keyspace group 3
-		allocator, kg, kgid, modRevision, err = mgr.getKeyspaceGroupMetaWithCheck(constant.DefaultKeyspaceID, 3)
+		allocator, kg, kgid, modRevision, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, constant.DefaultKeyspaceID, 3)
 		re.NoError(err)
 		re.Equal(uint32(3), kgid) // Should be in group 3
 		re.NotNil(allocator)
@@ -680,14 +756,14 @@ func (suite *keyspaceGroupManagerTestSuite) TestDefaultMembershipRestriction() {
 		re.Less(oldModRevision, modRevision)
 	} else {
 		// In Classic mode, keyspace 0 should stay in the default keyspace group 0
-		allocator, kg, kgid, modRevision, err = mgr.getKeyspaceGroupMetaWithCheck(
+		allocator, kg, kgid, modRevision, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx,
 			constant.DefaultKeyspaceID, constant.DefaultKeyspaceGroupID)
 		re.NoError(err)
 		re.Equal(constant.DefaultKeyspaceGroupID, kgid)
 		re.NotNil(allocator)
 		re.NotNil(kg)
 		// Should succeed and return the keyspace group meta from the default keyspace group
-		allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(constant.DefaultKeyspaceID, 3)
+		allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, constant.DefaultKeyspaceID, 3)
 		re.NoError(err)
 		re.Equal(constant.DefaultKeyspaceGroupID, kgid)
 		re.NotNil(allocator)
@@ -736,7 +812,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestKeyspaceMovementConsistency() {
 	re.NoError(err)
 
 	// Should be able to get the allocator for keyspace 10 in keyspace group 0.
-	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(10, constant.DefaultKeyspaceGroupID)
+	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, 10, constant.DefaultKeyspaceGroupID)
 	re.NoError(err)
 	re.Equal(constant.DefaultKeyspaceGroupID, kgid)
 	re.NotNil(allocator)
@@ -749,7 +825,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestKeyspaceMovementConsistency() {
 	re.NoError(err)
 	// Wait until the keyspace 10 is served by keyspace group 1.
 	testutil.Eventually(re, func() bool {
-		_, _, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(10, 1)
+		_, _, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, 10, 1)
 		return err == nil && kgid == 1
 	}, testutil.WithWaitFor(3*time.Second), testutil.WithTickInterval(50*time.Millisecond))
 
@@ -762,7 +838,7 @@ func (suite *keyspaceGroupManagerTestSuite) TestKeyspaceMovementConsistency() {
 	// it will cause random failure.
 	time.Sleep(1 * time.Second)
 	// Should still be able to get the allocator for keyspace 10 in keyspace group 1.
-	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(10, 1)
+	allocator, kg, kgid, _, err = mgr.getKeyspaceGroupMetaWithCheck(suite.ctx, 10, 1)
 	re.NoError(err)
 	re.Equal(uint32(1), kgid)
 	re.NotNil(allocator)
