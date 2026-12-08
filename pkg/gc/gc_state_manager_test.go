@@ -92,6 +92,14 @@ type newGCStateManagerForTestOptions struct {
 	// Non-nil (including empty) for generating specified keyspaces
 	specifyInitialKeyspaces []*keyspace.CreateKeyspaceByIDRequest
 	etcdServerCfgModifier   func(cfg *embed.Config)
+<<<<<<< HEAD
+=======
+	etcdClientCfgModifier   etcdutil.CreateEtcdClientOpt
+	useNextGenGC            bool
+	warmupConcurrency       int
+	beforeLeader            func(*clientv3.Client)
+	metaServiceGroups       map[string]string
+>>>>>>> 8572207d31 (gc: make full GC safe point cache warmup optional (#11817))
 }
 
 func (opt *newGCStateManagerForTestOptions) generateKeyspacesByCount(count int) {
@@ -198,6 +206,28 @@ func newGCStateManagerForTest(t testing.TB, opt newGCStateManagerForTestOptions)
 		}
 	}
 
+<<<<<<< HEAD
+=======
+	if opt.beforeLeader != nil {
+		opt.beforeLeader(client)
+	}
+	var gcClient *clientv3.Client
+	var cutoff int64
+	if opt.useNextGenGC {
+		gcClient = client
+		cutoff, err = LoadMigrationCutoff(ctx, client)
+		re.NoError(err)
+	}
+	cfg.PDServerCfg.GCStateCacheWarmupConcurrency = opt.warmupConcurrency
+	gcStateManager = NewGCStateManager(s.GetGCStateProvider(), cfg.PDServerCfg, keyspaceManager, mgm, gcClient, cutoff)
+	t.Cleanup(gcStateManager.CloseBarrierMetrics)
+	stopGCStateManager := gcStateManager.OnNodeBecomesLeader()
+	clean = func() {
+		stopGCStateManager()
+		closeEtcd()
+	}
+
+>>>>>>> 8572207d31 (gc: make full GC safe point cache warmup optional (#11817))
 	return s, s.GetGCStateProvider(), gcStateManager, clean, cancel
 }
 
@@ -2252,6 +2282,241 @@ func BenchmarkGetAllKeyspacesGCStates_KS10_P8(b *testing.B) {
 	benchmarkGetAllKeyspacesGCStatesImpl(b, 10, 8)
 }
 
+<<<<<<< HEAD
 func BenchmarkGetAllKeyspacesGCStates_KS10_P128(b *testing.B) {
 	benchmarkGetAllKeyspacesGCStatesImpl(b, 10, 128)
+=======
+func BenchmarkGetAllKeyspacesGCStates_KS100_P128(b *testing.B) {
+	benchmarkGetAllKeyspacesGCStatesImpl(b, false, 100, 128)
+}
+
+func BenchmarkGetAllKeyspacesGCStates_ExcludeGCBarriers_KS1_SingleThread(b *testing.B) {
+	benchmarkGetAllKeyspacesGCStatesImpl(b, true, 1, 0)
+}
+
+func BenchmarkGetAllKeyspacesGCStates_ExcludeGCBarriers_KS1_P1(b *testing.B) {
+	benchmarkGetAllKeyspacesGCStatesImpl(b, true, 1, 1)
+}
+
+func BenchmarkGetAllKeyspacesGCStates_ExcludeGCBarriers_KS1_P8(b *testing.B) {
+	benchmarkGetAllKeyspacesGCStatesImpl(b, true, 1, 8)
+}
+
+func BenchmarkGetAllKeyspacesGCStates_ExcludeGCBarriers_KS1_P128(b *testing.B) {
+	benchmarkGetAllKeyspacesGCStatesImpl(b, true, 1, 128)
+}
+
+func BenchmarkGetAllKeyspacesGCStates_ExcludeGCBarriers_KS100_SingleThread(b *testing.B) {
+	benchmarkGetAllKeyspacesGCStatesImpl(b, true, 100, 0)
+}
+
+func BenchmarkGetAllKeyspacesGCStates_ExcludeGCBarriers_KS100_P1(b *testing.B) {
+	benchmarkGetAllKeyspacesGCStatesImpl(b, true, 100, 1)
+}
+
+func BenchmarkGetAllKeyspacesGCStates_ExcludeGCBarriers_KS100_P8(b *testing.B) {
+	benchmarkGetAllKeyspacesGCStatesImpl(b, true, 100, 8)
+}
+
+func BenchmarkGetAllKeyspacesGCStates_ExcludeGCBarriers_KS100_P128(b *testing.B) {
+	benchmarkGetAllKeyspacesGCStatesImpl(b, true, 100, 128)
+}
+
+func benchmarkGetGCStateImpl(b *testing.B, excludeGCBarriers bool, keyspacesCount int, parallelism int, concurrentWriteThreads int) {
+	re := require.New(b)
+
+	fname := testutil.InitTempFileLogger(b, "info")
+
+	opt := newGCStateManagerForTestOptions{
+		specifyInitialKeyspaces: make([]*keyspace.CreateKeyspaceByIDRequest, 0, keyspacesCount),
+		serverNodes:             1,
+		etcdServerCfgModifier: func(cfg *embed.Config) {
+			cfg.LogOutputs = []string{fname}
+			cfg.LogLevel = "error"
+		},
+		etcdClientCfgModifier: func(cfg *clientv3.Config) {
+			cfg.LogConfig.Level.SetLevel(zapcore.ErrorLevel)
+		},
+	}
+	createTime := time.Now().Unix()
+	for i := range keyspacesCount {
+		id := new(uint32)
+		*id = uint32(i + 1)
+		opt.specifyInitialKeyspaces = append(opt.specifyInitialKeyspaces, &keyspace.CreateKeyspaceByIDRequest{
+			ID:         id,
+			Name:       fmt.Sprintf("ks%d", *id),
+			Config:     map[string]string{keyspace.GCManagementType: keyspace.KeyspaceLevelGC},
+			CreateTime: createTime,
+		})
+	}
+
+	_, _, gcStateManager, clean, cancel := newGCStateManagerForTest(b, opt)
+	defer func() {
+		b.StopTimer()
+		cancel()
+		clean()
+	}()
+
+	stopWriteCh := make(chan struct{}, 1)
+	var txnSafePointAlloc atomic.Uint64
+	var wg sync.WaitGroup
+	wg.Add(concurrentWriteThreads)
+	for range concurrentWriteThreads {
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopWriteCh:
+					return
+				default:
+				}
+				nextTxnSafePoint := txnSafePointAlloc.Add(1)
+				keyspaceID := rand.Uint32N(uint32(keyspacesCount)) + 1
+				_, err := gcStateManager.AdvanceTxnSafePoint(keyspaceID, nextTxnSafePoint, time.Now())
+				if err != nil {
+					if errors.ErrorEqual(err, errs.ErrDecreasingTxnSafePoint) || errors.ErrorEqual(err, errs.ErrEtcdTxnConflict) {
+						continue
+					}
+					b.Error(err)
+					return
+				}
+			}
+		}()
+	}
+	defer func() {
+		close(stopWriteCh)
+		wg.Wait()
+	}()
+
+	if parallelism == 0 {
+		for b.Loop() {
+			keyspaceID := rand.Uint32N(uint32(keyspacesCount)) + 1
+			_, err := gcStateManager.GetGCState(keyspaceID, excludeGCBarriers)
+			re.NoError(err)
+		}
+	} else {
+		b.SetParallelism(parallelism)
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				keyspaceID := rand.Uint32N(uint32(keyspacesCount)) + 1
+				_, err := gcStateManager.GetGCState(keyspaceID, excludeGCBarriers)
+				re.NoError(err)
+			}
+		})
+	}
+	b.StopTimer()
+}
+
+func BenchmarkGetGCState_ExcludeGCBarriers_KS1_SingleThread(b *testing.B) {
+	benchmarkGetGCStateImpl(b, true, 1, 0, 0)
+}
+
+func BenchmarkGetGCState_KS1_SingleThread(b *testing.B) {
+	benchmarkGetGCStateImpl(b, false, 1, 0, 0)
+}
+
+func BenchmarkGetGCState_ExcludeGCBarriers_KS1_W10_SingleThread(b *testing.B) {
+	benchmarkGetGCStateImpl(b, true, 1, 0, 10)
+}
+
+func BenchmarkGetGCState_KS1_W10_SingleThread(b *testing.B) {
+	benchmarkGetGCStateImpl(b, false, 1, 0, 10)
+}
+
+func BenchmarkGetGCState_ExcludeGCBarriers_KS1_P64(b *testing.B) {
+	benchmarkGetGCStateImpl(b, true, 1, 64, 0)
+}
+
+func BenchmarkGetGCState_KS1_P64(b *testing.B) {
+	benchmarkGetGCStateImpl(b, false, 1, 64, 0)
+}
+
+func BenchmarkGetGCState_ExcludeGCBarriers_KS1_P64_W10(b *testing.B) {
+	benchmarkGetGCStateImpl(b, true, 1, 64, 10)
+}
+
+func BenchmarkGetGCState_KS1_P64_W10(b *testing.B) {
+	benchmarkGetGCStateImpl(b, false, 1, 64, 10)
+}
+
+func BenchmarkGetGCState_ExcludeGCBarriers_KS128_SingleThread(b *testing.B) {
+	benchmarkGetGCStateImpl(b, true, 128, 0, 0)
+}
+
+func BenchmarkGetGCState_KS128_SingleThread(b *testing.B) {
+	benchmarkGetGCStateImpl(b, false, 128, 0, 0)
+}
+
+func BenchmarkGetGCState_ExcludeGCBarriers_KS128_W10_SingleThread(b *testing.B) {
+	benchmarkGetGCStateImpl(b, true, 128, 0, 10)
+}
+
+func BenchmarkGetGCState_KS128_W10_SingleThread(b *testing.B) {
+	benchmarkGetGCStateImpl(b, false, 128, 0, 10)
+}
+
+func BenchmarkGetGCState_ExcludeGCBarriers_KS128_P64(b *testing.B) {
+	benchmarkGetGCStateImpl(b, true, 128, 64, 0)
+}
+
+func BenchmarkGetGCState_KS128_P64(b *testing.B) {
+	benchmarkGetGCStateImpl(b, false, 128, 64, 0)
+}
+
+func BenchmarkGetGCState_ExcludeGCBarriers_KS128_P64_W10(b *testing.B) {
+	benchmarkGetGCStateImpl(b, true, 128, 64, 10)
+}
+
+func BenchmarkGetGCState_KS128_P64_W10(b *testing.B) {
+	benchmarkGetGCStateImpl(b, false, 128, 64, 10)
+}
+
+func TestLegacyGCModeWarmupAndIndexedWatch(t *testing.T) {
+	id := uint32(42)
+	_, _, m, clean, cancel := newGCStateManagerForTest(t, newGCStateManagerForTestOptions{
+		specifyInitialKeyspaces: []*keyspace.CreateKeyspaceByIDRequest{{ID: &id, Name: "legacy", Config: map[string]string{"safe_point_version": "v2"}}},
+		useNextGenGC:            true,
+		warmupConcurrency:       4,
+		beforeLeader: func(client *clientv3.Client) {
+			provider := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil).GetGCStateProvider()
+			require.NoError(t, provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+				if err := wb.SetTxnSafePoint(42, 20); err != nil {
+					return err
+				}
+				return wb.SetGCSafePoint(42, 15)
+			}))
+		},
+	})
+	defer clean()
+	defer cancel()
+	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stop()
+	select {
+	case <-m.generation.warmup.done:
+	case <-ctx.Done():
+		t.Fatal("legacy GC warmup timed out")
+	}
+	cached, ok := m.gcStateCache.load(42)
+	require.True(t, ok, "warmup must recognize the legacy independent scope")
+	require.Equal(t, uint64(20), cached.TxnSafePoint)
+	require.Equal(t, uint64(15), cached.GCSafePoint)
+	watcher, err := m.WatchGCStates(ctx, false)
+	require.NoError(t, err)
+	defer watcher.Close()
+	found := false
+	for !found {
+		changes, err := watcher.RecvBatch(16)
+		require.NoError(t, err)
+		for _, change := range changes {
+			state := mustUpsert(t, change)
+			if state.KeyspaceID == 42 {
+				require.True(t, state.IsKeyspaceLevel)
+				require.Equal(t, uint64(20), state.TxnSafePoint)
+				require.Equal(t, uint64(15), state.GCSafePoint)
+				found = true
+			}
+		}
+	}
+>>>>>>> 8572207d31 (gc: make full GC safe point cache warmup optional (#11817))
 }

@@ -855,6 +855,12 @@ func (o *PersistOptions) Reload(storage endpoint.ConfigStorage) error {
 	if err != nil {
 		return err
 	}
+<<<<<<< HEAD
+=======
+	if err := cfg.PDServerCfg.validateGCStateCacheWarmupConcurrency(); err != nil {
+		return err
+	}
+>>>>>>> 8572207d31 (gc: make full GC safe point cache warmup optional (#11817))
 	adjustScheduleCfg(&cfg.Schedule)
 	// Some fields may not be stored in the storage, we need to calculate them manually.
 	cfg.StoreConfig.Adjust()

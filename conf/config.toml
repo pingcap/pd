@@ -108,6 +108,15 @@
 # metric-storage = ""
 ## There are some values supported: "auto", "none", or a specific address, default: "auto".
 # dashboard-address = "auto"
+<<<<<<< HEAD
+=======
+## NextGen only. A positive value independently limits concurrent metadata scans and
+## concurrent safe point reads during warmup (range: 0-16).
+## Zero disables the enabled-keyspace index and warmup. WatchGCStates then requires
+## skip_loading_initial = true and omits keyspace removal notifications.
+## Online changes apply on the next leadership term.
+# gc-state-cache-warmup-concurrency = 0
+>>>>>>> 8572207d31 (gc: make full GC safe point cache warmup optional (#11817))
 
 [schedule]
 ## Controls the size limit of Region Merge.

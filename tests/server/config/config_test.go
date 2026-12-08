@@ -81,6 +81,99 @@ func TestRateLimitConfigReload(t *testing.T) {
 	re.Len(leader.GetServer().GetServiceMiddlewarePersistOptions().GetRateLimitConfig().LimiterConfig, 1)
 }
 
+<<<<<<< HEAD
+=======
+func TestGCConcurrencyConfigUpdateAndReload(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	cluster, err := tests.NewTestCluster(ctx, 3, func(cfg *config.Config, _ string) {
+		cfg.Keyspace.WaitRegionSplit = false
+	})
+	re.NoError(err)
+	defer cluster.Destroy()
+	re.NoError(cluster.RunInitialServers())
+	re.NotEmpty(cluster.WaitLeader())
+	leader := cluster.GetLeaderServer()
+	re.NoError(leader.BootstrapCluster())
+	configURL := leader.GetAddr() + "/pd/api/v1/config"
+	getConfig := func() *config.PDServerConfig {
+		result := &config.PDServerConfig{}
+		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, configURL+"/pd-server", result))
+		return result
+	}
+	re.Zero(getConfig().GCStateCacheWarmupConcurrency)
+	data := []byte(`{"pd-server.gc-state-cache-warmup-concurrency":16}`)
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, configURL, data, testutil.StatusOK(re)))
+	re.Equal(16, getConfig().GCStateCacheWarmupConcurrency)
+	data = []byte(`{"pd-server.gc-state-cache-warmup-concurrency":0}`)
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, configURL, data, testutil.StatusOK(re)))
+	re.Zero(getConfig().GCStateCacheWarmupConcurrency)
+	data = []byte(`{"pd-server.gc-state-cache-warmup-concurrency":2}`)
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, configURL, data, testutil.StatusOK(re)))
+	const name = "gc-state-cache-warmup-concurrency"
+	for _, value := range []int{-1, 17, 128, 1 << 30} {
+		data, err := json.Marshal(map[string]int{name: value})
+		re.NoError(err)
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, configURL, data,
+			testutil.StatusNotOK(re), testutil.StringContain(re, name)))
+		re.Equal(2, getConfig().GCStateCacheWarmupConcurrency)
+	}
+	// Leadership reload must retain successful updates and exclude rejected ones.
+	core, logs := observer.New(zap.InfoLevel)
+	restore := log.ReplaceGlobals(zap.New(core), nil)
+	defer restore()
+	oldLeader := leader.GetServer().Name()
+	re.NoError(leader.GetServer().GetMember().ResignEtcdLeader(leader.GetServer().Context(), oldLeader, ""))
+	re.NotEmpty(cluster.WaitLeader())
+	leader = cluster.GetLeaderServer()
+	re.NotEqual(oldLeader, leader.GetServer().Name())
+	configURL = leader.GetAddr() + "/pd/api/v1/config"
+	re.Equal(2, getConfig().GCStateCacheWarmupConcurrency)
+	if kerneltype.IsNextGen() {
+		// These executions must consume the reloaded options through the server's
+		// manager wiring, even though they differ from the startup configuration.
+		testutil.Eventually(re, func() bool {
+			return logs.FilterMessage("start loading GC keyspace index").FilterField(zap.Int("concurrency", 2)).Len() > 0 &&
+				logs.FilterMessage("start warming GC state cache").FilterField(zap.Int("concurrency", 2)).Len() > 0
+		})
+	}
+}
+
+func TestMetricStorageValidationAtQueryTime(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	cluster, err := tests.NewTestCluster(ctx, 1)
+	re.NoError(err)
+	defer cluster.Destroy()
+	re.NoError(cluster.RunInitialServers())
+	re.NotEmpty(cluster.WaitLeader())
+	leader := cluster.GetLeaderServer()
+	re.NotNil(leader)
+
+	configURL := leader.GetAddr() + "/pd/api/v1/config"
+	queryURL := leader.GetAddr() + "/pd/api/v1/metric/query"
+	for _, metricStorage := range []string{
+		"file:///tmp/metrics",
+		"http://127.0.0.1:9090",
+		"http://user:pass@metrics.example",
+		"not a URL",
+	} {
+		postData, err := json.Marshal(map[string]any{"metric-storage": metricStorage})
+		re.NoError(err)
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, configURL, postData, testutil.StatusOK(re)))
+		re.Equal(metricStorage, leader.GetServer().GetConfig().PDServerCfg.MetricStorage)
+
+		queryResp, err := tests.TestDialClient.Get(queryURL)
+		re.NoError(err)
+		queryBody, err := io.ReadAll(queryResp.Body)
+		re.NoError(err)
+		re.NoError(queryResp.Body.Close())
+		re.Equal(http.StatusBadGateway, queryResp.StatusCode)
+		re.JSONEq(`{"status":"error","errorType":"proxy","error":"metric query failed"}`, string(queryBody))
+	}
+}
+
+>>>>>>> 8572207d31 (gc: make full GC safe point cache warmup optional (#11817))
 type configTestSuite struct {
 	suite.Suite
 	env *tests.SchedulingTestEnvironment

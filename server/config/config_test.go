@@ -20,6 +20,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+<<<<<<< HEAD
+=======
+	"strconv"
+	"strings"
+>>>>>>> 8572207d31 (gc: make full GC safe point cache warmup optional (#11817))
 	"testing"
 	"time"
 
@@ -718,6 +723,69 @@ dashboard-address = "foo"
 	}
 }
 
+<<<<<<< HEAD
+=======
+func TestGCConcurrencyConfig(t *testing.T) {
+	const name = "gc-state-cache-warmup-concurrency"
+	cfg := NewConfig()
+	require.NoError(t, cfg.Adjust(nil, false))
+	require.Zero(t, cfg.PDServerCfg.GCStateCacheWarmupConcurrency)
+	for _, value := range []int{-1, 0, 1, 2, 4, 16, 17, 128, math.MaxInt} {
+		t.Run(strconv.Itoa(value), func(t *testing.T) {
+			cfg := NewConfig()
+			meta, err := toml.Decode(fmt.Sprintf("[pd-server]\n%s = %d\n", name, value), cfg)
+			require.NoError(t, err)
+			err = cfg.Adjust(&meta, false)
+			if value < 0 || value > 16 {
+				require.ErrorContains(t, err, name)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, value, cfg.PDServerCfg.GCStateCacheWarmupConcurrency)
+		})
+	}
+}
+
+func TestGCConcurrencyConfigReload(t *testing.T) {
+	const name = "gc-state-cache-warmup-concurrency"
+	for _, values := range []map[string]int{
+		{},
+		{name: 0},
+		{name: 2},
+		{name: 4},
+		{name: 16},
+	} {
+		store := storage.NewStorageWithMemoryBackend()
+		require.NoError(t, store.SaveConfig(map[string]any{"pd-server": values}))
+		opt, err := newTestScheduleOption()
+		require.NoError(t, err)
+		require.NoError(t, opt.Reload(store))
+		data, err := json.Marshal(opt.GetPDServerConfig())
+		require.NoError(t, err)
+		var fields map[string]any
+		require.NoError(t, json.Unmarshal(data, &fields))
+		require.Equal(t, float64(values[name]), fields[name])
+	}
+}
+
+func TestGCConcurrencyConfigReloadRejectsInvalid(t *testing.T) {
+	const name = "gc-state-cache-warmup-concurrency"
+	for _, value := range []int{-1, 17, 128, math.MaxInt} {
+		t.Run(strconv.Itoa(value), func(t *testing.T) {
+			store := storage.NewStorageWithMemoryBackend()
+			require.NoError(t, store.SaveConfig(map[string]any{
+				"pd-server": map[string]int{name: value},
+			}))
+			opt, err := newTestScheduleOption()
+			require.NoError(t, err)
+			previous := opt.GetPDServerConfig().Clone()
+			require.ErrorContains(t, opt.Reload(store), name)
+			require.Equal(t, previous, opt.GetPDServerConfig())
+		})
+	}
+}
+
+>>>>>>> 8572207d31 (gc: make full GC safe point cache warmup optional (#11817))
 func TestDashboardConfig(t *testing.T) {
 	re := require.New(t)
 	cfgData := `
