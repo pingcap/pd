@@ -112,13 +112,14 @@ func TestTSOServiceDiscoveryMemberNotifications(t *testing.T) {
 		observed = discovery.GetBackupURLs()
 	})
 	for _, tc := range []struct {
-		name          string
-		secondaries   []string
-		revision      uint64
-		wantCalls     int
-		wantErr       bool
-		noPrimary     bool
-		switchPrimary bool
+		name             string
+		secondaries      []string
+		revision         uint64
+		wantCalls        int
+		wantErr          bool
+		noPrimary        bool
+		switchPrimary    bool
+		duplicatePrimary bool
 	}{
 		{name: "replace-secondary", secondaries: []string{newSecondary}, revision: 2, wantCalls: 1},
 		{name: "unchanged", secondaries: []string{newSecondary}, revision: 3, wantCalls: 1},
@@ -128,6 +129,12 @@ func TestTSOServiceDiscoveryMemberNotifications(t *testing.T) {
 		{name: "group-member", secondaries: []string{oldSecondary, newSecondary}, revision: 6, wantCalls: 2},
 		{name: "primary-switched", secondaries: []string{oldSecondary, newSecondary}, revision: 7, wantCalls: 3, switchPrimary: true},
 		{name: "stale", secondaries: []string{oldSecondary}, revision: 4, wantCalls: 3, wantErr: true},
+		{name: "restore-primary-with-duplicate", secondaries: []string{oldSecondary}, revision: 8, wantCalls: 4, duplicatePrimary: true},
+		{name: "distinct-member-after-duplicate", secondaries: []string{oldSecondary, newSecondary}, revision: 9, wantCalls: 5},
+		{name: "duplicate-primary-only", secondaries: []string{oldSecondary, newSecondary}, revision: 10, wantCalls: 5, duplicatePrimary: true},
+		{name: "remove-duplicate-primary", secondaries: []string{oldSecondary, newSecondary}, revision: 11, wantCalls: 5},
+		{name: "duplicate-secondary-only", secondaries: []string{oldSecondary, oldSecondary, newSecondary}, revision: 12, wantCalls: 5},
+		{name: "remove-distinct-secondary", secondaries: []string{newSecondary, newSecondary}, revision: 13, wantCalls: 6},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			response = tsopb.FindGroupByKeyspaceIDResponse{
@@ -136,6 +143,9 @@ func TestTSOServiceDiscoveryMemberNotifications(t *testing.T) {
 			}
 			for _, url := range tc.secondaries {
 				response.KeyspaceGroup.Members = append(response.KeyspaceGroup.Members, &tsopb.KeyspaceGroupMember{Address: url, IsPrimary: tc.switchPrimary && url == oldSecondary})
+			}
+			if tc.duplicatePrimary {
+				response.KeyspaceGroup.Members = append(response.KeyspaceGroup.Members, &tsopb.KeyspaceGroupMember{Address: primary, IsPrimary: true})
 			}
 			beforeCalls := called
 			err := discovery.updateMemberInner(primary)

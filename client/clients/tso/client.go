@@ -524,7 +524,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context, retryDeadline *time.Time) err
 		}
 		previousURL := url
 		url = recovery.url
-		mayRetry := true
+		mayRetry := retryDeadline.IsZero() || time.Now().Before(*retryDeadline)
 		if url != previousURL {
 			// Attempt the selected target before deciding whether a failure may be retried.
 			if previousURL != "" || !retryDeadline.IsZero() {

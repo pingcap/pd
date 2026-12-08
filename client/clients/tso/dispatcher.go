@@ -271,7 +271,7 @@ tsoBatchLoop:
 				case <-updated:
 					continue streamChoosingLoop
 				case <-recovery.done:
-					if recovery.err == nil || conCtxMgr.Size() > 0 {
+					if conCtxMgr.Size() > 0 {
 						continue streamChoosingLoop
 					}
 				}

@@ -1339,6 +1339,50 @@ func TestDispatcherStreamRecoveryTimeout(t *testing.T) {
 		require.True(t, errs.ErrClientCreateTSOStream.Equal(err), "%v", err)
 		require.Greater(t, builds.Load(), int32(1), "exercise retries across leader changes")
 	})
+	t.Run("leader-round-trip-churn", func(t *testing.T) {
+		option := opt.NewOption()
+		option.Timeout = 50 * time.Millisecond
+		svc := &countingServiceDiscovery{conn: new(grpc.ClientConn)}
+		client := newRecoveryTestClient(t, option, svc, nil)
+		client.leaderURL.Store("leader-a")
+		var lookups atomic.Int32
+		svc.onGetConn = func(context.Context, string) {
+			lookups.Add(1)
+			client.leaderURL.Store("leader-b")
+			client.notifyRecoveryChanged()
+			client.leaderURL.Store("leader-a")
+			client.notifyRecoveryChanged()
+		}
+		_, req := startRecoveryDispatcher(t, client)
+		_, _, err := req.waitTimeout(time.Second)
+		require.True(t, errs.ErrClientCreateTSOStream.Equal(err), "%v", err)
+		require.Greater(t, lookups.Load(), int32(1), "exercise a leader round trip during every lookup")
+	})
+	t.Run("enable-proxy-without-serving-endpoint", func(t *testing.T) {
+		const leader = "leader"
+		option := opt.NewOption()
+		option.Timeout = 50 * time.Millisecond
+		svc := &countingServiceDiscovery{
+			servingURL: leader, serviceURLs: []string{leader},
+			conn: newTSOHealthTestConn(t, leader, healthpb.HealthCheckResponse_NOT_SERVING),
+		}
+		started := make(chan struct{})
+		var lookups atomic.Int32
+		svc.onGetConn = func(ctx context.Context, _ string) {
+			if lookups.Add(1) == 1 {
+				close(started)
+				<-ctx.Done()
+			}
+		}
+		client := newRecoveryTestClient(t, option, svc, nil)
+		client.leaderURL.Store(leader)
+		_, req := startRecoveryDispatcher(t, client)
+		waitForRecovery(t, started, time.Second, "direct recovery did not start")
+		option.SetEnableTSOFollowerProxy(true)
+		_, _, err := req.waitTimeout(time.Second)
+		require.True(t, errs.ErrClientCreateTSOStream.Equal(err), "%v", err)
+		require.Greater(t, lookups.Load(), int32(1), "proxy recovery must probe the unhealthy endpoint")
+	})
 	t.Run("unavailable", func(t *testing.T) {
 		option := opt.NewOption()
 		option.Timeout = 50 * time.Millisecond
