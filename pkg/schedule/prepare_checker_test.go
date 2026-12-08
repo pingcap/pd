@@ -41,39 +41,6 @@ import (
 	"github.com/tikv/pd/pkg/storage"
 )
 
-func TestExistingOperatorsContinueDuringPreparation(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		re := require.New(t)
-		cluster := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
-		cluster.AddLeaderStore(1, 0)
-		cluster.AddLeaderStore(2, 0)
-		region := cluster.AddLeaderRegion(1, 1, 2)
-		streams := hbstream.NewTestHeartbeatStreams(t.Context(), cluster, false)
-		defer streams.Close()
-		co := NewCoordinator(t.Context(), cluster, streams)
-		defer co.Stop()
-		checker, oc := co.GetPrepareChecker(), co.GetOperatorController()
-		checker.SetPrepared()
-		op := operator.NewTestOperator(region.GetID(), region.GetRegionEpoch(), operator.OpLeader,
-			operator.TransferLeader{FromStore: 1, ToStore: 2})
-		op.LimitTimeout(4 * time.Second)
-		re.True(oc.AddOperator(op))
-		re.NotNil(streams.PopMsg())
-
-		checker.ResetPreparedAndRun(cluster.ResetRegionCache)
-		cluster.PutRegion(region)
-		re.False(oc.RunIfPrepared(func() { t.Error("a new scheduling decision ran during preparation") }))
-		oc.Dispatch(region, operator.DispatchFromHeartBeat, co.RecordOpStepWithTTL)
-		re.NotNil(streams.PopMsg(), "existing heartbeat dispatch retains master's behavior")
-		time.Sleep(3 * time.Second)
-		oc.PushOperators(co.RecordOpStepWithTTL)
-		re.NotNil(streams.PopMsg(), "existing notifier retries retain master's behavior")
-		time.Sleep(time.Second)
-		re.True(op.CheckTimeout(), "preparation must not extend the existing execution timeout")
-		re.False(checker.IsPrepared())
-	})
-}
-
 func TestMain(m *testing.M) {
 	// Pooled timers cannot cross synctest bubble boundaries.
 	deadlock.Opts.TimerPool = deadlock.TimerPoolDisabled
@@ -283,16 +250,10 @@ func TestPrepareCheckerCollectionTimeout(t *testing.T) {
 		re.True(checker.check(cluster))
 		re.True(checker.IsPrepared())
 		re.True(checker.AreStoresPrepared())
-	})
-
-	synctest.Test(t, func(t *testing.T) {
-		re := require.New(t)
-		checker := newPrepareChecker(func() (int, error) { return 100, nil })
-		time.Sleep(CollectTimeout + time.Nanosecond)
 		checker.ResetPrepared()
-		re.False(checker.check(core.NewBasicCluster()))
+		re.False(checker.check(cluster))
 		time.Sleep(CollectTimeout + time.Nanosecond)
-		re.True(checker.check(core.NewBasicCluster()))
+		re.True(checker.check(cluster))
 	})
 }
 
@@ -347,44 +308,9 @@ func TestPrepareCheckerAllowsStatisticsLag(t *testing.T) {
 	re.Equal(int64(20), cluster.GetStoreLeaderRegionSize(1))
 }
 
-func TestRunIfPreparedDoesNotWaitForReset(t *testing.T) {
-	checker := newPrepareChecker(func() (int, error) { return 0, nil })
-	checker.SetPrepared()
-	resetStarted := make(chan struct{})
-	finishReset := make(chan struct{})
-	resetDone := make(chan struct{})
-	go func() {
-		checker.ResetPreparedAndRun(func() {
-			close(resetStarted)
-			<-finishReset
-		})
-		close(resetDone)
-	}()
-	<-resetStarted
-
-	result := make(chan bool, 1)
-	finished := make(chan struct{})
-	go func() {
-		result <- checker.RunIfPrepared(func() {})
-		close(finished)
-	}()
-	defer func() {
-		close(finishReset)
-		<-resetDone
-		<-finished
-	}()
-	select {
-	case ran := <-result:
-		require.False(t, ran)
-	case <-time.After(time.Second):
-		t.Fatal("scheduling decision waited for the cache reset")
-	}
-}
-
-func TestResetPreparedAndRunFencesPrepareCheck(t *testing.T) {
+func TestResetPreparedAndRunFencesPreparation(t *testing.T) {
 	re := require.New(t)
-	var resetFinished atomic.Bool
-	var checkedBeforeResetFinished atomic.Bool
+	var resetFinished, checkedBeforeResetFinished atomic.Bool
 	checker := newPrepareChecker(func() (int, error) {
 		if !resetFinished.Load() {
 			checkedBeforeResetFinished.Store(true)
@@ -392,43 +318,45 @@ func TestResetPreparedAndRunFencesPrepareCheck(t *testing.T) {
 		return 0, nil
 	})
 	checker.SetPrepared()
-
-	resetStarted := make(chan struct{})
-	finishReset := make(chan struct{})
-	resetDone := make(chan struct{})
-	go func() {
+	resetStarted, finishReset := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(finishReset) })
+	workers := new(sync.WaitGroup)
+	workers.Go(func() {
 		checker.ResetPreparedAndRun(func() {
 			close(resetStarted)
 			<-finishReset
 			resetFinished.Store(true)
 		})
-		close(resetDone)
-	}()
+	})
+	defer workers.Wait()
+	defer release()
 	<-resetStarted
 
-	checkStarted := make(chan struct{})
-	checkDone := make(chan bool, 1)
-	go func() {
+	decisionDone := make(chan bool, 1)
+	workers.Go(func() {
+		decisionDone <- checker.RunIfPrepared(func() { t.Error("scheduling ran during cache reset") })
+	})
+	select {
+	case ran := <-decisionDone:
+		re.False(ran)
+	case <-time.After(time.Second):
+		t.Fatal("scheduling decision waited for the cache reset")
+	}
+
+	checkStarted, checkDone := make(chan struct{}), make(chan bool, 1)
+	workers.Go(func() {
 		close(checkStarted)
 		cluster := core.NewBasicCluster()
 		cluster.PutRegion(core.NewTestRegionInfo(1, 1, nil, nil, core.SetSource(core.Heartbeat)))
 		checkDone <- checker.check(cluster)
-	}()
+	})
 	<-checkStarted
-	time.Sleep(50 * time.Millisecond)
-	completedEarly := false
 	select {
 	case <-checkDone:
-		completedEarly = true
-	default:
+		t.Fatal("prepare check completed before reset callback")
+	case <-time.After(50 * time.Millisecond):
 	}
-
-	close(finishReset)
-	<-resetDone
-	if completedEarly {
-		re.Fail("prepare check completed before reset callback")
-		return
-	}
+	release()
 	re.True(<-checkDone)
 	re.False(checkedBeforeResetFinished.Load())
 }

@@ -123,31 +123,15 @@ const (
 	splitScatterReportedCPUUsage uint64 = 1
 )
 
-func TestResetPreparedAndResetRegionCacheForwardsToScheduling(t *testing.T) {
-	re := require.New(t)
-	cluster, _ := newSplitScatterTestCluster(t)
-	cluster.SetServiceIndependent(constant.SchedulingServiceName)
-
-	forwarded := 0
-	cluster.SetResetSchedulingCacheFunc(func(context.Context) error {
-		forwarded++
-		return nil
-	})
-	re.NoError(cluster.ResetPreparedAndResetRegionCache(context.Background()))
-
-	re.Equal(1, forwarded)
-	re.False(cluster.GetCoordinator().GetPrepareChecker().IsPrepared())
-	re.Zero(cluster.GetTotalRegionCount())
-	re.False(cluster.IsSchedulingHalted())
-}
-
 func TestSchedulingCacheResetRetryPreservesRecollectedRegions(t *testing.T) {
 	re := require.New(t)
 	cluster, _ := newSplitScatterTestCluster(t)
 	region := cluster.GetRegion(100)
 	cluster.SetServiceIndependent(constant.SchedulingServiceName)
 	fail := true
+	forwarded := 0
 	cluster.SetResetSchedulingCacheFunc(func(context.Context) error {
+		forwarded++
 		if fail {
 			return errors.New("scheduling service unavailable")
 		}
@@ -170,6 +154,13 @@ func TestSchedulingCacheResetRetryPreservesRecollectedRegions(t *testing.T) {
 	re.NoError(cluster.resetSchedulingCache(t.Context()))
 	re.NotNil(cluster.GetRegion(region.GetID()))
 	re.False(cluster.IsSchedulingCacheResetPending())
+
+	before := forwarded
+	re.NoError(cluster.ResetPreparedAndResetRegionCache(t.Context()))
+	re.Equal(before+1, forwarded)
+	re.False(cluster.GetCoordinator().GetPrepareChecker().IsPrepared())
+	re.Zero(cluster.GetTotalRegionCount())
+	re.False(cluster.IsSchedulingHalted())
 }
 
 func TestSchedulingCacheResetRetainsNewerRequest(t *testing.T) {
@@ -529,27 +520,15 @@ func TestResetPreparedWaitsForAllRegionRanges(t *testing.T) {
 				re.NoError(cluster.HandleRegionHeartbeat(regions[missing]))
 				cluster.UpdateAllStoreStatus()
 				re.True(cluster.GetCoordinator().ShouldRun())
+				if reported == 1 {
+					cluster.ResetRegionCache()
+					re.NoError(cluster.HandleRegionHeartbeat(newSplitScatterRegion(103, nil, nil, 0)))
+					cluster.UpdateAllStoreStatus()
+					re.True(cluster.GetCoordinator().ShouldRun(), "a merged range must not wait for the old Region count")
+				}
 			})
 		}
 	}
-}
-
-func TestResetPreparedAllowsMergedRegionRanges(t *testing.T) {
-	re := require.New(t)
-	cluster, _ := newSplitScatterTestCluster(t)
-	re.NoError(cluster.HandleRegionHeartbeat(newSplitScatterRegion(101, []byte("m"), nil, 0)))
-	for _, storeID := range []uint64{1, 2, 3} {
-		re.NoError(cluster.setStore(cluster.GetStore(storeID).Clone(core.SetStoreStats(&pdpb.StoreStats{RegionCount: 1}))))
-	}
-	checker := cluster.GetCoordinator().GetPrepareChecker()
-	checker.ResetPrepared()
-	cluster.UpdateAllStoreStatus()
-	re.True(cluster.GetCoordinator().ShouldRun())
-	re.Equal(2, cluster.GetTotalRegionCount())
-	cluster.ResetRegionCache()
-	re.NoError(cluster.HandleRegionHeartbeat(newSplitScatterRegion(102, nil, nil, 0)))
-	cluster.UpdateAllStoreStatus()
-	re.True(cluster.GetCoordinator().ShouldRun(), "a complete merged range must not wait for the old Region count")
 }
 
 func TestResetPreparedWaitsForRemovingStoreRegions(t *testing.T) {
@@ -576,22 +555,32 @@ func TestResetPreparedWaitsForRemovingStoreRegions(t *testing.T) {
 	re.True(cluster.GetCoordinator().ShouldRun())
 }
 
-func TestResetPreparedPreservesExistingHeartbeatDispatch(t *testing.T) {
-	re := require.New(t)
-	cluster, _ := newSplitScatterTestCluster(t)
-	region := cluster.GetRegion(100)
-	coordinator := cluster.GetCoordinator()
-	streams := coordinator.GetHeartbeatStreams()
-	op := operator.NewTestOperator(region.GetID(), region.GetRegionEpoch(), operator.OpLeader,
-		operator.TransferLeader{FromStore: 1, ToStore: 2})
-	re.True(cluster.GetOperatorController().AddOperator(op))
-	re.NotNil(streams.PopMsg())
-	re.NoError(cluster.ResetPreparedAndResetRegionCache(t.Context()))
+func TestResetPreparedPreservesExistingOperators(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		cluster, _ := newSplitScatterTestCluster(t)
+		region := cluster.GetRegion(100)
+		coordinator := cluster.GetCoordinator()
+		streams := coordinator.GetHeartbeatStreams()
+		op := operator.NewTestOperator(region.GetID(), region.GetRegionEpoch(), operator.OpLeader,
+			operator.TransferLeader{FromStore: 1, ToStore: 2})
+		op.LimitTimeout(4 * time.Second)
+		re.True(cluster.GetOperatorController().AddOperator(op))
+		re.NotNil(streams.PopMsg())
+		re.NoError(cluster.ResetPreparedAndResetRegionCache(t.Context()))
 
-	re.NoError(cluster.HandleRegionHeartbeat(region))
-	re.False(coordinator.GetPrepareChecker().IsPrepared())
-	re.NotNil(streams.PopMsg(), "cache recollection must not freeze an existing operator")
-	re.Same(op, cluster.GetOperatorController().GetOperator(region.GetID()))
+		re.False(coordinator.GetOperatorController().RunIfPrepared(func() { t.Error("scheduling ran during preparation") }))
+		re.NoError(cluster.HandleRegionHeartbeat(region))
+		re.False(coordinator.GetPrepareChecker().IsPrepared())
+		re.NotNil(streams.PopMsg(), "cache recollection must not freeze an existing operator")
+		re.Same(op, cluster.GetOperatorController().GetOperator(region.GetID()))
+		time.Sleep(3 * time.Second)
+		coordinator.GetOperatorController().PushOperators(coordinator.RecordOpStepWithTTL)
+		re.NotNil(streams.PopMsg(), "existing notifier retries retain master's behavior")
+		time.Sleep(time.Second)
+		re.True(op.CheckTimeout(), "preparation must not extend the existing execution timeout")
+		re.False(coordinator.GetPrepareChecker().IsPrepared())
+	})
 }
 
 func TestHandleAskBatchSplitSchedulesSplitScatterInPatrol(t *testing.T) {
