@@ -407,6 +407,11 @@ func TestGetLeaderRuleConstraints(t *testing.T) {
 		GroupID: DefaultGroupID, ID: "follower", Role: Follower, Count: 1,
 		LabelConstraints: []LabelConstraint{{Key: "zone", Op: In, Values: []string{"z3"}}},
 	}))
+	// A witness voter can never hold a leader, so its rule adds no leader constraints either.
+	re.NoError(manager.SetRule(&Rule{
+		GroupID: DefaultGroupID, ID: "witness", Role: Voter, Count: 1, IsWitness: true,
+		LabelConstraints: []LabelConstraint{{Key: "zone", Op: In, Values: []string{"z5"}}},
+	}))
 	re.Equal([][]LabelConstraint{voters}, manager.GetLeaderRuleConstraints())
 
 	// A ranged pool splits the key space, so the default rule applies to several ranges; it is

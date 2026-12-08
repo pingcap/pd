@@ -401,10 +401,10 @@ func (m *RuleManager) GetIsolationPrefix() ([]string, bool) {
 }
 
 // GetLeaderRuleConstraints returns the label constraints of every distinct effective Voter or
-// Leader rule. operator.Builder only lets a store hold a leader if it matches one of them. It
-// does not report which key ranges each rule covers. Like GetIsolationPrefix it walks the
-// per-range rules once without cloning, so the returned slices alias live rules and must not
-// be modified.
+// Leader rule, skipping witness rules since a witness never holds a leader. operator.Builder
+// only lets a store hold a leader if it matches one of them. It does not report which key
+// ranges each rule covers. Like GetIsolationPrefix it walks the per-range rules once without
+// cloning, so the returned slices alias live rules and must not be modified.
 func (m *RuleManager) GetLeaderRuleConstraints() [][]LabelConstraint {
 	m.RLock()
 	defer m.RUnlock()
@@ -413,7 +413,7 @@ func (m *RuleManager) GetLeaderRuleConstraints() [][]LabelConstraint {
 	var constraints [][]LabelConstraint
 	for _, rr := range m.ruleList.ranges {
 		for _, r := range rr.applyRules {
-			if (r.Role != Voter && r.Role != Leader) || slices.Contains(seen, r) {
+			if (r.Role != Voter && r.Role != Leader) || r.IsWitness || slices.Contains(seen, r) {
 				continue
 			}
 			seen = append(seen, r)
