@@ -44,10 +44,11 @@ func TestMain(m *testing.M) {
 
 // #nosec G101
 const (
-	testMasterKey     = "8fd7e3e917c170d92f3e51a981dd7bc8fba11f3df7d8df994842f6e86f69b530"
-	testMasterKey2    = "8fd7e3e917c170d92f3e51a981dd7bc8fba11f3df7d8df994842f6e86f69b531"
-	testCiphertextKey = "8fd7e3e917c170d92f3e51a981dd7bc8fba11f3df7d8df994842f6e86f69b532"
-	testDataKey       = "be798242dde0c40d9a65cdbc36c1c9ac"
+	testMasterKey       = "8fd7e3e917c170d92f3e51a981dd7bc8fba11f3df7d8df994842f6e86f69b530"
+	testMasterKey2      = "8fd7e3e917c170d92f3e51a981dd7bc8fba11f3df7d8df994842f6e86f69b531"
+	testCiphertextKey   = "8fd7e3e917c170d92f3e51a981dd7bc8fba11f3df7d8df994842f6e86f69b532"
+	testDataKey         = "be798242dde0c40d9a65cdbc36c1c9ac"
+	testKeyCreationTime = 1601679533
 )
 
 func getTestDataKey(re *require.Assertions) []byte {
@@ -165,17 +166,7 @@ func TestNewKeyManagerLoadKeys(t *testing.T) {
 	re.NoError(err)
 	// Store initial keys in etcd.
 	masterKeyMeta := newTestMasterKey(keyFile)
-	keys := &encryptionpb.KeyDictionary{
-		CurrentKeyId: 123,
-		Keys: map[uint64]*encryptionpb.DataKey{
-			123: {
-				Key:          getTestDataKey(re),
-				Method:       encryptionpb.EncryptionMethod_AES128_CTR,
-				CreationTime: uint64(1601679533),
-				WasExposed:   true,
-			},
-		},
-	}
+	keys := newTestKeyDictionary(re, testKeyCreationTime, true)
 	err = saveKeys(leadership, masterKeyMeta, keys, defaultKeyManagerHelper())
 	re.NoError(err)
 	// Create the key manager.
@@ -187,11 +178,7 @@ func TestNewKeyManagerLoadKeys(t *testing.T) {
 	// Check loaded keys.
 	re.True(proto.Equal(m.keys.Load().(*encryptionpb.KeyDictionary), keys))
 	// Check etcd KV.
-	resp, err := etcdutil.EtcdKVGet(client, EncryptionKeysPath)
-	re.NoError(err)
-	storedKeys, err := extractKeysFromKV(resp.Kvs[0], defaultKeyManagerHelper())
-	re.NoError(err)
-	re.True(proto.Equal(storedKeys, keys))
+	requireStoredKeyDictionaryEqual(t, client, keys)
 }
 
 func TestGetCurrentKey(t *testing.T) {
@@ -211,17 +198,7 @@ func TestGetCurrentKey(t *testing.T) {
 	re.Equal(uint64(disableEncryptionKeyID), currentKeyID)
 	re.Nil(currentKey)
 	// Test normal case.
-	keys := &encryptionpb.KeyDictionary{
-		CurrentKeyId: 123,
-		Keys: map[uint64]*encryptionpb.DataKey{
-			123: {
-				Key:          getTestDataKey(re),
-				Method:       encryptionpb.EncryptionMethod_AES128_CTR,
-				CreationTime: uint64(1601679533),
-				WasExposed:   true,
-			},
-		},
-	}
+	keys := newTestKeyDictionary(re, testKeyCreationTime, true)
 	m.keys.Store(keys)
 	currentKeyID, currentKey, err = m.GetCurrentKey()
 	re.NoError(err)
@@ -245,22 +222,11 @@ func TestGetKey(t *testing.T) {
 	leadership := newTestLeader(re, client)
 	// Store initial keys in etcd.
 	masterKeyMeta := newTestMasterKey(keyFile)
-	keys := &encryptionpb.KeyDictionary{
-		CurrentKeyId: 123,
-		Keys: map[uint64]*encryptionpb.DataKey{
-			123: {
-				Key:          getTestDataKey(re),
-				Method:       encryptionpb.EncryptionMethod_AES128_CTR,
-				CreationTime: uint64(1601679533),
-				WasExposed:   true,
-			},
-			456: {
-				Key:          getTestDataKey(re),
-				Method:       encryptionpb.EncryptionMethod_AES128_CTR,
-				CreationTime: uint64(1601679534),
-				WasExposed:   false,
-			},
-		},
+	keys := newTestKeyDictionary(re, testKeyCreationTime, true)
+	keys.Keys[456] = &encryptionpb.DataKey{
+		Key:          getTestDataKey(re),
+		Method:       encryptionpb.EncryptionMethod_AES128_CTR,
+		CreationTime: testKeyCreationTime + 1,
 	}
 	err := saveKeys(leadership, masterKeyMeta, keys, defaultKeyManagerHelper())
 	re.NoError(err)
@@ -300,17 +266,7 @@ func TestLoadKeyEmpty(t *testing.T) {
 	leadership := newTestLeader(re, client)
 	// Store initial keys in etcd.
 	masterKeyMeta := newTestMasterKey(keyFile)
-	keys := &encryptionpb.KeyDictionary{
-		CurrentKeyId: 123,
-		Keys: map[uint64]*encryptionpb.DataKey{
-			123: {
-				Key:          getTestDataKey(re),
-				Method:       encryptionpb.EncryptionMethod_AES128_CTR,
-				CreationTime: uint64(1601679533),
-				WasExposed:   true,
-			},
-		},
-	}
+	keys := newTestKeyDictionary(re, testKeyCreationTime, true)
 	err := saveKeys(leadership, masterKeyMeta, keys, defaultKeyManagerHelper())
 	re.NoError(err)
 	// Use default config.
@@ -330,53 +286,32 @@ func TestWatcher(t *testing.T) {
 	re := require.New(t)
 	// Initialize.
 	ctx := t.Context()
-	client := newTestEtcd(t)
-	keyFile := newTestKeyFile(t, re)
-	leadership := newTestLeader(re, client)
-	// Setup helper
-	helper := defaultKeyManagerHelper()
+	env := newLeadershipTestEnv(t)
 	// Listen on watcher event
 	watchStarted := make(chan struct{})
 	notifyWatchStarted := sync.OnceFunc(func() { close(watchStarted) })
-	helper.tick = func(ticker *time.Ticker) <-chan time.Time {
+	env.helper.tick = func(ticker *time.Ticker) <-chan time.Time {
 		notifyWatchStarted()
 		return ticker.C
 	}
-	reloadEvent := make(chan struct{}, 10)
-	helper.eventAfterReloadByWatcher = func() {
-		reloadEvent <- struct{}{}
-	}
+	reloadEvent := env.watchReloads()
 	// Use default config.
 	config := &Config{}
-	err := config.Adjust()
-	re.NoError(err)
-	// Create the key manager.
-	m, err := newKeyManagerImpl(client, config, helper)
-	re.NoError(err)
+	m := env.newManager(t, config)
 	go m.StartBackgroundLoop(ctx)
-	_, err = m.GetKey(123)
+	_, err := m.GetKey(123)
 	re.Error(err)
 	_, err = m.GetKey(456)
 	re.Error(err)
 	// Update keys in etcd
-	masterKeyMeta := newTestMasterKey(keyFile)
-	keys := &encryptionpb.KeyDictionary{
-		CurrentKeyId: 123,
-		Keys: map[uint64]*encryptionpb.DataKey{
-			123: {
-				Key:          getTestDataKey(re),
-				Method:       encryptionpb.EncryptionMethod_AES128_CTR,
-				CreationTime: uint64(1601679533),
-				WasExposed:   true,
-			},
-		},
-	}
+	masterKeyMeta := newTestMasterKey(env.keyFile)
+	keys := newTestKeyDictionary(re, testKeyCreationTime, true)
 	select {
 	case <-watchStarted:
 	case <-time.After(5 * time.Second):
 		t.Fatal("encryption key watcher did not start")
 	}
-	err = saveKeys(leadership, masterKeyMeta, keys, defaultKeyManagerHelper())
+	err = saveKeys(env.leadership, masterKeyMeta, keys, defaultKeyManagerHelper())
 	re.NoError(err)
 	<-reloadEvent
 	key, err := m.GetKey(123)
@@ -385,24 +320,14 @@ func TestWatcher(t *testing.T) {
 	_, err = m.GetKey(456)
 	re.Error(err)
 	// Update again
-	keys = &encryptionpb.KeyDictionary{
-		CurrentKeyId: 456,
-		Keys: map[uint64]*encryptionpb.DataKey{
-			123: {
-				Key:          getTestDataKey(re),
-				Method:       encryptionpb.EncryptionMethod_AES128_CTR,
-				CreationTime: uint64(1601679533),
-				WasExposed:   true,
-			},
-			456: {
-				Key:          getTestDataKey(re),
-				Method:       encryptionpb.EncryptionMethod_AES128_CTR,
-				CreationTime: uint64(1601679534),
-				WasExposed:   false,
-			},
-		},
+	keys = newTestKeyDictionary(re, testKeyCreationTime, true)
+	keys.CurrentKeyId = 456
+	keys.Keys[456] = &encryptionpb.DataKey{
+		Key:          getTestDataKey(re),
+		Method:       encryptionpb.EncryptionMethod_AES128_CTR,
+		CreationTime: testKeyCreationTime + 1,
 	}
-	err = saveKeys(leadership, masterKeyMeta, keys, defaultKeyManagerHelper())
+	err = saveKeys(env.leadership, masterKeyMeta, keys, defaultKeyManagerHelper())
 	re.NoError(err)
 	<-reloadEvent
 	key, err = m.GetKey(123)
@@ -440,37 +365,13 @@ func TestSetLeadershipWithEncryptionEnabling(t *testing.T) {
 	re := require.New(t)
 	// Initialize.
 	ctx := t.Context()
-	client := newTestEtcd(t)
-	keyFile := newTestKeyFile(t, re)
-	leadership := newTestLeader(re, client)
-	// Setup helper
-	helper := defaultKeyManagerHelper()
-	// Listen on watcher event
-	reloadEvent := make(chan struct{}, 10)
-	helper.eventAfterReloadByWatcher = func() {
-		var e struct{}
-		reloadEvent <- e
-	}
+	env := newLeadershipTestEnv(t)
+	reloadEvent := env.watchReloads()
 	// Config with encryption on.
-	config := &Config{
-		DataEncryptionMethod: "aes128-ctr",
-		MasterKey: MasterKeyConfig{
-			Type: "file",
-			MasterKeyFileConfig: MasterKeyFileConfig{
-				FilePath: keyFile,
-			},
-		},
-	}
-	err := config.Adjust()
-	re.NoError(err)
-	// Create the key manager.
-	m, err := newKeyManagerImpl(client, config, helper)
-	re.NoError(err)
+	config := newTestFileKeyConfig(methodAes128Ctr, env.keyFile)
+	m := env.newManager(t, config)
 	re.Nil(m.keys.Load())
-	go m.StartBackgroundLoop(ctx)
-	// Set leadership
-	err = m.SetLeadership(leadership)
-	re.NoError(err)
+	env.startAndSetLeadership(ctx, t, m)
 	// Check encryption is on and persisted.
 	<-reloadEvent
 	re.NotNil(m.keys.Load())
@@ -481,156 +382,105 @@ func TestSetLeadershipWithEncryptionEnabling(t *testing.T) {
 	re.Equal(method, currentKey.Method)
 	loadedKeys := m.keys.Load().(*encryptionpb.KeyDictionary)
 	re.True(proto.Equal(loadedKeys.Keys[currentKeyID], currentKey))
-	resp, err := etcdutil.EtcdKVGet(client, EncryptionKeysPath)
-	re.NoError(err)
-	storedKeys, err := extractKeysFromKV(resp.Kvs[0], defaultKeyManagerHelper())
-	re.NoError(err)
-	re.True(proto.Equal(loadedKeys, storedKeys))
+	requireStoredKeyDictionaryEqual(t, env.client, loadedKeys)
 }
 
-func TestSetLeadershipWithEncryptionMethodChanged(t *testing.T) {
-	re := require.New(t)
-	// Initialize.
-	ctx := t.Context()
-	client := newTestEtcd(t)
-	keyFile := newTestKeyFile(t, re)
-	leadership := newTestLeader(re, client)
-	// Setup helper
-	helper := defaultKeyManagerHelper()
-	// Mock time
-	helper.now = func() time.Time { return time.Unix(int64(1601679533), 0) }
-	// Listen on watcher event
-	reloadEvent := make(chan struct{}, 10)
-	helper.eventAfterReloadByWatcher = func() {
-		var e struct{}
-		reloadEvent <- e
-	}
-	// Update keys in etcd
-	masterKeyMeta := &encryptionpb.MasterKey{
-		Backend: &encryptionpb.MasterKey_File{
-			File: &encryptionpb.MasterKeyFile{
-				Path: keyFile,
+func TestSetLeadershipWithExistingKey(t *testing.T) {
+	tests := []struct {
+		name            string
+		method          string
+		rotationPeriod  string
+		now             int64
+		wasExposed      bool
+		changeMasterKey bool
+		wantMethod      encryptionpb.EncryptionMethod
+		wantKeyLength   int
+		checkCurrentKey func(*require.Assertions, *encryptionpb.DataKey, time.Time)
+	}{
+		{
+			name:          "encryption-method-changed",
+			method:        methodAes256Ctr,
+			now:           testKeyCreationTime,
+			wantMethod:    encryptionpb.EncryptionMethod_AES256_CTR,
+			wantKeyLength: 32,
+		},
+		{
+			name:          "current-key-exposed",
+			method:        methodAes128Ctr,
+			now:           testKeyCreationTime,
+			wasExposed:    true,
+			wantMethod:    encryptionpb.EncryptionMethod_AES128_CTR,
+			wantKeyLength: 16,
+			checkCurrentKey: func(re *require.Assertions, key *encryptionpb.DataKey, _ time.Time) {
+				re.False(key.WasExposed)
 			},
 		},
-	}
-	keys := &encryptionpb.KeyDictionary{
-		CurrentKeyId: 123,
-		Keys: map[uint64]*encryptionpb.DataKey{
-			123: {
-				Key:          getTestDataKey(re),
-				Method:       encryptionpb.EncryptionMethod_AES128_CTR,
-				CreationTime: uint64(1601679533),
-				WasExposed:   false,
+		{
+			name:           "current-key-expired",
+			method:         methodAes128Ctr,
+			rotationPeriod: "100s",
+			now:            testKeyCreationTime + 101,
+			wantMethod:     encryptionpb.EncryptionMethod_AES128_CTR,
+			wantKeyLength:  16,
+			checkCurrentKey: func(re *require.Assertions, key *encryptionpb.DataKey, now time.Time) {
+				re.False(key.WasExposed)
+				re.Equal(uint64(now.Unix()), key.CreationTime)
 			},
 		},
-	}
-	err := saveKeys(leadership, masterKeyMeta, keys, defaultKeyManagerHelper())
-	re.NoError(err)
-	// Config with different encryption method.
-	config := &Config{
-		DataEncryptionMethod: "aes256-ctr",
-		MasterKey: MasterKeyConfig{
-			Type: "file",
-			MasterKeyFileConfig: MasterKeyFileConfig{
-				FilePath: keyFile,
-			},
+		{
+			name:            "master-key-changed",
+			method:          methodAes128Ctr,
+			now:             testKeyCreationTime,
+			changeMasterKey: true,
 		},
 	}
-	err = config.Adjust()
-	re.NoError(err)
-	// Create the key manager.
-	m, err := newKeyManagerImpl(client, config, helper)
-	re.NoError(err)
-	re.True(proto.Equal(m.keys.Load().(*encryptionpb.KeyDictionary), keys))
-	go m.StartBackgroundLoop(ctx)
-	// Set leadership
-	err = m.SetLeadership(leadership)
-	re.NoError(err)
-	// Check encryption method is updated.
-	<-reloadEvent
-	re.NotNil(m.keys.Load())
-	currentKeyID, currentKey, err := m.GetCurrentKey()
-	re.NoError(err)
-	re.Equal(encryptionpb.EncryptionMethod_AES256_CTR, currentKey.Method)
-	re.Len(currentKey.Key, 32)
-	loadedKeys := m.keys.Load().(*encryptionpb.KeyDictionary)
-	re.Equal(currentKeyID, loadedKeys.CurrentKeyId)
-	re.True(proto.Equal(loadedKeys.Keys[123], keys.Keys[123]))
-	resp, err := etcdutil.EtcdKVGet(client, EncryptionKeysPath)
-	re.NoError(err)
-	storedKeys, err := extractKeysFromKV(resp.Kvs[0], defaultKeyManagerHelper())
-	re.NoError(err)
-	re.True(proto.Equal(loadedKeys, storedKeys))
-}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			re := require.New(t)
+			ctx := t.Context()
+			env := newLeadershipTestEnv(t)
+			env.helper.now = func() time.Time { return time.Unix(test.now, 0) }
+			reloadEvent := env.watchReloads()
 
-func TestSetLeadershipWithCurrentKeyExposed(t *testing.T) {
-	re := require.New(t)
-	// Initialize.
-	ctx := t.Context()
-	client := newTestEtcd(t)
-	keyFile := newTestKeyFile(t, re)
-	leadership := newTestLeader(re, client)
-	// Setup helper
-	helper := defaultKeyManagerHelper()
-	// Mock time
-	helper.now = func() time.Time { return time.Unix(int64(1601679533), 0) }
-	// Listen on watcher event
-	reloadEvent := make(chan struct{}, 10)
-	helper.eventAfterReloadByWatcher = func() {
-		var e struct{}
-		reloadEvent <- e
+			keys := newTestKeyDictionary(re, testKeyCreationTime, test.wasExposed)
+			re.NoError(saveKeys(env.leadership, newTestMasterKey(env.keyFile), keys, defaultKeyManagerHelper()))
+			config := newTestFileKeyConfig(test.method, env.keyFile)
+			if test.rotationPeriod != "" {
+				rotationPeriod, err := time.ParseDuration(test.rotationPeriod)
+				re.NoError(err)
+				config.DataKeyRotationPeriod = typeutil.NewDuration(rotationPeriod)
+			}
+			if test.changeMasterKey {
+				config.MasterKey.FilePath = newTestKeyFile(t, re, testMasterKey2)
+			}
+			m := env.newManager(t, config)
+			re.True(proto.Equal(m.keys.Load().(*encryptionpb.KeyDictionary), keys))
+
+			env.startAndSetLeadership(ctx, t, m)
+			<-reloadEvent
+			if test.changeMasterKey {
+				re.True(proto.Equal(m.keys.Load().(*encryptionpb.KeyDictionary), keys))
+				storedValue := requireStoredKeyDictionaryEqual(t, env.client, keys)
+				meta, err := config.GetMasterKeyMeta()
+				re.NoError(err)
+				checkMasterKeyMeta(re, storedValue, meta, nil)
+				return
+			}
+
+			re.NotNil(m.keys.Load())
+			currentKeyID, currentKey, err := m.GetCurrentKey()
+			re.NoError(err)
+			re.Equal(test.wantMethod, currentKey.Method)
+			re.Len(currentKey.Key, test.wantKeyLength)
+			if test.checkCurrentKey != nil {
+				test.checkCurrentKey(re, currentKey, env.helper.now())
+			}
+			loadedKeys := m.keys.Load().(*encryptionpb.KeyDictionary)
+			re.Equal(currentKeyID, loadedKeys.CurrentKeyId)
+			re.True(proto.Equal(loadedKeys.Keys[123], keys.Keys[123]))
+			requireStoredKeyDictionaryEqual(t, env.client, loadedKeys)
+		})
 	}
-	// Update keys in etcd
-	masterKeyMeta := newTestMasterKey(keyFile)
-	keys := &encryptionpb.KeyDictionary{
-		CurrentKeyId: 123,
-		Keys: map[uint64]*encryptionpb.DataKey{
-			123: {
-				Key:          getTestDataKey(re),
-				Method:       encryptionpb.EncryptionMethod_AES128_CTR,
-				CreationTime: uint64(1601679533),
-				WasExposed:   true,
-			},
-		},
-	}
-	err := saveKeys(leadership, masterKeyMeta, keys, defaultKeyManagerHelper())
-	re.NoError(err)
-	// Config with different encryption method.
-	config := &Config{
-		DataEncryptionMethod: "aes128-ctr",
-		MasterKey: MasterKeyConfig{
-			Type: "file",
-			MasterKeyFileConfig: MasterKeyFileConfig{
-				FilePath: keyFile,
-			},
-		},
-	}
-	err = config.Adjust()
-	re.NoError(err)
-	// Create the key manager.
-	m, err := newKeyManagerImpl(client, config, helper)
-	re.NoError(err)
-	re.True(proto.Equal(m.keys.Load().(*encryptionpb.KeyDictionary), keys))
-	go m.StartBackgroundLoop(ctx)
-	// Set leadership
-	err = m.SetLeadership(leadership)
-	re.NoError(err)
-	// Check encryption method is updated.
-	<-reloadEvent
-	re.NotNil(m.keys.Load())
-	currentKeyID, currentKey, err := m.GetCurrentKey()
-	re.NoError(err)
-	re.Equal(encryptionpb.EncryptionMethod_AES128_CTR, currentKey.Method)
-	re.Len(currentKey.Key, 16)
-	re.False(currentKey.WasExposed)
-	loadedKeys := m.keys.Load().(*encryptionpb.KeyDictionary)
-	re.Equal(currentKeyID, loadedKeys.CurrentKeyId)
-	re.True(proto.Equal(loadedKeys.Keys[123], keys.Keys[123]))
-	resp, err := etcdutil.EtcdKVGet(client, EncryptionKeysPath)
-	re.NoError(err)
-	storedKeys, err := extractKeysFromKV(resp.Kvs[0], defaultKeyManagerHelper())
-	re.NoError(err)
-	re.True(proto.Equal(loadedKeys, storedKeys))
 }
 
 func TestPlaintextMasterKeyStartupCompatibility(t *testing.T) {
@@ -649,12 +499,7 @@ func TestPlaintextMasterKeyStartupCompatibility(t *testing.T) {
 					_, err := client.Delete(t.Context(), EncryptionKeysPath)
 					re.NoError(err)
 					if state != "missing" {
-						keys := &encryptionpb.KeyDictionary{
-							CurrentKeyId: 123,
-							Keys: map[uint64]*encryptionpb.DataKey{
-								123: {Key: getTestDataKey(re), Method: encryptionpb.EncryptionMethod_AES128_CTR, WasExposed: true},
-							},
-						}
+						keys := newTestKeyDictionary(re, 0, true)
 						switch state {
 						case "empty":
 							keys = &encryptionpb.KeyDictionary{}
@@ -700,16 +545,7 @@ func TestMigratePlaintextKeyDictionary(t *testing.T) {
 	client := newTestEtcd(t)
 	leadership := newTestLeader(re, client)
 	keyFile := newTestKeyFile(t, re)
-	keys := &encryptionpb.KeyDictionary{
-		CurrentKeyId: 123,
-		Keys: map[uint64]*encryptionpb.DataKey{
-			123: {
-				Key:          getTestDataKey(re),
-				Method:       encryptionpb.EncryptionMethod_AES128_CTR,
-				CreationTime: uint64(time.Now().Unix()),
-			},
-		},
-	}
+	keys := newTestKeyDictionary(re, uint64(time.Now().Unix()), false)
 	plaintextMaster := &encryptionpb.MasterKey{
 		Backend: &encryptionpb.MasterKey_Plaintext{Plaintext: &encryptionpb.MasterKeyPlaintext{}},
 	}
@@ -778,163 +614,19 @@ func TestMigratePlaintextKeyDictionary(t *testing.T) {
 	re.ErrorContains(err, "data encryption requires a file or KMS master key")
 }
 
-func TestSetLeadershipWithCurrentKeyExpired(t *testing.T) {
-	re := require.New(t)
-	// Initialize.
-	ctx := t.Context()
-	client := newTestEtcd(t)
-	keyFile := newTestKeyFile(t, re)
-	leadership := newTestLeader(re, client)
-	// Setup helper
-	helper := defaultKeyManagerHelper()
-	// Mock time
-	helper.now = func() time.Time { return time.Unix(int64(1601679533+101), 0) }
-	// Listen on watcher event
-	reloadEvent := make(chan struct{}, 10)
-	helper.eventAfterReloadByWatcher = func() {
-		var e struct{}
-		reloadEvent <- e
-	}
-	// Update keys in etcd
-	masterKeyMeta := newTestMasterKey(keyFile)
-	keys := &encryptionpb.KeyDictionary{
-		CurrentKeyId: 123,
-		Keys: map[uint64]*encryptionpb.DataKey{
-			123: {
-				Key:          getTestDataKey(re),
-				Method:       encryptionpb.EncryptionMethod_AES128_CTR,
-				CreationTime: uint64(1601679533),
-				WasExposed:   false,
-			},
-		},
-	}
-	err := saveKeys(leadership, masterKeyMeta, keys, defaultKeyManagerHelper())
-	re.NoError(err)
-	// Config with 100s rotation period.
-	rotationPeriod, err := time.ParseDuration("100s")
-	re.NoError(err)
-	config := &Config{
-		DataEncryptionMethod:  "aes128-ctr",
-		DataKeyRotationPeriod: typeutil.NewDuration(rotationPeriod),
-		MasterKey: MasterKeyConfig{
-			Type: "file",
-			MasterKeyFileConfig: MasterKeyFileConfig{
-				FilePath: keyFile,
-			},
-		},
-	}
-	err = config.Adjust()
-	re.NoError(err)
-	// Create the key manager.
-	m, err := newKeyManagerImpl(client, config, helper)
-	re.NoError(err)
-	re.True(proto.Equal(m.keys.Load().(*encryptionpb.KeyDictionary), keys))
-	go m.StartBackgroundLoop(ctx)
-	// Set leadership
-	err = m.SetLeadership(leadership)
-	re.NoError(err)
-	// Check encryption method is updated.
-	<-reloadEvent
-	re.NotNil(m.keys.Load())
-	currentKeyID, currentKey, err := m.GetCurrentKey()
-	re.NoError(err)
-	re.Equal(encryptionpb.EncryptionMethod_AES128_CTR, currentKey.Method)
-	re.Len(currentKey.Key, 16)
-	re.False(currentKey.WasExposed)
-	re.Equal(uint64(helper.now().Unix()), currentKey.CreationTime)
-	loadedKeys := m.keys.Load().(*encryptionpb.KeyDictionary)
-	re.Equal(currentKeyID, loadedKeys.CurrentKeyId)
-	re.True(proto.Equal(loadedKeys.Keys[123], keys.Keys[123]))
-	resp, err := etcdutil.EtcdKVGet(client, EncryptionKeysPath)
-	re.NoError(err)
-	storedKeys, err := extractKeysFromKV(resp.Kvs[0], defaultKeyManagerHelper())
-	re.NoError(err)
-	re.True(proto.Equal(loadedKeys, storedKeys))
-}
-
-func TestSetLeadershipWithMasterKeyChanged(t *testing.T) {
-	re := require.New(t)
-	// Initialize.
-	ctx := t.Context()
-	client := newTestEtcd(t)
-	keyFile := newTestKeyFile(t, re)
-	keyFile2 := newTestKeyFile(t, re, testMasterKey2)
-	leadership := newTestLeader(re, client)
-	// Setup helper
-	helper := defaultKeyManagerHelper()
-	// Mock time
-	helper.now = func() time.Time { return time.Unix(int64(1601679533), 0) }
-	// Listen on watcher event
-	reloadEvent := make(chan struct{}, 10)
-	helper.eventAfterReloadByWatcher = func() {
-		var e struct{}
-		reloadEvent <- e
-	}
-	// Update keys in etcd
-	masterKeyMeta := newTestMasterKey(keyFile)
-	keys := &encryptionpb.KeyDictionary{
-		CurrentKeyId: 123,
-		Keys: map[uint64]*encryptionpb.DataKey{
-			123: {
-				Key:          getTestDataKey(re),
-				Method:       encryptionpb.EncryptionMethod_AES128_CTR,
-				CreationTime: uint64(1601679533),
-				WasExposed:   false,
-			},
-		},
-	}
-	err := saveKeys(leadership, masterKeyMeta, keys, defaultKeyManagerHelper())
-	re.NoError(err)
-	// Config with a different master key.
-	config := &Config{
-		DataEncryptionMethod: "aes128-ctr",
-		MasterKey: MasterKeyConfig{
-			Type: "file",
-			MasterKeyFileConfig: MasterKeyFileConfig{
-				FilePath: keyFile2,
-			},
-		},
-	}
-	err = config.Adjust()
-	re.NoError(err)
-	// Create the key manager.
-	m, err := newKeyManagerImpl(client, config, helper)
-	re.NoError(err)
-	re.True(proto.Equal(m.keys.Load().(*encryptionpb.KeyDictionary), keys))
-	go m.StartBackgroundLoop(ctx)
-	// Set leadership
-	err = m.SetLeadership(leadership)
-	re.NoError(err)
-	// Check keys are the same, but encrypted with the new master key.
-	<-reloadEvent
-	re.True(proto.Equal(m.keys.Load().(*encryptionpb.KeyDictionary), keys))
-	resp, err := etcdutil.EtcdKVGet(client, EncryptionKeysPath)
-	re.NoError(err)
-	storedKeys, err := extractKeysFromKV(resp.Kvs[0], defaultKeyManagerHelper())
-	re.NoError(err)
-	re.True(proto.Equal(storedKeys, keys))
-	meta, err := config.GetMasterKeyMeta()
-	re.NoError(err)
-	checkMasterKeyMeta(re, resp.Kvs[0].Value, meta, nil)
-}
-
 func TestSetLeadershipMasterKeyWithCiphertextKey(t *testing.T) {
 	re := require.New(t)
 	// Initialize.
-	client := newTestEtcd(t)
-	keyFile := newTestKeyFile(t, re)
-	leadership := newTestLeader(re, client)
-	// Setup helper
-	helper := defaultKeyManagerHelper()
+	env := newLeadershipTestEnv(t)
 	// Mock time
-	helper.now = func() time.Time { return time.Unix(int64(1601679533), 0) }
+	env.helper.now = func() time.Time { return time.Unix(testKeyCreationTime, 0) }
 	// mock NewMasterKey
 	newMasterKeyCalled := 0
 	outputMasterKey, err := hex.DecodeString(testMasterKey)
 	re.NoError(err)
 	outputCiphertextKey, err := hex.DecodeString(testCiphertextKey)
 	re.NoError(err)
-	helper.newMasterKey = func(
+	env.helper.newMasterKey = func(
 		_ *encryptionpb.MasterKey,
 		ciphertext []byte,
 	) (*MasterKey, error) {
@@ -949,179 +641,83 @@ func TestSetLeadershipMasterKeyWithCiphertextKey(t *testing.T) {
 		return NewCustomMasterKeyForTest(outputMasterKey, outputCiphertextKey), nil
 	}
 	// Update keys in etcd
-	masterKeyMeta := newTestMasterKey(keyFile)
-	keys := &encryptionpb.KeyDictionary{
-		CurrentKeyId: 123,
-		Keys: map[uint64]*encryptionpb.DataKey{
-			123: {
-				Key:          getTestDataKey(re),
-				Method:       encryptionpb.EncryptionMethod_AES128_CTR,
-				CreationTime: uint64(1601679533),
-				WasExposed:   false,
-			},
-		},
-	}
-	err = saveKeys(leadership, masterKeyMeta, keys, defaultKeyManagerHelper())
+	masterKeyMeta := newTestMasterKey(env.keyFile)
+	keys := newTestKeyDictionary(re, testKeyCreationTime, false)
+	err = saveKeys(env.leadership, masterKeyMeta, keys, defaultKeyManagerHelper())
 	re.NoError(err)
 	// Config with a different master key.
-	config := &Config{
-		DataEncryptionMethod: "aes128-ctr",
-		MasterKey: MasterKeyConfig{
-			Type: "file",
-			MasterKeyFileConfig: MasterKeyFileConfig{
-				FilePath: keyFile,
-			},
-		},
-	}
-	err = config.Adjust()
-	re.NoError(err)
-	// Create the key manager.
-	m, err := newKeyManagerImpl(client, config, helper)
-	re.NoError(err)
+	config := newTestFileKeyConfig(methodAes128Ctr, env.keyFile)
+	m := env.newManager(t, config)
 	re.True(proto.Equal(m.keys.Load().(*encryptionpb.KeyDictionary), keys))
-	// Set leadership
-	err = m.SetLeadership(leadership)
-	re.NoError(err)
+	re.NoError(m.SetLeadership(env.leadership))
 	re.Equal(3, newMasterKeyCalled)
 	// Check if keys are the same
 	re.True(proto.Equal(m.keys.Load().(*encryptionpb.KeyDictionary), keys))
-	resp, err := etcdutil.EtcdKVGet(client, EncryptionKeysPath)
-	re.NoError(err)
-	storedKeys, err := extractKeysFromKV(resp.Kvs[0], defaultKeyManagerHelper())
-	re.NoError(err)
-	re.True(proto.Equal(storedKeys, keys))
+	storedValue := requireStoredKeyDictionaryEqual(t, env.client, keys)
 	meta, err := config.GetMasterKeyMeta()
 	re.NoError(err)
 	// Check ciphertext key is stored with keys.
-	checkMasterKeyMeta(re, resp.Kvs[0].Value, meta, outputCiphertextKey)
+	checkMasterKeyMeta(re, storedValue, meta, outputCiphertextKey)
 }
 
 func TestSetLeadershipWithEncryptionDisabling(t *testing.T) {
 	re := require.New(t)
 	// Initialize.
 	ctx := t.Context()
-	client := newTestEtcd(t)
-	keyFile := newTestKeyFile(t, re)
-	leadership := newTestLeader(re, client)
-	// Setup helper
-	helper := defaultKeyManagerHelper()
-	// Listen on watcher event
-	reloadEvent := make(chan struct{}, 10)
-	helper.eventAfterReloadByWatcher = func() {
-		var e struct{}
-		reloadEvent <- e
-	}
+	env := newLeadershipTestEnv(t)
+	reloadEvent := env.watchReloads()
 	// Update keys in etcd
-	masterKeyMeta := newTestMasterKey(keyFile)
-	keys := &encryptionpb.KeyDictionary{
-		CurrentKeyId: 123,
-		Keys: map[uint64]*encryptionpb.DataKey{
-			123: {
-				Key:          getTestDataKey(re),
-				Method:       encryptionpb.EncryptionMethod_AES128_CTR,
-				CreationTime: uint64(1601679533),
-				WasExposed:   false,
-			},
-		},
-	}
-	err := saveKeys(leadership, masterKeyMeta, keys, defaultKeyManagerHelper())
+	masterKeyMeta := newTestMasterKey(env.keyFile)
+	keys := newTestKeyDictionary(re, testKeyCreationTime, false)
+	err := saveKeys(env.leadership, masterKeyMeta, keys, defaultKeyManagerHelper())
 	re.NoError(err)
 	// Use default config.
 	config := &Config{}
-	err = config.Adjust()
-	re.NoError(err)
-	// Create the key manager.
-	m, err := newKeyManagerImpl(client, config, helper)
-	re.NoError(err)
+	m := env.newManager(t, config)
 	re.True(proto.Equal(m.keys.Load().(*encryptionpb.KeyDictionary), keys))
-	go m.StartBackgroundLoop(ctx)
-	// Set leadership
-	err = m.SetLeadership(leadership)
-	re.NoError(err)
+	env.startAndSetLeadership(ctx, t, m)
 	// Check encryption is disabled
 	<-reloadEvent
 	expectedKeys := typeutil.DeepClone(keys, core.KeyDictionaryFactory)
 	expectedKeys.CurrentKeyId = disableEncryptionKeyID
 	expectedKeys.Keys[123].WasExposed = true
 	re.True(proto.Equal(m.keys.Load().(*encryptionpb.KeyDictionary), expectedKeys))
-	resp, err := etcdutil.EtcdKVGet(client, EncryptionKeysPath)
-	re.NoError(err)
-	storedKeys, err := extractKeysFromKV(resp.Kvs[0], defaultKeyManagerHelper())
-	re.NoError(err)
-	re.True(proto.Equal(storedKeys, expectedKeys))
+	requireStoredKeyDictionaryEqual(t, env.client, expectedKeys)
 }
 
 func TestKeyRotation(t *testing.T) {
 	re := require.New(t)
 	// Initialize.
 	ctx := t.Context()
-	client := newTestEtcd(t)
-	keyFile := newTestKeyFile(t, re)
-	leadership := newTestLeader(re, client)
-	// Setup helper
-	helper := defaultKeyManagerHelper()
+	env := newLeadershipTestEnv(t)
 	// Mock time
-	mockNow := int64(1601679533)
-	helper.now = func() time.Time { return time.Unix(atomic.LoadInt64(&mockNow), 0) }
+	mockNow := int64(testKeyCreationTime)
+	env.helper.now = func() time.Time { return time.Unix(atomic.LoadInt64(&mockNow), 0) }
 	mockTick := make(chan time.Time)
-	helper.tick = func(_ *time.Ticker) <-chan time.Time { return mockTick }
-	// Listen on watcher event
-	reloadEvent := make(chan struct{}, 10)
-	helper.eventAfterReloadByWatcher = func() {
-		var e struct{}
-		reloadEvent <- e
-	}
+	env.helper.tick = func(_ *time.Ticker) <-chan time.Time { return mockTick }
+	reloadEvent := env.watchReloads()
 	// Listen on ticker event
 	tickerEvent := make(chan struct{}, 10)
-	helper.eventAfterTicker = func() {
+	env.helper.eventAfterTicker = func() {
 		var e struct{}
 		tickerEvent <- e
 	}
 	// Update keys in etcd
-	masterKeyMeta := newTestMasterKey(keyFile)
-	keys := &encryptionpb.KeyDictionary{
-		CurrentKeyId: 123,
-		Keys: map[uint64]*encryptionpb.DataKey{
-			123: {
-				Key:          getTestDataKey(re),
-				Method:       encryptionpb.EncryptionMethod_AES128_CTR,
-				CreationTime: uint64(1601679533),
-				WasExposed:   false,
-			},
-		},
-	}
-	err := saveKeys(leadership, masterKeyMeta, keys, defaultKeyManagerHelper())
+	masterKeyMeta := newTestMasterKey(env.keyFile)
+	keys := newTestKeyDictionary(re, testKeyCreationTime, false)
+	err := saveKeys(env.leadership, masterKeyMeta, keys, defaultKeyManagerHelper())
 	re.NoError(err)
 	// Config with 100s rotation period.
 	rotationPeriod, err := time.ParseDuration("100s")
 	re.NoError(err)
-	config := &Config{
-		DataEncryptionMethod:  "aes128-ctr",
-		DataKeyRotationPeriod: typeutil.NewDuration(rotationPeriod),
-		MasterKey: MasterKeyConfig{
-			Type: "file",
-			MasterKeyFileConfig: MasterKeyFileConfig{
-				FilePath: keyFile,
-			},
-		},
-	}
-	err = config.Adjust()
-	re.NoError(err)
-	// Create the key manager.
-	m, err := newKeyManagerImpl(client, config, helper)
-	re.NoError(err)
+	config := newTestFileKeyConfig(methodAes128Ctr, env.keyFile)
+	config.DataKeyRotationPeriod = typeutil.NewDuration(rotationPeriod)
+	m := env.newManager(t, config)
 	re.True(proto.Equal(m.keys.Load().(*encryptionpb.KeyDictionary), keys))
-	go m.StartBackgroundLoop(ctx)
-	// Set leadership
-	err = m.SetLeadership(leadership)
-	re.NoError(err)
+	env.startAndSetLeadership(ctx, t, m)
 	// Check keys
 	re.True(proto.Equal(m.keys.Load().(*encryptionpb.KeyDictionary), keys))
-	resp, err := etcdutil.EtcdKVGet(client, EncryptionKeysPath)
-	re.NoError(err)
-	storedKeys, err := extractKeysFromKV(resp.Kvs[0], defaultKeyManagerHelper())
-	re.NoError(err)
-	re.True(proto.Equal(storedKeys, keys))
+	requireStoredKeyDictionaryEqual(t, env.client, keys)
 	// Advance time and trigger ticker
 	atomic.AddInt64(&mockNow, int64(101))
 	mockTick <- time.Unix(atomic.LoadInt64(&mockNow), 0)
@@ -1139,94 +735,57 @@ func TestKeyRotation(t *testing.T) {
 	re.Equal(currentKeyID, loadedKeys.CurrentKeyId)
 	re.True(proto.Equal(loadedKeys.Keys[123], keys.Keys[123]))
 	re.True(proto.Equal(loadedKeys.Keys[currentKeyID], currentKey))
-	resp, err = etcdutil.EtcdKVGet(client, EncryptionKeysPath)
-	re.NoError(err)
-	storedKeys, err = extractKeysFromKV(resp.Kvs[0], defaultKeyManagerHelper())
-	re.NoError(err)
-	re.True(proto.Equal(storedKeys, loadedKeys))
+	requireStoredKeyDictionaryEqual(t, env.client, loadedKeys)
 }
 
 func TestKeyRotationConflict(t *testing.T) {
 	re := require.New(t)
 	// Initialize.
 	ctx := t.Context()
-	client := newTestEtcd(t)
-	keyFile := newTestKeyFile(t, re)
-	leadership := newTestLeader(re, client)
-	// Setup helper
-	helper := defaultKeyManagerHelper()
+	env := newLeadershipTestEnv(t)
 	// Mock time
-	mockNow := int64(1601679533)
-	helper.now = func() time.Time { return time.Unix(atomic.LoadInt64(&mockNow), 0) }
+	mockNow := int64(testKeyCreationTime)
+	env.helper.now = func() time.Time { return time.Unix(atomic.LoadInt64(&mockNow), 0) }
 	mockTick := make(chan time.Time, 10)
-	helper.tick = func(_ *time.Ticker) <-chan time.Time { return mockTick }
+	env.helper.tick = func(_ *time.Ticker) <-chan time.Time { return mockTick }
 	// Listen on ticker event
 	tickerEvent := make(chan struct{}, 10)
-	helper.eventAfterTicker = func() {
+	env.helper.eventAfterTicker = func() {
 		var e struct{}
 		tickerEvent <- e
 	}
 	// Listen on leader check event
 	shouldResetLeader := int32(0)
-	helper.eventAfterLeaderCheckSuccess = func() {
+	env.helper.eventAfterLeaderCheckSuccess = func() {
 		if atomic.LoadInt32(&shouldResetLeader) != 0 {
-			leadership.Reset()
+			env.leadership.Reset()
 		}
 	}
 	// Listen on save key failure event
 	shouldListenSaveKeysFailure := int32(0)
 	saveKeysFailureEvent := make(chan struct{}, 10)
-	helper.eventSaveKeysFailure = func() {
+	env.helper.eventSaveKeysFailure = func() {
 		if atomic.LoadInt32(&shouldListenSaveKeysFailure) != 0 {
 			var e struct{}
 			saveKeysFailureEvent <- e
 		}
 	}
 	// Update keys in etcd
-	masterKeyMeta := newTestMasterKey(keyFile)
-	keys := &encryptionpb.KeyDictionary{
-		CurrentKeyId: 123,
-		Keys: map[uint64]*encryptionpb.DataKey{
-			123: {
-				Key:          getTestDataKey(re),
-				Method:       encryptionpb.EncryptionMethod_AES128_CTR,
-				CreationTime: uint64(1601679533),
-				WasExposed:   false,
-			},
-		},
-	}
-	err := saveKeys(leadership, masterKeyMeta, keys, defaultKeyManagerHelper())
+	masterKeyMeta := newTestMasterKey(env.keyFile)
+	keys := newTestKeyDictionary(re, testKeyCreationTime, false)
+	err := saveKeys(env.leadership, masterKeyMeta, keys, defaultKeyManagerHelper())
 	re.NoError(err)
 	// Config with 100s rotation period.
 	rotationPeriod, err := time.ParseDuration("100s")
 	re.NoError(err)
-	config := &Config{
-		DataEncryptionMethod:  "aes128-ctr",
-		DataKeyRotationPeriod: typeutil.NewDuration(rotationPeriod),
-		MasterKey: MasterKeyConfig{
-			Type: "file",
-			MasterKeyFileConfig: MasterKeyFileConfig{
-				FilePath: keyFile,
-			},
-		},
-	}
-	err = config.Adjust()
-	re.NoError(err)
-	// Create the key manager.
-	m, err := newKeyManagerImpl(client, config, helper)
-	re.NoError(err)
+	config := newTestFileKeyConfig(methodAes128Ctr, env.keyFile)
+	config.DataKeyRotationPeriod = typeutil.NewDuration(rotationPeriod)
+	m := env.newManager(t, config)
 	re.True(proto.Equal(m.keys.Load().(*encryptionpb.KeyDictionary), keys))
-	go m.StartBackgroundLoop(ctx)
-	// Set leadership
-	err = m.SetLeadership(leadership)
-	re.NoError(err)
+	env.startAndSetLeadership(ctx, t, m)
 	// Check keys
 	re.True(proto.Equal(m.keys.Load().(*encryptionpb.KeyDictionary), keys))
-	resp, err := etcdutil.EtcdKVGet(client, EncryptionKeysPath)
-	re.NoError(err)
-	storedKeys, err := extractKeysFromKV(resp.Kvs[0], defaultKeyManagerHelper())
-	re.NoError(err)
-	re.True(proto.Equal(storedKeys, keys))
+	requireStoredKeyDictionaryEqual(t, env.client, keys)
 	// Invalidate leader after leader check.
 	atomic.StoreInt32(&shouldResetLeader, 1)
 	atomic.StoreInt32(&shouldListenSaveKeysFailure, 1)
@@ -1236,11 +795,84 @@ func TestKeyRotationConflict(t *testing.T) {
 	<-tickerEvent
 	<-saveKeysFailureEvent
 	// Check keys is unchanged.
-	resp, err = etcdutil.EtcdKVGet(client, EncryptionKeysPath)
-	re.NoError(err)
-	storedKeys, err = extractKeysFromKV(resp.Kvs[0], defaultKeyManagerHelper())
-	re.NoError(err)
-	re.True(proto.Equal(storedKeys, keys))
+	requireStoredKeyDictionaryEqual(t, env.client, keys)
+}
+
+type leadershipTestEnv struct {
+	client     *clientv3.Client
+	keyFile    string
+	leadership *election.Leadership
+	helper     keyManagerHelper
+}
+
+func newLeadershipTestEnv(t *testing.T) *leadershipTestEnv {
+	t.Helper()
+	re := require.New(t)
+	client := newTestEtcd(t)
+	keyFile := newTestKeyFile(t, re)
+	return &leadershipTestEnv{
+		client:     client,
+		keyFile:    keyFile,
+		leadership: newTestLeader(re, client),
+		helper:     defaultKeyManagerHelper(),
+	}
+}
+
+func (env *leadershipTestEnv) watchReloads() <-chan struct{} {
+	reloadEvent := make(chan struct{}, 10)
+	env.helper.eventAfterReloadByWatcher = func() {
+		reloadEvent <- struct{}{}
+	}
+	return reloadEvent
+}
+
+func (env *leadershipTestEnv) newManager(t *testing.T, config *Config) *Manager {
+	t.Helper()
+	require.NoError(t, config.Adjust())
+	m, err := newKeyManagerImpl(env.client, config, env.helper)
+	require.NoError(t, err)
+	return m
+}
+
+func (env *leadershipTestEnv) startAndSetLeadership(ctx context.Context, t *testing.T, m *Manager) {
+	t.Helper()
+	go m.StartBackgroundLoop(ctx)
+	require.NoError(t, m.SetLeadership(env.leadership))
+}
+
+func newTestFileKeyConfig(method, keyFile string) *Config {
+	return &Config{
+		DataEncryptionMethod: method,
+		MasterKey: MasterKeyConfig{
+			Type:                masterKeyTypeFile,
+			MasterKeyFileConfig: MasterKeyFileConfig{FilePath: keyFile},
+		},
+	}
+}
+
+func newTestKeyDictionary(re *require.Assertions, creationTime uint64, wasExposed bool) *encryptionpb.KeyDictionary {
+	return &encryptionpb.KeyDictionary{
+		CurrentKeyId: 123,
+		Keys: map[uint64]*encryptionpb.DataKey{
+			123: {
+				Key:          getTestDataKey(re),
+				Method:       encryptionpb.EncryptionMethod_AES128_CTR,
+				CreationTime: creationTime,
+				WasExposed:   wasExposed,
+			},
+		},
+	}
+}
+
+func requireStoredKeyDictionaryEqual(t *testing.T, client *clientv3.Client, expected *encryptionpb.KeyDictionary) []byte {
+	t.Helper()
+	resp, err := etcdutil.EtcdKVGet(client, EncryptionKeysPath)
+	require.NoError(t, err)
+	require.NotEmpty(t, resp.Kvs)
+	storedKeys, err := extractKeysFromKV(resp.Kvs[0], defaultKeyManagerHelper())
+	require.NoError(t, err)
+	require.True(t, proto.Equal(storedKeys, expected))
+	return resp.Kvs[0].Value
 }
 
 func newTestMasterKey(keyFile string) *encryptionpb.MasterKey {
