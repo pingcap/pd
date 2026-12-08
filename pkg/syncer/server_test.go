@@ -63,7 +63,7 @@ func TestHistoryBufferMaxSizeFromMemory(t *testing.T) {
 
 func TestSyncHistoryRegionStartIndexZeroDoesNotGrowHistoryWindow(t *testing.T) {
 	re := require.New(t)
-	syncer, _ := newTestRegionSyncer(t)
+	syncer := newTestSyncerWithStorage(t)
 	syncer.history = newHistoryBufferWithConfig(2, 8, 1, storage.NewStorageWithMemoryBackend())
 	syncer.history.resetWithIndex(10)
 
@@ -83,7 +83,7 @@ func TestSyncHistoryRegionStartIndexZeroDoesNotGrowHistoryWindow(t *testing.T) {
 
 func TestSyncHistoryRecordsSplitBatches(t *testing.T) {
 	re := require.New(t)
-	syncer, _ := newTestRegionSyncer(t)
+	syncer := newTestSyncerWithStorage(t)
 	records := make([]*core.RegionInfo, 0, maxSyncRegionBatchSize+1)
 	for i := range maxSyncRegionBatchSize + 1 {
 		records = append(records, newHistoryBufferTestRegion(uint64(i)))
@@ -458,151 +458,56 @@ func TestSyncRejectsMissingMemberName(t *testing.T) {
 
 func TestSyncExitsWhenRegionSyncerStops(t *testing.T) {
 	re := require.New(t)
-	tempDir := t.TempDir()
-	regionStorage, err := storage.NewRegionStorageWithLevelDBBackend(context.Background(), tempDir, nil)
-	re.NoError(err)
-	defer func() {
-		re.NoError(regionStorage.Close())
-	}()
-
-	server := mockserver.NewMockServer(
-		context.Background(),
-		nil,
-		nil,
-		storage.NewCoreStorage(storage.NewStorageWithMemoryBackend(), regionStorage),
-		core.NewBasicCluster(),
-	)
-	syncer := NewRegionSyncer(server)
+	syncer := newTestSyncerWithStorage(t)
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	stream := newMockSyncRegionsServer()
-	done := make(chan error, 1)
-	go func() {
-		done <- syncer.Sync(ctx, stream)
-	}()
+	defer stream.cancel()
+	done := startTestRegionSync(ctx, syncer, stream)
 
-	stream.recvCh <- &pdpb.SyncRegionRequest{
-		Header: &pdpb.RequestHeader{ClusterId: keypath.ClusterID()},
-		Member: &pdpb.Member{
-			Name:       "pd-follower",
-			ClientUrls: []string{"http://127.0.0.1:2379"},
-		},
-	}
+	sendTestSyncRegionRequest(stream, 0)
 	re.NotNil(<-stream.sendCh)
-	testutil.Eventually(re, func() bool {
-		names := syncer.GetAllDownstreamNames()
-		return len(names) == 1 && names[0] == "pd-follower"
-	})
+	waitTestRegionSyncerBound(re, syncer)
 
 	cancel()
-	var syncErr error
-	testutil.Eventually(re, func() bool {
-		if syncErr == nil {
-			select {
-			case syncErr = <-done:
-			default:
-				return false
-			}
-		}
-		st, ok := status.FromError(syncErr)
-		return ok && st.Code() == codes.Unavailable
-	})
+	waitTestRegionSyncerUnavailable(re, done)
 	re.Empty(syncer.GetAllDownstreamNames())
 }
 
 func TestSyncExitsWhenBroadcastSendFails(t *testing.T) {
 	re := require.New(t)
-	tempDir := t.TempDir()
-	regionStorage, err := storage.NewRegionStorageWithLevelDBBackend(context.Background(), tempDir, nil)
-	re.NoError(err)
-	defer func() {
-		re.NoError(regionStorage.Close())
-	}()
-
-	server := mockserver.NewMockServer(
-		context.Background(),
-		nil,
-		nil,
-		storage.NewCoreStorage(storage.NewStorageWithMemoryBackend(), regionStorage),
-		core.NewBasicCluster(),
-	)
-	syncer := NewRegionSyncer(server)
+	syncer := newTestSyncerWithStorage(t)
 	ctx := t.Context()
 	stream := newMockSyncRegionsServer()
-	done := make(chan error, 1)
-	go func() {
-		done <- syncer.Sync(ctx, stream)
-	}()
+	defer stream.cancel()
+	done := startTestRegionSync(ctx, syncer, stream)
 
-	stream.recvCh <- &pdpb.SyncRegionRequest{
-		Header: &pdpb.RequestHeader{ClusterId: keypath.ClusterID()},
-		Member: &pdpb.Member{
-			Name:       "pd-follower",
-			ClientUrls: []string{"http://127.0.0.1:2379"},
-		},
-	}
+	sendTestSyncRegionRequest(stream, 0)
 	re.NotNil(<-stream.sendCh)
-	testutil.Eventually(re, func() bool {
-		names := syncer.GetAllDownstreamNames()
-		return len(names) == 1 && names[0] == "pd-follower"
-	})
+	waitTestRegionSyncerBound(re, syncer)
 
 	stream.setSendErr(errors.New("send failed"))
 	syncer.broadcast(context.Background(), nil, true)
 
-	var syncErr error
-	testutil.Eventually(re, func() bool {
-		if syncErr == nil {
-			select {
-			case syncErr = <-done:
-			default:
-				return false
-			}
-		}
-		st, ok := status.FromError(syncErr)
-		return ok && st.Code() == codes.Unavailable
-	})
+	waitTestRegionSyncerUnavailable(re, done)
 	re.Empty(syncer.GetAllDownstreamNames())
 }
 
 func TestCloseAllClientTimesOutBlockedSend(t *testing.T) {
 	re := require.New(t)
-	tempDir := t.TempDir()
-	regionStorage, err := storage.NewRegionStorageWithLevelDBBackend(context.Background(), tempDir, nil)
-	re.NoError(err)
-	defer func() {
-		re.NoError(regionStorage.Close())
-	}()
-
-	server := mockserver.NewMockServer(
-		context.Background(),
-		nil,
-		nil,
-		storage.NewCoreStorage(storage.NewStorageWithMemoryBackend(), regionStorage),
-		core.NewBasicCluster(),
-	)
-	syncer := NewRegionSyncer(server)
+	syncer := newTestSyncerWithStorage(t)
 	syncer.sendTimeout = 10 * time.Millisecond
 	ctx := t.Context()
 	stream := newMockSyncRegionsServer()
-	done := make(chan error, 1)
-	go func() {
-		done <- syncer.Sync(ctx, stream)
-	}()
+	defer stream.cancel()
+	done := startTestRegionSync(ctx, syncer, stream)
 
-	stream.recvCh <- &pdpb.SyncRegionRequest{
-		Header: &pdpb.RequestHeader{ClusterId: keypath.ClusterID()},
-		Member: &pdpb.Member{
-			Name:       "pd-follower",
-			ClientUrls: []string{"http://127.0.0.1:2379"},
-		},
-	}
+	sendTestSyncRegionRequest(stream, 0)
 	re.NotNil(<-stream.sendCh)
-	testutil.Eventually(re, func() bool {
-		names := syncer.GetAllDownstreamNames()
-		return len(names) == 1 && names[0] == "pd-follower"
-	})
+	waitTestRegionSyncerBound(re, syncer)
 
 	unblockSend := stream.blockSend()
+	defer close(unblockSend)
 	closeDone := make(chan struct{})
 	go func() {
 		syncer.closeAllClient()
@@ -619,62 +524,25 @@ func TestCloseAllClientTimesOutBlockedSend(t *testing.T) {
 		}
 	})
 
-	var syncErr error
-	testutil.Eventually(re, func() bool {
-		if syncErr == nil {
-			select {
-			case syncErr = <-done:
-			default:
-				return false
-			}
-		}
-		st, ok := status.FromError(syncErr)
-		return ok && st.Code() == codes.Unavailable
-	})
+	waitTestRegionSyncerUnavailable(re, done)
 	re.Empty(syncer.GetAllDownstreamNames())
-
-	close(unblockSend)
 }
 
 func TestBroadcastClosesStreamWhenSendBlocks(t *testing.T) {
 	re := require.New(t)
-	tempDir := t.TempDir()
-	regionStorage, err := storage.NewRegionStorageWithLevelDBBackend(context.Background(), tempDir, nil)
-	re.NoError(err)
-	defer func() {
-		re.NoError(regionStorage.Close())
-	}()
-
-	server := mockserver.NewMockServer(
-		context.Background(),
-		nil,
-		nil,
-		storage.NewCoreStorage(storage.NewStorageWithMemoryBackend(), regionStorage),
-		core.NewBasicCluster(),
-	)
-	syncer := NewRegionSyncer(server)
+	syncer := newTestSyncerWithStorage(t)
 	syncer.sendTimeout = 10 * time.Millisecond
 	ctx := t.Context()
 	stream := newMockSyncRegionsServer()
-	done := make(chan error, 1)
-	go func() {
-		done <- syncer.Sync(ctx, stream)
-	}()
+	defer stream.cancel()
+	done := startTestRegionSync(ctx, syncer, stream)
 
-	stream.recvCh <- &pdpb.SyncRegionRequest{
-		Header: &pdpb.RequestHeader{ClusterId: keypath.ClusterID()},
-		Member: &pdpb.Member{
-			Name:       "pd-follower",
-			ClientUrls: []string{"http://127.0.0.1:2379"},
-		},
-	}
+	sendTestSyncRegionRequest(stream, 0)
 	re.NotNil(<-stream.sendCh)
-	testutil.Eventually(re, func() bool {
-		names := syncer.GetAllDownstreamNames()
-		return len(names) == 1 && names[0] == "pd-follower"
-	})
+	waitTestRegionSyncerBound(re, syncer)
 
 	unblockSend := stream.blockSend()
+	defer close(unblockSend)
 	broadcastDone := make(chan struct{})
 	go func() {
 		syncer.broadcast(context.Background(), nil, true)
@@ -690,20 +558,8 @@ func TestBroadcastClosesStreamWhenSendBlocks(t *testing.T) {
 		}
 	})
 
-	var syncErr error
-	testutil.Eventually(re, func() bool {
-		if syncErr == nil {
-			select {
-			case syncErr = <-done:
-			default:
-				return false
-			}
-		}
-		st, ok := status.FromError(syncErr)
-		return ok && st.Code() == codes.Unavailable
-	})
+	waitTestRegionSyncerUnavailable(re, done)
 	re.Empty(syncer.GetAllDownstreamNames())
-	close(unblockSend)
 }
 
 func TestSendRegionSyncResponseSerializesStreamSendAfterTimeout(t *testing.T) {
@@ -758,42 +614,15 @@ func TestSendRegionSyncResponseSerializesStreamSendAfterTimeout(t *testing.T) {
 
 func TestSyncExitsWhenContextCanceledBeforeRequest(t *testing.T) {
 	re := require.New(t)
-	tempDir := t.TempDir()
-	regionStorage, err := storage.NewRegionStorageWithLevelDBBackend(context.Background(), tempDir, nil)
-	re.NoError(err)
-	defer func() {
-		re.NoError(regionStorage.Close())
-	}()
-
-	server := mockserver.NewMockServer(
-		context.Background(),
-		nil,
-		nil,
-		storage.NewCoreStorage(storage.NewStorageWithMemoryBackend(), regionStorage),
-		core.NewBasicCluster(),
-	)
-	syncer := NewRegionSyncer(server)
+	syncer := newTestSyncerWithStorage(t)
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	stream := newMockSyncRegionsServer()
 	defer stream.cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- syncer.Sync(ctx, stream)
-	}()
+	done := startTestRegionSync(ctx, syncer, stream)
 
 	cancel()
-	var syncErr error
-	testutil.Eventually(re, func() bool {
-		if syncErr == nil {
-			select {
-			case syncErr = <-done:
-			default:
-				return false
-			}
-		}
-		st, ok := status.FromError(syncErr)
-		return ok && st.Code() == codes.Unavailable
-	})
+	waitTestRegionSyncerUnavailable(re, done)
 }
 
 func TestBroadcastUsesIndependentDownstreamIndexes(t *testing.T) {
@@ -1404,7 +1233,7 @@ func TestClientFinishesFullSyncWithOldLeaderKeepAlive(t *testing.T) {
 
 func TestClientWaitsForEmptySnapshotCatchUpCompletion(t *testing.T) {
 	re := require.New(t)
-	leaderSyncer, _ := newTestRegionSyncer(t)
+	leaderSyncer := newTestSyncerWithStorage(t)
 	syncStartIndex := uint64(42)
 	leaderSyncer.history.resetWithIndex(syncStartIndex)
 	for i := range maxSyncRegionBatchSize + 1 {
@@ -1452,6 +1281,11 @@ func TestClientWaitsForEmptySnapshotCatchUpCompletion(t *testing.T) {
 	re.False(fullSyncing)
 	re.True(clientSyncer.IsRunning())
 	re.Equal(syncStartIndex+uint64(maxSyncRegionBatchSize)+1, clientSyncer.history.getNextIndex())
+}
+
+func newTestSyncerWithStorage(t *testing.T) *RegionSyncer {
+	t.Helper()
+	return newTestRegionSyncerWithBasicCluster(t, core.NewBasicCluster())
 }
 
 func newTestRegionSyncer(t *testing.T, regions ...*core.RegionInfo) (*RegionSyncer, *core.BasicCluster) {
