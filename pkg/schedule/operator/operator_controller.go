@@ -368,6 +368,21 @@ func (oc *Controller) pollNeedDispatchRegion() (r *core.RegionInfo, next bool) {
 	// Check the operator lightly. It cant't dispatch the op for some scenario.
 	var reason CancelReasonType
 	r, reason = oc.checkOperatorLightly(op)
+	// During recollection, a missing Region does not establish that it disappeared.
+	// Keep its operator in the notifier queue without extending its timeout.
+	if reason == RegionNotFound && oc.prepareChecker != nil && oc.prepareChecker.WasReset() && !oc.IsPrepared() {
+		if op.CheckTimeout() {
+			reason = Timeout
+		} else if !op.IsEnd() {
+			now := time.Now()
+			next = !now.Before(item.time)
+			if next {
+				item.time = getNextPushOperatorTime(op.Step(int(op.currentStep.Load())), now)
+			}
+			oc.opNotifierQueue.push(item)
+			return nil, next
+		}
+	}
 	if len(reason) != 0 {
 		_ = oc.removeOperatorWithoutBury(op)
 		if op.Cancel(reason) {

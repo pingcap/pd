@@ -29,6 +29,8 @@ import (
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
+	"github.com/tikv/pd/pkg/mock/mockhbstream"
+	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/tests"
@@ -114,9 +116,22 @@ func TestAllocIDAfterFirstPDMemberStops(t *testing.T) {
 		})
 		backend.SetServicePrimaryAddr(constant.SchedulingServiceName, resetServer.URL)
 	}
-	region := core.NewRegionInfo(&metapb.Region{Id: 42}, nil)
+	peers := []*metapb.Peer{{Id: 11, StoreId: 1}, {Id: 22, StoreId: 2}}
+	region := core.NewRegionInfo(&metapb.Region{Id: 42, Peers: peers, RegionEpoch: &metapb.RegionEpoch{}}, peers[0])
+	cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: 2}, core.SetLastHeartbeatTS(time.Now())))
+	primary.GetPersistConfig().SetHaltScheduling(true, "test")
 	cluster.PutRegion(region)
 	cluster.SetPrepared()
+	coordinator := cluster.GetCoordinator()
+	stream := mockhbstream.NewHeartbeatStream()
+	coordinator.GetHeartbeatStreams().BindStream(1, stream)
+	op := operator.NewTestOperator(region.GetID(), region.GetRegionEpoch(), operator.OpLeader|operator.OpAdmin,
+		operator.TransferLeader{FromStore: 1, ToStore: 2})
+	re.True(coordinator.GetOperatorController().AddOperator(op))
+	for range 2 {
+		// Observe creation and a retry from the real notifier before the reset.
+		testutil.Eventually(re, func() bool { return stream.Recv() != nil })
+	}
 	re.Error(rc.ResetPreparedAndResetRegionCache(t.Context()))
 	re.Positive(attempts.Load(), "the remote reset must have been attempted")
 	re.True(rc.IsSchedulingCacheResetPending())
@@ -141,9 +156,15 @@ func TestAllocIDAfterFirstPDMemberStops(t *testing.T) {
 	testutil.Eventually(re, func() bool { return !rc.IsSchedulingCacheResetPending() })
 	re.False(cluster.IsPrepared())
 	re.Nil(cluster.GetRegion(region.GetID()))
+	// Three seconds spans the notifier's two-second transfer-leader retry.
+	re.Never(func() bool { return op.Status() != operator.STARTED }, 3*time.Second, 10*time.Millisecond)
+	re.Same(op, coordinator.GetOperatorController().GetOperator(region.GetID()))
 
+	coordinator.GetHeartbeatStreams().BindStream(1, stream)
 	cluster.PutRegion(region)
 	cluster.SetPrepared()
+	testutil.Eventually(re, func() bool { return stream.Recv() != nil })
+	re.Same(op, coordinator.GetOperatorController().GetOperator(region.GetID()))
 	re.NoError(rc.Start(newLeader.GetServer(), false))
 	re.False(rc.IsSchedulingCacheResetPending(), "starting an already running cluster must not request another reset")
 	re.True(cluster.IsPrepared())
