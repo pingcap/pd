@@ -54,6 +54,7 @@ import (
 	"github.com/tikv/pd/client/constants"
 	clierrs "github.com/tikv/pd/client/errs"
 	pdHttp "github.com/tikv/pd/client/http"
+	"github.com/tikv/pd/client/metrics"
 	"github.com/tikv/pd/client/opt"
 	"github.com/tikv/pd/client/pkg/caller"
 	cb "github.com/tikv/pd/client/pkg/circuitbreaker"
@@ -83,6 +84,7 @@ const (
 )
 
 func TestMain(m *testing.M) {
+	metrics.InitAndRegisterMetrics(nil)
 	goleak.VerifyTestMain(testutil.WaitForEtcdConnections(m), testutil.LeakOptions...)
 }
 
@@ -124,7 +126,7 @@ func TestMemberDiscoveryClientBurst(t *testing.T) {
 	previous := make([]uint64, clientCount)
 	for i := range clients {
 		clients[i], err = pd.NewClientWithContext(t.Context(), caller.TestComponent,
-			endpoints, pd.SecurityOption{}, opt.WithInitMetricsOption(false),
+			endpoints, pd.SecurityOption{},
 			opt.WithGRPCDialOptions(grpc.WithChainUnaryInterceptor(intercept)))
 		re.NoError(err)
 		physical, logical, err := clients[i].GetTS(t.Context())

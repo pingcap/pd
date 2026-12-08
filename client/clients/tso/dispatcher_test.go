@@ -1488,11 +1488,16 @@ func TestDispatcherStreamRecoveryTimeout(t *testing.T) {
 				waitTimeout = 4 * time.Second
 			}
 			physical, _, err := first.waitTimeout(waitTimeout)
+			if tc.emptyRecovery {
+				require.True(t, errs.ErrClientCreateTSOStream.Equal(err), "a completed empty recovery must honor the batch timeout: %v", err)
+				require.True(t, followerHealthCompleted.Load(), "the batch must observe the completed empty recovery")
+				physical, _, err = pushRecoveryRequest(client.getDispatcher()).waitTimeout(waitTimeout)
+			}
 			if tc.unavailable {
 				require.True(t, errs.ErrClientCreateTSOStream.Equal(err), "a failed recovery must not wait out an extended batch timeout: %v", err)
 				require.True(t, followerHealthCompleted.Load(), "the batch must observe the completed recovery before reporting its failure")
 			} else {
-				require.NoError(t, err, "the first batch must reach the healthy stream")
+				require.NoError(t, err, "the batch must reach the healthy stream")
 				require.Positive(t, physical)
 			}
 			if tc.directSuccess {
