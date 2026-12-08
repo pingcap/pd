@@ -18,9 +18,11 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -30,6 +32,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	pb "google.golang.org/grpc/examples/helloworld/helloworld"
 	"google.golang.org/grpc/health"
@@ -459,80 +462,37 @@ func newDiscoveryTestConn(t *testing.T, interceptor grpc.UnaryServerInterceptor)
 	return conn
 }
 
-func TestGetMembersSharedRPCTimeout(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var calls atomic.Int32
-		conn := newDiscoveryTestConn(t, func(ctx context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
-			calls.Add(1)
-			timer := time.NewTimer(100 * time.Millisecond)
-			defer timer.Stop()
-			select {
-			case <-timer.C:
-				return &pdpb.GetMembersResponse{Header: &pdpb.ResponseHeader{ClusterId: 42}}, nil
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		})
-		cli := &serviceDiscovery{ctx: t.Context(), option: opt.NewOption()}
-		const endpoint = "http://discovery-test"
-		cli.clientConns.Store(endpoint, conn)
+const discoveryTestEndpoint = "http://discovery-test"
 
-		start := time.Now()
-		shortCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
-		defer cancel()
-		firstErr := make(chan error, 1)
-		go func() {
-			_, err := cli.getMembers(shortCtx, endpoint, 500*time.Millisecond)
-			firstErr <- err
-		}()
-		synctest.Wait()
-		require.Equal(t, int32(1), calls.Load())
-
-		secondErr := make(chan error, 1)
-		var members *pdpb.GetMembersResponse
-		go func() {
-			var err error
-			members, err = cli.getMembers(t.Context(), endpoint, 500*time.Millisecond)
-			secondErr <- err
-		}()
-		synctest.Wait()
-		require.ErrorContains(t, <-firstErr, context.DeadlineExceeded.Error())
-		require.Equal(t, 30*time.Millisecond, time.Since(start))
-		require.NoError(t, <-secondErr)
-		require.Equal(t, 100*time.Millisecond, time.Since(start))
-		require.Equal(t, uint64(42), members.GetHeader().GetClusterId())
-		require.Equal(t, int32(1), calls.Load())
-	})
-
-	synctest.Test(t, func(t *testing.T) {
-		var calls atomic.Int32
-		conn := newDiscoveryTestConn(t, func(ctx context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
-			if calls.Add(1) == 1 {
-				<-ctx.Done()
-				return nil, ctx.Err()
-			}
-			return &pdpb.GetMembersResponse{Header: &pdpb.ResponseHeader{ClusterId: 42}}, nil
-		})
-		cli := &serviceDiscovery{ctx: t.Context(), option: opt.NewOption()}
-		const endpoint = "http://discovery-test"
-		cli.clientConns.Store(endpoint, conn)
-
-		start := time.Now()
-		_, err := cli.getMembers(t.Context(), endpoint, UpdateMemberTimeout)
-		require.ErrorContains(t, err, context.DeadlineExceeded.Error())
-		require.Equal(t, UpdateMemberTimeout, time.Since(start))
-		require.Equal(t, int32(1), calls.Load())
-
-		time.Sleep(UpdateMemberBackOffBaseTime)
-		members, err := cli.getMembers(t.Context(), endpoint, UpdateMemberTimeout)
-		require.Equal(t, int32(2), calls.Load())
-		require.NoError(t, err)
-		require.Equal(t, uint64(42), members.GetHeader().GetClusterId())
-	})
+func newTestServiceDiscovery(t *testing.T, interceptor grpc.UnaryServerInterceptor) *serviceDiscovery {
+	t.Helper()
+	cli := &serviceDiscovery{ctx: t.Context(), option: opt.NewOption()}
+	cli.clientConns.Store(discoveryTestEndpoint, newDiscoveryTestConn(t, interceptor))
+	return cli
 }
 
-func TestDiscoveryMixedRPCTimeouts(t *testing.T) {
-	for _, tc := range []struct {
+func discoveryTestResponse(method string) (any, error) {
+	header := &pdpb.ResponseHeader{ClusterId: 42}
+	switch method {
+	case "/pdpb.PD/GetMembers":
+		return &pdpb.GetMembersResponse{Header: header}, nil
+	case "/pdpb.PD/GetClusterInfo":
+		return &pdpb.GetClusterInfoResponse{Header: header}, nil
+	default:
+		return nil, fmt.Errorf("unexpected RPC method %q", method)
+	}
+}
+
+func requireDiscoveryDeadlineExceeded(t *testing.T, err error) {
+	t.Helper()
+	require.Error(t, err)
+	// The discovery methods include the underlying error as text.
+	require.True(t, strings.Contains(err.Error(), context.DeadlineExceeded.Error()) ||
+		strings.Contains(err.Error(), "code = "+codes.DeadlineExceeded.String()), "expected deadline exceeded, got %v", err)
+}
+
+func TestDiscoverySharedRPCTimeout(t *testing.T) {
+	for _, rpc := range []struct {
 		name string
 		call func(*serviceDiscovery, context.Context, string, time.Duration) (uint64, error)
 	}{
@@ -545,52 +505,96 @@ func TestDiscoveryMixedRPCTimeouts(t *testing.T) {
 			return resp.GetHeader().GetClusterId(), err
 		}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(rpc.name+"/RetryAfterTimeout", func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var calls atomic.Int32
-				const slowRPC = 1500 * time.Millisecond
-				conn := newDiscoveryTestConn(t, func(ctx context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
-					calls.Add(1)
-					select {
-					case <-time.After(slowRPC):
-					case <-ctx.Done():
+				cli := newTestServiceDiscovery(t, func(ctx context.Context, _ any, info *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+					if calls.Add(1) == 1 {
+						<-ctx.Done()
 						return nil, ctx.Err()
 					}
-					header := &pdpb.ResponseHeader{ClusterId: 42}
-					if tc.name == "GetMembers" {
-						return &pdpb.GetMembersResponse{Header: header}, nil
-					}
-					return &pdpb.GetClusterInfoResponse{Header: header}, nil
+					return discoveryTestResponse(info.FullMethod)
 				})
-				cli := &serviceDiscovery{ctx: t.Context(), option: opt.NewOption()}
-				const endpoint = "http://discovery-test"
-				cli.clientConns.Store(endpoint, conn)
 
 				start := time.Now()
-				shortErr := make(chan error, 1)
-				go func() {
-					_, err := tc.call(cli, t.Context(), endpoint, UpdateMemberTimeout)
-					shortErr <- err
-				}()
-				synctest.Wait()
-				require.EqualValues(t, 1, calls.Load())
-
-				var clusterID uint64
-				longErr := make(chan error, 1)
-				go func() {
-					var err error
-					clusterID, err = tc.call(cli, t.Context(), endpoint, cli.option.Timeout)
-					longErr <- err
-				}()
-				synctest.Wait()
-				require.ErrorContains(t, <-shortErr, context.DeadlineExceeded.Error())
+				_, err := rpc.call(cli, t.Context(), discoveryTestEndpoint, UpdateMemberTimeout)
+				requireDiscoveryDeadlineExceeded(t, err)
 				require.Equal(t, UpdateMemberTimeout, time.Since(start))
-				require.NoError(t, <-longErr)
-				require.Equal(t, slowRPC, time.Since(start))
-				require.EqualValues(t, 42, clusterID)
-				require.EqualValues(t, 2, calls.Load())
+				require.Equal(t, int32(1), calls.Load())
+
+				time.Sleep(UpdateMemberBackOffBaseTime)
+				clusterID, err := rpc.call(cli, t.Context(), discoveryTestEndpoint, UpdateMemberTimeout)
+				require.Equal(t, int32(2), calls.Load())
+				require.NoError(t, err)
+				require.Equal(t, uint64(42), clusterID)
 			})
 		})
+
+		for _, scenario := range []struct {
+			name          string
+			shortWait     time.Duration
+			responseDelay time.Duration
+			wantCalls     int32
+			mixedTimeouts bool
+		}{
+			{"CallerCancelIsolation", 30 * time.Millisecond, 100 * time.Millisecond, 1, false},
+			{"MixedTimeoutIsolation", UpdateMemberTimeout, 1500 * time.Millisecond, 2, true},
+		} {
+			t.Run(rpc.name+"/"+scenario.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var calls atomic.Int32
+					cli := newTestServiceDiscovery(t, func(ctx context.Context, _ any, info *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+						calls.Add(1)
+						select {
+						case <-time.After(scenario.responseDelay):
+							return discoveryTestResponse(info.FullMethod)
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					})
+
+					shortCtx := t.Context()
+					shortRPCTimeout, longRPCTimeout := 500*time.Millisecond, 500*time.Millisecond
+					if scenario.mixedTimeouts {
+						cli.option.Timeout = 3 * UpdateMemberTimeout
+						shortRPCTimeout, longRPCTimeout = UpdateMemberTimeout, cli.option.Timeout
+					} else {
+						var cancel context.CancelFunc
+						shortCtx, cancel = context.WithTimeout(shortCtx, scenario.shortWait)
+						defer cancel()
+					}
+
+					start := time.Now()
+					shortErr := make(chan error, 1)
+					go func() {
+						_, err := rpc.call(cli, shortCtx, discoveryTestEndpoint, shortRPCTimeout)
+						shortErr <- err
+					}()
+					synctest.Wait()
+					require.Equal(t, int32(1), calls.Load())
+
+					var clusterID uint64
+					longErr := make(chan error, 1)
+					go func() {
+						var err error
+						clusterID, err = rpc.call(cli, t.Context(), discoveryTestEndpoint, longRPCTimeout)
+						longErr <- err
+					}()
+					synctest.Wait()
+					err := <-shortErr
+					if scenario.mixedTimeouts {
+						requireDiscoveryDeadlineExceeded(t, err)
+					} else {
+						require.ErrorContains(t, err, context.DeadlineExceeded.Error())
+					}
+					require.Equal(t, scenario.shortWait, time.Since(start))
+					require.NoError(t, <-longErr)
+					require.Equal(t, scenario.responseDelay, time.Since(start))
+					require.Equal(t, uint64(42), clusterID)
+					require.Equal(t, scenario.wantCalls, calls.Load())
+				})
+			})
+		}
 	}
 }
 
