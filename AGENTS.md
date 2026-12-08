@@ -2,11 +2,12 @@
 
 ## Tests
 
-- From root, run `./scripts/gotest.sh ./pkg/foo -run '^TestBar$' -count=1` (or `make gotest`).
-  `make gotest` auto-installs `failpoint-ctl`; direct calls need `make install-test-tools`.
+- From root, run `./scripts/gotest.sh ./pkg/foo -run '^TestBar$' -count=1`, or
+  `make gotest GOTEST_ARGS='./pkg/foo -run ^TestBar$ -count=1'` (auto-installs `failpoint-ctl`;
+  direct calls need `make install-test-tools`).
 - `client/`, `tools/`, and `tests/integrations/` use `make -C <module> gotest` with
   `GOTEST_ARGS='./... -run ^TestFoo$ -count=1'`.
-- For `testify/suite`, use `-run '^TestCheckerTestSuite$/^TestAPI$'`.
+- For `testify/suite`, use `-v -run '^TestCheckerTestSuite$/^TestAPI$'`.
 - `failpoint.Enable` only affects later calls at the injection site. Disable manual failpoints
   with `make failpoint-disable` before editing or committing.
 
