@@ -19,7 +19,6 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/failpoint"
@@ -43,7 +42,14 @@ import (
 	"github.com/tikv/pd/pkg/statistics/utils"
 	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/syncutil"
+	"github.com/tikv/pd/server/config"
 )
+
+// embeddedBoundaryWatcher keeps the watcher and its configuration reference from the same run.
+type embeddedBoundaryWatcher struct {
+	watcher *keyspace.BoundaryWatcher
+	options *config.PersistOptions
+}
 
 // schedulingController is used to manage all schedulers and checkers.
 type schedulingController struct {
@@ -60,9 +66,6 @@ type schedulingController struct {
 	hotStat     *statistics.HotStat
 	slowStat    *statistics.SlowStat
 	running     bool
-
-	// Boundary lookups must not take mu while stopping the coordinator.
-	boundaryWatcher atomic.Pointer[keyspace.BoundaryWatcher]
 }
 
 // newSchedulingController creates a new scheduling controller.
@@ -81,34 +84,38 @@ func newSchedulingController(parentCtx context.Context, basicCluster *core.Basic
 	}
 }
 
-func (sc *schedulingController) stopSchedulingJobs() bool {
+func (c *RaftCluster) stopSchedulingJobs() bool {
+	sc := c.schedulingController
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 	if !sc.running {
 		return false
 	}
+	watch := c.boundaryWatcher.Swap(nil)
 	sc.coordinator.Stop()
 	sc.cancel()
 	sc.wg.Wait()
-	if watcher := sc.boundaryWatcher.Swap(nil); watcher != nil {
-		watcher.Close()
+	if watch != nil {
+		watch.watcher.Close()
 	}
 	sc.running = false
 	log.Info("scheduling service is stopped")
 	return true
 }
 
-func (c *RaftCluster) startSchedulingJobs() {
+func (c *RaftCluster) startSchedulingJobs(cluster sche.ClusterInformer, hbstreams *hbstream.HeartbeatStreams) {
 	sc := c.schedulingController
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 	if sc.running {
 		return
 	}
-	sc.initCoordinatorLocked(sc.parentCtx, c, c.hbstreams)
-	watcher := keyspace.StartBoundaryWatcher(sc.ctx, c.etcdClient, "pd-keyspace-meta-watcher",
-		&keyspace.BoundaryCache{}, sc.coordinator.GetCheckerController().AddSuspectKeyRange, true /* retryInitialLoad */)
-	sc.boundaryWatcher.Store(watcher)
+	sc.initCoordinatorLocked(sc.parentCtx, cluster, hbstreams)
+	if c.etcdClient != nil {
+		watcher := keyspace.StartBoundaryWatcher(sc.ctx, c.etcdClient, "pd-keyspace-meta-watcher",
+			&keyspace.BoundaryCache{}, sc.coordinator.GetCheckerController().AddSuspectKeyRange, true /* retryInitialLoad */)
+		c.boundaryWatcher.Store(&embeddedBoundaryWatcher{watcher: watcher, options: c.opt})
+	}
 	sc.wg.Add(3)
 	go sc.runCoordinator()
 	go sc.runStatsBackgroundJobs()

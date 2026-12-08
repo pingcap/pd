@@ -182,6 +182,9 @@ type RaftCluster struct {
 	minResolvedTS            atomic.Value // Store as uint64
 	externalTS               atomic.Value // Store as uint64
 
+	// Boundary lookups must bypass both the cluster and scheduling controller locks during shutdown.
+	boundaryWatcher atomic.Pointer[embeddedBoundaryWatcher]
+
 	// Keep the previous store limit settings when removing a store.
 	prevStoreLimit sync.Map // map[uint64]map[storelimit.Type]float64
 
@@ -300,10 +303,8 @@ func (c *RaftCluster) GetSharedConfig() sc.SharedConfigProvider {
 
 // GetKeyspaceBoundaryIDs looks up watched keyspace boundaries for embedded scheduling.
 func (c *RaftCluster) GetKeyspaceBoundaryIDs(raw, txn *keyspace.IDRange, limit int, includeUnknown bool) (rawIDs, txnIDs []uint32, ready bool) {
-	if c.schedulingController != nil {
-		if watcher := c.boundaryWatcher.Load(); watcher != nil {
-			return watcher.Lookup(raw, txn, limit, c.GetSharedConfig().GetKeyType(), includeUnknown)
-		}
+	if watch := c.boundaryWatcher.Load(); watch != nil {
+		return watch.watcher.Lookup(raw, txn, limit, watch.options.GetKeyType(), includeUnknown)
 	}
 	// A merge request can reach PD before its watcher starts or after it stops.
 	return nil, nil, false
@@ -586,7 +587,7 @@ func (c *RaftCluster) checkSchedulingService() {
 	if c.isKeyspaceGroupEnabled {
 		servers, err := discovery.Discover(c.etcdClient, constant.SchedulingServiceName)
 		if c.opt.GetMicroserviceConfig().IsSchedulingFallbackEnabled() && (err != nil || len(servers) == 0) {
-			c.startSchedulingJobs()
+			c.startSchedulingJobs(c, c.hbstreams)
 			c.UnsetServiceIndependent(constant.SchedulingServiceName)
 		} else {
 			if c.stopSchedulingJobs() || c.coordinator == nil {
@@ -597,7 +598,7 @@ func (c *RaftCluster) checkSchedulingService() {
 			}
 		}
 	} else {
-		c.startSchedulingJobs()
+		c.startSchedulingJobs(c, c.hbstreams)
 		c.UnsetServiceIndependent(constant.SchedulingServiceName)
 	}
 	if c.progressManager == nil {

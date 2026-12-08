@@ -51,6 +51,7 @@ import (
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/id"
+	"github.com/tikv/pd/pkg/keyspace"
 	mcsconstant "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/mock/mockhbstream"
@@ -6427,6 +6428,28 @@ func waitNoResponse(re *require.Assertions, stream mockhbstream.HeartbeatStream)
 		res := stream.Recv()
 		return res == nil
 	})
+}
+
+func TestBoundaryLookupDuringSchedulingControllerReinit(t *testing.T) {
+	re := require.New(t)
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	allocator := mockid.NewIDAllocator()
+	cluster := newTestRaftCluster(t.Context(), allocator, opt, storage.NewStorageWithMemoryBackend())
+
+	// The old session has stopped scheduling, but an in-flight request can
+	// still look up boundaries while the next session replaces the controller.
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		ids := &keyspace.IDRange{Start: 1, End: 1}
+		_, _, ready := cluster.GetKeyspaceBoundaryIDs(nil, ids, 1, true)
+		assert.False(t, ready)
+	})
+	cluster.Lock()
+	err = cluster.InitCluster(allocator, opt, nil, nil)
+	cluster.Unlock()
+	wg.Wait()
+	re.NoError(err)
 }
 
 func TestStopDoesNotHoldClusterLockWhileWaitingSchedulingJobs(t *testing.T) {
