@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	goerrors "errors"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	"go.uber.org/zap"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -150,7 +152,7 @@ type ResourceGroupsController struct {
 	clientUniqueID      uint64
 	provider            ResourceGroupProvider
 	groupsController    sync.Map
-	groupMetaMu         sync.RWMutex
+	groupMetaMu         *semaphore.Weighted // Lookups acquire one token; snapshot reloads acquire all tokens.
 	groupMetaGeneration uint64
 	ruConfig            *RUConfig
 	keyspaceID          uint32
@@ -212,6 +214,7 @@ func NewResourceGroupController(
 	controller := &ResourceGroupsController{
 		clientUniqueID:        clientUniqueID,
 		provider:              provider,
+		groupMetaMu:           semaphore.NewWeighted(math.MaxInt64),
 		keyspaceID:            keyspaceID,
 		ruConfig:              ruConfig,
 		lowTokenNotifyChan:    make(chan notifyMsg, 1),
@@ -497,10 +500,12 @@ func (c *ResourceGroupsController) updateResourceGroupMeta(group *rmpb.ResourceG
 
 func (c *ResourceGroupsController) reloadResourceGroupMeta(ctx context.Context) (int64, error) {
 	// Exclude cache publication until the snapshot's deletion candidates are fixed.
-	c.groupMetaMu.Lock()
+	if err := c.groupMetaMu.Acquire(ctx, math.MaxInt64); err != nil {
+		return 0, err
+	}
 	groups, revision, err := c.provider.LoadResourceGroups(ctx)
 	if err != nil {
-		c.groupMetaMu.Unlock()
+		c.groupMetaMu.Release(math.MaxInt64)
 		return 0, err
 	}
 	// Invalidate cache-miss reads begun before this snapshot before scanning the cache.
@@ -518,7 +523,7 @@ func (c *ResourceGroupsController) reloadResourceGroupMeta(ctx context.Context) 
 		}
 		return true
 	})
-	c.groupMetaMu.Unlock()
+	c.groupMetaMu.Release(math.MaxInt64)
 	// Tombstoning may load the default group, which also takes groupMetaMu.
 	for _, name := range deleted {
 		c.tombstoneGroupCostController(name)
@@ -654,9 +659,11 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 			return gc, nil
 		}
 
-		c.groupMetaMu.RLock()
+		if err := c.groupMetaMu.Acquire(ctx, 1); err != nil {
+			return nil, err
+		}
 		generation := c.groupMetaGeneration
-		c.groupMetaMu.RUnlock()
+		c.groupMetaMu.Release(1)
 		isUseDegradedResourceGroup := false
 		// Call gRPC to fetch the resource group info.
 		group, err := c.provider.GetResourceGroup(ctx, name)
@@ -675,9 +682,11 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 		if _, ok := c.loadGroupController(name); ok {
 			continue
 		}
-		c.groupMetaMu.RLock()
+		if err := c.groupMetaMu.Acquire(ctx, 1); err != nil {
+			return nil, err
+		}
 		if !isUseDegradedResourceGroup && generation != c.groupMetaGeneration {
-			c.groupMetaMu.RUnlock()
+			c.groupMetaMu.Release(1)
 			continue
 		}
 		// Initialize the resource group controller.
@@ -688,7 +697,7 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 			c.tokenBucketUpdateChan,
 		)
 		if err != nil {
-			c.groupMetaMu.RUnlock()
+			c.groupMetaMu.Release(1)
 			return nil, err
 		}
 		var loaded bool
@@ -696,7 +705,7 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 			// Check again to prevent initializing the same resource group concurrently.
 			gc, loaded = c.loadOrStoreGroupController(name, gc)
 		}
-		c.groupMetaMu.RUnlock()
+		c.groupMetaMu.Release(1)
 		if loaded {
 			continue
 		}

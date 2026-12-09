@@ -638,65 +638,170 @@ func TestTryGetControllerDuringSnapshotReload(t *testing.T) {
 	}
 }
 
+func TestTryGetControllerCancellationDuringSnapshotReload(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		inFlight bool
+		degraded bool
+	}{
+		{name: "before-fetch"},
+		{name: "before-publication", inFlight: true},
+		{name: "before-degraded-fallback", inFlight: true, degraded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			ctx := t.Context()
+			provider := &MockResourceGroupProvider{}
+			provider.On("Get", mock.Anything, mock.Anything, mock.Anything).Return(&meta_storagepb.GetResponse{}, nil)
+			settings := &rmpb.GroupRequestUnitSettings{RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 1000}}}
+			group := &rmpb.ResourceGroup{Name: "g", Mode: rmpb.GroupMode_RUMode, RUSettings: settings}
+			controller, err := NewResourceGroupController(ctx, 1, provider, nil, constants.NullKeyspaceID, WithDegradedRUSettings(settings))
+			re.NoError(err)
+			cachedGroup := proto.Clone(group).(*rmpb.ResourceGroup)
+			cachedGroup.Name = "cached"
+			cached, err := newGroupCostController(cachedGroup, controller.GetConfig(), controller.lowTokenNotifyChan, controller.tokenBucketUpdateChan)
+			re.NoError(err)
+			controller.groupsController.Store("cached", cached)
+
+			fetchStarted, releaseFetch := make(chan struct{}), make(chan struct{})
+			if tc.inFlight {
+				var fetchErr error
+				if tc.degraded {
+					fetchErr = status.Error(codes.Unavailable, "resource manager unavailable")
+				}
+				provider.On("GetResourceGroup", mock.Anything, "g", mock.Anything).Run(func(mock.Arguments) {
+					close(fetchStarted)
+					<-releaseFetch
+				}).Return(group, fetchErr).Once()
+				provider.On("GetResourceGroup", mock.Anything, "g", mock.Anything).
+					Return((*rmpb.ResourceGroup)(nil), context.Canceled).Maybe()
+			} else {
+				provider.On("GetResourceGroup", mock.Anything, "g", mock.Anything).Return(group, nil).Maybe()
+			}
+			lookupCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			lookupDone := make(chan error, 1)
+			lookupExited := make(chan struct{})
+			lookup := func() {
+				defer close(lookupExited)
+				_, err := controller.tryGetResourceGroupController(lookupCtx, "g", false)
+				lookupDone <- err
+			}
+			if tc.inFlight {
+				go lookup()
+				<-fetchStarted
+			}
+
+			snapshotReady, releaseSnapshot := make(chan struct{}), make(chan struct{})
+			unblockSnapshot := sync.OnceFunc(func() { close(releaseSnapshot) })
+			provider.On("LoadResourceGroups", mock.Anything).Run(func(mock.Arguments) {
+				close(snapshotReady)
+				<-releaseSnapshot
+			}).Return([]*rmpb.ResourceGroup{cachedGroup}, int64(20), nil).Once()
+			reloaded := make(chan error, 1)
+			go func() {
+				_, err := controller.reloadResourceGroupMeta(ctx)
+				reloaded <- err
+			}()
+			finishReload := sync.OnceFunc(func() {
+				unblockSnapshot()
+				re.NoError(<-reloaded)
+			})
+			defer func() {
+				finishReload()
+				<-lookupExited
+			}()
+			<-snapshotReady
+			if tc.inFlight {
+				close(releaseFetch)
+			} else {
+				go lookup()
+			}
+			cancel()
+			select {
+			case err := <-lookupDone:
+				re.ErrorIs(err, context.Canceled)
+			case <-time.After(5 * time.Second):
+				t.Fatal("canceled lookup must return before the snapshot is released")
+			}
+			// Cached lookups still bypass metadata access, even with a canceled context.
+			gc, err := controller.tryGetResourceGroupController(lookupCtx, "cached", false)
+			re.NoError(err)
+			re.Same(cached, gc)
+			finishReload()
+			_, ok := controller.loadGroupController("g")
+			re.False(ok, "canceled lookups must not publish a controller")
+			provider.AssertExpectations(t)
+			if !tc.inFlight {
+				provider.AssertNotCalled(t, "GetResourceGroup", mock.Anything, "g", mock.Anything)
+			}
+		})
+	}
+}
+
 func TestSnapshotReloadPreservesConcurrentGroupConsumption(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-	provider := &MockResourceGroupProvider{}
-	provider.On("Get", mock.Anything, mock.Anything, mock.Anything).Return(&meta_storagepb.GetResponse{}, nil)
-	controller, err := NewResourceGroupController(ctx, 1, provider, nil, constants.NullKeyspaceID)
-	re.NoError(err)
-	controller.loopCtx = ctx
-	for _, name := range []string{"deleted", "created", defaultResourceGroupName} {
-		group := &rmpb.ResourceGroup{Name: name, Mode: rmpb.GroupMode_RUMode,
-			RUSettings: &rmpb.GroupRequestUnitSettings{RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 1000}}}}
-		provider.On("GetResourceGroup", mock.Anything, name, mock.Anything).Return(group, nil).Once()
-	}
-	_, err = controller.GetResourceGroup("deleted")
-	re.NoError(err)
-
-	snapshotReady, releaseSnapshot := make(chan struct{}), make(chan struct{})
-	provider.On("LoadResourceGroups", mock.Anything).Run(func(mock.Arguments) {
-		close(snapshotReady)
-		<-releaseSnapshot
-	}).Return([]*rmpb.ResourceGroup(nil), int64(20), nil).Once()
-	reloaded := make(chan error, 1)
-	go func() {
-		_, err := controller.reloadResourceGroupMeta(ctx)
-		reloaded <- err
-	}()
-	<-snapshotReady
-
-	// This group was created after the snapshot revision and must survive its application.
-	lookupDone := make(chan error, 1)
-	go func() {
-		_, err := controller.GetResourceGroup("created")
-		if err == nil {
-			controller.ReportConsumption("created", &rmpb.Consumption{RRU: 17})
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+		provider := &MockResourceGroupProvider{}
+		provider.On("Get", mock.Anything, mock.Anything, mock.Anything).Return(&meta_storagepb.GetResponse{}, nil)
+		controller, err := NewResourceGroupController(ctx, 1, provider, nil, constants.NullKeyspaceID)
+		re.NoError(err)
+		controller.loopCtx = ctx
+		for _, name := range []string{"deleted", "created", defaultResourceGroupName} {
+			group := &rmpb.ResourceGroup{Name: name, Mode: rmpb.GroupMode_RUMode,
+				RUSettings: &rmpb.GroupRequestUnitSettings{RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 1000}}}}
+			provider.On("GetResourceGroup", mock.Anything, name, mock.Anything).Return(group, nil).Once()
 		}
-		lookupDone <- err
-	}()
-	// A cache miss cannot publish while the snapshot is being acquired.
-	var published bool
-	select {
-	case err = <-lookupDone:
-		published = true
-	case <-time.After(100 * time.Millisecond):
-	}
-	close(releaseSnapshot)
-	re.NoError(<-reloaded)
-	if !published {
-		err = <-lookupDone
-	}
-	re.NoError(err)
-	gc, ok := controller.loadGroupController("created")
-	re.True(ok)
-	re.Equal(float64(17), gc.mu.consumption.RRU)
-	_, err = controller.GetResourceGroup("created")
-	re.NoError(err)
-	deleted, ok := controller.loadGroupController("deleted")
-	re.True(ok)
-	re.True(deleted.tombstone.Load(), "deletion must also work when the default group was not cached")
-	re.False(published, "snapshot acquisition must exclude cache publication")
+		_, err = controller.GetResourceGroup("deleted")
+		re.NoError(err)
+
+		snapshotReady, releaseSnapshot := make(chan struct{}), make(chan struct{})
+		provider.On("LoadResourceGroups", mock.Anything).Run(func(mock.Arguments) {
+			close(snapshotReady)
+			<-releaseSnapshot
+		}).Return([]*rmpb.ResourceGroup(nil), int64(20), nil).Once()
+		reloaded := make(chan error, 1)
+		go func() {
+			_, err := controller.reloadResourceGroupMeta(ctx)
+			reloaded <- err
+		}()
+		<-snapshotReady
+
+		// This group was created after the snapshot revision and must survive its application.
+		lookupDone := make(chan error, 1)
+		go func() {
+			_, err := controller.GetResourceGroup("created")
+			if err == nil {
+				controller.ReportConsumption("created", &rmpb.Consumption{RRU: 17})
+			}
+			lookupDone <- err
+		}()
+		// Wait until the lookup is blocked on metadata access, rather than merely scheduled.
+		synctest.Wait()
+		// A cache miss cannot publish while the snapshot is being acquired.
+		var published bool
+		select {
+		case err = <-lookupDone:
+			published = true
+		default:
+		}
+		close(releaseSnapshot)
+		re.NoError(<-reloaded)
+		if !published {
+			err = <-lookupDone
+		}
+		re.NoError(err)
+		re.False(published, "snapshot acquisition must exclude cache publication")
+		gc, ok := controller.loadGroupController("created")
+		re.True(ok)
+		re.Equal(float64(17), gc.mu.consumption.RRU)
+		_, err = controller.GetResourceGroup("created")
+		re.NoError(err)
+		deleted, ok := controller.loadGroupController("deleted")
+		re.True(ok)
+		re.True(deleted.tombstone.Load(), "deletion must also work when the default group was not cached")
+	})
 }
 
 func TestCleanUpResourceGroupJudgesWholeInterval(t *testing.T) {
