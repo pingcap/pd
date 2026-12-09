@@ -1,0 +1,38 @@
+name: PD Failover Benchmark
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 20 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.ref }}-${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  failover-bench:
+    if: github.repository == 'tikv/pd' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            client/go.sum
+            tools/go.sum
+      - name: Benchmark transfer and leader crash
+        run: make bench-failover FAILOVER_BENCH_ARGS='--rounds 3'
+      - name: Upload results and PD logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pd-failover-${{ github.sha }}
+          path: |
+            artifacts/pd-failover/**/*.json
+            artifacts/pd-failover/**/*.log
+          if-no-files-found: warn
