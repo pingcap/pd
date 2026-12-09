@@ -84,7 +84,11 @@ func (w *TargetWriter) WriteGroupTargets(ctx context.Context, targets []affinity
 		if err := json.Unmarshal(data, &result); err != nil {
 			result = affinity.GroupTargetsResponse{}
 		}
-		return result, errors.Errorf("write affinity group targets to %s: %s %s", leaderURL, resp.Status, bytes.TrimSpace(data))
+		err = errors.Errorf("write affinity group targets to %s: %s %s", leaderURL, resp.Status, bytes.TrimSpace(data))
+		if resp.StatusCode == http.StatusBadRequest {
+			err = errors.Annotate(affinity.ErrTargetWriteRejected, err.Error())
+		}
+		return result, err
 	}
 	if err := apiutil.ReadJSON(resp.Body, &result); err != nil {
 		return result, errors.Annotate(err, "decode affinity group targets response")

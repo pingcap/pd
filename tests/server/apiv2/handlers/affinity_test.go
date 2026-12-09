@@ -549,26 +549,20 @@ func (suite *affinityHandlerTestSuite) TestAffinityFirstRegionWins() {
 		// Add a store to the cluster.
 		mustPutHealthyStore(re, cluster, &metapb.Store{Id: 1, State: metapb.StoreState_Up, NodeState: metapb.NodeState_Serving})
 
-		// Fake a healthy region that matches store 1.
-		region := core.NewRegionInfo(
-			&metapb.Region{
-				Id:       100,
-				StartKey: kr.StartKey,
-				EndKey:   kr.EndKey,
-				Peers:    []*metapb.Peer{{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter}},
-			},
-			&metapb.Peer{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
-		)
+		region := tests.MustPutRegion(re, cluster, 100, 1, kr.StartKey, kr.EndKey)
+		defer func() {
+			// The other suite tests reuse this cluster and may use the same range.
+			url := fmt.Sprintf("%s/pd/api/v1/admin/storage/region/%d", serverAddr, region.GetID())
+			re.NoError(testutil.CheckDelete(tests.TestDialClient, url, testutil.StatusOK(re)))
+		}()
 
-		// Fetch group via API to ensure effect and peers are set.
-		// Retry until group schedule is observed.
+		// Observe the first region and wait for its cached placement to stabilize the group.
 		var state *affinity.GroupState
 		testutil.Eventually(re, func() bool {
 			group := manager.GetAffinityGroupState("first-win")
 			if group == nil {
 				return false
 			}
-			// we need to call ObserveAvailableRegion and GetAndCacheRegionAffinityGroupState to update the group
 			manager.ObserveAvailableRegion(region, group)
 			state, _ = manager.GetAndCacheRegionAffinityGroupState(region)
 			return state != nil && state.Phase == affinity.PhaseStable
@@ -1834,6 +1828,16 @@ func (suite *affinityHandlerTestSuite) TestAffinityGroupTargets() {
 		re.Equal([]string{"targets"}, result.WrittenGroupIDs)
 		re.Equal(stored.Kvs[0].ModRevision, result.WrittenRevisions["targets"])
 
+		target.ExpectedModRevision = stored.Kvs[0].ModRevision
+		result = writeTarget(target)
+		re.Equal([]string{"targets"}, result.WrittenGroupIDs)
+		re.Equal(target.ExpectedModRevision, result.WrittenRevisions["targets"])
+		target.ExpectedModRevision--
+		result = writeTarget(target)
+		re.Empty(result.WrittenGroupIDs)
+		re.Equal([]string{"targets"}, result.StaleGroupIDs)
+		re.Empty(result.WrittenRevisions)
+
 		const scopedID = "_tidb_ks42_t_1001"
 		lower := codec.EncodeKeyspaceBoundary(codec.TxnKeyspaceModePrefix, 42)
 		upper := codec.EncodeKeyspaceBoundary(codec.TxnKeyspaceModePrefix, 43)
@@ -1860,7 +1864,7 @@ func (suite *affinityHandlerTestSuite) TestAffinityGroupTargets() {
 		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, endpoint, []byte(`{}`), testutil.Status(re, http.StatusBadRequest)))
 
 		data, err := json.Marshal(affinity.GroupTargetsRequest{Targets: []affinity.GroupTarget{
-			{Expected: want, LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}},
+			{Expected: want, ExpectedModRevision: stored.Kvs[0].ModRevision, LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}},
 			{Expected: expected, LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}},
 		}})
 		re.NoError(err)

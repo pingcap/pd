@@ -238,7 +238,7 @@ func TestEnableSplitAfterAffinityChanges(t *testing.T) {
 				GroupID: "g2", KeyRanges: testKeyRanges("b", "y"),
 			})
 			re.NoError(m.regionLabeler.SetLabelRule(rule))
-			re.NoError(m.SyncKeyRangesFromEtcd(rule))
+			m.SyncKeyRangesBatch([]LabelRuleChange{NewLabelRuleChange(rule.ID, rule)})
 			m.ReconcileRangeConflicts()
 			re.True(m.GetAffinityGroupState("g1").rangeConflict)
 			return r

@@ -36,7 +36,12 @@ import (
 
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/member"
+	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/tso"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/server/cluster"
 	"github.com/tikv/pd/server/config"
 )
 
@@ -104,6 +109,48 @@ func TestValidatePDForwardedHostWithoutLeader(t *testing.T) {
 	err := grpcServer.validatePDForwardedHost("http://127.0.0.1:2379")
 	require.ErrorIs(t, err, errs.ErrNotLeader)
 	require.Equal(t, codes.Unavailable, status.Code(err))
+}
+
+func TestGetMinTSClassicAllocatorError(t *testing.T) {
+	ctx := t.Context()
+	etcds, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	t.Cleanup(clean)
+
+	previousClusterID := keypath.ClusterID()
+	t.Cleanup(func() { keypath.SetClusterID(previousClusterID) })
+	const clusterID = 12345
+	keypath.SetClusterID(clusterID)
+
+	etcd := etcds[0]
+	etcdConfig := etcd.Config()
+	pdMember := member.NewMember(etcd, client, uint64(etcd.Server.ID()))
+	pdMember.InitMemberInfo(etcdConfig.AdvertiseClientUrls[0].String(), etcdConfig.AdvertisePeerUrls[0].String(), etcdConfig.Name)
+	require.NoError(t, pdMember.Campaign(ctx, 60))
+	t.Cleanup(pdMember.Resign)
+	pdMember.PromoteSelf()
+
+	// PD is serving, but the embedded TSO member has no serving term.
+	tsoMember := &embeddedTSOMember{Member: pdMember}
+	allocator := tso.NewAllocator(ctx, 0, tsoMember, storage.NewStorageWithEtcdBackend(client), &tso.TestServiceConfig{
+		TSOUpdatePhysicalInterval: time.Second,
+	})
+	t.Cleanup(allocator.Close)
+	grpcServer := &GrpcServer{Server: &Server{
+		member:                          pdMember,
+		tsoMember:                       tsoMember,
+		tsoAllocator:                    allocator,
+		serviceMiddlewarePersistOptions: config.NewServiceMiddlewarePersistOptions(&config.ServiceMiddlewareConfig{}),
+	}}
+	grpcServer.isRunning.Store(1)
+
+	response, err := grpcServer.GetMinTS(ctx, &pdpb.GetMinTSRequest{
+		Header: &pdpb.RequestHeader{ClusterId: clusterID},
+	})
+	require.NoError(t, err)
+	headerErr := response.GetHeader().GetError()
+	require.NotNil(t, headerErr)
+	require.Equal(t, pdpb.ErrorType_UNKNOWN, headerErr.GetType())
+	require.Contains(t, headerErr.GetMessage(), "generate timestamp failed, requested pd "+errs.NotLeaderErr+" of cluster")
 }
 
 func TestIsSamePDClientURL(t *testing.T) {
@@ -231,6 +278,83 @@ func TestServiceDiscoveryRPCsReturnUnavailableWhenServerIsNotRunning(t *testing.
 	clusterInfo, err := client.GetClusterInfo(context.Background(), &pdpb.GetClusterInfoRequest{})
 	require.Nil(t, clusterInfo)
 	require.Equal(t, codes.Unavailable, status.Code(err))
+}
+
+func TestQueryRegionReturnsUnavailableWhenServerIsNotRunning(t *testing.T) {
+	re := require.New(t)
+	previousClusterID := keypath.ClusterID()
+	t.Cleanup(func() { keypath.SetClusterID(previousClusterID) })
+	const clusterID = 12345
+	keypath.SetClusterID(clusterID)
+
+	grpcServer := &GrpcServer{Server: &Server{
+		member:                          &member.Member{},
+		serviceMiddlewarePersistOptions: config.NewServiceMiddlewarePersistOptions(&config.ServiceMiddlewareConfig{}),
+	}}
+	listener := bufconn.Listen(1024 * 1024)
+	transport := grpc.NewServer()
+	pdpb.RegisterPDServer(transport, grpcServer)
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- transport.Serve(listener)
+	}()
+	t.Cleanup(func() {
+		transport.Stop()
+		re.NoError(<-serveErr)
+	})
+	conn, err := grpc.NewClient(
+		"passthrough:///bufnet",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return listener.Dial() }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	re.NoError(err)
+	t.Cleanup(func() { re.NoError(conn.Close()) })
+	client := pdpb.NewPDClient(conn)
+
+	// 1. Pre-start (isRunning == 0, s.cluster == nil): both empty CloseSend probe and
+	// data request must return Unavailable (ErrNotStarted) rather than succeeding or panicking.
+	t.Run("probe before server starts", func(t *testing.T) {
+		re := require.New(t)
+		probeStream, err := client.QueryRegion(t.Context())
+		re.NoError(err)
+		re.NoError(probeStream.CloseSend())
+		_, err = probeStream.Recv()
+		re.Equal(codes.Unavailable, status.Code(err))
+		re.ErrorContains(err, errs.ErrNotStarted.Error())
+	})
+
+	req := &pdpb.QueryRegionRequest{
+		Header: &pdpb.RequestHeader{ClusterId: clusterID},
+		Keys:   [][]byte{[]byte("a")},
+	}
+	t.Run("query before server starts", func(t *testing.T) {
+		re := require.New(t)
+		preStartStream, err := client.QueryRegion(t.Context())
+		re.NoError(err)
+		_ = preStartStream.Send(req)
+		_, err = preStartStream.Recv()
+		re.Equal(codes.Unavailable, status.Code(err))
+		re.ErrorContains(err, errs.ErrNotStarted.Error())
+	})
+
+	// 2. Active stream opened while running must also return Unavailable once the server closes.
+	t.Run("query after server closes", func(t *testing.T) {
+		re := require.New(t)
+		grpcServer.cluster = &cluster.RaftCluster{}
+		grpcServer.isRunning.Store(1)
+		activeStream, err := client.QueryRegion(t.Context())
+		re.NoError(err)
+		re.NoError(activeStream.Send(req))
+		resp, err := activeStream.Recv()
+		re.NoError(err)
+		re.Equal(pdpb.ErrorType_REGION_NOT_FOUND, resp.GetHeader().GetError().GetType())
+
+		grpcServer.isRunning.Store(0)
+		re.NoError(activeStream.Send(req))
+		_, err = activeStream.Recv()
+		re.Equal(codes.Unavailable, status.Code(err))
+		re.ErrorContains(err, errs.ErrNotStarted.Error())
+	})
 }
 
 func TestGetMembersErrorResult(t *testing.T) {

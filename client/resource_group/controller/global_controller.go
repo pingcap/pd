@@ -152,7 +152,6 @@ type ResourceGroupsController struct {
 	groupsController    sync.Map
 	groupMetaMu         sync.RWMutex
 	groupMetaGeneration uint64
-	requestSourceStates sync.Map
 	ruConfig            *RUConfig
 	keyspaceID          uint32
 
@@ -399,10 +398,6 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 			/* channels */
 			case <-c.loopCtx.Done():
 				metrics.ResourceGroupStatusGauge.Reset()
-				c.requestSourceStates.Range(func(_, v any) bool {
-					v.(*requestSourceMetricsState).cleanup()
-					return true
-				})
 				return
 			case <-c.responseDeadlineCh:
 				c.run.inDegradedMode.Store(true)
@@ -490,7 +485,7 @@ func (c *ResourceGroupsController) updateResourceGroupMeta(group *rmpb.ResourceG
 		gc.modifyMeta(group)
 		return
 	}
-	newGC, err := newGroupCostController(group, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan, c.getOrCreateRequestSourceMetricsState(name))
+	newGC, err := newGroupCostController(group, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
 	if err != nil {
 		log.Warn("[resource group controller] re-create resource group cost controller for tombstone failed", zap.String("name", name), zap.Error(err))
 		return
@@ -564,21 +559,6 @@ func (c *ResourceGroupsController) loadGroupController(name string) (*groupCostC
 func (c *ResourceGroupsController) loadOrStoreGroupController(name string, gc *groupCostController) (*groupCostController, bool) {
 	tmp, loaded := c.groupsController.LoadOrStore(name, gc)
 	return tmp.(*groupCostController), loaded
-}
-
-func (c *ResourceGroupsController) getOrCreateRequestSourceMetricsState(name string) *requestSourceMetricsState {
-	if state, ok := c.requestSourceStates.Load(name); ok {
-		return state.(*requestSourceMetricsState)
-	}
-	state := newRequestSourceMetricsState(name)
-	actual, _ := c.requestSourceStates.LoadOrStore(name, state)
-	return actual.(*requestSourceMetricsState)
-}
-
-func (c *ResourceGroupsController) cleanupRequestSourceMetricsState(name string) {
-	if v, loaded := c.requestSourceStates.LoadAndDelete(name); loaded {
-		v.(*requestSourceMetricsState).cleanup()
-	}
 }
 
 // NewResourceGroupNotExistErr returns a new error that indicates the resource group does not exist.
@@ -699,7 +679,6 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 			c.GetConfig(),
 			c.lowTokenNotifyChan,
 			c.tokenBucketUpdateChan,
-			c.getOrCreateRequestSourceMetricsState(name),
 		)
 		if err != nil {
 			c.groupMetaMu.RUnlock()
@@ -736,23 +715,15 @@ func (c *ResourceGroupsController) tombstoneGroupCostController(name string) {
 		log.Warn("[resource group controller] get default resource group meta for tombstone failed",
 			zap.String("name", name), zap.Error(err))
 		// Directly delete the resource group controller if the default group is not available.
-		c.cleanupRequestSourceMetricsState(name)
 		c.groupsController.Delete(name)
 		return
 	}
 	// Create a default resource group controller for the tombstone resource group independently.
-	gc, err := newGroupCostController(
-		defaultGC.getMeta(),
-		c.ruConfig,
-		c.lowTokenNotifyChan,
-		c.tokenBucketUpdateChan,
-		c.getOrCreateRequestSourceMetricsState(name),
-	)
+	gc, err := newGroupCostController(defaultGC.getMeta(), c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
 	if err != nil {
 		log.Warn("[resource group controller] create default resource group cost controller for tombstone failed",
 			zap.String("name", name), zap.Error(err))
 		// Directly delete the resource group controller if the default group controller cannot be created.
-		c.cleanupRequestSourceMetricsState(name)
 		c.groupsController.Delete(name)
 		return
 	}
@@ -778,7 +749,6 @@ func (c *ResourceGroupsController) cleanUpResourceGroup() {
 		gc.mu.Unlock()
 		if equalRU(latestConsumption, gc.lastCleanupConsumption) {
 			if gc.inactive || gc.tombstone.Load() {
-				c.cleanupRequestSourceMetricsState(resourceGroupName)
 				c.groupsController.Delete(resourceGroupName)
 				metrics.ResourceGroupStatusGauge.DeleteLabelValues(resourceGroupName, resourceGroupName)
 				gc.metrics.deletePagingLabels(resourceGroupName)

@@ -16,16 +16,10 @@ package affinity
 
 import (
 	"context"
-	"errors"
 	"regexp"
 	"slices"
 	"strings"
 
-	"go.uber.org/zap"
-
-	"github.com/pingcap/log"
-
-	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 )
 
@@ -131,12 +125,29 @@ func (m *Manager) GetBalanceVersion(tableID TableID) (uint64, bool) {
 func (m *Manager) IsBalanceTableEligible(tableID TableID) bool {
 	m.RLock()
 	defer m.RUnlock()
-	table := m.balanceTables[tableID]
+	return m.isBalanceTableEligibleLocked(m.balanceTables[tableID])
+}
+
+// GetEligibleBalanceTables returns the versions of partitioned tables with
+// multiple groups and at least one group whose target can be balanced.
+func (m *Manager) GetEligibleBalanceTables() map[TableID]uint64 {
+	m.RLock()
+	defer m.RUnlock()
+	tables := make(map[TableID]uint64)
+	for id, table := range m.balanceTables {
+		if m.isBalanceTableEligibleLocked(table) {
+			tables[id] = table.version
+		}
+	}
+	return tables
+}
+
+func (m *Manager) isBalanceTableEligibleLocked(table *balanceTable) bool {
 	if table == nil || len(table.groups) <= 1 {
 		return false
 	}
 	for id := range table.groups {
-		if group := m.groups[id]; group != nil && !group.BalancePolicy.IsFixed() {
+		if !m.groups[id].BalancePolicy.IsFixed() {
 			return true
 		}
 	}
@@ -245,11 +256,13 @@ func (m *Manager) CommitBalanceTargets(ctx context.Context, snapshot *BalanceSna
 		if group == nil || group.BalancePolicy.IsFixed() {
 			continue
 		}
+		expected := group.Group
+		expected.VoterStoreIDs = slices.Clone(expected.VoterStoreIDs)
 		groupTargets = append(groupTargets, GroupTarget{
-			Expected:            group.Group,
+			Expected:            expected,
 			ExpectedModRevision: group.modRevision,
 			LeaderStoreID:       target.LeaderStoreID,
-			VoterStoreIDs:       target.VoterStoreIDs,
+			VoterStoreIDs:       slices.Clone(target.VoterStoreIDs),
 		})
 	}
 	if err := ctx.Err(); err != nil {
@@ -267,56 +280,34 @@ func (m *Manager) CommitBalanceTargets(ctx context.Context, snapshot *BalanceSna
 		if err := ctx.Err(); err != nil {
 			return written, err
 		}
-		result, err := m.writeBalanceTargets(ctx, chunk)
+		result, err := m.writeBalanceTargets(ctx, snapshot, chunk)
 		written = append(written, result.WrittenGroupIDs...)
 		if err != nil {
-			if ctx.Err() == nil && !errors.Is(err, ErrTargetWriterNotReady) {
-				if unconfirmed := len(chunk) - len(result.WrittenGroupIDs); unconfirmed > 0 {
-					targetWriteFailureCounter.Add(float64(unconfirmed))
-				}
-				log.Warn("failed to write affinity group targets",
-					zap.Int("target-count", len(chunk)), zap.Int("written-count", len(result.WrittenGroupIDs)), errs.ZapError(err))
-			}
 			return written, err
 		}
 	}
 	return written, nil
 }
 
-// Track deletions during the HTTP request so a response cannot install a
-// confirmation for a group the watcher has already seen deleted.
-func (m *Manager) writeBalanceTargets(ctx context.Context, targets []GroupTarget) (GroupTargetsResponse, error) {
-	deletedAt := make([]int64, len(targets))
-	m.targetWriteMutex.Lock()
-	if m.balancingTargets == nil {
-		m.balancingTargets = make(map[string][]*int64)
-	}
-	for i, target := range targets {
-		id := target.Expected.ID
-		m.balancingTargets[id] = append(m.balancingTargets[id], &deletedAt[i])
-	}
-	m.targetWriteMutex.Unlock()
-
-	result, err := m.targetWriter.WriteGroupTargets(ctx, targets)
+func (m *Manager) writeBalanceTargets(ctx context.Context, snapshot *BalanceSnapshot, targets []GroupTarget) (GroupTargetsResponse, error) {
+	batch := make([]*targetProposal, 0, len(targets))
+	current := make([]GroupTarget, 0, len(targets))
 	m.metaMutex.Lock()
-	defer m.metaMutex.Unlock()
-	m.targetWriteMutex.Lock()
-	defer m.targetWriteMutex.Unlock()
 	m.Lock()
-	defer m.Unlock()
-	for i, target := range targets {
-		id := target.Expected.ID
-		inFlight := m.balancingTargets[id]
-		index := slices.Index(inFlight, &deletedAt[i])
-		inFlight = slices.Delete(inFlight, index, index+1)
-		if len(inFlight) == 0 {
-			delete(m.balancingTargets, id)
-		} else {
-			m.balancingTargets[id] = inFlight
+	for _, target := range targets {
+		state := snapshot.Group(target.Expected.ID)
+		obs := observedTarget{target: target, groupInfoPtr: state.groupInfoPtr, affinityVer: state.affinityVer}
+		group := m.groups[target.Expected.ID]
+		if !obs.matches(group) || group.lastSentPolicyMismatch || group.awaitingTarget != nil {
+			continue
 		}
-		if revision := result.WrittenRevisions[id]; revision > 0 {
-			m.protectConfirmedTarget(&target, revision, deletedAt[i])
-		}
+		batch = append(batch, startTargetProposal(obs))
+		current = append(current, target)
 	}
-	return result, err
+	m.Unlock()
+	m.metaMutex.Unlock()
+	if len(batch) == 0 {
+		return GroupTargetsResponse{}, nil
+	}
+	return m.writeTargetProposals(ctx, batch, current, false)
 }

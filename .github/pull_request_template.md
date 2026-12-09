@@ -92,6 +92,21 @@ Commit:
 
 Not verified:
 
+### Deep Review
+
+<!--
+
+Optional for trivial changes; recommended for complex, high-risk, or AI-assisted PRs.
+Record each independent deep-review pass with the exact model, reasoning effort, tokens used,
+reviewed commit, and findings/resolution. Update after pushing new commits so reviewers know
+whether the review covers the current HEAD. Write `None` if no deep review was run.
+
+-->
+
+| Model | Reasoning Effort | Tokens Used | Reviewed Commit | Findings & Resolution |
+| --- | --- | --- | --- | --- |
+|  |  |  |  |  |
+
 ### Risks and rollback
 
 <!--

@@ -89,9 +89,9 @@ type GroupManager struct {
 	client *clientv3.Client
 
 	syncutil.RWMutex
-	// membershipMutationLock prevents operations that relocate existing keyspaces
-	// from interleaving with a multi-batch removal. Adding a newly created
-	// keyspace does not take this lock, so creation can proceed between batches.
+	// membershipMutationLock lets enableKeyspaceAndAssignGroup and batched keyspace
+	// removals coexist under RLock. Group relocations in UpdateKeyspaceConfig,
+	// group splits, and group merges take Lock.
 	membershipMutationLock syncutil.RWMutex
 	// groups is the cache of keyspace group related information.
 	// user kind -> keyspace group
@@ -935,6 +935,21 @@ func (m *GroupManager) getKeyspaceConfigByKindLocked(userKind endpoint.UserKind)
 	if kg == nil {
 		return map[string]string{}, errors.Errorf("no keyspace group for user kind %s", userKind)
 	}
+	if kg.IsSplitting() || kg.IsMerging() {
+		var best *endpoint.KeyspaceGroup
+		for _, group := range groups.GetAll() {
+			if group.IsSplitting() || group.IsMerging() {
+				continue
+			}
+			if best == nil || len(group.Keyspaces) < len(best.Keyspaces) ||
+				(len(group.Keyspaces) == len(best.Keyspaces) && group.ID < best.ID) {
+				best = group
+			}
+		}
+		if best != nil {
+			kg = best
+		}
+	}
 	id := strconv.FormatUint(uint64(kg.ID), 10)
 	config := map[string]string{
 		UserKindKey:           userKind.String(),
@@ -1442,54 +1457,55 @@ func (m *GroupManager) UpdateKeyspaceForGroup(userKind endpoint.UserKind, groupI
 		defer m.membershipMutationLock.Unlock()
 	}
 
-	failpoint.Inject("externalAllocNode", func(val failpoint.Value) {
-		addrs := val.(string)
-		_ = m.SetNodesForKeyspaceGroup(constant.DefaultKeyspaceGroupID, strings.Split(addrs, ","))
-	})
+	m.injectExternalAllocNode()
 	m.Lock()
 	defer m.Unlock()
-	return m.updateKeyspaceForGroupLocked(userKind, id, keyspaceID, mutation)
-}
-
-func (m *GroupManager) updateKeyspaceForGroupLocked(userKind endpoint.UserKind, groupID uint64, keyspaceID uint32, mutation int) error {
 	var kg *endpoint.KeyspaceGroup
-	if err := m.store.RunInTxn(m.ctx, func(txn kv.Txn) error {
-		var err error
-		kg, err = m.store.LoadKeyspaceGroup(txn, uint32(groupID))
-		if err != nil {
-			return err
-		}
-		if kg == nil || endpoint.StringUserKind(kg.UserKind) != userKind {
-			return errs.ErrKeyspaceGroupNotExists.FastGenByArgs(uint32(groupID))
-		}
-		if kg.IsSplitting() {
-			return errs.ErrKeyspaceGroupInSplit.FastGenByArgs(uint32(groupID))
-		}
-		if kg.IsMerging() {
-			return errs.ErrKeyspaceGroupInMerging.FastGenByArgs(uint32(groupID))
-		}
-
-		changed := false
-		switch mutation {
-		case opAdd:
-			if !slices.Contains(kg.Keyspaces, keyspaceID) {
-				kg.Keyspaces = append(kg.Keyspaces, keyspaceID)
-				changed = true
-			}
-		case opDelete:
-			lenOfKeyspaces := len(kg.Keyspaces)
-			kg.Keyspaces = slice.Remove(kg.Keyspaces, keyspaceID)
-			changed = lenOfKeyspaces != len(kg.Keyspaces)
-		}
-		if !changed {
-			return nil
-		}
-		return m.store.SaveKeyspaceGroup(txn, kg)
+	if err := m.store.RunInTxn(m.ctx, func(txn kv.Txn) (err error) {
+		kg, err = m.updateKeyspaceForGroupTxn(txn, userKind, uint32(id), keyspaceID, mutation)
+		return err
 	}); err != nil {
 		return err
 	}
 	m.putKeyspaceGroupToCacheLocked(kg)
 	return nil
+}
+
+func (m *GroupManager) injectExternalAllocNode() {
+	failpoint.Inject("externalAllocNode", func(val failpoint.Value) {
+		addrs := val.(string)
+		_ = m.SetNodesForKeyspaceGroup(constant.DefaultKeyspaceGroupID, strings.Split(addrs, ","))
+	})
+}
+
+func (m *GroupManager) updateKeyspaceForGroupTxn(txn kv.Txn, userKind endpoint.UserKind, groupID, keyspaceID uint32, mutation int) (*endpoint.KeyspaceGroup, error) {
+	kg, err := m.store.LoadKeyspaceGroup(txn, groupID)
+	if err != nil {
+		return nil, err
+	}
+	if kg == nil || endpoint.StringUserKind(kg.UserKind) != userKind {
+		return nil, errs.ErrKeyspaceGroupNotExists.FastGenByArgs(groupID)
+	}
+	if kg.IsSplitting() {
+		return nil, errs.ErrKeyspaceGroupInSplit.FastGenByArgs(groupID)
+	}
+	if kg.IsMerging() {
+		return nil, errs.ErrKeyspaceGroupInMerging.FastGenByArgs(groupID)
+	}
+
+	previousSize := len(kg.Keyspaces)
+	switch mutation {
+	case opAdd:
+		if !slices.Contains(kg.Keyspaces, keyspaceID) {
+			kg.Keyspaces = append(kg.Keyspaces, keyspaceID)
+		}
+	case opDelete:
+		kg.Keyspaces = slice.Remove(kg.Keyspaces, keyspaceID)
+	}
+	if len(kg.Keyspaces) == previousSize {
+		return kg, nil
+	}
+	return kg, m.store.SaveKeyspaceGroup(txn, kg)
 }
 
 // UpdateKeyspaceGroup updates the keyspace group.
@@ -1517,6 +1533,10 @@ func (m *GroupManager) updateKeyspaceGroupWithMembershipLockHeld(
 	if err != nil {
 		return err
 	}
+	if uint32(oldID) == uint32(newID) && oldUserKind == newUserKind {
+		// Canonicalizing the ID must not restore membership removed by a split.
+		return nil
+	}
 
 	m.Lock()
 	defer m.Unlock()
@@ -1533,13 +1553,12 @@ func (m *GroupManager) updateKeyspaceGroupWithMembershipLockHeld(
 		if oldKG == nil || endpoint.StringUserKind(oldKG.UserKind) != oldUserKind {
 			return errors.Errorf("keyspace group %s not found in %s group", oldGroupID, oldUserKind)
 		}
-		if oldID == newID {
-			newKG = oldKG
-		} else {
-			newKG, err = m.store.LoadKeyspaceGroup(txn, uint32(newID))
-			if err != nil {
-				return err
-			}
+		if uint32(oldID) == uint32(newID) {
+			return errors.Errorf("keyspace group %s not found in %s group", newGroupID, newUserKind)
+		}
+		newKG, err = m.store.LoadKeyspaceGroup(txn, uint32(newID))
+		if err != nil {
+			return err
 		}
 		if newKG == nil || endpoint.StringUserKind(newKG.UserKind) != newUserKind {
 			return errors.Errorf("keyspace group %s not found in %s group", newGroupID, newUserKind)
@@ -1559,9 +1578,6 @@ func (m *GroupManager) updateKeyspaceGroupWithMembershipLockHeld(
 			slices.Sort(newKG.Keyspaces)
 		}
 		oldKG.Keyspaces = slice.Remove(oldKG.Keyspaces, keyspaceID)
-		if oldID == newID {
-			return m.store.SaveKeyspaceGroup(txn, oldKG)
-		}
 		if err = m.store.SaveKeyspaceGroup(txn, oldKG); err != nil {
 			return err
 		}
@@ -1571,9 +1587,7 @@ func (m *GroupManager) updateKeyspaceGroupWithMembershipLockHeld(
 	}
 
 	m.putKeyspaceGroupToCacheLocked(oldKG)
-	if oldID != newID {
-		m.putKeyspaceGroupToCacheLocked(newKG)
-	}
+	m.putKeyspaceGroupToCacheLocked(newKG)
 
 	return nil
 }

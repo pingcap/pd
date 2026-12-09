@@ -32,7 +32,7 @@ Format: `pkg [, pkg2]: short description`
 
 ## Sections After the Check List
 
-- Keep all four sections. Unlike Check List items, they are not removed when empty; write `None.` instead.
+- Keep all five sections. Unlike Check List items, they are not removed when empty; write `None.` instead.
 - Do not repeat the Check List. It records which kinds of tests and changes apply; these sections add what the Check List cannot say.
 
 ### Design Trade-offs
@@ -48,6 +48,12 @@ Format: `pkg [, pkg2]: short description`
 - For a bug fix, include a row showing that the new test fails without the fix, with one line of its output. If that is not possible, say why.
 - Use only results with a source a reviewer can check (a command you ran, a CI run, a recorded result from someone else) that apply to the verified commit. Say which results you did not run yourself. List anything you cannot back this way under `Not verified:`, or write `Not verified: None.` if everything is covered.
 - For "No code" PRs, one row describing how the change was checked is enough.
+
+### Deep Review
+
+- Optional for trivial changes; recommended for complex, high-risk, or AI-assisted PRs. Write `None.` if no deep review was run.
+- Record each independent deep-review pass with the exact `Model`, `Reasoning Effort`, `Tokens Used`, `Reviewed Commit`, and `Findings & Resolution`.
+- Update the table after pushing new commits so reviewers can tell whether the review covers the current HEAD.
 
 ### Risks and Rollback
 

@@ -16,6 +16,7 @@ package tso
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
 	"io"
 	"math"
@@ -26,6 +27,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -230,7 +233,6 @@ type tsoStream struct {
 	estimatedLatencyMicros atomic.Uint64
 
 	ongoingRequestCountGauge prometheus.Gauge
-	ongoingRequests          atomic.Int32
 }
 
 const (
@@ -310,6 +312,7 @@ func (s *tsoStream) processRequests(
 		reqKeyspaceGroupID: keyspaceGroupID,
 		callback:           callback,
 	}:
+		s.ongoingRequestCountGauge.Inc()
 	default:
 		s.state.Store(prevState)
 		return errors.New("unexpected channel full")
@@ -328,7 +331,6 @@ func (s *tsoStream) processRequests(
 		return nil
 	}
 	metrics.TSOBatchSendLatency.Observe(time.Since(batchStartTime).Seconds())
-	s.ongoingRequestCountGauge.Set(float64(s.ongoingRequests.Add(1)))
 	return nil
 }
 
@@ -377,7 +379,6 @@ func (s *tsoStream) recvLoop(ctx context.Context) {
 			req.callback(tsoRequestResult{}, req.reqKeyspaceGroupID, errors.WithStack(finishWithErr))
 		}
 
-		s.ongoingRequests.Store(0)
 		s.ongoingRequestCountGauge.Set(0)
 		metrics.OngoingRequestCountGauge.DeleteLabelValues(s.streamID)
 		metrics.EstimateTSOLatencyGauge.DeleteLabelValues(s.streamID)
@@ -435,7 +436,9 @@ recvLoop:
 			if hasReq {
 				metrics.RequestFailedDurationTSO.Observe(latencySeconds)
 			}
-			if err == io.EOF || (ctx.Err() != nil && s.evicted.Load()) {
+			// `evicted` is set before the stream is canceled, but the transport may report the cancellation
+			// before `ctx` is canceled, so a cancellation error of an evicted stream also counts as closed.
+			if err == io.EOF || (s.evicted.Load() && (ctx.Err() != nil || isCanceledErr(err))) {
 				finishWithErr = errors.WithStack(errs.ErrClientTSOStreamClosed)
 			} else {
 				finishWithErr = errors.WithStack(err)
@@ -455,13 +458,16 @@ recvLoop:
 			break recvLoop
 		}
 
+		s.ongoingRequestCountGauge.Dec()
 		currentReq.callback(res, currentReq.reqKeyspaceGroupID, nil)
 		// After finishing the requests, unset these variables which will be checked in the defer block.
 		currentReq = batchedRequests{}
 		hasReq = false
-
-		s.ongoingRequestCountGauge.Set(float64(s.ongoingRequests.Add(-1)))
 	}
+}
+
+func isCanceledErr(err error) bool {
+	return goerrors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled
 }
 
 // markEvicted marks the stream as evicted by the connection manager. Call it before canceling the stream.

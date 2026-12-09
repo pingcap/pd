@@ -17,7 +17,6 @@ package etcdutil
 import (
 	"context"
 	"crypto/tls"
-	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -434,6 +433,8 @@ type LoopWatcher struct {
 	deleteFn func(*mvccpb.KeyValue) error
 	// postEventsFn is used to call after handling all events.
 	postEventsFn func([]*clientv3.Event) error
+	beforeLoadFn func()
+	afterLoadFn  func(complete bool)
 	// preEventsFn is used to call before handling all events.
 	preEventsFn func([]*clientv3.Event) error
 	// initialLoadSuccessFn is called after the initial load succeeds and before watching starts.
@@ -449,6 +450,8 @@ type LoopWatcher struct {
 
 	// loadRetryTimes is used to set the retry times for loading data from etcd.
 	loadRetryTimes int
+	// retryInitialLoad keeps retrying the first snapshot for asynchronous consumers.
+	retryInitialLoad bool
 	// loadBatchSize is used to set the batch size for loading data from etcd.
 	loadBatchSize int64
 	// consistentLoad pins paginated full loads to one etcd revision.
@@ -478,8 +481,6 @@ type LoopWatcher struct {
 	// reconcileDeletedKeys indicates whether a full load should delete keys that
 	// existed in the previous successfully applied state but not in the snapshot.
 	reconcileDeletedKeys bool
-	// additionalDeleteKeys returns keys still tracked by the consumer after a watch deletion.
-	additionalDeleteKeys func() []string
 	// loadedKeys tracks successfully applied keys only when reconcileDeletedKeys is enabled.
 	loadedKeys map[string]struct{}
 }
@@ -554,6 +555,14 @@ func (lw *LoopWatcher) StartWatchLoop() {
 }
 
 func (lw *LoopWatcher) initFromEtcd(ctx context.Context) int64 {
+	if lw.retryInitialLoad {
+		revision, loaded := lw.reloadWithRetry(ctx, lw.load)
+		if loaded && lw.initialLoadSuccessFn != nil {
+			lw.initialLoadSuccessFn()
+		}
+		lw.isLoadedCh <- ctx.Err()
+		return revision
+	}
 	var (
 		watchStartRevision int64
 		err                error
@@ -599,24 +608,22 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 		watcher       clientv3.Watcher
 		watcherCancel context.CancelFunc
 	)
-	defer func() {
+	closeWatch := func() {
 		if watcherCancel != nil {
 			watcherCancel()
+			watcherCancel = nil
 		}
 		if watcher != nil {
 			watcher.Close()
+			watcher = nil
 		}
-	}()
+	}
+	defer closeWatch()
 	ticker := time.NewTicker(RequestProgressInterval)
 	defer ticker.Stop()
 
 	for {
-		if watcherCancel != nil {
-			watcherCancel()
-		}
-		if watcher != nil {
-			watcher.Close()
-		}
+		closeWatch()
 		watcher = clientv3.NewWatcher(lw.client)
 		// In order to prevent a watch stream being stuck in a partitioned node,
 		// make sure to wrap context with "WithRequireLeader".
@@ -773,6 +780,9 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 					reloadFn = lw.load
 				}
 				if reloadFn != nil {
+					// The snapshot supersedes the stream. Stop receiving events
+					// while reload retries may back off indefinitely.
+					closeWatch()
 					loadedRevision, shouldContinue := lw.reloadWithRetry(ctx, reloadFn)
 					if !shouldContinue {
 						return max(revision, loadedRevision), nil
@@ -857,14 +867,20 @@ func (lw *LoopWatcher) load(ctx context.Context) (nextRevision int64, err error)
 	)
 	opts := lw.buildLoadingOpts(limit, snapshotRevision)
 
+	if lw.beforeLoadFn != nil {
+		lw.beforeLoadFn()
+	}
 	if err := lw.preEventsFn([]*clientv3.Event{}); err != nil {
 		preErr = err
 		log.Error("run pre event failed in watch loop", zap.String("name", lw.name),
 			zap.String("key", lw.key), zap.Error(err))
 	}
 	defer func() {
-		if consistentLoad && lw.atomicLoadCallbacks &&
-			(preErr != nil || callbackErr != nil || !loadCompleted) {
+		complete := preErr == nil && callbackErr == nil && loadCompleted
+		if lw.afterLoadFn != nil {
+			lw.afterLoadFn(complete)
+		}
+		if consistentLoad && lw.atomicLoadCallbacks && !complete {
 			return
 		}
 		if postErr := lw.postEventsFn([]*clientv3.Event{}); postErr != nil {
@@ -1004,18 +1020,9 @@ func (lw *LoopWatcher) reconcileLoadedKeys(snapshotKeys map[string]struct{}, rev
 	if !lw.reconcileDeletedKeys {
 		return nil, nil
 	}
-	trackedKeys := lw.loadedKeys
-	if lw.additionalDeleteKeys != nil {
-		if keys := lw.additionalDeleteKeys(); len(keys) > 0 {
-			trackedKeys = maps.Clone(trackedKeys)
-			for _, key := range keys {
-				trackedKeys[key] = struct{}{}
-			}
-		}
-	}
 	var firstErr error
 	var reconciledDeletedKeys []string
-	for key := range trackedKeys {
+	for key := range lw.loadedKeys {
 		if _, ok := snapshotKeys[key]; ok {
 			continue
 		}
@@ -1094,6 +1101,13 @@ func (lw *LoopWatcher) SetLoadRetryTimes(times int) {
 	lw.loadRetryTimes = times
 }
 
+// SetRetryInitialLoad retries the normal full load with backoff until it
+// succeeds or the watcher stops. Call it before StartWatchLoop for consumers
+// that can run before the initial snapshot is available.
+func (lw *LoopWatcher) SetRetryInitialLoad() {
+	lw.retryInitialLoad = true
+}
+
 // SetLoadBatchSize sets the batch size when loading data from etcd.
 func (lw *LoopWatcher) SetLoadBatchSize(size int64) {
 	lw.loadBatchSize = size
@@ -1114,6 +1128,16 @@ func (lw *LoopWatcher) SetConsistentLoad() {
 // SetConsistentLoad.
 func (lw *LoopWatcher) SetAtomicLoadCallbacks() {
 	lw.atomicLoadCallbacks = true
+}
+
+// SetSnapshotCallbacks enables revision-consistent full loads, atomic load
+// callbacks, and reloading after compaction. The before callback runs before
+// each load; after reports whether the snapshot read and all item callbacks
+// completed. It must be called before StartWatchLoop.
+func (lw *LoopWatcher) SetSnapshotCallbacks(before func(), after func(complete bool)) {
+	lw.SetReloadOnCompaction()
+	lw.SetAtomicLoadCallbacks()
+	lw.beforeLoadFn, lw.afterLoadFn = before, after
 }
 
 // SetInitialLoadSuccessFn sets a callback that runs after the initial load succeeds.
@@ -1168,10 +1192,4 @@ func (lw *LoopWatcher) SetReconcileDeletedKeys() {
 	lw.reconcileDeletedKeys = true
 	lw.loadedKeys = make(map[string]struct{})
 	lw.reloadOnCompaction = true
-}
-
-// SetAdditionalDeleteKeys adds keys to full-snapshot deletion reconciliation.
-// Call it with SetReconcileDeletedKeys before starting the watch loop.
-func (lw *LoopWatcher) SetAdditionalDeleteKeys(keys func() []string) {
-	lw.additionalDeleteKeys = keys
 }

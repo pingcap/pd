@@ -45,6 +45,7 @@ func TestGCStateWatcherInitialLoadReportsRetiredGeneration(t *testing.T) {
 		}
 		return invoke(ctx, method, req, reply, cc, opts...)
 	})
+	m.cfg.GCStateCacheWarmupConcurrency = 1
 	stop := m.OnNodeBecomesLeader()
 	defer stop()
 	generation := m.activeGeneration.Load()
@@ -100,7 +101,7 @@ func TestGCStateWatcherCancellationDoesNotCancelWarmup(t *testing.T) {
 	defer unblock()
 
 	generation := m.activeGeneration.Load()
-	warmup := newGCStateWarmup(m, generation, nil)
+	warmup := newGCStateWarmup(m, generation, nil, 4)
 	warmup.onInitialSnapshot(nil)
 	const registered = "github.com/tikv/pd/pkg/gc/watchGCStatesRegistered"
 	require.NoError(t, failpoint.EnableCall(registered, func() {

@@ -125,13 +125,12 @@
 # metric-storage = ""
 ## There are some values supported: "auto", "none", or a specific address, default: "auto".
 # dashboard-address = "auto"
-## The following two settings take effect only on NextGen kernels.
-## Concurrent metadata scans per GC keyspace index load attempt (range: 1-16).
-## Online changes apply to the next full-load attempt, including retries.
-# gc-keyspace-index-load-concurrency = 4
-## Concurrent GC state reads per initial cache warmup campaign (range: 1-16).
-## Online changes apply to the next campaign, normally on the next leadership term.
-# gc-state-cache-warmup-concurrency = 4
+## NextGen only. A positive value independently limits concurrent metadata scans and
+## concurrent safe point reads during warmup (range: 0-16).
+## Zero disables the enabled-keyspace index and warmup. WatchGCStates then requires
+## skip_loading_initial = true and omits keyspace removal notifications.
+## Online changes apply on the next leadership term.
+# gc-state-cache-warmup-concurrency = 0
 
 [schedule]
 ## Controls the size limit of Region Merge.

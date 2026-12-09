@@ -608,8 +608,6 @@ func TestTryGetControllerDuringSnapshotReload(t *testing.T) {
 			if deleted {
 				re.Error(err)
 				re.False(ok, "a deleted group must not be resurrected by an older read")
-				_, retained := controller.requestSourceStates.Load("g")
-				re.False(retained, "an invalidated read must not leave request metrics state")
 			} else {
 				re.NoError(err)
 				re.True(ok)
@@ -933,13 +931,7 @@ func TestGetResourceGroupRuntimeState(t *testing.T) {
 					},
 				},
 			}
-			gc, err := newGroupCostController(
-				group,
-				DefaultRUConfig(),
-				make(chan notifyMsg),
-				make(chan *groupCostController),
-				newRequestSourceMetricsState(group.Name),
-			)
+			gc, err := newGroupCostController(group, DefaultRUConfig(), make(chan notifyMsg), make(chan *groupCostController))
 			re.NoError(err)
 
 			controller := &ResourceGroupsController{}
