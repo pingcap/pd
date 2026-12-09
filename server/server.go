@@ -84,6 +84,7 @@ import (
 	"github.com/tikv/pd/pkg/syncer"
 	"github.com/tikv/pd/pkg/systimemon"
 	"github.com/tikv/pd/pkg/tso"
+	"github.com/tikv/pd/pkg/tso/handoff"
 	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/grpcutil"
@@ -192,6 +193,7 @@ type Server struct {
 	basicCluster *core.BasicCluster
 	// for tso.
 	tsoAllocator *tso.Allocator
+	tsoHandoff   *tsoHandoffController
 	// for raft cluster
 	cluster *cluster.RaftCluster
 	// For async region heartbeat.
@@ -546,7 +548,19 @@ func (s *Server) startServer(ctx context.Context, migrationCutoff int64) error {
 	s.pdProtoFactory = &tsoutil.PDProtoFactory{}
 	tsoStorage := storage.NewStorageWithEtcdBackend(s.electionClient)
 	s.tsoMember = &embeddedTSOMember{Member: s.member}
-	s.tsoAllocator = tso.NewAllocator(s.ctx, constant.DefaultKeyspaceGroupID, s.tsoMember, tsoStorage, s)
+	s.tsoHandoff = newTSOHandoffController(s)
+	if err := s.tsoHandoff.observer.Refresh(ctx); err != nil {
+		return err
+	}
+	if s.tsoHandoff.observer.Enabled() && !s.IsKeyspaceGroupEnabled() {
+		return fmt.Errorf("active TSO handoff requires PD API mode")
+	}
+	if s.IsKeyspaceGroupEnabled() {
+		s.tsoAllocator = tso.NewAllocatorWithHandoff(s.ctx, constant.DefaultKeyspaceGroupID, s.tsoMember, tsoStorage, s,
+			s.tsoHandoff.store, s.tsoHandoff.observer, handoff.Embedded, strings.Split(s.cfg.AdvertiseClientUrls, ",")[0])
+	} else {
+		s.tsoAllocator = tso.NewAllocator(s.ctx, constant.DefaultKeyspaceGroupID, s.tsoMember, tsoStorage, s)
+	}
 	s.basicCluster = core.NewBasicCluster()
 	s.cluster = cluster.NewRaftCluster(ctx, s.GetMember(), s.GetBasicCluster(), s.GetStorage(), syncer.NewRegionSyncer(s), s.client, s.httpClient, s.tsoAllocator)
 	s.cluster.SetTSOReadyCallback(func(lease *election.Lease) {
@@ -556,6 +570,7 @@ func (s *Server) startServer(ctx context.Context, migrationCutoff int64) error {
 			s.tsoMember.endTerm()
 		}
 	})
+	s.cluster.SetTSOHandoffCheck(s.tsoHandoff.reconcile, &s.tsoHandoff.mu)
 	// This package's own heartbeat/bucket-report metrics can't be cleaned up from
 	// within RaftCluster's bury path without an import cycle, so RaftCluster invokes
 	// this callback instead.
@@ -774,6 +789,11 @@ func (s *Server) startServerLoop(ctx context.Context) {
 	go s.serverMetricsLoop()
 	go s.encryptionKeyManagerLoop()
 	if s.IsKeyspaceGroupEnabled() {
+		s.serverLoopWg.Add(1)
+		go func() {
+			defer s.serverLoopWg.Done()
+			s.tsoHandoff.observer.Run(s.serverLoopCtx)
+		}()
 		s.initTSOPrimaryWatcher()
 		s.initSchedulingPrimaryWatcher()
 		s.initResourceManagerPrimaryWatcher()
@@ -1324,6 +1344,9 @@ func (s *Server) GetMicroserviceConfig() *config.MicroserviceConfig {
 // SetMicroserviceConfig sets the microservice config information.
 func (s *Server) SetMicroserviceConfig(cfg config.MicroserviceConfig) error {
 	old := s.persistOptions.GetMicroserviceConfig()
+	if s.tsoHandoff != nil && s.tsoHandoff.observer.Enabled() && old.EnableTSODynamicSwitching != cfg.EnableTSODynamicSwitching {
+		return fmt.Errorf("TSO handoff is active; change provider through %s", handoff.PDPath)
+	}
 	s.persistOptions.SetMicroserviceConfig(&cfg)
 	if err := s.persistOptions.Persist(s.storage); err != nil {
 		s.persistOptions.SetMicroserviceConfig(old)
@@ -1782,6 +1805,10 @@ func (s *Server) GetRaftCluster() *cluster.RaftCluster {
 // IsServiceIndependent returns whether the service is independent.
 func (s *Server) IsServiceIndependent(name string) bool {
 	if s.isKeyspaceGroupEnabled && !s.IsClosed() {
+		if name == mcs.TSOServiceName && s.tsoHandoff != nil && s.tsoHandoff.observer.Enabled() {
+			state := s.tsoHandoff.observer.Snapshot()
+			return state == nil || state.Owner == handoff.Independent
+		}
 		if name == mcs.TSOServiceName && !s.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled() {
 			return true
 		}

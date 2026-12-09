@@ -55,6 +55,7 @@ func NewV2Handler(_ context.Context, svr *server.Server) (http.Handler, apiutil.
 	root := router.Group(apiV2Prefix)
 	// add ready check handler before Redirector to avoid redirecting it to the leader
 	handlers.RegisterReadyCheck(root)
+	root.GET("ms/tso/handoff", handlers.GetTSOHandoff)
 	root.Use(middlewares.Redirector())
 	handlers.RegisterKeyspace(root)
 	handlers.RegisterTSOKeyspaceGroup(root)

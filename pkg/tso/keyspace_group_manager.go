@@ -52,6 +52,7 @@ import (
 	"github.com/tikv/pd/pkg/slice"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
+	"github.com/tikv/pd/pkg/tso/handoff"
 	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
@@ -412,6 +413,9 @@ type KeyspaceGroupManager struct {
 	// "electionNamePrefix:keyspace-group-id"
 	electionNamePrefix string
 	storage            *endpoint.StorageEndpoint
+	handoffStore       *handoff.Store
+	handoffObserver    *handoff.Observer
+	handoffRouter      *handoff.Router
 	// cfg is the TSO config
 	cfg ServiceConfig
 
@@ -475,6 +479,9 @@ func NewKeyspaceGroupManager(
 	}
 	kgm.storage = endpoint.NewStorageEndpoint(
 		kv.NewEtcdKVBase(kgm.etcdClient), nil)
+	kgm.handoffStore = handoff.NewStore(etcdClient)
+	kgm.handoffObserver = handoff.NewObserver(kgm.handoffStore)
+	kgm.handoffRouter = handoff.NewRouter(kgm.handoffObserver)
 	kgm.compiledKGMembershipIDRegexp = keypath.GetCompiledKeyspaceGroupIDRegexp()
 	kgm.initialize()
 	return kgm
@@ -482,6 +489,14 @@ func NewKeyspaceGroupManager(
 
 // Initialize this KeyspaceGroupManager
 func (kgm *KeyspaceGroupManager) Initialize() error {
+	if err := kgm.handoffObserver.Refresh(kgm.ctx); err != nil {
+		return err
+	}
+	kgm.wg.Add(1)
+	go func() {
+		defer kgm.wg.Done()
+		kgm.handoffObserver.Run(kgm.ctx)
+	}()
 	if err := kgm.InitializeTSOServerWatchLoop(); err != nil {
 		log.Error("failed to initialize tso server watch loop", zap.Error(err))
 		kgm.Close() // Close the manager to clean up the allocated resources.
@@ -521,6 +536,16 @@ func (kgm *KeyspaceGroupManager) Close() {
 // GetServiceConfig returns the service config.
 func (kgm *KeyspaceGroupManager) GetServiceConfig() ServiceConfig {
 	return kgm.cfg
+}
+
+// HandoffObserver returns the local default-group allocation gate.
+func (kgm *KeyspaceGroupManager) HandoffObserver() *handoff.Observer {
+	return kgm.handoffObserver
+}
+
+// HandoffRouter retains old TSO RPC endpoints across a provider handoff.
+func (kgm *KeyspaceGroupManager) HandoffRouter() *handoff.Router {
+	return kgm.handoffRouter
 }
 
 // InitializeTSOServerWatchLoop initializes the watch loop monitoring the path for storing the
@@ -863,7 +888,8 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroup(group *endpoint.KeyspaceGro
 		})
 	}
 	// Initialize all kinds of maps.
-	allocator := NewAllocator(kgm.ctx, group.ID, participant, kgm.storage, kgm.cfg)
+	allocator := NewAllocatorWithHandoff(kgm.ctx, group.ID, participant, kgm.storage, kgm.cfg,
+		kgm.handoffStore, kgm.handoffObserver, handoff.Independent, kgm.cfg.GetAdvertiseListenAddr())
 	allocator.startPrimaryElectionLoop()
 	log.Info("created tso allocator",
 		zap.Uint32("keyspace-group-id", group.ID))

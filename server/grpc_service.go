@@ -42,6 +42,7 @@ import (
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/ratelimit"
 	"github.com/tikv/pd/pkg/storage/kv"
@@ -297,7 +298,12 @@ func (s *GrpcServer) GetMinTS(
 	}
 
 	var minTS *pdpb.Timestamp
-	if s.IsServiceIndependent(constant.TSOServiceName) {
+	if s.tsoHandoff != nil && s.tsoHandoff.observer.Enabled() {
+		forward := s.newHandoffStream(ctx)
+		defer forward.Close()
+		ts, generateErr := forward.Generate(1, keyspace.GetBootstrapKeyspaceID(), 0)
+		minTS, err = &ts, generateErr
+	} else if s.IsServiceIndependent(constant.TSOServiceName) {
 		minTS, err = s.GetMinTSFromTSOService()
 	} else {
 		var ts pdpb.Timestamp
@@ -504,6 +510,9 @@ func (s *GrpcServer) Tso(stream pdpb.PD_TsoServer) error {
 	if done != nil {
 		defer done()
 	}
+	if s.tsoHandoff != nil && s.tsoHandoff.observer.Enabled() {
+		return s.tsoWithHandoff(stream)
+	}
 	if s.IsServiceIndependent(constant.TSOServiceName) {
 		tsoForwardStreamCounter.Inc()
 		return s.forwardToTSOService(stream)
@@ -572,6 +581,9 @@ func (s *GrpcServer) Tso(stream pdpb.PD_TsoServer) error {
 		}
 
 		// TSO uses leader lease to determine validity. No need to check leader here.
+		if s.tsoHandoff != nil && s.tsoHandoff.observer.Enabled() {
+			return status.Error(codes.Unavailable, "TSO handoff activated; reconnect the stream")
+		}
 		if s.IsClosed() {
 			return errs.ErrNotStarted
 		}

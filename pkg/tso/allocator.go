@@ -36,6 +36,7 @@ import (
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/member"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/tso/handoff"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/logutil"
 )
@@ -66,6 +67,7 @@ type Allocator struct {
 	// so an UpdateTSO failure can only reset the state it started with.
 	timestampStateMu sync.Mutex
 	timestampStateID uint64
+	handoff          *allocatorHandoff
 
 	// observability
 	tsoAllocatorRoleGauge prometheus.Gauge
@@ -80,6 +82,17 @@ func NewAllocator(
 	storage endpoint.TSOStorage,
 	cfg Config,
 ) *Allocator {
+	return newAllocator(ctx, keyspaceGroupID, member, storage, cfg, nil)
+}
+
+func newAllocator(
+	ctx context.Context,
+	keyspaceGroupID uint32,
+	member member.Election,
+	storage endpoint.TSOStorage,
+	cfg Config,
+	safeHandoff *allocatorHandoff,
+) *Allocator {
 	ctx, cancel := context.WithCancel(ctx)
 	keyspaceGroupIDStr := strconv.FormatUint(uint64(keyspaceGroupID), 10)
 	a := &Allocator{
@@ -88,6 +101,7 @@ func NewAllocator(
 		cfg:             cfg,
 		keyspaceGroupID: keyspaceGroupID,
 		member:          member,
+		handoff:         safeHandoff,
 		timestampOracle: &timestampOracle{
 			keyspaceGroupID:        keyspaceGroupID,
 			member:                 member,
@@ -154,6 +168,16 @@ func (a *Allocator) Close() {
 
 // Initialize will initialize the created TSO allocator.
 func (a *Allocator) Initialize() error {
+	if a.handoff != nil {
+		a.handoff.mu.Lock()
+		if a.safeHandoffEnabled() {
+			a.handoff.mu.Unlock()
+			ctx, cancel := context.WithTimeout(a.ctx, a.timestampOracle.getStorageTimeout())
+			defer cancel()
+			return a.InitializeForHandoff(ctx)
+		}
+		defer a.handoff.mu.Unlock()
+	}
 	a.timestampStateMu.Lock()
 	defer a.timestampStateMu.Unlock()
 	// Refuse to initialize once the allocator starts to close. An Initialize that has passed
@@ -177,6 +201,13 @@ func (a *Allocator) IsInitialize() bool {
 
 // UpdateTSO is used to update the TSO in memory and the time window in etcd.
 func (a *Allocator) UpdateTSO() (err error) {
+	if a.handoff != nil {
+		a.handoff.mu.RLock()
+		defer a.handoff.mu.RUnlock()
+		if !a.canServeHandoff() {
+			return handoff.ErrPaused
+		}
+	}
 	var overflowed bool
 	for i := range maxUpdateTSORetryCount {
 		overflowed, err = a.timestampOracle.updateTimestamp(intervalUpdate)
@@ -200,6 +231,9 @@ func (a *Allocator) captureTimestampStateID() uint64 {
 }
 
 func (a *Allocator) handleTSOUpdateFailure(stateIDBeforeUpdate uint64, err error) {
+	if a.safeHandoffEnabled() && (errors.Is(err, handoff.ErrPaused) || errors.Is(err, handoff.ErrConflict)) {
+		return
+	}
 	a.timestampStateMu.Lock()
 	defer a.timestampStateMu.Unlock()
 
@@ -219,12 +253,26 @@ func (a *Allocator) handleTSOUpdateFailure(stateIDBeforeUpdate uint64, err error
 
 // SetTSO sets the physical part with given TSO.
 func (a *Allocator) SetTSO(tso uint64, ignoreSmaller, skipUpperBoundCheck bool) error {
+	if a.handoff != nil {
+		a.handoff.mu.RLock()
+		defer a.handoff.mu.RUnlock()
+		if !a.canServeHandoff() {
+			return handoff.ErrPaused
+		}
+	}
 	return a.timestampOracle.resetUserTimestamp(tso, ignoreSmaller, skipUpperBoundCheck)
 }
 
 // GenerateTSO is used to generate the given number of TSOs. Make sure you have initialized the TSO allocator before calling this method.
 func (a *Allocator) GenerateTSO(ctx context.Context, count uint32) (pdpb.Timestamp, error) {
 	defer trace.StartRegion(ctx, "Allocator.GenerateTSO").End()
+	if a.handoff != nil {
+		a.handoff.mu.RLock()
+		defer a.handoff.mu.RUnlock()
+		if !a.canServeHandoff() {
+			return pdpb.Timestamp{}, handoff.ErrPaused
+		}
+	}
 	// A closing allocator resets its timestamp before it resigns, so treat it as not serving
 	// once it starts to close, and let the clients look for the new primary.
 	if !a.isServing() || a.ctx.Err() != nil {
@@ -232,6 +280,9 @@ func (a *Allocator) GenerateTSO(ctx context.Context, count uint32) (pdpb.Timesta
 	}
 	failpoint.InjectCall("afterGenerateTSOServingCheck")
 	ts, err := a.timestampOracle.getTS(ctx, count)
+	if a.safeHandoffEnabled() && !a.canServeHandoff() {
+		return pdpb.Timestamp{}, handoff.ErrPaused
+	}
 	// The allocator may also start to close while generating the TSO.
 	if err != nil && a.ctx.Err() != nil {
 		return pdpb.Timestamp{}, a.notLeaderErr()
@@ -248,6 +299,11 @@ func (a *Allocator) notLeaderErr() error {
 
 // Reset is used to reset the TSO allocator, it will also reset the leadership if the `resetLeadership` flag is true.
 func (a *Allocator) Reset(resetLeadership bool) {
+	if a.handoff != nil {
+		a.handoff.mu.Lock()
+		defer a.handoff.mu.Unlock()
+		a.handoff.storage.SetToken(nil)
+	}
 	a.timestampStateMu.Lock()
 	defer a.timestampStateMu.Unlock()
 	a.resetAllocatorLocked(resetLeadership)
@@ -288,6 +344,14 @@ func (a *Allocator) primaryElectionLoop() {
 			log.Info("exit the tso primary election loop", a.logFields...)
 			return
 		default:
+		}
+		if a.safeHandoffEnabled() && !a.handoff.observer.Snapshot().CanInitialize(handoff.Independent) {
+			select {
+			case <-a.ctx.Done():
+				return
+			case <-time.After(100 * time.Millisecond):
+				continue
+			}
 		}
 		m := a.member.(*member.Participant)
 		primary, checkAgain := m.CheckPrimary()
@@ -345,6 +409,20 @@ func (a *Allocator) campaignPrimary(expectedPrimary string) {
 	if cmp := mcsutils.ExpectedPrimaryCmp(msParam, expectedPrimary); cmp != nil {
 		cmps = append(cmps, *cmp)
 	}
+	if a.handoff != nil {
+		current, err := a.handoff.store.Load(a.ctx)
+		if err != nil {
+			return
+		}
+		revision := int64(0)
+		if current != nil {
+			if !current.CanInitialize(handoff.Independent) {
+				return
+			}
+			revision = current.Revision
+		}
+		cmps = append(cmps, clientv3.Compare(clientv3.ModRevision(keypath.TSOHandoffPath()), "=", revision))
+	}
 	if err := m.CampaignWithCmps(a.ctx, lease, cmps...); err != nil {
 		if errors.Is(err, errs.ErrEtcdTxnConflict) {
 			log.Info("campaign tso primary meets error due to txn conflict, another tso server may campaign successfully",
@@ -393,6 +471,10 @@ func (a *Allocator) campaignPrimary(expectedPrimary string) {
 	// the lease, so nothing that can block may sit there.
 	log.Info("tso primary is ready to serve", a.logFields...)
 	a.member.PromoteSelf()
+	if err := a.PublishHandoffReady(ctx); err != nil {
+		log.Warn("failed to publish tso handoff readiness", append(a.logFields, errs.ZapError(err))...)
+		return
+	}
 
 	tsoLabel := fmt.Sprintf("TSO Service Group %d", a.keyspaceGroupID)
 	member.ServiceMemberGauge.WithLabelValues(tsoLabel).Set(1)
@@ -411,6 +493,29 @@ func (a *Allocator) campaignPrimary(expectedPrimary string) {
 	for {
 		select {
 		case <-primaryTicker.C:
+			if a.safeHandoffEnabled() {
+				current := a.handoff.observer.Snapshot()
+				if current.CanServe(handoff.Independent) && a.HandoffToken() == nil {
+					adoptCtx, adoptCancel := context.WithTimeout(ctx, a.timestampOracle.getStorageTimeout())
+					err := a.InitializeForHandoff(adoptCtx)
+					adoptCancel()
+					if err != nil {
+						return
+					}
+				}
+				if current != nil && current.Phase == handoff.Draining && current.Owner == handoff.Independent {
+					freezeCtx, freezeCancel := context.WithTimeout(ctx, a.timestampOracle.getStorageTimeout())
+					err := a.FreezeForHandoff(freezeCtx, current)
+					freezeCancel()
+					if err != nil {
+						log.Warn("failed to acknowledge frozen tso allocator", append(a.logFields, errs.ZapError(err))...)
+					}
+					return
+				}
+				if !a.canServeHandoff() {
+					return
+				}
+			}
 			// Step down once the leader lease is gone. This covers both lease
 			// expiration and a `{service}/primary/transfer` API call, which resigns
 			// this primary by revoking its leader lease.

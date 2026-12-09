@@ -85,6 +85,9 @@ func (s *GrpcServer) forwardToTSOService(stream pdpb.PD_TsoServer) error {
 		if err != nil {
 			return errors.WithStack(err)
 		}
+		if s.tsoHandoff != nil && s.tsoHandoff.observer.Enabled() {
+			return status.Error(codes.Unavailable, "TSO handoff activated; reconnect the stream")
+		}
 		if err := tsoutil.ValidateTSOCount(uint64(request.GetCount())); err != nil {
 			return errs.ErrUnknown(err)
 		}

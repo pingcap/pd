@@ -81,6 +81,8 @@ func (s *Service) RegisterRESTHandler(userDefineHandlers map[string]http.Handler
 func (s *Service) Tso(stream tsopb.TSO_TsoServer) error {
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
+	forward := s.newHandoffStream(ctx)
+	defer forward.Close()
 	for {
 		request, err := stream.Recv()
 		if err == io.EOF {
@@ -109,6 +111,23 @@ func (s *Service) Tso(stream tsopb.TSO_TsoServer) error {
 		keyspaceID := header.GetKeyspaceId()
 		keyspaceGroupID := header.GetKeyspaceGroupId()
 		count := request.GetCount()
+		if s.keyspaceGroupManager.HandoffObserver().Enabled() {
+			// Keep the existing keyspace lookup and assignment checks before
+			// routing. An old endpoint may have left this group's membership.
+			_, _, _, _, lookupErr := s.keyspaceGroupManager.FindGroupByKeyspaceID(ctx, keyspaceID)
+			if lookupErr != nil && !errs.ErrGetAllocator.Equal(lookupErr) {
+				return errs.ErrUnknown(lookupErr)
+			}
+			ts, err := forward.Generate(count, keyspaceID, keyspaceGroupID)
+			if err != nil {
+				return err
+			}
+			if err := stream.Send(&tsopb.TsoResponse{Header: wrapHeader(0), Timestamp: &ts, Count: count}); err != nil {
+				return err
+			}
+			tsoHandleDuration.WithLabelValues("0").Observe(time.Since(start).Seconds())
+			continue
+		}
 		ts, keyspaceGroupBelongTo, err := s.keyspaceGroupManager.HandleTSORequest(
 			ctx,
 			keyspaceID, keyspaceGroupID,
@@ -196,7 +215,7 @@ func (s *Service) FindGroupByKeyspaceID(
 // GetMinTS gets the minimum timestamp across all keyspace groups served by the TSO server
 // who receives and handles the request.
 func (s *Service) GetMinTS(
-	_ context.Context, request *tsopb.GetMinTSRequest,
+	ctx context.Context, request *tsopb.GetMinTSRequest,
 ) (*tsopb.GetMinTSResponse, error) {
 	if s.IsClosed() {
 		return nil, errs.ErrNotStarted
@@ -208,6 +227,17 @@ func (s *Service) GetMinTS(
 		}, nil
 	}
 
+	if s.keyspaceGroupManager.HandoffObserver().Enabled() {
+		forward := s.newHandoffStream(ctx)
+		defer forward.Close()
+		ts, err := forward.Generate(1, request.GetHeader().GetKeyspaceId(), respKeyspaceGroup)
+		if err != nil {
+			return nil, err
+		}
+		return &tsopb.GetMinTSResponse{
+			Header: wrapHeader(0), Timestamp: &ts, KeyspaceGroupsServing: 1, KeyspaceGroupsTotal: 1,
+		}, nil
+	}
 	minTS, kgAskedCount, kgTotalCount, err := s.keyspaceGroupManager.GetMinTS()
 	if err != nil {
 		return &tsopb.GetMinTSResponse{

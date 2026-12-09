@@ -206,6 +206,8 @@ type RaftCluster struct {
 	hbstreams                *hbstream.HeartbeatStreams
 	tsoAllocator             *tso.Allocator
 	onTSOReady               func(*election.Lease)
+	checkTSOHandoff          func() bool
+	tsoHandoffLock           sync.Locker
 
 	// heartbeatRunner is used to process the subtree update task asynchronously.
 	heartbeatRunner ratelimit.Runner
@@ -237,6 +239,13 @@ func (c *RaftCluster) SetOnStoreBuried(fn func(storeID string)) {
 // and nil before reset.
 func (c *RaftCluster) SetTSOReadyCallback(fn func(*election.Lease)) {
 	c.onTSOReady = fn
+}
+
+// SetTSOHandoffCheck installs the opt-in controller before cluster loops start.
+// The callback returns true when it owns TSO reconciliation.
+func (c *RaftCluster) SetTSOHandoffCheck(fn func() bool, lock sync.Locker) {
+	c.checkTSOHandoff = fn
+	c.tsoHandoffLock = lock
 }
 
 // Status saves some state information.
@@ -637,6 +646,13 @@ func (c *RaftCluster) checkSchedulingService() {
 
 // checkTSOService checks the TSO service.
 func (c *RaftCluster) checkTSOService() {
+	if c.tsoHandoffLock != nil {
+		c.tsoHandoffLock.Lock()
+		defer c.tsoHandoffLock.Unlock()
+	}
+	if c.checkTSOHandoff != nil && c.checkTSOHandoff() {
+		return
+	}
 	if c.isKeyspaceGroupEnabled {
 		if c.opt.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled() {
 			prev := c.tsoDynamicSwitchingState.Swap(tsoDynamicSwitchingStateEnabled)
