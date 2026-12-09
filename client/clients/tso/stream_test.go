@@ -16,6 +16,7 @@ package tso
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"math"
 	"testing"
@@ -36,6 +37,7 @@ import (
 
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/metrics"
+	"github.com/tikv/pd/client/pkg/utils/grpcutil"
 	"github.com/tikv/pd/client/pkg/utils/testutil"
 )
 
@@ -52,73 +54,29 @@ func (s *buildingTestStream) RecvMsg(any) error {
 }
 
 func TestTSOStreamBuild(t *testing.T) {
-	const timeout = time.Second
-	waitForContext := func(ctx context.Context, _ context.CancelFunc) error {
-		<-ctx.Done()
-		return status.FromContextError(ctx.Err()).Err()
-	}
-	cases := []struct {
-		name          string
-		build         func(context.Context, context.CancelFunc) error
-		parentTimeout time.Duration
-		wantCode      codes.Code
-	}{
-		{
-			name:     "success",
-			build:    func(context.Context, context.CancelFunc) error { return nil },
-			wantCode: codes.OK,
-		},
-		{
-			name: "rpc-error",
-			build: func(context.Context, context.CancelFunc) error {
-				return status.Error(codes.Unavailable, "connection unavailable")
-			},
-			wantCode: codes.Unavailable,
-		},
-		{
-			name:     "timeout",
-			build:    waitForContext,
-			wantCode: codes.DeadlineExceeded,
-		},
-		{
-			name: "success-at-timeout",
-			build: func(ctx context.Context, _ context.CancelFunc) error {
-				<-ctx.Done()
-				return nil
-			},
-			wantCode: codes.DeadlineExceeded,
-		},
-		{
-			name: "cancel",
-			build: func(ctx context.Context, cancel context.CancelFunc) error {
-				cancel()
-				return status.FromContextError(ctx.Err()).Err()
-			},
-			wantCode: codes.Canceled,
-		},
-		{
-			name:          "parent-deadline",
-			build:         waitForContext,
-			parentTimeout: timeout / 2,
-			wantCode:      codes.DeadlineExceeded,
-		},
-	}
-	for _, factory := range []struct {
-		name string
-		tsoStreamBuilderFactory
-	}{
-		{"pd", &PDStreamBuilderFactory{}},
-		{"mcs", &MSStreamBuilderFactory{}},
-	} {
-		for _, tc := range cases {
-			t.Run(factory.name+"/"+tc.name, func(t *testing.T) {
+	for _, factory := range []tsoStreamBuilderFactory{&PDStreamBuilderFactory{}, &MSStreamBuilderFactory{}} {
+		for _, tc := range []struct {
+			name string
+			code codes.Code
+		}{
+			{"success", codes.OK}, {"forwarded", codes.OK}, {"rpc-error", codes.Unavailable},
+			{"timeout", codes.DeadlineExceeded}, {"success-at-timeout", codes.DeadlineExceeded},
+			{"cancel", codes.Canceled}, {"parent-deadline", codes.DeadlineExceeded},
+		} {
+			t.Run(fmt.Sprintf("%T/%s", factory, tc.name), func(t *testing.T) {
 				var cancel context.CancelFunc
 				conn, err := grpc.NewClient(mockStreamURL, grpc.WithTransportCredentials(insecure.NewCredentials()),
-					grpc.WithStreamInterceptor(func(ctx context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn,
-						_ string, _ grpc.Streamer, _ ...grpc.CallOption,
-					) (grpc.ClientStream, error) {
-						if err := tc.build(ctx, cancel); err != nil {
-							return nil, err
+					grpc.WithStreamInterceptor(func(ctx context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn, _ string, _ grpc.Streamer, _ ...grpc.CallOption) (grpc.ClientStream, error) {
+						switch tc.name {
+						case "rpc-error":
+							return nil, status.Error(codes.Unavailable, "unavailable")
+						case "cancel":
+							cancel()
+						case "timeout", "success-at-timeout", "parent-deadline":
+							<-ctx.Done()
+						}
+						if ctx.Err() != nil && tc.name != "success-at-timeout" {
+							return nil, status.FromContextError(ctx.Err()).Err()
 						}
 						return &buildingTestStream{ctx: ctx}, nil
 					}))
@@ -126,25 +84,33 @@ func TestTSOStreamBuild(t *testing.T) {
 				t.Cleanup(func() { require.NoError(t, conn.Close()) })
 				synctest.Test(t, func(t *testing.T) {
 					ctx := t.Context()
-					if tc.parentTimeout > 0 {
-						var cancelParent context.CancelFunc
-						ctx, cancelParent = context.WithTimeout(ctx, tc.parentTimeout)
-						defer cancelParent()
+					if tc.name == "parent-deadline" {
+						var stop context.CancelFunc
+						ctx, stop = context.WithTimeout(ctx, time.Second/2)
+						defer stop()
 					}
 					ctx, cancel = context.WithCancel(ctx)
 					defer cancel()
-					stream, err := factory.makeBuilder(conn).build(ctx, cancel, timeout)
-					if tc.wantCode == codes.OK {
-						require.NoError(t, err)
-						require.NotNil(t, stream)
-						time.Sleep(2 * timeout)
-						require.NoError(t, ctx.Err(), "the build deadline must not cancel a serving stream")
-						cancel()
-						stream.WaitForClosed()
+					if tc.name == "forwarded" {
+						ctx = grpcutil.BuildForwardContext(ctx, "http://leader")
+					}
+					stream, err := factory.makeBuilder(conn).build(ctx, cancel, time.Second)
+					require.Equal(t, tc.code, status.Code(err))
+					if tc.code != codes.OK {
+						require.Nil(t, stream)
 						return
 					}
-					require.Equal(t, tc.wantCode, status.Code(err))
-					require.Nil(t, stream, "failed or expired builds must not publish a stream")
+					require.NotNil(t, stream)
+					if tc.name == "forwarded" {
+						require.False(t, stream.hasNewLeader("https://leader"))
+						require.True(t, stream.hasNewLeader("http://new-leader"))
+					} else {
+						require.Equal(t, mockStreamURL, stream.leaderURL)
+					}
+					time.Sleep(2 * time.Second)
+					require.NoError(t, ctx.Err(), "construction deadlines must not cancel published streams")
+					cancel()
+					stream.WaitForClosed()
 				})
 			})
 		}

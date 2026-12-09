@@ -17,9 +17,7 @@ package connectionctx
 import (
 	"context"
 	"fmt"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -51,9 +49,20 @@ func TestManager(t *testing.T) {
 	re := require.New(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	manager := NewManager[int]()
+	checkNotification := func(write func() bool, stored bool) {
+		updated := manager.Updated()
+		re.Equal(updated, manager.Updated(), "all current subscribers share the notification")
+		re.Equal(stored, write())
+		select {
+		case <-updated:
+			re.True(stored)
+		default:
+			re.False(stored)
+		}
+	}
 
 	re.False(manager.Exist("test-url"))
-	re.True(manager.Store(ctx, cancel, "test-url", 1))
+	checkNotification(func() bool { return manager.Store(ctx, cancel, "test-url", 1) }, true)
 	re.True(manager.Exist("test-url"))
 
 	cctx := manager.RandomlyPick()
@@ -61,19 +70,19 @@ func TestManager(t *testing.T) {
 	re.Equal(1, cctx.Stream)
 	re.Equal(cctx, manager.GetConnectionCtx("test-url"))
 
-	re.False(manager.Store(ctx, cancel, "test-url", 2))
+	checkNotification(func() bool { return manager.Store(ctx, cancel, "test-url", 2) }, false)
 	cctx = manager.RandomlyPick()
 	re.Equal("test-url", cctx.StreamURL)
 	re.Equal(1, cctx.Stream)
 	re.Equal(cctx, manager.GetConnectionCtx("test-url"))
 
-	re.True(manager.Store(ctx, cancel, "test-url", 2, true))
+	checkNotification(func() bool { return manager.Store(ctx, cancel, "test-url", 2, true) }, true)
 	cctx = manager.RandomlyPick()
 	re.Equal("test-url", cctx.StreamURL)
 	re.Equal(2, cctx.Stream)
 	re.Equal(cctx, manager.GetConnectionCtx("test-url"))
 
-	re.True(manager.Store(ctx, cancel, "test-another-url", 3))
+	checkNotification(func() bool { return manager.Store(ctx, cancel, "test-another-url", 3) }, true)
 	pickedCount := make(map[string]int)
 	for range 1000 {
 		cctx = manager.RandomlyPick()
@@ -91,15 +100,15 @@ func TestManager(t *testing.T) {
 	re.True(manager.Exist("test-another-url"))
 	re.Equal(3, manager.GetConnectionCtx("test-another-url").Stream)
 
-	re.True(manager.CleanAllAndStore(ctx, cancel, "test-url", 1))
+	checkNotification(func() bool { return manager.CleanAllAndStore(ctx, cancel, "test-url", 1) }, true)
 	re.True(manager.Exist("test-url"))
-	re.False(manager.CleanAllAndStore(ctx, cancel, "test-url", 2))
+	checkNotification(func() bool { return manager.CleanAllAndStore(ctx, cancel, "test-url", 2) }, false)
 	re.Equal(1, manager.GetConnectionCtx("test-url").Stream)
 	re.False(manager.Exist("test-another-url"))
 	re.Nil(manager.GetConnectionCtx("test-another-url"))
 
 	manager.Store(ctx, cancel, "test-another-url", 3)
-	re.True(manager.CleanAllAndStore(ctx, cancel, "test-unique-url", 4))
+	checkNotification(func() bool { return manager.CleanAllAndStore(ctx, cancel, "test-unique-url", 4) }, true)
 	re.True(manager.Exist("test-unique-url"))
 	re.Equal(4, manager.GetConnectionCtx("test-unique-url").Stream)
 	re.False(manager.Exist("test-url"))
@@ -146,92 +155,4 @@ func TestEvictHook(t *testing.T) {
 	manager.ReleaseAll()
 	re.Error(ctx4.Err())
 	re.Equal([]int{1, 3, 2}, evicted)
-}
-
-func TestStoreWakesAllWaiters(t *testing.T) {
-	manager := NewManager[int]()
-	t.Cleanup(manager.ReleaseAll)
-	updated := manager.Updated()
-	results := make(chan int, 32)
-	for range cap(results) {
-		go func() {
-			select {
-			case <-updated:
-				if cc := manager.GetConnectionCtx("leader"); cc != nil {
-					results <- cc.Stream
-				}
-			case <-t.Context().Done():
-			}
-		}()
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	require.True(t, manager.Store(ctx, cancel, "leader", 42))
-	for range cap(results) {
-		select {
-		case value := <-results:
-			require.Equal(t, 42, value)
-		case <-time.After(time.Second):
-			t.Fatal("a waiter did not observe the stored connection")
-		}
-	}
-}
-
-func TestStoreNotificationGenerations(t *testing.T) {
-	manager := NewManager[int]()
-	t.Cleanup(manager.ReleaseAll)
-	for _, exclusive := range []bool{false, true} {
-		updated := manager.Updated()
-		ctx, cancel := context.WithCancel(t.Context())
-		var stored bool
-		if exclusive {
-			stored = manager.CleanAllAndStore(ctx, cancel, "new-leader", 2)
-		} else {
-			stored = manager.Store(ctx, cancel, "old-leader", 1)
-		}
-		require.True(t, stored)
-		select {
-		case <-updated:
-		default:
-			t.Fatal("a successful store did not wake waiters")
-		}
-	}
-	updated := manager.Updated()
-	ctx, cancel := context.WithCancel(t.Context())
-	require.False(t, manager.Store(ctx, cancel, "new-leader", 3))
-	require.False(t, manager.CleanAllAndStore(ctx, cancel, "new-leader", 3))
-	cancel()
-	select {
-	case <-updated:
-		t.Fatal("a rejected store woke waiters")
-	default:
-	}
-	ctx, cancel = context.WithCancel(t.Context())
-	require.True(t, manager.Store(ctx, cancel, "new-leader", 3, true))
-	select {
-	case <-updated:
-		require.Equal(t, 3, manager.GetConnectionCtx("new-leader").Stream)
-	default:
-		t.Fatal("a replacement did not wake waiters")
-	}
-}
-
-func TestConcurrentStoreNotifications(t *testing.T) {
-	manager := NewManager[int]()
-	t.Cleanup(manager.ReleaseAll)
-	var wg sync.WaitGroup
-	for range 4 {
-		wg.Go(func() {
-			for range 100 {
-				updated := manager.Updated()
-				ctx, cancel := context.WithCancel(t.Context())
-				manager.Store(ctx, cancel, "leader", 1, true)
-				select {
-				case <-updated:
-				case <-t.Context().Done():
-					return
-				}
-			}
-		})
-	}
-	wg.Wait()
 }

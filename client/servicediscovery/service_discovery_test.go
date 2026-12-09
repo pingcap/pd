@@ -439,8 +439,14 @@ func TestGRPCDialOption(t *testing.T) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.TODO(), 500*time.Millisecond)
 	defer cancel()
-	cli := NewDefaultServiceDiscovery(ctx, cancel, nil, nil).(*serviceDiscovery)
-	defer cli.Close()
+	cli := &serviceDiscovery{
+		callbacks:         newServiceCallbacks(),
+		checkMembershipCh: make(chan struct{}, 1),
+		ctx:               ctx,
+		cancel:            cancel,
+		tlsCfg:            nil,
+		option:            opt.NewOption(),
+	}
 	cli.urls.Store([]string{"tmp://test.url:5255"})
 	cli.option.GRPCDialOptions = []grpc.DialOption{grpc.WithBlock()} //nolint:staticcheck
 	err := cli.updateMember()
@@ -482,35 +488,18 @@ func TestExecWithBackoffLimitsCalls(t *testing.T) {
 	}
 }
 
-func TestUpdateMemberNotifiesBeforeFollowerDial(t *testing.T) {
+func TestUpdateServiceClientNotifiesBeforeFollowerDial(t *testing.T) {
 	const leaderURL, oldURL, newURL = "http://leader", "http://old", "http://new"
 	leader := &pdpb.Member{MemberId: 1, ClientUrls: []string{leaderURL}}
-	oldFollower := &pdpb.Member{MemberId: 2, ClientUrls: []string{oldURL}}
-	newFollower := &pdpb.Member{MemberId: 3, ClientUrls: []string{newURL}}
-	var members atomic.Pointer[pdpb.GetMembersResponse]
-	members.Store(&pdpb.GetMembersResponse{
-		Header: &pdpb.ResponseHeader{ClusterId: 42}, Leader: leader,
-		Members: []*pdpb.Member{leader, oldFollower},
-	})
-	interceptor := grpc.WithUnaryInterceptor(func(_ context.Context, _ string, _, reply any,
-		_ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption,
-	) error {
-		*reply.(*pdpb.GetMembersResponse) = *members.Load()
-		return nil
-	})
+	follower := func(url string) *pdpb.Member { return &pdpb.Member{MemberId: 2, ClientUrls: []string{url}} }
 	ctx, cancel := context.WithCancel(t.Context())
 	cli := NewDefaultServiceDiscovery(ctx, cancel, []string{leaderURL}, nil).(*serviceDiscovery)
-	cli.clusterID = 42
 	t.Cleanup(func() { cancel(); cli.Close() })
-	cli.option.GRPCDialOptions = []grpc.DialOption{interceptor}
-	require.NoError(t, cli.updateMember())
-
-	observed := make(chan []string, 1)
+	require.NoError(t, cli.updateServiceClient([]*pdpb.Member{leader, follower(oldURL)}, leader))
+	observed, dialStarted := make(chan []string, 1), make(chan struct{})
 	cli.AddMembersChangedCallback(func() { observed <- cli.GetBackupURLs() })
-	dialStarted := make(chan struct{})
 	var once sync.Once
 	cli.option.GRPCDialOptions = []grpc.DialOption{
-		interceptor,
 		grpc.WithBlock(), //nolint:staticcheck // Exercise the supported blocking dial option.
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
 			once.Do(func() { close(dialStarted) })
@@ -518,19 +507,9 @@ func TestUpdateMemberNotifiesBeforeFollowerDial(t *testing.T) {
 			return nil, ctx.Err()
 		}),
 	}
-	members.Store(&pdpb.GetMembersResponse{
-		Header: &pdpb.ResponseHeader{ClusterId: 42}, Leader: leader,
-		Members: []*pdpb.Member{leader, newFollower},
-	})
 	done := make(chan struct{})
-	go func() {
-		_ = cli.updateMember()
-		close(done)
-	}()
-	defer func() {
-		cli.cancel()
-		<-done
-	}()
+	go func() { _ = cli.updateServiceClient([]*pdpb.Member{leader, follower(newURL)}, leader); close(done) }()
+	defer func() { cancel(); <-done }()
 	select {
 	case <-dialStarted:
 	case <-time.After(time.Second):
@@ -540,6 +519,6 @@ func TestUpdateMemberNotifiesBeforeFollowerDial(t *testing.T) {
 	case backups := <-observed:
 		require.ElementsMatch(t, []string{newURL}, backups)
 	default:
-		t.Fatal("membership notification must publish the new snapshot before follower dial")
+		t.Fatal("publish membership and notify before dialing a new follower")
 	}
 }

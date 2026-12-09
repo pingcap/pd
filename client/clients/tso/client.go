@@ -85,9 +85,9 @@ type Cli struct {
 	tsoStreamBuilderFactory
 	// leaderURL is the URL of the TSO leader.
 	leaderURL atomic.Value
-	// topologyMu protects change notifications used by unpublished stream setup.
-	topologyMu       sync.Mutex
-	leaderChangedCh  chan struct{}
+	// leaderSwitchedMu protects change notifications used by unpublished stream setup.
+	leaderSwitchedMu sync.Mutex
+	leaderSwitchedCh chan struct{}
 	membersChangedCh chan struct{}
 	conCtxMgr        *cctx.Manager[*tsoStream]
 	updateConCtxsCh  chan struct{}
@@ -110,7 +110,7 @@ func NewClient(
 		option:                  option,
 		svcDiscovery:            svcDiscovery,
 		tsoStreamBuilderFactory: factory,
-		leaderChangedCh:         make(chan struct{}),
+		leaderSwitchedCh:        make(chan struct{}),
 		membersChangedCh:        make(chan struct{}),
 		conCtxMgr:               newConnectionCtxManager(),
 		updateConCtxsCh:         make(chan struct{}, 1),
@@ -177,7 +177,7 @@ func (c *Cli) IsClosed() bool {
 	return c.ctx.Err() != nil
 }
 
-// scheduleUpdateTSOConnectionCtxs schedules background connection recovery.
+// scheduleUpdateTSOConnectionCtxs schedules the update of the TSO connection contexts.
 func (c *Cli) scheduleUpdateTSOConnectionCtxs() {
 	select {
 	case c.updateConCtxsCh <- struct{}{}:
@@ -207,7 +207,7 @@ func (c *Cli) getLeaderURL() string {
 	return url.(string)
 }
 
-// getTSOLeaderClientConn returns the gRPC client connection for the selected TSO leader URL.
+// getTSOLeaderClientConn returns the TSO leader gRPC client connection.
 func (c *Cli) getTSOLeaderClientConn(ctx context.Context, url string) *grpc.ClientConn {
 	if len(url) == 0 {
 		log.Fatal("[tso] the tso leader should exist")
@@ -232,7 +232,7 @@ func newConnectionCtxManager() *cctx.Manager[*tsoStream] {
 
 func (c *Cli) updateTSOLeaderURL(url string) error {
 	c.leaderURL.Store(url)
-	c.notifyRecoveryChanged()
+	c.notifyLeaderSwitched()
 	log.Info("[tso] switch the tso leader serving url", zap.String("new-url", url))
 	// Try to create the TSO dispatcher if it is not created yet.
 	c.tryCreateTSODispatcher()
@@ -243,29 +243,29 @@ func (c *Cli) updateTSOLeaderURL(url string) error {
 
 // updateTSOMembers notifies setup after discovery publishes the new membership.
 func (c *Cli) updateTSOMembers() {
-	c.topologyMu.Lock()
+	c.leaderSwitchedMu.Lock()
 	close(c.membersChangedCh)
 	c.membersChangedCh = make(chan struct{})
-	c.topologyMu.Unlock()
+	c.leaderSwitchedMu.Unlock()
 	c.scheduleUpdateTSOConnectionCtxs()
 }
 
-func (c *Cli) notifyRecoveryChanged() {
-	c.topologyMu.Lock()
-	close(c.leaderChangedCh)
-	c.leaderChangedCh = make(chan struct{})
-	c.topologyMu.Unlock()
+func (c *Cli) notifyLeaderSwitched() {
+	c.leaderSwitchedMu.Lock()
+	close(c.leaderSwitchedCh)
+	c.leaderSwitchedCh = make(chan struct{})
+	c.leaderSwitchedMu.Unlock()
 }
 
-func (c *Cli) recoveryChanged() <-chan struct{} {
-	c.topologyMu.Lock()
-	defer c.topologyMu.Unlock()
-	return c.leaderChangedCh
+func (c *Cli) leaderSwitched() <-chan struct{} {
+	c.leaderSwitchedMu.Lock()
+	defer c.leaderSwitchedMu.Unlock()
+	return c.leaderSwitchedCh
 }
 
 func (c *Cli) memberChanges() <-chan struct{} {
-	c.topologyMu.Lock()
-	defer c.topologyMu.Unlock()
+	c.leaderSwitchedMu.Lock()
+	defer c.leaderSwitchedMu.Unlock()
 	return c.membersChangedCh
 }
 
@@ -285,7 +285,7 @@ func (c *Cli) watchStreamSetup(ctx context.Context, cancel context.CancelFunc, c
 	go func() {
 		defer close(done)
 		for {
-			changed, members, updated := c.recoveryChanged(), c.memberChanges(), c.conCtxMgr.Updated()
+			changed, members, updated := c.leaderSwitched(), c.memberChanges(), c.conCtxMgr.Updated()
 			if !current() || ready() {
 				cancel()
 				return
@@ -350,7 +350,7 @@ func (c *Cli) connectionCtxsUpdater() {
 			return
 		case <-c.option.EnableTSOFollowerProxyCh:
 			// Wake retry waits and cancel only unpublished work for the old mode.
-			c.notifyRecoveryChanged()
+			c.notifyLeaderSwitched()
 			updatePending = true
 			enableTSOFollowerProxy := c.option.GetEnableTSOFollowerProxy()
 			log.Info("[tso] tso follower proxy status changed",
@@ -423,7 +423,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context, usePublished bool) error {
 }
 
 func (c *Cli) tryConnectToLeader(ctx context.Context, usePublished bool) error {
-	changed := c.recoveryChanged()
+	changed := c.leaderSwitched()
 	url := c.getLeaderURL()
 	current := func() bool { return c.isCurrentTSOTarget(changed, false) }
 	ready := func() bool { return c.conCtxMgr.Exist(url) || usePublished && c.conCtxMgr.Size() > 0 }
@@ -618,7 +618,7 @@ func (c *Cli) tryConnectToTSOWithProxy(ctx context.Context, usePublished bool) (
 	if len(forwardedHost) == 0 {
 		return errors.Errorf("cannot find the tso leader")
 	}
-	changed, members := c.recoveryChanged(), c.memberChanges()
+	changed, members := c.leaderSwitched(), c.memberChanges()
 	current := func() bool {
 		select {
 		case <-members:

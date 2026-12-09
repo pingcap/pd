@@ -57,7 +57,7 @@ type tsoServiceProvider interface {
 	getOption() *opt.Option
 	getServiceDiscovery() sd.ServiceDiscovery
 	getConnectionCtxMgr() *cctx.Manager[*tsoStream]
-	updateConnectionCtxs(context.Context) bool
+	updateConnectionCtxs(ctx context.Context) bool
 }
 
 const dispatcherCheckRPCConcurrencyInterval = time.Second * 5
@@ -253,13 +253,9 @@ tsoBatchLoop:
 			}
 			// Check stream and retry if necessary.
 			if stream == nil {
-				failpoint.InjectCall("beforeSubscribeTSOStreamUpdates")
-				// Subscribe before checking again: the background updater may publish a
-				// stream between the first lookup and this subscription.
+				// Foreground recovery rechecks availability. Subscribe first so a
+				// background publication during or after that attempt wakes this wait.
 				updated := conCtxMgr.Updated()
-				if conCtxMgr.Size() > 0 {
-					continue streamChoosingLoop
-				}
 				log.Info("[tso] tso stream is not ready")
 				if provider.updateConnectionCtxs(ctx) {
 					continue streamChoosingLoop

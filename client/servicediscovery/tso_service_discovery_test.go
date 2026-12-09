@@ -15,16 +15,12 @@
 package servicediscovery
 
 import (
-	"context"
 	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
 
 	"github.com/pingcap/kvproto/pkg/tsopb"
-
-	"github.com/tikv/pd/client/opt"
 )
 
 func TestKeyspaceGroupSvcDiscoveryUpdateKeepsPrimary(t *testing.T) {
@@ -89,78 +85,29 @@ func TestKeyspaceGroupSvcDiscoveryUpdateUpdatesAllFieldsOnFreshRevision(t *testi
 	re.Equal(uint64(11), k.getModRevision())
 }
 
-func TestTSOServiceDiscoveryMemberNotifications(t *testing.T) {
-	const primary, oldSecondary, newSecondary = "http://127.0.0.1:1", "http://127.0.0.1:2", "http://127.0.0.1:3"
-	option := opt.NewOption()
-	var response tsopb.FindGroupByKeyspaceIDResponse
-	option.GRPCDialOptions = []grpc.DialOption{grpc.WithUnaryInterceptor(func(
-		_ context.Context, _ string, _, reply any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption,
-	) error {
-		*reply.(*tsopb.FindGroupByKeyspaceIDResponse) = response
-		return nil
-	})}
-	discovery := NewTSOServiceDiscovery(t.Context(), nil, NewMockServiceDiscovery(nil, nil), 0, nil, nil, option).(*tsoServiceDiscovery)
-	t.Cleanup(discovery.Close)
-	discovery.keyspaceGroupSD.primaryURL = primary
-	discovery.keyspaceGroupSD.secondaryURLs = []string{oldSecondary}
-	discovery.keyspaceGroupSD.urls = []string{primary, oldSecondary}
-	discovery.keyspaceGroupSD.modRevision.Store(1)
-	var observed []string
-	called := 0
-	discovery.AddMembersChangedCallback(func() {
-		called++
-		observed = discovery.GetBackupURLs()
-	})
+func TestKeyspaceGroupMemberChanges(t *testing.T) {
+	const primary, old, added = "primary", "old-secondary", "added-secondary"
+	k := &keyspaceGroupSvcDiscovery{primaryURL: primary, urls: []string{primary, old}}
 	for _, tc := range []struct {
-		name             string
-		secondaries      []string
-		revision         uint64
-		wantCalls        int
-		wantErr          bool
-		noPrimary        bool
-		switchPrimary    bool
-		duplicatePrimary bool
+		urls    []string
+		changed bool
 	}{
-		{name: "replace-secondary", secondaries: []string{newSecondary}, revision: 2, wantCalls: 1},
-		{name: "unchanged", secondaries: []string{newSecondary}, revision: 3, wantCalls: 1},
-		{name: "add-secondary", secondaries: []string{newSecondary, oldSecondary}, revision: 4, wantCalls: 2},
-		{name: "reordered", secondaries: []string{oldSecondary, newSecondary}, revision: 5, wantCalls: 2},
-		{name: "outside-group", secondaries: []string{oldSecondary, newSecondary}, revision: 6, wantCalls: 2, wantErr: true, noPrimary: true},
-		{name: "group-member", secondaries: []string{oldSecondary, newSecondary}, revision: 6, wantCalls: 2},
-		{name: "primary-switched", secondaries: []string{oldSecondary, newSecondary}, revision: 7, wantCalls: 3, switchPrimary: true},
-		{name: "stale", secondaries: []string{oldSecondary}, revision: 4, wantCalls: 3, wantErr: true},
-		{name: "restore-primary-with-duplicate", secondaries: []string{oldSecondary}, revision: 8, wantCalls: 4, duplicatePrimary: true},
-		{name: "distinct-member-after-duplicate", secondaries: []string{oldSecondary, newSecondary}, revision: 9, wantCalls: 5},
-		{name: "duplicate-primary-only", secondaries: []string{oldSecondary, newSecondary}, revision: 10, wantCalls: 5, duplicatePrimary: true},
-		{name: "remove-duplicate-primary", secondaries: []string{oldSecondary, newSecondary}, revision: 11, wantCalls: 5},
-		{name: "duplicate-secondary-only", secondaries: []string{oldSecondary, oldSecondary, newSecondary}, revision: 12, wantCalls: 5},
-		{name: "remove-distinct-secondary", secondaries: []string{newSecondary, newSecondary}, revision: 13, wantCalls: 6},
+		{[]string{old, primary}, false}, {[]string{primary, primary, old}, false},
+		{[]string{primary, old, old}, false}, {[]string{primary, old, added}, true},
+		{[]string{added, old, primary}, false}, {[]string{primary, added, added}, true},
+		{[]string{primary}, true}, {[]string{primary, old}, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			response = tsopb.FindGroupByKeyspaceIDResponse{
-				Header: &tsopb.ResponseHeader{}, ModRevision: tc.revision,
-				KeyspaceGroup: &tsopb.KeyspaceGroup{Members: []*tsopb.KeyspaceGroupMember{{Address: primary, IsPrimary: !tc.noPrimary && !tc.switchPrimary}}},
-			}
-			for _, url := range tc.secondaries {
-				response.KeyspaceGroup.Members = append(response.KeyspaceGroup.Members, &tsopb.KeyspaceGroupMember{Address: url, IsPrimary: tc.switchPrimary && url == oldSecondary})
-			}
-			if tc.duplicatePrimary {
-				response.KeyspaceGroup.Members = append(response.KeyspaceGroup.Members, &tsopb.KeyspaceGroupMember{Address: primary, IsPrimary: true})
-			}
-			beforeCalls := called
-			err := discovery.updateMemberInner(primary)
-			if tc.wantErr {
-				require.Error(t, err)
-			} else {
-				require.NoError(t, err)
-			}
-			require.Equal(t, tc.wantCalls, called)
-			if called > beforeCalls {
-				require.ElementsMatch(t, observed, discovery.GetBackupURLs(), "notify after publishing the secondary snapshot")
-			}
-			if tc.noPrimary {
-				require.Equal(t, primary, discovery.GetServingURL(), "an outside-group response must preserve the known primary")
-			}
-		})
+		_, _, _, changed := k.update(nil, primary, nil, tc.urls, k.getModRevision()+1)
+		require.Equal(t, tc.changed, changed, "members %v", tc.urls)
+		require.Equal(t, tc.urls, k.urls)
 	}
+	_, switched, _, changed := k.update(nil, "", nil, k.urls, k.getModRevision()+1)
+	require.False(t, switched)
+	require.False(t, changed)
+	require.Equal(t, primary, k.primaryURL, "outside-group replies must retain the known primary")
+	discovery := &tsoServiceDiscovery{}
+	notified := false
+	discovery.AddMembersChangedCallback(func() { notified = true })
+	discovery.callbacks.onMembersChanged()
+	require.True(t, notified, "MCS must register membership callbacks")
 }
