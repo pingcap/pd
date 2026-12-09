@@ -15,760 +15,555 @@
 package main
 
 import (
-	"container/heap"
 	"context"
-	"crypto/tls"
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
-	"sync"
-	"sync/atomic"
+	"strings"
 	"syscall"
 	"time"
 
-	"github.com/gin-contrib/cors"
-	"github.com/gin-contrib/gzip"
 	"github.com/gin-contrib/pprof"
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spf13/pflag"
-	"go.etcd.io/etcd/pkg/v3/report"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
-	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/log"
 
 	pdHttp "github.com/tikv/pd/client/http"
 	"github.com/tikv/pd/client/pkg/utils/grpcutil"
-	"github.com/tikv/pd/client/pkg/utils/tlsutil"
 	mcsutils "github.com/tikv/pd/pkg/mcs/utils"
 	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/tsoutil"
 	"github.com/tikv/pd/tools/pd-heartbeat-bench/config"
 	"github.com/tikv/pd/tools/pd-heartbeat-bench/metrics"
-	"github.com/tikv/pd/tools/utils"
 )
 
-const (
-	regionReportInterval              = 60 // 60s
-	storeReportInterval               = 10 // 10s
-	storeHeartbeatsPerRegionHeartbeat = regionReportInterval / storeReportInterval
-	// Match TiKV's hot-peer thresholds and per-dimension report capacity.
-	hotPeerByteReportThreshold  uint64 = 8 * 1024 * storeReportInterval
-	hotPeerKeyReportThreshold   uint64 = 128 * storeReportInterval
-	hotPeerQueryReportThreshold uint64 = 128 * storeReportInterval
-	hotPeerReportCapacity              = 1000
-	hotPeerReportMetricCount           = 3
-	storeRequestTimeout                = 5 * time.Second
-)
-
-var clusterID uint64
-
-func newClient(ctx context.Context, cfg *config.Config) (pdpb.PDClient, error) {
-	tlsConfig, err := cfg.Security.ToClientTLSConfig()
-	if err != nil {
-		return nil, err
-	}
-	cc, err := grpcutil.GetClientConn(ctx, cfg.PDAddr, tlsConfig)
-	if err != nil {
-		return nil, err
-	}
-	return pdpb.NewPDClient(cc), nil
-}
-
-func initClusterID(ctx context.Context, cli pdpb.PDClient) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			cctx, cancel := context.WithCancel(ctx)
-			res, err := cli.GetMembers(cctx, &pdpb.GetMembersRequest{})
-			cancel()
-			if err != nil {
-				continue
-			}
-			if res.GetHeader().GetError() != nil {
-				continue
-			}
-			clusterID = res.GetHeader().GetClusterId()
-			log.Info("init cluster ID successfully", zap.Uint64("cluster-id", clusterID))
-			return
-		}
-	}
-}
-
-func header() *pdpb.RequestHeader {
-	return &pdpb.RequestHeader{
-		ClusterId: clusterID,
-	}
-}
-
-func bootstrap(ctx context.Context, cli pdpb.PDClient) {
-	cctx, cancel := context.WithCancel(ctx)
-	isBootstrapped, err := cli.IsBootstrapped(cctx, &pdpb.IsBootstrappedRequest{Header: header()})
-	cancel()
-	if err != nil {
-		log.Fatal("check if cluster has already bootstrapped failed", zap.Error(err))
-	}
-	if isBootstrapped.GetBootstrapped() {
-		log.Info("already bootstrapped")
-		return
-	}
-
-	store := &metapb.Store{
-		Id:      1,
-		Address: "mock://tikv-1:1",
-		Version: "9.0.0-alpha.1",
-	}
-	region := &metapb.Region{
-		Id:          1,
-		Peers:       []*metapb.Peer{{StoreId: 1, Id: 1}},
-		RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
-	}
-	req := &pdpb.BootstrapRequest{
-		Header: header(),
-		Store:  store,
-		Region: region,
-	}
-	cctx, cancel = context.WithCancel(ctx)
-	resp, err := cli.Bootstrap(cctx, req)
-	cancel()
-	if err != nil {
-		log.Fatal("failed to bootstrap the cluster", zap.Error(err))
-	}
-	if resp.GetHeader().GetError() != nil {
-		log.Fatal("failed to bootstrap the cluster", zap.String("err", resp.GetHeader().GetError().String()))
-	}
-	log.Info("bootstrapped")
-}
-
-func putStores(ctx context.Context, cfg *config.Config, cli pdpb.PDClient) {
-	for i := uint64(1); i <= uint64(cfg.StoreCount); i++ {
-		store := &metapb.Store{
-			Id:      i,
-			Address: fmt.Sprintf("mock://tikv-%d:%d", i, i),
-			Version: "9.0.0-alpha.1",
-		}
-		cctx, cancel := context.WithCancel(ctx)
-		resp, err := cli.PutStore(cctx, &pdpb.PutStoreRequest{Header: header(), Store: store})
-		cancel()
-		if err != nil {
-			log.Fatal("failed to put store", zap.Uint64("store-id", i), zap.Error(err))
-		}
-		if resp.GetHeader().GetError() != nil {
-			log.Fatal("failed to put store", zap.Uint64("store-id", i), zap.String("err", resp.GetHeader().GetError().String()))
-		}
-	}
-}
-
-func createHeartbeatStream(
-	ctx context.Context,
-	cfg *config.Config,
-	storeID uint64,
-	streamErrCh chan<- error,
-) (pdpb.PDClient, pdpb.PD_RegionHeartbeatClient) {
-	cli, err := newClient(ctx, cfg)
-	if err != nil {
-		log.Fatal("create client error", zap.Error(err))
-	}
-	stream, err := cli.RegionHeartbeat(ctx)
-	if err != nil {
-		log.Fatal("create stream error", zap.Error(err))
-	}
-
-	go func() {
-		for {
-			resp, err := stream.Recv()
-			if err != nil {
-				select {
-				case streamErrCh <- errors.Annotatef(err, "store %d region heartbeat stream failed", storeID):
-				case <-ctx.Done():
-				}
-				return
-			}
-			if resp.GetHeader().GetError() != nil {
-				log.Error("region heartbeat response error",
-					zap.Uint64("store-id", storeID),
-					zap.String("error", resp.GetHeader().GetError().String()))
-			}
-		}
-	}()
-	return cli, stream
-}
-
-// Stores contains store stats with lock.
-type Stores struct {
-	stat                      []atomic.Value
-	lastHeartbeat             []atomic.Uint64
-	capacity                  uint64
-	heartbeatFailureMu        sync.Mutex
-	failedStoreHeartbeatCount uint64
-	lastFailedStoreID         uint64
-	lastStoreHeartbeatError   string
-}
-
-func newStores(storeCount int, capacity uint64) *Stores {
-	stores := &Stores{
-		stat:          make([]atomic.Value, storeCount+1),
-		lastHeartbeat: make([]atomic.Uint64, storeCount+1),
-		capacity:      capacity,
-	}
-	now := uint64(time.Now().Unix())
-	for storeID := 1; storeID <= storeCount; storeID++ {
-		stores.lastHeartbeat[storeID].Store(now)
-	}
-	return stores
-}
-
-func (s *Stores) heartbeat(ctx context.Context, cli pdpb.PDClient, storeID uint64) {
-	template := s.stat[storeID].Load()
-	if template == nil {
-		log.Error("store heartbeat stats are not initialized", zap.Uint64("store-id", storeID))
-		return
-	}
-	stats := *template.(*pdpb.StoreStats)
-	now := uint64(time.Now().Unix())
-	stats.Interval = &pdpb.TimeInterval{
-		StartTimestamp: s.lastHeartbeat[storeID].Swap(now),
-		EndTimestamp:   now,
-	}
-	cctx, cancel := context.WithTimeout(ctx, storeRequestTimeout)
-	defer cancel()
-	resp, err := cli.StoreHeartbeat(cctx, &pdpb.StoreHeartbeatRequest{Header: header(), Stats: &stats})
-	if err == nil && resp.GetHeader().GetError() != nil {
-		err = errors.New(resp.GetHeader().GetError().String())
-	}
-	if err != nil {
-		s.heartbeatFailureMu.Lock()
-		s.failedStoreHeartbeatCount++
-		s.lastFailedStoreID = storeID
-		s.lastStoreHeartbeatError = err.Error()
-		s.heartbeatFailureMu.Unlock()
-	}
-}
-
-func (s *Stores) takeStoreHeartbeatFailures() (count, storeID uint64, err string) {
-	s.heartbeatFailureMu.Lock()
-	defer s.heartbeatFailureMu.Unlock()
-	count = s.failedStoreHeartbeatCount
-	s.failedStoreHeartbeatCount = 0
-	return count, s.lastFailedStoreID, s.lastStoreHeartbeatError
-}
-
-func (s *Stores) reportStoreHeartbeatFailures(ctx context.Context, heartbeatWorkers *sync.WaitGroup) {
-	reportTicker := time.NewTicker(time.Duration(storeReportInterval) * time.Second)
-	defer reportTicker.Stop()
-	report := func() {
-		count, storeID, err := s.takeStoreHeartbeatFailures()
-		if count == 0 {
-			return
-		}
-		log.Error("store heartbeats failed",
-			zap.Uint64("count", count),
-			zap.Uint64("last-store-id", storeID),
-			zap.String("last-error", err))
-	}
-	for {
-		select {
-		case <-reportTicker.C:
-			report()
-		case <-ctx.Done():
-			heartbeatWorkers.Wait()
-			report()
-			return
-		}
-	}
-}
-
-func (s *Stores) update(rs *utils.Regions) {
-	stats := make([]*pdpb.StoreStats, len(s.stat))
-	for i := 1; i < len(stats); i++ {
-		stats[i] = &pdpb.StoreStats{
-			StoreId:    uint64(i),
-			Capacity:   s.capacity,
-			Available:  s.capacity,
-			QueryStats: &pdpb.QueryStats{},
-			PeerStats:  make([]*pdpb.PeerStat, 0),
-		}
-	}
-	// Silent Regions still occupy space and count toward the store's complete
-	// Region inventory.
-	for _, region := range rs.Regions {
-		for _, peer := range region.Region.Peers {
-			store := stats[peer.StoreId]
-			store.UsedSize += region.ApproximateSize
-			store.RegionCount += 1
-		}
-	}
-	for i := 1; i < len(stats); i++ {
-		stats[i].Available = s.capacity - min(s.capacity, stats[i].UsedSize)
-	}
-
-	// Region heartbeat flow values cover a 60-second interval. StoreHeartbeat
-	// reports every 10 seconds, so report one sixth on each tick. Only awake
-	// Regions contribute flow; a silent Region has no new activity by definition.
-	for _, region := range rs.ReportedRegions() {
-		store := stats[region.Leader.StoreId]
-		if hasRegionFlow(region) {
-			store.BytesWritten += region.BytesWritten
-			store.BytesRead += region.BytesRead
-			store.KeysWritten += region.KeysWritten
-			store.KeysRead += region.KeysRead
-			store.QueryStats.Get += region.QueryStats.Get
-			store.QueryStats.Put += region.QueryStats.Put
-			peerStat := &pdpb.PeerStat{
-				RegionId:     region.Region.Id,
-				ReadKeys:     region.KeysRead / storeHeartbeatsPerRegionHeartbeat,
-				ReadBytes:    region.BytesRead / storeHeartbeatsPerRegionHeartbeat,
-				WrittenKeys:  region.KeysWritten / storeHeartbeatsPerRegionHeartbeat,
-				WrittenBytes: region.BytesWritten / storeHeartbeatsPerRegionHeartbeat,
-				QueryStats: &pdpb.QueryStats{
-					Get: region.QueryStats.Get / storeHeartbeatsPerRegionHeartbeat,
-					Put: region.QueryStats.Put / storeHeartbeatsPerRegionHeartbeat,
-				},
-			}
-			if shouldReportReadPeerStat(peerStat) {
-				store.PeerStats = append(store.PeerStats, peerStat)
-			}
-		}
-	}
-	for i := 1; i < len(stats); i++ {
-		// Convert only after aggregation so small per-Region counts contribute.
-		stats[i].BytesWritten /= storeHeartbeatsPerRegionHeartbeat
-		stats[i].BytesRead /= storeHeartbeatsPerRegionHeartbeat
-		stats[i].KeysWritten /= storeHeartbeatsPerRegionHeartbeat
-		stats[i].KeysRead /= storeHeartbeatsPerRegionHeartbeat
-		stats[i].QueryStats.Get /= storeHeartbeatsPerRegionHeartbeat
-		stats[i].QueryStats.Put /= storeHeartbeatsPerRegionHeartbeat
-		stats[i].PeerStats = selectHotPeerStats(stats[i].PeerStats)
-		s.stat[i].Store(stats[i])
-	}
-}
-
-func shouldReportReadPeerStat(peerStat *pdpb.PeerStat) bool {
-	return peerStat.GetReadBytes() >= hotPeerByteReportThreshold ||
-		peerStat.GetReadKeys() >= hotPeerKeyReportThreshold ||
-		readPeerQueryCount(peerStat) >= hotPeerQueryReportThreshold
-}
-
-func readPeerQueryCount(peerStat *pdpb.PeerStat) uint64 {
-	queryStats := peerStat.GetQueryStats()
-	return queryStats.GetGet() + queryStats.GetCoprocessor() + queryStats.GetScan()
-}
-
-type rankedPeerStat struct {
-	peerStat *pdpb.PeerStat
-	value    uint64
-}
-
-type rankedPeerStatHeap []rankedPeerStat
-
-func (h *rankedPeerStatHeap) Len() int { return len(*h) }
-
-func (h *rankedPeerStatHeap) Less(i, j int) bool {
-	if (*h)[i].value != (*h)[j].value {
-		return (*h)[i].value < (*h)[j].value
-	}
-	return (*h)[i].peerStat.GetRegionId() > (*h)[j].peerStat.GetRegionId()
-}
-
-func (h *rankedPeerStatHeap) Swap(i, j int) { (*h)[i], (*h)[j] = (*h)[j], (*h)[i] }
-
-func (h *rankedPeerStatHeap) Push(value any) {
-	*h = append(*h, value.(rankedPeerStat))
-}
-
-func (h *rankedPeerStatHeap) Pop() any {
-	old := *h
-	last := len(old) - 1
-	value := old[last]
-	*h = old[:last]
-	return value
-}
-
-func isBetterRankedPeerStat(candidate, current rankedPeerStat) bool {
-	return candidate.value > current.value ||
-		(candidate.value == current.value && candidate.peerStat.GetRegionId() < current.peerStat.GetRegionId())
-}
-
-func addTopPeerStats(
-	selected map[uint64]struct{},
-	peerStats []*pdpb.PeerStat,
-	value func(*pdpb.PeerStat) uint64,
-) {
-	top := make(rankedPeerStatHeap, 0, hotPeerReportCapacity)
-	heap.Init(&top)
-	for _, peerStat := range peerStats {
-		candidate := rankedPeerStat{peerStat: peerStat, value: value(peerStat)}
-		if top.Len() < hotPeerReportCapacity {
-			heap.Push(&top, candidate)
-			continue
-		}
-		if isBetterRankedPeerStat(candidate, top[0]) {
-			heap.Pop(&top)
-			heap.Push(&top, candidate)
-		}
-	}
-	for _, ranked := range top {
-		selected[ranked.peerStat.GetRegionId()] = struct{}{}
-	}
-}
-
-func selectHotPeerStats(peerStats []*pdpb.PeerStat) []*pdpb.PeerStat {
-	// TiKV reports the union of a bounded Top-N set for each generated read
-	// dimension. Per-Region CPU is not simulated by this benchmark.
-	if len(peerStats) <= hotPeerReportCapacity*hotPeerReportMetricCount {
-		return peerStats
-	}
-
-	selected := make(map[uint64]struct{}, hotPeerReportCapacity*hotPeerReportMetricCount)
-	addTopPeerStats(selected, peerStats, func(peerStat *pdpb.PeerStat) uint64 {
-		return peerStat.GetReadKeys()
-	})
-	addTopPeerStats(selected, peerStats, func(peerStat *pdpb.PeerStat) uint64 {
-		return peerStat.GetReadBytes()
-	})
-	addTopPeerStats(selected, peerStats, readPeerQueryCount)
-
-	result := make([]*pdpb.PeerStat, 0, len(selected))
-	for _, peerStat := range peerStats {
-		if _, ok := selected[peerStat.GetRegionId()]; ok {
-			result = append(result, peerStat)
-		}
-	}
-	return result
-}
-
-func hasRegionFlow(region *pdpb.RegionHeartbeatRequest) bool {
-	return region.GetBytesWritten() != 0 || region.GetBytesRead() != 0 ||
-		region.GetKeysWritten() != 0 || region.GetKeysRead() != 0 ||
-		region.GetQueryStats().GetGet() != 0 || region.GetQueryStats().GetPut() != 0
-}
-
-func startStoreHeartbeats(ctx context.Context, clis map[uint64]pdpb.PDClient, stores *Stores) <-chan struct{} {
-	heartbeatWorkers := &sync.WaitGroup{}
-	for storeID, cli := range clis {
-		heartbeatWorkers.Add(1)
-		go func(storeID uint64, cli pdpb.PDClient) {
-			defer heartbeatWorkers.Done()
-			ticker := time.NewTicker(storeReportInterval * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ticker.C:
-					stores.heartbeat(ctx, cli, storeID)
-				case <-ctx.Done():
-					return
-				}
-			}
-		}(storeID, cli)
-	}
-	reporterDone := make(chan struct{})
-	go func() {
-		defer close(reporterDone)
-		stores.reportStoreHeartbeatFailures(ctx, heartbeatWorkers)
-	}()
-	return reporterDone
-}
-
-func startMinResolvedTSReports(ctx context.Context, clis map[uint64]pdpb.PDClient) {
-	requestHeader := &pdpb.RequestHeader{ClusterId: clusterID}
-	for storeID, cli := range clis {
-		go func(storeID uint64, cli pdpb.PDClient) {
-			ticker := time.NewTicker(time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ticker.C:
-					cctx, cancel := context.WithTimeout(ctx, storeRequestTimeout)
-					resp, err := cli.ReportMinResolvedTS(cctx, &pdpb.ReportMinResolvedTsRequest{
-						Header:        requestHeader,
-						StoreId:       storeID,
-						MinResolvedTs: tsoutil.TimeToTS(time.Now()),
-					})
-					cancel()
-					if err != nil {
-						log.Error("failed to report minimum resolved TS", zap.Uint64("store-id", storeID), zap.Error(err))
-						continue
-					}
-					if resp.GetHeader().GetError() != nil {
-						log.Error("minimum resolved TS response error",
-							zap.Uint64("store-id", storeID),
-							zap.String("error", resp.GetHeader().GetError().String()))
-					}
-				case <-ctx.Done():
-					return
-				}
-			}
-		}(storeID, cli)
-	}
-}
+const requestTimeout = 5 * time.Second
 
 func main() {
 	cfg := config.NewConfig()
-	err := cfg.Parse(os.Args[1:])
-	defer logutil.LogPanic()
-
-	switch errors.Cause(err) {
-	case nil:
-	case pflag.ErrHelp:
-		exit(0)
-	default:
-		log.Fatal("parse cmd flags error", zap.Error(err))
-	}
-
-	// New zap logger
-	err = logutil.SetupLogger(&cfg.Log, &cfg.Logger, &cfg.LogProps, logutil.RedactInfoLogOFF)
-	if err == nil {
-		log.ReplaceGlobals(cfg.Logger, cfg.LogProps)
-	} else {
-		log.Fatal("initialize logger error", zap.Error(err))
-	}
-
-	options := config.NewOptions(cfg)
-	// let PD have enough time to start
-	time.Sleep(5 * time.Second)
-	ctx, cancel := context.WithCancel(context.Background())
-	sc := make(chan os.Signal, 1)
-	signal.Notify(sc,
-		syscall.SIGHUP,
-		syscall.SIGINT,
-		syscall.SIGTERM,
-		syscall.SIGQUIT)
-
-	var sig os.Signal
-	go func() {
-		sig = <-sc
-		cancel()
-	}()
-	cli, err := newClient(ctx, cfg)
-	if err != nil {
-		log.Fatal("create client error", zap.Error(err))
-	}
-
-	initClusterID(ctx, cli)
-	go runHTTPServer(cfg, options)
-	regions := utils.NewRegions(
-		cfg.RegionCount,
-		cfg.Replica,
-		cfg.StoreCount,
-		header(),
-		utils.WithInitialVersion(cfg.InitEpochVer),
-		utils.WithRegionSize(uint64(cfg.RegionSize)),
-		utils.WithRegionKeys(cfg.RegionKeys),
-		utils.WithRandomSeed(cfg.RandomSeed),
-	)
-	log.Info("finish init regions")
-	stores := newStores(cfg.StoreCount, uint64(cfg.StoreCapacity))
-	stores.update(regions)
-	bootstrap(ctx, cli)
-	putStores(ctx, cfg, cli)
-	log.Info("finish put stores")
-	clis := make(map[uint64]pdpb.PDClient, cfg.StoreCount)
-	if cfg.DeleteOperators {
-		log.Warn("periodic operator deletion is enabled; this creates a synthetic scheduler workload")
-		httpCli := pdHttp.NewClient("tools-heartbeat-bench", []string{cfg.PDAddr}, pdHttp.WithTLSConfig(loadTLSConfig(cfg)))
-		go deleteOperators(ctx, httpCli)
-	}
-	streams := make(map[uint64]pdpb.PD_RegionHeartbeatClient, cfg.StoreCount)
-	streamErrCh := make(chan error, cfg.StoreCount)
-	for i := 1; i <= cfg.StoreCount; i++ {
-		storeID := uint64(i)
-		clis[storeID], streams[storeID] = createHeartbeatStream(ctx, cfg, storeID, streamErrCh)
-	}
-	heartbeatReporterDone := startStoreHeartbeats(ctx, clis, stores)
-	startMinResolvedTSReports(ctx, clis)
-	heartbeatTimer := time.NewTimer(0)
-	defer heartbeatTimer.Stop()
-	withMetric := metrics.InitMetric2Collect(cfg.MetricsAddr)
-	for {
-		select {
-		case <-heartbeatTimer.C:
-			if cfg.Round != 0 && regions.UpdateRound > cfg.Round {
-				cancel()
-				<-heartbeatReporterDone
-				exit(0)
-			}
-			rep := newReport(cfg)
-			r := rep.Stats()
-
-			startTime := time.Now()
-			regions.PrepareReportIntervals(startTime)
-			wg := &sync.WaitGroup{}
-			regionsByLeader := regions.GroupReportedRegionsByLeader(cfg.StoreCount)
-			for i := 1; i <= cfg.StoreCount; i++ {
-				id := uint64(i)
-				wg.Add(1)
-				go regions.HandleRegionHeartbeat(ctx, wg, streams[id], id, regionsByLeader[id], rep)
-			}
-			metricDone := make(chan struct{})
-			if withMetric {
-				go func(round int) {
-					metrics.CollectMetrics(round, time.Second)
-					close(metricDone)
-				}(regions.UpdateRound)
-			} else {
-				close(metricDone)
-			}
-			wg.Wait()
-
-			since := time.Since(startTime).Seconds()
-			close(rep.Results())
-			regions.Result(since)
-			stats := <-r
-			log.Info("region heartbeat client send stats",
-				metrics.RegionFields(stats, zap.Uint64("max-epoch-version", regions.MaxVersion()))...)
-			log.Info("region heartbeat round stats", zap.String("duration", fmt.Sprintf("%.4fs", since)))
-			if regions.UpdateRound >= metrics.WarmUpRound {
-				metrics.CollectRegionAndStoreStats(&stats, &since)
-			}
-			regions.Update(options)
-			// Snapshot nominal flow before the next round prepares wire counters.
-			stores.update(regions)
-			<-metricDone
-			if cfg.Round != 0 && regions.UpdateRound > cfg.Round {
-				cancel()
-				<-heartbeatReporterDone
-				exit(0)
-			}
-			delay := regionReportInterval*time.Second - time.Since(startTime)
-			heartbeatTimer.Reset(max(delay, 0))
-		case err := <-streamErrCh:
-			log.Error("region heartbeat stream stopped", zap.Error(err))
-			cancel()
-			<-heartbeatReporterDone
-			exit(1)
-		case <-ctx.Done():
-			log.Info("got signal to exit")
-			<-heartbeatReporterDone
-			switch sig {
-			case syscall.SIGTERM:
-				exit(0)
-			default:
-				exit(1)
-			}
-		}
-	}
-}
-
-func exit(code int) {
-	metrics.OutputConclusion()
-	os.Exit(code)
-}
-
-func deleteOperators(ctx context.Context, httpCli pdHttp.Client) {
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
+	if err := cfg.Parse(os.Args[1:]); err != nil {
+		if err == pflag.ErrHelp {
 			return
-		case <-ticker.C:
-			err := httpCli.DeleteOperators(ctx)
+		}
+		log.Fatal("invalid configuration", zap.Error(err))
+	}
+	if err := logutil.SetupLogger(&cfg.Log, &cfg.Logger, &cfg.LogProps, logutil.RedactInfoLogOFF); err != nil {
+		log.Fatal("initialize logger", zap.Error(err))
+	}
+	log.ReplaceGlobals(cfg.Logger, cfg.LogProps)
+	defer logutil.LogPanic()
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+	defer cancel()
+	if err := run(ctx, cfg); err != nil {
+		if ctx.Err() != nil && (errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled) {
+			return
+		}
+		log.Error("heartbeat benchmark failed", zap.Error(err))
+		os.Exit(1)
+	}
+}
+func responseError(h *pdpb.ResponseHeader, err error) error {
+	if err != nil {
+		return err
+	}
+	if h.GetError() != nil {
+		return fmt.Errorf("PD: %s", h.GetError())
+	}
+	return nil
+}
+
+// PD uses UNKNOWN and this prefix for stale metadata. Old/new leader streams
+// can overtake each other; record this rejection separately from fatal errors.
+func isStaleHeartbeat(e *pdpb.Error) bool {
+	return e.GetType() == pdpb.ErrorType_UNKNOWN && strings.HasPrefix(e.GetMessage(), "region is stale: ")
+}
+
+// Scan only during setup. Fresh IDs and an epoch above overlapping old regions
+// allow a repeat run without reusing stale terms or colliding with PD operators.
+func existingBounds(ctx context.Context, cli pdpb.PDClient, h *pdpb.RequestHeader) (maxID, version uint64, err error) {
+	var key []byte
+	for {
+		cctx, cancel := context.WithTimeout(ctx, requestTimeout)
+		resp, e := cli.BatchScanRegions(cctx, &pdpb.BatchScanRegionsRequest{Header: h, Ranges: []*pdpb.KeyRange{{StartKey: key}}, Limit: 4096})
+		cancel()
+		if e = responseError(resp.GetHeader(), e); e != nil {
+			return 0, 0, e
+		}
+		metas := make([]*metapb.Region, 0, len(resp.GetRegions()))
+		for _, r := range resp.GetRegions() {
+			metas = append(metas, r.GetRegion())
+		}
+		if len(metas) == 0 {
+			return maxID, version, nil
+		}
+		for _, r := range metas {
+			maxID = max(maxID, r.Id)
+			version = max(version, r.GetRegionEpoch().GetVersion())
+			for _, p := range r.Peers {
+				maxID = max(maxID, p.Id)
+			}
+		}
+		key = metas[len(metas)-1].EndKey
+		if len(key) == 0 {
+			return maxID, version, nil
+		}
+	}
+}
+func allocIDs(ctx context.Context, cli pdpb.PDClient, h *pdpb.RequestHeader, count uint32) (uint64, error) {
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	resp, err := cli.AllocID(cctx, &pdpb.AllocIDRequest{Header: h, Count: count})
+	if err = responseError(resp.GetHeader(), err); err != nil {
+		return 0, err
+	}
+	got := resp.GetCount()
+	if got == 0 {
+		got = 1
+	}
+	if got != count {
+		return 0, fmt.Errorf("PD allocated %d IDs, expected %d; batch AllocID support is required", got, count)
+	}
+	return resp.GetId(), nil
+}
+func prepare(ctx context.Context, cfg *config.Config, cli pdpb.PDClient, h *pdpb.RequestHeader) (firstID, version uint64, err error) {
+	cctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	boot, err := cli.IsBootstrapped(cctx, &pdpb.IsBootstrappedRequest{Header: h})
+	cancel()
+	if err = responseError(boot.GetHeader(), err); err != nil {
+		return 0, 0, err
+	}
+	store := func(id uint64) *metapb.Store {
+		return &metapb.Store{Id: id, Address: fmt.Sprintf("mock://tikv-%d:%d", id, id), Version: "9.0.0-alpha.1"}
+	}
+	if !boot.GetBootstrapped() {
+		cctx, cancel = context.WithTimeout(ctx, requestTimeout)
+		resp, e := cli.Bootstrap(cctx, &pdpb.BootstrapRequest{Header: h, Store: store(1), Region: &metapb.Region{Id: 1, Peers: []*metapb.Peer{{Id: 1, StoreId: 1}}, RegionEpoch: &metapb.RegionEpoch{Version: 1, ConfVer: 1}}})
+		cancel()
+		if e = responseError(resp.GetHeader(), e); e != nil {
+			return 0, 0, e
+		}
+	}
+	maxID, version, err := existingBounds(ctx, cli, h)
+	if err != nil {
+		return 0, 0, err
+	}
+	if version == math.MaxUint64 {
+		return 0, 0, errors.New("existing region epoch is exhausted")
+	}
+	version = max(version+1, cfg.InitEpochVer)
+	count := uint32(uint64(cfg.RegionCount) * (uint64(cfg.Replica) + 1))
+	// Reserve fixed mock store IDs too, including when the previous tool populated
+	// metadata without advancing the allocator.
+	end, err := allocIDs(ctx, cli, h, 1)
+	if err != nil {
+		return 0, 0, err
+	}
+	bound := max(maxID, uint64(cfg.StoreCount))
+	for end < bound {
+		end, err = allocIDs(ctx, cli, h, uint32(min(bound-end, uint64(math.MaxUint32))))
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	end, err = allocIDs(ctx, cli, h, count)
+	if err != nil {
+		return 0, 0, err
+	}
+	for i := 1; i <= cfg.StoreCount; i++ {
+		cctx, cancel = context.WithTimeout(ctx, requestTimeout)
+		resp, e := cli.PutStore(cctx, &pdpb.PutStoreRequest{Header: h, Store: store(uint64(i))})
+		cancel()
+		if e = responseError(resp.GetHeader(), e); e != nil {
+			return 0, 0, e
+		}
+	}
+	return end - uint64(count) + 1, version, nil
+}
+
+func run(ctx context.Context, cfg *config.Config) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	tlsConfig, err := cfg.Security.ToClientTLSConfig()
+	if err != nil {
+		return err
+	}
+	conn, err := grpcutil.GetClientConn(ctx, cfg.PDAddr, tlsConfig)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	cli := pdpb.NewPDClient(conn)
+	cctx, stop := context.WithTimeout(ctx, requestTimeout)
+	members, err := cli.GetMembers(cctx, &pdpb.GetMembersRequest{})
+	stop()
+	if err = responseError(members.GetHeader(), err); err != nil {
+		return err
+	}
+	h := &pdpb.RequestHeader{ClusterId: members.GetHeader().GetClusterId()}
+	firstID, version, err := prepare(ctx, cfg, cli, h)
+	if err != nil {
+		return err
+	}
+	httpCli := pdHttp.NewClient("tools-heartbeat-bench", []string{cfg.PDAddr}, pdHttp.WithTLSConfig(tlsConfig))
+	defer httpCli.Close()
+	opts := config.NewOptions(cfg)
+	m := metrics.New(prometheus.DefaultRegisterer)
+	ids := make(chan uint64, 4096)
+	pulls := make(chan heartbeatPull, cfg.StoreCount)
+	stores := make(chan storePull, cfg.StoreCount)
+	controls := make(chan *pdpb.RegionHeartbeatResponse, 4096)
+	group, ctx := errgroup.WithContext(ctx)
+	{
+		group.Go(func() error {
+			for {
+				end, e := allocIDs(ctx, cli, h, uint32(cap(ids)))
+				if e != nil {
+					if ctx.Err() != nil && status.Code(e) == codes.Canceled {
+						return nil
+					}
+					return e
+				}
+				for id := end - uint64(cap(ids)) + 1; id <= end; id++ {
+					select {
+					case ids <- id:
+					case <-ctx.Done():
+						return nil
+					}
+				}
+			}
+		})
+	}
+	var connections []*grpc.ClientConn
+	defer func() {
+		for _, cc := range connections {
+			_ = cc.Close()
+		}
+	}()
+	for store := uint64(1); store <= uint64(cfg.StoreCount); store++ {
+		cc, e := grpcutil.GetClientConn(ctx, cfg.PDAddr, tlsConfig)
+		if e != nil {
+			cancel()
+			_ = group.Wait()
+			return e
+		}
+		connections = append(connections, cc)
+		client := pdpb.NewPDClient(cc)
+		stream, e := client.RegionHeartbeat(ctx)
+		if e != nil {
+			_ = cc.Close()
+			cancel()
+			_ = group.Wait()
+			return e
+		}
+		group.Go(func() error {
+			replies := make(chan *heartbeat, 1)
+			for {
+				select {
+				case pulls <- heartbeatPull{store, replies}:
+				case <-ctx.Done():
+					return nil
+				}
+				var packet *heartbeat
+				select {
+				case packet = <-replies:
+				case <-ctx.Done():
+					return nil
+				}
+				start := time.Now()
+				m.Lag.Observe(max(0, start.Sub(packet.due).Seconds()))
+				e := stream.Send(packet.request)
+				m.InFlight.Add(-1)
+				m.SendTime.Observe(time.Since(start).Seconds())
+				if e != nil {
+					if status.Code(e) == codes.Canceled && ctx.Err() != nil {
+						return nil
+					}
+					m.Errors.Add(1)
+					return fmt.Errorf("store %d heartbeat send: %w", store, e)
+				}
+				m.Sent.Add(1)
+				if packet.initial {
+					m.InitialSent.Add(1)
+				}
+			}
+		})
+		group.Go(func() error {
+			for {
+				resp, e := stream.Recv()
+				if e != nil {
+					if status.Code(e) == codes.Canceled && ctx.Err() != nil {
+						return nil
+					}
+					m.Errors.Add(1)
+					return fmt.Errorf("store %d heartbeat receive: %w", store, e)
+				}
+				if isStaleHeartbeat(resp.GetHeader().GetError()) {
+					m.Stale.Add(1)
+					continue
+				}
+				if e = responseError(resp.GetHeader(), nil); e != nil {
+					m.Errors.Add(1)
+					return e
+				}
+				if cfg.ExecuteOperators {
+					select {
+					case controls <- resp:
+					case <-ctx.Done():
+						return nil
+					}
+				}
+			}
+		})
+		group.Go(func() error {
+			err := reportStore(ctx, client, h, store, stores)
 			if err != nil {
-				log.Error("fail to delete operators", zap.Error(err))
+				m.Errors.Add(1)
+			}
+			return err
+		})
+	}
+	world := newWorkload(cfg, h, firstID, version, ids, m, time.Time{})
+	// Model allocation can take seconds at scale; preload starts afterwards.
+	world.start = time.Now().Truncate(time.Second)
+	group.Go(func() error {
+		defer cancel()
+		err := drive(ctx, world, opts, httpCli, pulls, stores, controls)
+		if err != nil {
+			m.Errors.Add(1)
+		}
+		return err
+	})
+	group.Go(func() error { return serve(ctx, cfg, opts) })
+	if cfg.DeleteOperators {
+		group.Go(func() error {
+			ticker := time.NewTicker(30 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-ticker.C:
+					if e := httpCli.DeleteOperators(ctx); e != nil {
+						return e
+					}
+				}
+			}
+		})
+	}
+	err = group.Wait()
+	log.Info("heartbeat benchmark finished", zap.Uint64("planned", m.Planned.Load()), zap.Uint64("sent", m.Sent.Load()), zap.Uint64("coalesced", m.Coalesced.Load()), zap.Uint64("errors", m.Errors.Load()), zap.Uint64("stale", m.Stale.Load()))
+	return err
+}
+
+func reportStore(ctx context.Context, cli pdpb.PDClient, h *pdpb.RequestHeader, id uint64, pulls chan<- storePull) error {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	last := time.Now().Add(time.Duration(id%10)*time.Second - time.Second*10)
+	replies := make(chan *pdpb.StoreStats, 1)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case now := <-ticker.C:
+			if now.Sub(last) >= 10*time.Second {
+				select {
+				case pulls <- storePull{id, replies}:
+				case <-ctx.Done():
+					return nil
+				}
+				var stats *pdpb.StoreStats
+				select {
+				case stats = <-replies:
+				case <-ctx.Done():
+					return nil
+				}
+				cctx, cancel := context.WithTimeout(ctx, requestTimeout)
+				resp, e := cli.StoreHeartbeat(cctx, &pdpb.StoreHeartbeatRequest{Header: h, Stats: stats})
+				cancel()
+				if e = responseError(resp.GetHeader(), e); e != nil {
+					if status.Code(e) == codes.Canceled && ctx.Err() != nil {
+						return nil
+					}
+					return fmt.Errorf("store %d store heartbeat: %w", id, e)
+				}
+				last = now
+			}
+			cctx, cancel := context.WithTimeout(ctx, requestTimeout)
+			resp, e := cli.ReportMinResolvedTS(cctx, &pdpb.ReportMinResolvedTsRequest{Header: h, StoreId: id, MinResolvedTs: tsoutil.TimeToTS(time.Now())})
+			cancel()
+			if e = responseError(resp.GetHeader(), e); e != nil {
+				if status.Code(e) == codes.Canceled && ctx.Err() != nil {
+					return nil
+				}
+				return e
 			}
 		}
 	}
 }
 
-func newReport(cfg *config.Config) report.Report {
-	p := "%4.4f"
-	if cfg.Sample {
-		return report.NewReportSample(p)
+func drive(ctx context.Context, w *workload, opts *config.Options, httpCli pdHttp.Client, pulls <-chan heartbeatPull, stores <-chan storePull, controls <-chan *pdpb.RegionHeartbeatResponse) error {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	w.metrics.Phase.Set(-1)
+	measuredAt := int64(-1)
+	phase := 0
+	phaseEnd := int64(0)
+	drainingAt := int64(-1)
+	lastSent := uint64(0)
+	lastLog := time.Now()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case pull := <-pulls:
+			w.stores[pull.store].waiter = pull.reply
+			w.dispatch(pull.store)
+		case pull := <-stores:
+			pull.reply <- w.storeHeartbeat(pull.store)
+		case resp := <-controls:
+			if drainingAt < 0 {
+				if err := w.control(resp); err != nil {
+					return err
+				}
+			}
+		case now := <-ticker.C:
+			tick := int64(now.Sub(w.start) / time.Second)
+			if drainingAt >= 0 {
+				w.now = tick
+				w.metrics.Queued.Set(float64(w.queued))
+				if w.queued == 0 && w.metrics.InFlight.Load() == 0 {
+					return nil
+				}
+				if tick-drainingAt >= 30 {
+					return errors.New("heartbeat backlog did not drain within 30 seconds")
+				}
+				continue
+			}
+			for w.now < tick {
+				if err := w.step(ctx, w.now+1, measuredAt >= 0); err != nil {
+					if ctx.Err() != nil {
+						return nil
+					}
+					return err
+				}
+				if measuredAt < 0 {
+					continue
+				}
+
+				duration := w.cfg.Duration.Duration
+				if duration == 0 && w.cfg.Round > 0 && len(w.cfg.Phases) == 0 {
+					duration = time.Duration(w.cfg.Round) * time.Minute
+				}
+				done := duration > 0 && time.Duration(w.now-measuredAt)*time.Second >= duration
+				if !done && len(w.cfg.Phases) > 0 && w.now >= phaseEnd {
+					phase++
+					done = phase == len(w.cfg.Phases)
+					if !done {
+						p := w.cfg.Phases[phase]
+						w.setProfile(p.WorkloadOptions, p.WakeRatio, true)
+						opts.SetWorkload(p.WorkloadOptions)
+						phaseEnd += int64(p.Duration.Duration / time.Second)
+						w.metrics.Phase.Set(float64(phase))
+						log.Info("workload phase started", zap.Int("phase", phase))
+					}
+				} else if !done && len(w.cfg.Phases) == 0 {
+					if p := opts.Snapshot(); p != w.profile {
+						w.setProfile(p, 0, true)
+					}
+				}
+				if done {
+					drainingAt = w.now
+					w.metrics.Phase.Set(-2)
+					log.Info("measured workload ended; draining heartbeats", zap.Int("queued", w.queued))
+					break
+				}
+			}
+			w.metrics.SimulationLag.Set(max(0, time.Since(w.start).Seconds()-float64(w.now)))
+			w.metrics.Queued.Set(float64(w.queued))
+			if measuredAt < 0 && w.metrics.InitialSent.Load() == uint64(len(w.regions)) {
+				cctx, cancel := context.WithTimeout(ctx, requestTimeout)
+				stats, err := httpCli.GetRegionStatusByKeyRange(cctx, &pdHttp.KeyRange{}, true)
+				cancel()
+				if err != nil {
+					return err
+				}
+				if stats.Count != len(w.regions) {
+					continue
+				}
+				measuredAt = w.now
+				if len(w.cfg.Phases) > 0 {
+					p := w.cfg.Phases[0]
+					w.setProfile(p.WorkloadOptions, p.WakeRatio, true)
+					opts.SetWorkload(p.WorkloadOptions)
+					phaseEnd = w.now + int64(p.Duration.Duration/time.Second)
+				}
+				w.metrics.Phase.Set(0)
+				log.Info("preload complete; measured workload started", zap.Int("regions", len(w.regions)), zap.Int64("tick", w.now))
+			}
+			if now.Sub(lastLog) >= 10*time.Second {
+				sent := w.metrics.Sent.Load()
+				log.Info("heartbeat workload", zap.Float64("sent-per-second", float64(sent-lastSent)/now.Sub(lastLog).Seconds()), zap.Int("queued", w.queued), zap.Uint64("coalesced", w.metrics.Coalesced.Load()))
+				lastSent = sent
+				lastLog = now
+			}
+		}
 	}
-	return report.NewReport(p)
 }
 
-func runHTTPServer(cfg *config.Config, options *config.Options) {
+func serve(ctx context.Context, cfg *config.Config, opts *config.Options) error {
 	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
 	engine.Use(gin.Recovery())
-	engine.Use(cors.Default())
-	engine.Use(gzip.Gzip(gzip.DefaultCompression))
-	engine.GET("metrics", mcsutils.PromHandler())
-	// profile API
 	pprof.Register(engine)
-	engine.PUT("config", func(c *gin.Context) {
-		newCfg := cfg.Clone()
-		applyWorkloadOptions(newCfg, options.Snapshot())
-		if err := c.BindJSON(&newCfg); err != nil {
-			c.String(http.StatusBadRequest, err.Error())
-			return
-		}
-		if err := newCfg.Validate(); err != nil {
-			c.String(http.StatusBadRequest, err.Error())
-			return
-		}
-		options.SetOptions(newCfg)
-		c.String(http.StatusOK, "Successfully updated the configuration")
+	engine.GET("/metrics", mcsutils.PromHandler())
+	engine.GET("/config", func(c *gin.Context) {
+		snapshot := cfg.Clone()
+		snapshot.WorkloadOptions = opts.Snapshot()
+		c.JSON(http.StatusOK, snapshot)
 	})
-	engine.GET("config", func(c *gin.Context) {
-		output := cfg.Clone()
-		applyWorkloadOptions(output, options.Snapshot())
-
-		c.IndentedJSON(http.StatusOK, output)
-	})
-	engine.GET("metrics-collect", func(c *gin.Context) {
-		second := c.Query("second")
-		if second == "" {
-			c.String(http.StatusBadRequest, "missing second")
+	engine.PUT("/config", func(c *gin.Context) {
+		if len(cfg.Phases) > 0 {
+			c.String(http.StatusBadRequest, "timed phases own the workload configuration")
 			return
 		}
-		secondInt, err := strconv.Atoi(second)
-		if err != nil || secondInt <= 0 {
-			c.String(http.StatusBadRequest, "invalid second")
+		next := cfg.Clone()
+		next.WorkloadOptions = opts.Snapshot()
+		if err := c.ShouldBindJSON(&next.WorkloadOptions); err != nil {
+			c.String(http.StatusBadRequest, "%s", err)
 			return
 		}
-		metrics.CollectMetrics(metrics.WarmUpRound, time.Duration(secondInt)*time.Second)
-		c.IndentedJSON(http.StatusOK, "Successfully collect metrics")
+		if err := next.Validate(); err != nil {
+			c.String(http.StatusBadRequest, "%s", err)
+			return
+		}
+		opts.SetOptions(next)
+		c.String(http.StatusOK, "workload updated")
 	})
-
-	if err := engine.Run(cfg.StatusAddr); err != nil && !errors.ErrorEqual(err, http.ErrServerClosed) {
-		log.Error("heartbeat bench HTTP server stopped", zap.Error(err))
-	}
-}
-
-func applyWorkloadOptions(cfg *config.Config, options config.WorkloadOptions) {
-	cfg.HotStoreCount = options.HotStoreCount
-	cfg.ReportRatio = options.ReportRatio
-	cfg.LeaderUpdateRatio = options.LeaderUpdateRatio
-	cfg.EpochUpdateRatio = options.EpochUpdateRatio
-	cfg.SpaceUpdateRatio = options.SpaceUpdateRatio
-	cfg.FlowUpdateRatio = options.FlowUpdateRatio
-}
-
-func loadTLSConfig(cfg *config.Config) *tls.Config {
-	if len(cfg.Security.CAPath) == 0 {
+	server := &http.Server{Addr: cfg.StatusAddr, Handler: engine, ReadHeaderTimeout: requestTimeout}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = server.Close()
+		case <-done:
+		}
+	}()
+	err := server.ListenAndServe()
+	close(done)
+	if err == http.ErrServerClosed {
 		return nil
 	}
-	caData, err := os.ReadFile(cfg.Security.CAPath)
-	if err != nil {
-		log.Error("fail to read ca file", zap.Error(err))
-	}
-	certData, err := os.ReadFile(cfg.Security.CertPath)
-	if err != nil {
-		log.Error("fail to read cert file", zap.Error(err))
-	}
-	keyData, err := os.ReadFile(cfg.Security.KeyPath)
-	if err != nil {
-		log.Error("fail to read key file", zap.Error(err))
-	}
-
-	tlsConf, err := tlsutil.TLSConfig{
-		SSLCABytes:   caData,
-		SSLCertBytes: certData,
-		SSLKEYBytes:  keyData,
-	}.ToTLSConfig()
-	if err != nil {
-		log.Fatal("failed to load tlc config", zap.Error(err))
-	}
-
-	return tlsConf
+	return err
 }

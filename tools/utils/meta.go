@@ -114,8 +114,8 @@ func PutStores(ctx context.Context, cli pdpb.PDClient, header *pdpb.RequestHeade
 }
 
 const (
-	defaultRegionSize    = 256 * units.MiB
-	defaultRegionKeys    = 2560000
+	defaultRegionSize    = 128
+	defaultRegionKeys    = 8
 	coldByteUnit         = 128
 	coldKeyUnit          = 8
 	queryUnit            = 8
@@ -271,10 +271,10 @@ func (rs *Regions) Update(options *config.Options) {
 	reportRegions := append([]int(nil), rs.reportOrder[:reportCount]...)
 	// Every ratio uses the total Region count as its denominator. Update sets
 	// are selected from reported Regions, so updated Regions are always awake.
-	rs.updateFlow = pickCount(reportRegions, ratioCount(rs.regionCount, workload.FlowUpdateRatio))
-	rs.updateLeader = rs.randomPickCount(reportRegions, ratioCount(rs.regionCount, workload.LeaderUpdateRatio))
-	rs.updateEpoch = rs.randomPickCount(reportRegions, ratioCount(rs.regionCount, workload.EpochUpdateRatio))
-	rs.updateSpace = rs.randomPickCount(reportRegions, ratioCount(rs.regionCount, workload.SpaceUpdateRatio))
+	rs.updateFlow = pickCount(reportRegions, min(reportCount, ratioCount(rs.regionCount, workload.FlowUpdateRatio)))
+	rs.updateLeader = rs.randomPickCount(reportRegions, min(reportCount, ratioCount(rs.regionCount, workload.LeaderUpdateRatio)))
+	rs.updateEpoch = rs.randomPickCount(reportRegions, min(reportCount, ratioCount(rs.regionCount, workload.EpochUpdateRatio)))
+	rs.updateSpace = rs.randomPickCount(reportRegions, min(reportCount, ratioCount(rs.regionCount, workload.SpaceUpdateRatio)))
 	var (
 		updatedStatisticsMap = make(map[int]*pdpb.RegionHeartbeatRequest)
 		awakenRegions        = make([]*pdpb.RegionHeartbeatRequest, 0, reportCount)

@@ -15,110 +15,33 @@
 package metrics
 
 import (
-	"fmt"
-	"math"
-	"net/http"
-	"net/http/httptest"
-	"net/url"
-	"sync"
 	"testing"
-	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
-	"go.etcd.io/etcd/pkg/v3/report"
 )
 
-func TestCollectUsesIndependentWorkloadRoundCount(t *testing.T) {
-	avgRegionStats = report.Stats{}
-	avgStoreTime = 0
-	workloadStatsRounds = 0
-
-	collect(report.Stats{Total: time.Second, Average: 1, RPS: 100}, 10)
-	collect(report.Stats{Total: 3 * time.Second, Average: 3, RPS: 300}, 30)
-
-	require.Equal(t, 2*time.Second, avgRegionStats.Total)
-	require.Equal(t, 2.0, avgRegionStats.Average)
-	require.Equal(t, 200.0, avgRegionStats.RPS)
-	require.Equal(t, 20.0, avgStoreTime)
-	require.Equal(t, 2, workloadStatsRounds)
-}
-
-func TestCollectSkipsEmptyReportStats(t *testing.T) {
-	avgRegionStats = report.Stats{}
-	avgStoreTime = 0
-	workloadStatsRounds = 0
-
-	rep := report.NewReport("%.4f")
-	statsCh := rep.Stats()
-	close(rep.Results())
-	stats := <-statsCh
-	require.True(t, math.IsNaN(stats.Average))
-
-	storeTime := 1.0
-	CollectRegionAndStoreStats(&stats, &storeTime)
-	require.Equal(t, 0, workloadStatsRounds)
-	require.Equal(t, report.Stats{}, avgRegionStats)
-	require.Zero(t, avgStoreTime)
-
-	fields := RegionFields(stats)
-	require.Equal(t, "0.0000s", fields[3].String)
-	require.Equal(t, "0.0000s", fields[4].String)
-}
-
-func TestPrometheusLatencyQueriesReturnMilliseconds(t *testing.T) {
-	require.Contains(t, hbLatency99Metric, "* 1000")
-	require.Contains(t, hbLatencyAvgMetric, "* 1000")
-	breakdown := hbBreakdownMetricByName("RegionGuide")
-	require.Contains(t, breakdown, "_count")
-	require.Contains(t, breakdown, "* 1000")
-}
-
-func TestCollectMetricsPreservesPeaks(t *testing.T) {
-	var mu sync.Mutex
-	requests := make(map[string]int)
-	values := []float64{1, 5, 1, 1, 1, 2, 8, 2, 2, 2}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		query := r.FormValue("query")
-		w.Header().Set("Content-Type", "application/json")
-		if query == "missing" {
-			if _, err := fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`); err != nil {
-				t.Errorf("write missing response: %v", err)
-			}
-			return
-		}
-		value := values[requests[query]]
-		requests[query]++
-		if _, err := fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1,"%.1f"]}]}}`, value); err != nil {
-			t.Errorf("write metric response: %v", err)
-		}
-	}))
-	defer server.Close()
-	endpoint, err := url.Parse(server.URL)
+func TestMetricsExposeCountersAndHistograms(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	m := New(registry)
+	m.Planned.Add(5)
+	m.Sent.Add(3)
+	m.Coalesced.Add(2)
+	m.Lag.Observe(0.2)
+	m.Lag.Observe(2)
+	families, err := registry.Gather()
 	require.NoError(t, err)
-	client, err := newPrometheusClient(*endpoint)
-	require.NoError(t, err)
-
-	oldClient, oldMetrics, oldFinal, oldRounds := prometheusCli, metrics2Collect, finalMetrics2Collect, metricCollectRounds
-	t.Cleanup(func() {
-		prometheusCli, metrics2Collect, finalMetrics2Collect, metricCollectRounds = oldClient, oldMetrics, oldFinal, oldRounds
-	})
-	prometheusCli = client
-	metrics2Collect = []metric{
-		{promSQL: "peak", max: true},
-		{promSQL: "average"},
-		{promSQL: "missing", max: true},
+	values := map[string]float64{}
+	for _, f := range families {
+		if f.GetName() == "pd_heartbeat_bench_send_lag_seconds" {
+			require.Equal(t, uint64(2), f.GetMetric()[0].GetHistogram().GetSampleCount())
+			require.InDelta(t, 2.2, f.GetMetric()[0].GetHistogram().GetSampleSum(), 0.00001)
+		}
+		if len(f.GetMetric()) > 0 && f.GetMetric()[0].GetCounter() != nil {
+			values[f.GetName()] = f.GetMetric()[0].GetCounter().GetValue()
+		}
 	}
-	finalMetrics2Collect = append([]metric(nil), metrics2Collect...)
-	metricCollectRounds = 0
-
-	CollectMetrics(WarmUpRound, 0)
-	require.Equal(t, 5.0, finalMetrics2Collect[0].value)
-	require.InDelta(t, 1.8, finalMetrics2Collect[1].value, 1e-10)
-	CollectMetrics(WarmUpRound+1, 0)
-	require.Equal(t, 8.0, finalMetrics2Collect[0].value)
-	require.InDelta(t, 2.5, finalMetrics2Collect[1].value, 1e-10)
-	require.Equal(t, 2, finalMetrics2Collect[0].samples)
-	require.Zero(t, finalMetrics2Collect[2].samples)
+	require.Equal(t, 5.0, values["pd_heartbeat_bench_planned_total"])
+	require.Equal(t, 3.0, values["pd_heartbeat_bench_sent_total"])
+	require.Equal(t, 2.0, values["pd_heartbeat_bench_coalesced_total"])
 }

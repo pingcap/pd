@@ -16,6 +16,8 @@ package config
 
 import (
 	"math"
+	"net/url"
+	"strings"
 	"sync/atomic"
 
 	"github.com/BurntSushi/toml"
@@ -30,309 +32,237 @@ import (
 	"github.com/tikv/pd/pkg/utils/typeutil"
 )
 
-const (
-	defaultStoreCount        = 50
-	defaultRegionCount       = 1000000
-	defaultHotStoreCount     = 0
-	defaultReplica           = 3
-	defaultLeaderUpdateRatio = 0.06
-	defaultEpochUpdateRatio  = 0.0
-	defaultSpaceUpdateRatio  = 0.0
-	defaultFlowUpdateRatio   = 0.0
-	defaultReportRatio       = 1
-	defaultRound             = 0
-	defaultSample            = false
-	defaultInitialVersion    = 1
-	defaultRegionKeys        = 2560000
-	defaultRandomSeed        = 1
-	defaultRegionSize        = typeutil.ByteSize(256 * units.MiB)
-	defaultStoreCapacity     = typeutil.ByteSize(20 * units.TiB)
+// WorkloadOptions describes activity and independent, wall-clock event rates.
+type WorkloadOptions struct {
+	ReportRatio       float64 `toml:"report-ratio" json:"report-ratio"`
+	HotReadRatio      float64 `toml:"hot-read-ratio" json:"hot-read-ratio"`
+	HotWriteRatio     float64 `toml:"hot-write-ratio" json:"hot-write-ratio"`
+	HotSeed           uint64  `toml:"hot-seed" json:"hot-seed"`
+	ReadBytes         uint64  `toml:"read-bytes-per-second" json:"read-bytes-per-second"`
+	WriteBytes        uint64  `toml:"write-bytes-per-second" json:"write-bytes-per-second"`
+	WakeRate          float64 `toml:"wake-rate" json:"wake-rate"`
+	LeaderRate        float64 `toml:"leader-rate" json:"leader-rate"`
+	PeerRate          float64 `toml:"peer-rate" json:"peer-rate"`
+	HotStoreCount     int     `toml:"hot-store-count" json:"hot-store-count"`
+	LeaderUpdateRatio float64 `toml:"leader-update-ratio" json:"leader-update-ratio"`
+	EpochUpdateRatio  float64 `toml:"epoch-update-ratio" json:"epoch-update-ratio"`
+	SpaceUpdateRatio  float64 `toml:"space-update-ratio" json:"space-update-ratio"`
+	FlowUpdateRatio   float64 `toml:"flow-update-ratio" json:"flow-update-ratio"`
+}
 
-	defaultLogFormat = "text"
-)
+// Phase replaces the workload at a timed boundary; WakeRatio is a one-off burst.
+type Phase struct {
+	WorkloadOptions
+	Duration  typeutil.Duration `toml:"duration" json:"duration"`
+	WakeRatio float64           `toml:"wake-ratio" json:"wake-ratio"`
+}
 
-// Config is the heartbeat-bench configuration.
+// Config is the heartbeat benchmark configuration.
 type Config struct {
-	flagSet    *flag.FlagSet
-	configFile string
-	PDAddr     string
-	StatusAddr string
-
-	Log      log.Config `toml:"log" json:"log"`
-	Logger   *zap.Logger
-	LogProps *log.ZapProperties
-
-	Security configutil.SecurityConfig `toml:"security" json:"security"`
-
-	InitEpochVer      uint64            `toml:"epoch-ver" json:"epoch-ver"`
-	RegionSize        typeutil.ByteSize `toml:"region-size" json:"region-size"`
-	RegionKeys        uint64            `toml:"region-keys" json:"region-keys"`
-	StoreCapacity     typeutil.ByteSize `toml:"store-capacity" json:"store-capacity"`
-	RandomSeed        uint64            `toml:"random-seed" json:"random-seed"`
-	StoreCount        int               `toml:"store-count" json:"store-count"`
-	HotStoreCount     int               `toml:"hot-store-count" json:"hot-store-count"`
-	RegionCount       int               `toml:"region-count" json:"region-count"`
-	Replica           int               `toml:"replica" json:"replica"`
-	LeaderUpdateRatio float64           `toml:"leader-update-ratio" json:"leader-update-ratio"`
-	EpochUpdateRatio  float64           `toml:"epoch-update-ratio" json:"epoch-update-ratio"`
-	SpaceUpdateRatio  float64           `toml:"space-update-ratio" json:"space-update-ratio"`
-	FlowUpdateRatio   float64           `toml:"flow-update-ratio" json:"flow-update-ratio"`
-	ReportRatio       float64           `toml:"report-ratio" json:"report-ratio"`
-	Sample            bool              `toml:"sample" json:"sample"`
-	Round             int               `toml:"round" json:"round"`
-	MetricsAddr       string            `toml:"metrics-addr" json:"metrics-addr"`
-	DeleteOperators   bool              `toml:"delete-operators" json:"delete-operators"`
+	WorkloadOptions
+	flagSet          *flag.FlagSet
+	configFile       string
+	PDAddr           string
+	StatusAddr       string
+	Log              log.Config                `toml:"log" json:"log"`
+	Logger           *zap.Logger               `json:"-"`
+	LogProps         *log.ZapProperties        `json:"-"`
+	Security         configutil.SecurityConfig `toml:"security" json:"security"`
+	InitEpochVer     uint64                    `toml:"epoch-ver" json:"epoch-ver"`
+	RegionSize       typeutil.ByteSize         `toml:"region-size" json:"region-size"`
+	RegionKeys       uint64                    `toml:"region-keys" json:"region-keys"`
+	StoreCapacity    typeutil.ByteSize         `toml:"store-capacity" json:"store-capacity"`
+	RandomSeed       uint64                    `toml:"random-seed" json:"random-seed"`
+	StoreCount       int                       `toml:"store-count" json:"store-count"`
+	RegionCount      int                       `toml:"region-count" json:"region-count"`
+	Replica          int                       `toml:"replica" json:"replica"`
+	Duration         typeutil.Duration         `toml:"duration" json:"duration"`
+	Phases           []Phase                   `toml:"phases" json:"phases"`
+	ExecuteOperators bool                      `toml:"execute-operators" json:"execute-operators"`
+	// Legacy options remain readable; rounds are minutes of measured load.
+	Round           int    `toml:"round" json:"round"`
+	Sample          bool   `toml:"sample" json:"sample"`
+	MetricsAddr     string `toml:"metrics-addr" json:"metrics-addr"`
+	DeleteOperators bool   `toml:"delete-operators" json:"delete-operators"`
 }
 
-// NewConfig return a set of settings.
+// NewConfig returns command-line and workload defaults.
 func NewConfig() *Config {
-	cfg := &Config{}
-	cfg.flagSet = flag.NewFlagSet("heartbeat-bench", flag.ContinueOnError)
-	fs := cfg.flagSet
-	fs.ParseErrorsWhitelist.UnknownFlags = true
-	fs.StringVar(&cfg.configFile, "config", "", "config file")
-	fs.StringVar(&cfg.PDAddr, "pd-endpoints", "127.0.0.1:2379", "pd leader address")
-	fs.StringVar(&cfg.Log.File.Filename, "log-file", "", "log file path")
-	fs.StringVar(&cfg.StatusAddr, "status-addr", "127.0.0.1:20180", "status address")
-	fs.StringVar(&cfg.Security.CAPath, "cacert", "", "path of file that contains list of trusted TLS CAs")
-	fs.StringVar(&cfg.Security.CertPath, "cert", "", "path of file that contains X509 certificate in PEM format")
-	fs.StringVar(&cfg.Security.KeyPath, "key", "", "path of file that contains X509 key in PEM format")
-	fs.Uint64Var(&cfg.InitEpochVer, "epoch-ver", 1, "the initial epoch version value")
-	fs.StringVar(&cfg.MetricsAddr, "metrics-addr", "127.0.0.1:9090", "the address to pull metrics")
-
-	return cfg
+	c := &Config{}
+	c.flagSet = flag.NewFlagSet("heartbeat-bench", flag.ContinueOnError)
+	f := c.flagSet
+	f.StringVar(&c.configFile, "config", "", "config file")
+	f.StringVar(&c.PDAddr, "pd-endpoints", "127.0.0.1:2379", "PD leader address")
+	f.StringVar(&c.StatusAddr, "status-addr", "127.0.0.1:20180", "status address")
+	f.StringVar(&c.Log.File.Filename, "log-file", "", "log file path")
+	f.StringVar(&c.Security.CAPath, "cacert", "", "CA certificate")
+	f.StringVar(&c.Security.CertPath, "cert", "", "client certificate")
+	f.StringVar(&c.Security.KeyPath, "key", "", "client private key")
+	f.Uint64Var(&c.InitEpochVer, "epoch-ver", 1, "minimum initial epoch version")
+	f.DurationVar(&c.Duration.Duration, "duration", 0, "measured duration excluding preload; 0 runs indefinitely")
+	f.StringVar(&c.MetricsAddr, "metrics-addr", "127.0.0.1:9090", "legacy Prometheus address")
+	return c
 }
 
-// Parse parses flag definitions from the argument list.
+// Parse applies defaults, TOML, then explicit command-line overrides.
 func (c *Config) Parse(arguments []string) error {
-	// Parse first to get config file.
-	err := c.flagSet.Parse(arguments)
-	if err != nil {
-		return errors.WithStack(err)
+	if err := c.flagSet.Parse(arguments); err != nil {
+		return err
 	}
-
-	// Load config file if specified.
 	var meta *toml.MetaData
 	if c.configFile != "" {
+		var err error
 		meta, err = configutil.ConfigFromFile(c, c.configFile)
 		if err != nil {
 			return err
 		}
 	}
-
-	// Parse again to replace with command line options.
-	err = c.flagSet.Parse(arguments)
-	if err != nil {
-		return errors.WithStack(err)
-	}
-
-	if len(c.flagSet.Args()) != 0 {
-		return errors.Errorf("'%s' is an invalid flag", c.flagSet.Arg(0))
-	}
-
 	c.Adjust(meta)
+	if err := c.flagSet.Parse(arguments); err != nil {
+		return err
+	}
+	if c.flagSet.NArg() != 0 {
+		return errors.Errorf("unexpected argument %q", c.flagSet.Arg(0))
+	}
+	if !strings.Contains(c.PDAddr, "://") {
+		scheme := "http"
+		if c.Security.CAPath != "" || c.Security.CertPath != "" || c.Security.KeyPath != "" {
+			scheme = "https"
+		}
+		c.PDAddr = scheme + "://" + c.PDAddr
+	}
+	endpoint, err := url.Parse(c.PDAddr)
+	if err != nil || endpoint.Host == "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") {
+		return errors.New("pd-endpoints must be a single HTTP(S) leader endpoint")
+	}
 	return c.Validate()
 }
 
-// Adjust is used to adjust configurations
+// Adjust fills omitted TOML fields, preserving explicit zero values.
 func (c *Config) Adjust(meta *toml.MetaData) {
-	isDefined := func(key string) bool {
-		return meta != nil && meta.IsDefined(key)
+	defined := func(k string) bool { return meta != nil && meta.IsDefined(k) }
+	if !defined("store-count") {
+		c.StoreCount = 50
 	}
-	if len(c.Log.Format) == 0 {
-		c.Log.Format = defaultLogFormat
+	if !defined("region-count") {
+		c.RegionCount = 1_000_000
 	}
-	if !isDefined("round") {
-		configutil.AdjustInt(&c.Round, defaultRound)
+	if !defined("replica") {
+		c.Replica = 3
 	}
-
-	if !isDefined("store-count") {
-		configutil.AdjustInt(&c.StoreCount, defaultStoreCount)
+	if !defined("region-size") {
+		c.RegionSize = 256 * units.MiB
 	}
-	if !isDefined("region-count") {
-		configutil.AdjustInt(&c.RegionCount, defaultRegionCount)
+	if !defined("region-keys") {
+		c.RegionKeys = 2_560_000
 	}
-
-	if !isDefined("hot-store-count") {
-		configutil.AdjustInt(&c.HotStoreCount, defaultHotStoreCount)
+	if !defined("store-capacity") {
+		c.StoreCapacity = 20 * units.TiB
 	}
-	if !isDefined("replica") {
-		configutil.AdjustInt(&c.Replica, defaultReplica)
+	if !defined("epoch-ver") {
+		c.InitEpochVer = 1
 	}
-
-	if !isDefined("leader-update-ratio") {
-		configutil.AdjustFloat64(&c.LeaderUpdateRatio, defaultLeaderUpdateRatio)
+	if !defined("random-seed") {
+		c.RandomSeed = 1
 	}
-	if !isDefined("epoch-update-ratio") {
-		configutil.AdjustFloat64(&c.EpochUpdateRatio, defaultEpochUpdateRatio)
+	if !defined("report-ratio") {
+		c.ReportRatio = 1
 	}
-	if !isDefined("space-update-ratio") {
-		configutil.AdjustFloat64(&c.SpaceUpdateRatio, defaultSpaceUpdateRatio)
+	if !defined("execute-operators") {
+		c.ExecuteOperators = true
 	}
-	if !isDefined("flow-update-ratio") {
-		configutil.AdjustFloat64(&c.FlowUpdateRatio, defaultFlowUpdateRatio)
-	}
-	if !isDefined("report-ratio") {
-		configutil.AdjustFloat64(&c.ReportRatio, defaultReportRatio)
-	}
-	if !isDefined("sample") {
-		c.Sample = defaultSample
-	}
-	if !isDefined("epoch-ver") {
-		c.InitEpochVer = defaultInitialVersion
-	}
-	if !isDefined("region-size") {
-		configutil.AdjustByteSize(&c.RegionSize, defaultRegionSize)
-	}
-	if !isDefined("region-keys") {
-		configutil.AdjustUint64(&c.RegionKeys, defaultRegionKeys)
-	}
-	if !isDefined("store-capacity") {
-		configutil.AdjustByteSize(&c.StoreCapacity, defaultStoreCapacity)
-	}
-	if !isDefined("random-seed") {
-		configutil.AdjustUint64(&c.RandomSeed, defaultRandomSeed)
+	if c.Log.Format == "" {
+		c.Log.Format = "text"
 	}
 }
 
-// Validate is used to validate configurations
+// Validate checks topology, timing and both modern and legacy workload fields.
 func (c *Config) Validate() error {
-	if c.Round < 0 {
-		return errors.Errorf("round must be greater than or equal to 0")
+	if c.StoreCount <= 0 || c.RegionCount <= 0 || c.Replica <= 0 || c.Replica > c.StoreCount {
+		return errors.New("positive store/region counts and replica in [1, store-count] are required")
 	}
-	if c.InitEpochVer == 0 {
-		return errors.Errorf("epoch-ver must be greater than 0")
+	if uint64(c.StoreCount) > math.MaxUint32 || uint64(c.RegionCount) > (math.MaxUint32-uint64(c.StoreCount))/(uint64(c.Replica)+1) {
+		return errors.New("topology exceeds the ID allocation batch limit")
 	}
-	if c.StoreCount <= 0 {
-		return errors.Errorf("store-count must be greater than 0")
+	if c.RegionSize == 0 || c.RegionKeys == 0 || c.StoreCapacity == 0 || c.InitEpochVer == 0 {
+		return errors.New("region-size, region-keys, store-capacity and epoch-ver must be positive")
 	}
-	if c.RegionCount <= 0 {
-		return errors.Errorf("region-count must be greater than 0")
+	if c.Round < 0 || c.Duration.Duration < 0 {
+		return errors.New("round and duration must not be negative")
 	}
-	if c.Replica <= 0 || c.Replica > c.StoreCount {
-		return errors.Errorf("replica must be in [1, store-count]")
+	if c.DeleteOperators && c.ExecuteOperators {
+		return errors.New("delete-operators requires execute-operators=false")
 	}
-	if c.RegionSize == 0 {
-		return errors.Errorf("region-size must be greater than 0")
+	if err := c.WorkloadOptions.Validate(c.StoreCount); err != nil {
+		return err
 	}
-	if c.RegionKeys == 0 {
-		return errors.Errorf("region-keys must be greater than 0")
-	}
-	if c.StoreCapacity == 0 {
-		return errors.Errorf("store-capacity must be greater than 0")
-	}
-	if c.HotStoreCount < 0 || c.HotStoreCount > c.StoreCount {
-		return errors.Errorf("hot-store-count must be in [0, store-count]")
-	}
-	for _, ratio := range []struct {
-		name  string
-		value float64
-	}{
-		{"report-ratio", c.ReportRatio},
-		{"leader-update-ratio", c.LeaderUpdateRatio},
-		{"epoch-update-ratio", c.EpochUpdateRatio},
-		{"space-update-ratio", c.SpaceUpdateRatio},
-		{"flow-update-ratio", c.FlowUpdateRatio},
-	} {
-		if math.IsNaN(ratio.value) || math.IsInf(ratio.value, 0) {
-			return errors.Errorf("%s must be finite", ratio.name)
+	for i, p := range c.Phases {
+		if p.Duration.Duration <= 0 || p.Duration.Seconds() != math.Trunc(p.Duration.Seconds()) {
+			return errors.Errorf("phase %d duration must be a positive whole number of seconds", i)
 		}
-	}
-	if c.ReportRatio < 0 || c.ReportRatio > 1 {
-		return errors.Errorf("report-ratio must be in [0, 1]")
-	}
-	if c.LeaderUpdateRatio > c.ReportRatio || c.LeaderUpdateRatio < 0 {
-		return errors.Errorf("leader-update-ratio can not be negative or larger than report-ratio")
-	}
-	if c.EpochUpdateRatio > c.ReportRatio || c.EpochUpdateRatio < 0 {
-		return errors.Errorf("epoch-update-ratio can not be negative or larger than report-ratio")
-	}
-	if c.SpaceUpdateRatio > c.ReportRatio || c.SpaceUpdateRatio < 0 {
-		return errors.Errorf("space-update-ratio can not be negative or larger than report-ratio")
-	}
-	if c.FlowUpdateRatio > c.ReportRatio || c.FlowUpdateRatio < 0 {
-		return errors.Errorf("flow-update-ratio can not be negative or larger than report-ratio")
+		if err := p.Validate(c.StoreCount); err != nil {
+			return errors.Annotatef(err, "phase %d", i)
+		}
+		if math.IsNaN(p.WakeRatio) || p.WakeRatio < 0 || p.WakeRatio > 1 {
+			return errors.Errorf("phase %d wake-ratio must be in [0, 1]", i)
+		}
 	}
 	return nil
 }
 
-// Clone creates a copy of current config.
-func (c *Config) Clone() *Config {
-	cfg := &Config{}
-	*cfg = *c
-	return cfg
-}
-
-// WorkloadOptions is an immutable snapshot of the dynamically configurable
-// heartbeat workload.
-type WorkloadOptions struct {
-	HotStoreCount     int
-	ReportRatio       float64
-	LeaderUpdateRatio float64
-	EpochUpdateRatio  float64
-	SpaceUpdateRatio  float64
-	FlowUpdateRatio   float64
-}
-
-// Options stores the dynamically configurable heartbeat workload.
-type Options struct {
-	value atomic.Value
-}
-
-// NewOptions creates a new option.
-func NewOptions(cfg *Config) *Options {
-	o := &Options{}
-	o.value.Store(workloadOptionsFromConfig(cfg))
-	return o
-}
-
-func workloadOptionsFromConfig(cfg *Config) WorkloadOptions {
-	return WorkloadOptions{
-		HotStoreCount:     cfg.HotStoreCount,
-		ReportRatio:       cfg.ReportRatio,
-		LeaderUpdateRatio: cfg.LeaderUpdateRatio,
-		EpochUpdateRatio:  cfg.EpochUpdateRatio,
-		SpaceUpdateRatio:  cfg.SpaceUpdateRatio,
-		FlowUpdateRatio:   cfg.FlowUpdateRatio,
+// Validate checks a workload independently of its duration.
+func (w WorkloadOptions) Validate(stores int) error {
+	if w.HotStoreCount < 0 || w.HotStoreCount > stores {
+		return errors.New("hot-store-count must be in [0, store-count]")
 	}
+	for name, value := range map[string]float64{
+		"report-ratio": w.ReportRatio, "hot-read-ratio": w.HotReadRatio, "hot-write-ratio": w.HotWriteRatio,
+		"leader-update-ratio": w.LeaderUpdateRatio, "epoch-update-ratio": w.EpochUpdateRatio,
+		"space-update-ratio": w.SpaceUpdateRatio, "flow-update-ratio": w.FlowUpdateRatio,
+		"wake-rate": w.WakeRate, "leader-rate": w.LeaderRate, "peer-rate": w.PeerRate,
+	} {
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return errors.Errorf("%s must be finite", name)
+		}
+		if value < 0 || (name != "wake-rate" && name != "leader-rate" && name != "peer-rate" && value > 1) {
+			return errors.Errorf("invalid %s", name)
+		}
+	}
+	return nil
 }
 
-// Snapshot returns one consistent workload configuration.
-func (o *Options) Snapshot() WorkloadOptions {
-	return o.value.Load().(WorkloadOptions)
-}
+// Clone returns a configuration snapshot.
+func (c *Config) Clone() *Config { copy := *c; return &copy }
 
-// GetHotStoreCount returns the hot store count.
-func (o *Options) GetHotStoreCount() int {
-	return o.Snapshot().HotStoreCount
-}
+// Options atomically publishes an immutable workload snapshot.
+type Options struct{ value atomic.Value }
 
-// GetLeaderUpdateRatio returns the leader update ratio.
-func (o *Options) GetLeaderUpdateRatio() float64 {
-	return o.Snapshot().LeaderUpdateRatio
-}
+// NewOptions initializes runtime options.
+func NewOptions(c *Config) *Options { o := &Options{}; o.SetOptions(c); return o }
 
-// GetEpochUpdateRatio returns the epoch update ratio.
-func (o *Options) GetEpochUpdateRatio() float64 {
-	return o.Snapshot().EpochUpdateRatio
-}
+// Snapshot returns a consistent workload.
+func (o *Options) Snapshot() WorkloadOptions { return o.value.Load().(WorkloadOptions) }
 
-// GetSpaceUpdateRatio returns the space update ratio.
-func (o *Options) GetSpaceUpdateRatio() float64 {
-	return o.Snapshot().SpaceUpdateRatio
-}
+// SetOptions publishes a workload.
+func (o *Options) SetOptions(c *Config) { o.SetWorkload(c.WorkloadOptions) }
 
-// GetFlowUpdateRatio returns the flow update ratio.
-func (o *Options) GetFlowUpdateRatio() float64 {
-	return o.Snapshot().FlowUpdateRatio
-}
+// GetHotStoreCount returns the legacy hot-store count.
+func (o *Options) GetHotStoreCount() int { return o.Snapshot().HotStoreCount }
 
-// GetReportRatio returns the report ratio.
-func (o *Options) GetReportRatio() float64 {
-	return o.Snapshot().ReportRatio
-}
+// GetReportRatio returns the active population ratio.
+func (o *Options) GetReportRatio() float64 { return o.Snapshot().ReportRatio }
 
-// SetOptions sets the option.
-func (o *Options) SetOptions(cfg *Config) {
-	o.value.Store(workloadOptionsFromConfig(cfg))
-}
+// GetLeaderUpdateRatio returns the legacy leader event ratio.
+func (o *Options) GetLeaderUpdateRatio() float64 { return o.Snapshot().LeaderUpdateRatio }
+
+// GetEpochUpdateRatio returns the legacy peer event ratio.
+func (o *Options) GetEpochUpdateRatio() float64 { return o.Snapshot().EpochUpdateRatio }
+
+// GetSpaceUpdateRatio returns the legacy size event ratio.
+func (o *Options) GetSpaceUpdateRatio() float64 { return o.Snapshot().SpaceUpdateRatio }
+
+// GetFlowUpdateRatio returns the legacy hot population ratio.
+func (o *Options) GetFlowUpdateRatio() float64 { return o.Snapshot().FlowUpdateRatio }
+
+// SetWorkload publishes the active phase or a runtime workload.
+func (o *Options) SetWorkload(w WorkloadOptions) { o.value.Store(w) }

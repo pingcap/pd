@@ -1,26 +1,44 @@
-round = 0
-
 store-count = 100
-hot-store-count = 10
 region-count = 2000000
+replica = 3
 region-size = "256MiB"
 region-keys = 2560000
-# Keep the synthetic store above PD's low-space threshold at this Region count.
 store-capacity = "20TiB"
 random-seed = 1
+execute-operators = true
 
-replica = 3
+# Preload reports every region once over 60 seconds. These measured phases start
+# only after all preload sends complete and PD reports the expected region count.
+# report-ratio is the background active population. Hot regions are also awake.
+[[phases]]
+duration = "5m"
+report-ratio = 0.05
+hot-read-ratio = 0.005
+hot-write-ratio = 0.005
+read-bytes-per-second = 65536
+write-bytes-per-second = 131072
 
-# All ratios use the total Region count as their denominator. Every update
-# ratio must be less than or equal to report-ratio. Update sets may overlap.
-report-ratio = 1.0
-leader-update-ratio = 0.06
-epoch-update-ratio = 0.04
-space-update-ratio = 0.15
-flow-update-ratio = 0.35
+[[phases]]
+duration = "5m"
+report-ratio = 0.1
+hot-read-ratio = 0.005
+hot-write-ratio = 0.005
+wake-rate = 100
+leader-rate = 1000
+peer-rate = 100
 
-# Enable only when intentionally benchmarking repeated scheduler churn. The
-# benchmark does not execute PD operators like a real TiKV node.
-delete-operators = false
+[[phases]]
+duration = "2m"
+report-ratio = 0.05
+wake-ratio = 0.5
+hot-read-ratio = 0.02
+hot-write-ratio = 0.005
 
-sample = false
+[[phases]]
+duration = "5m"
+report-ratio = 0.1
+hot-read-ratio = 0.02
+hot-write-ratio = 0.02
+hot-seed = 2
+read-bytes-per-second = 1048576
+write-bytes-per-second = 524288

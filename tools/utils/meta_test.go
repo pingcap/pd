@@ -47,14 +47,14 @@ func TestRegionUpdateRatiosUseTotalRegionCount(t *testing.T) {
 		initialIntervalEnds[i] = region.GetInterval().GetEndTimestamp()
 	}
 
-	cfg := &heartbeatconfig.Config{
+	cfg := &heartbeatconfig.Config{WorkloadOptions: heartbeatconfig.WorkloadOptions{
 		HotStoreCount:     10,
 		ReportRatio:       0.10,
 		LeaderUpdateRatio: 0.03,
 		EpochUpdateRatio:  0.02,
 		SpaceUpdateRatio:  0.04,
 		FlowUpdateRatio:   0.05,
-	}
+	}}
 	rs.Update(heartbeatconfig.NewOptions(cfg))
 
 	require.Len(t, rs.ReportedRegions(), 100)
@@ -108,11 +108,11 @@ func TestPrepareInitialReportIntervalsUsesRoundStart(t *testing.T) {
 
 func TestHotReadFlowCoversRegionReportInterval(t *testing.T) {
 	rs := NewRegions(1, 1, 1, &pdpb.RequestHeader{}, WithRandomSeed(42))
-	cfg := &heartbeatconfig.Config{
+	cfg := &heartbeatconfig.Config{WorkloadOptions: heartbeatconfig.WorkloadOptions{
 		HotStoreCount:   1,
 		ReportRatio:     1,
 		FlowUpdateRatio: 1,
-	}
+	}}
 	rs.Update(heartbeatconfig.NewOptions(cfg))
 	region := rs.ReportedRegions()[0]
 
@@ -125,11 +125,11 @@ func TestPrepareReportIntervalsScalesFlowWithElapsedRound(t *testing.T) {
 	rs := NewRegions(1, 1, 1, &pdpb.RequestHeader{}, WithRandomSeed(42))
 	reportTime := time.Unix(1_000, 0)
 	rs.PrepareReportIntervals(reportTime)
-	options := heartbeatconfig.NewOptions(&heartbeatconfig.Config{
+	options := heartbeatconfig.NewOptions(&heartbeatconfig.Config{WorkloadOptions: heartbeatconfig.WorkloadOptions{
 		HotStoreCount:   1,
 		ReportRatio:     1,
 		FlowUpdateRatio: 1,
-	})
+	}})
 	for _, seconds := range []uint64{60, 120, 90} {
 		rs.Update(options)
 		region := rs.ReportedRegions()[0]
@@ -200,7 +200,7 @@ func TestHandleRegionHeartbeatChecksCancellationBeforeEachSend(t *testing.T) {
 
 func TestGroupReportedRegionsByLeader(t *testing.T) {
 	rs := NewRegions(100, 3, 10, &pdpb.RequestHeader{}, WithRandomSeed(7))
-	cfg := &heartbeatconfig.Config{ReportRatio: 0.2}
+	cfg := &heartbeatconfig.Config{WorkloadOptions: heartbeatconfig.WorkloadOptions{ReportRatio: 0.2}}
 	rs.Update(heartbeatconfig.NewOptions(cfg))
 
 	groups := rs.GroupReportedRegionsByLeader(10)
