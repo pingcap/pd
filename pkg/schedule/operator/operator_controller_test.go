@@ -40,6 +40,18 @@ import (
 	"github.com/tikv/pd/pkg/utils/keyutil"
 )
 
+type testPrepareChecker struct{ prepared bool }
+
+func (c *testPrepareChecker) IsPrepared() bool { return c.prepared }
+func (*testPrepareChecker) WasReset() bool     { return true }
+func (c *testPrepareChecker) RunIfPrepared(fn func()) bool {
+	if !c.prepared {
+		return false
+	}
+	fn()
+	return true
+}
+
 type operatorControllerTestSuite struct {
 	suite.Suite
 
@@ -597,9 +609,8 @@ func (suite *operatorControllerTestSuite) TestPollDispatchRegion() {
 		re.Nil(r)
 		re.False(next)
 
-		preparation := &core.RegionCacheState{}
-		preparation.ResetAndRun(true, nil)
-		oc.SetRegionCacheState(preparation)
+		preparation := &testPrepareChecker{}
+		oc.SetPrepareChecker(preparation)
 		addMissing := func() *Operator {
 			op := NewTestOperator(3, &metapb.RegionEpoch{}, OpLeader, TransferLeader{ToStore: 2})
 			op.LimitTimeout(time.Second)
@@ -619,7 +630,7 @@ func (suite *operatorControllerTestSuite) TestPollDispatchRegion() {
 		re.Greater(stream.MsgLength(), before, "known Regions retain normal notifier retries while unprepared")
 		re.Equal(TIMEOUT, op3.Status(), "recollection must not extend an existing deadline")
 		re.Nil(oc.GetOperator(3))
-		preparation.SetPrepared()
+		preparation.prepared = true
 		op3 = addMissing()
 		oc.PushOperators(nil)
 		re.Equal(CANCELED, op3.Status(), "missing Regions still cancel after preparation")

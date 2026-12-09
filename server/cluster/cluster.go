@@ -989,7 +989,7 @@ func (c *RaftCluster) loadClusterInfoWithConditions(conditions []clientv3.Cmp) (
 		// Followers do not synchronize this backend. Rebuild from storage on
 		// each term, including cache mutations left by an interrupted load.
 		// Scheduling has not started; retain normal startup preparation.
-		c.RegionCacheState.ResetAndRun(false, c.BasicCluster.ResetRegionCache)
+		c.resetPreparationAndCache(false)
 	}
 	if err = storage.TryLoadRegionsOnceWithConditions(c.ctx, c.storage, c.CheckAndPutRegion, conditions...); err != nil {
 		return nil, err

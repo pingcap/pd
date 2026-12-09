@@ -327,7 +327,7 @@ func TestResetRegionCacheResetsPrepared(t *testing.T) {
 					cluster.ResetRegionCache()
 					re.False(previous.GetPrepareChecker().IsPrepared())
 				}
-				cluster.RegionCacheState.ResetAndRun(false, nil)
+				previous.GetPrepareChecker().ResetAndRun(false, nil)
 				re.NoError(cluster.putRegion(newSplitScatterRegion(100, nil, nil, 0)))
 				cluster.UpdateAllStoreStatus()
 				re.True(previous.ShouldRun())
@@ -339,7 +339,6 @@ func TestResetRegionCacheResetsPrepared(t *testing.T) {
 				coordinator := cluster.GetCoordinator()
 				re.NotSame(previous, coordinator)
 				re.NotSame(previous.GetPrepareChecker(), coordinator.GetPrepareChecker())
-				re.Same(previous.GetPrepareChecker().RegionCacheState, coordinator.GetPrepareChecker().RegionCacheState)
 				re.True(cluster.IsSchedulingControllerRunning())
 				re.False(coordinator.GetPrepareChecker().AreStoresPrepared())
 				re.Equal(reset, coordinator.GetPrepareChecker().WasReset())

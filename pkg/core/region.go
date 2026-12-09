@@ -1117,82 +1117,8 @@ func (l *RWLockStats) RUnlock() {
 	l.RWMutex.RUnlock()
 }
 
-// RegionCacheGeneration is an immutable collection cycle for a Region cache.
-type RegionCacheGeneration struct {
-	StartedAt  time.Time
-	AfterReset bool
-}
-
-// RegionCacheState fences cache invalidation against readiness checks and decisions.
-type RegionCacheState struct {
-	syncutil.RWMutex
-	prepared   atomic.Bool
-	generation atomic.Pointer[RegionCacheGeneration]
-}
-
-// Generation returns the current collection cycle.
-func (s *RegionCacheState) Generation() *RegionCacheGeneration {
-	return s.generation.Load()
-}
-
-// Check evaluates readiness while excluding reset and scheduling decisions.
-func (s *RegionCacheState) Check(check func(*RegionCacheGeneration) bool) bool {
-	s.Lock()
-	defer s.Unlock()
-	if !s.prepared.Load() && check(s.Generation()) {
-		s.prepared.Store(true)
-	}
-	return s.prepared.Load()
-}
-
-// IsPrepared reports the published readiness state.
-func (s *RegionCacheState) IsPrepared() bool {
-	return s != nil && s.prepared.Load()
-}
-
-// RunIfPrepared runs fn while readiness remains valid, skipping busy checks or resets.
-// fn must not re-enter methods that acquire the preparation lock.
-func (s *RegionCacheState) RunIfPrepared(fn func()) bool {
-	if s == nil || !s.TryRLock() {
-		return false
-	}
-	defer s.RUnlock()
-	if !s.prepared.Load() {
-		return false
-	}
-	fn()
-	return true
-}
-
-// SetPrepared marks cache readiness.
-func (s *RegionCacheState) SetPrepared() {
-	s.Lock()
-	defer s.Unlock()
-	s.prepared.Store(true)
-}
-
-// WasReset reports whether the cache has been reset.
-func (s *RegionCacheState) WasReset() bool {
-	generation := s.Generation()
-	return generation != nil && generation.AfterReset
-}
-
-// ResetAndRun starts collection while fencing decisions and checks.
-// afterReset marks cache invalidation; false retains the existing reset policy.
-func (s *RegionCacheState) ResetAndRun(afterReset bool, fn func()) {
-	s.Lock()
-	defer s.Unlock()
-	s.prepared.Store(false)
-	s.generation.Store(&RegionCacheGeneration{StartedAt: time.Now(), AfterReset: afterReset || s.WasReset()})
-	if fn != nil {
-		fn()
-	}
-}
-
 // RegionsInfo for export
 type RegionsInfo struct {
-	RegionCacheState RegionCacheState
-
 	t            RWLockStats
 	tree         *regionTree
 	rangeHoles   int                    // uncovered intervals in the root tree, guarded by t

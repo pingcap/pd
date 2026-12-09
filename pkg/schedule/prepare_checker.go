@@ -15,6 +15,7 @@
 package schedule
 
 import (
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -22,39 +23,35 @@ import (
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/utils/syncutil"
 )
 
 type prepareChecker struct {
-	*core.RegionCacheState
-	generation         *core.RegionCacheGeneration
+	syncutil.RWMutex
+	start              time.Time
 	totalRegionCountFn func() (int, error)
+	prepared           atomic.Bool
+	afterReset         atomic.Bool
 	storesPrepared     bool
 }
 
-func newPrepareChecker(c *core.BasicCluster, totalRegionCountFn func() (int, error)) *prepareChecker {
-	state := &c.RegionCacheState
-	state.ResetAndRun(false, nil)
-	return &prepareChecker{
-		RegionCacheState:   state,
-		generation:         state.Generation(),
-		totalRegionCountFn: totalRegionCountFn,
-	}
+func newPrepareChecker(totalRegionCountFn func() (int, error)) *prepareChecker {
+	return &prepareChecker{start: time.Now(), totalRegionCountFn: totalRegionCountFn}
 }
 
 // check reports whether cluster information has been collected.
 func (checker *prepareChecker) check(c *core.BasicCluster) bool {
-	return checker.Check(func(generation *core.RegionCacheGeneration) bool {
-		if checker.generation != generation {
-			checker.generation = generation
-			checker.storesPrepared = false
-		}
-		return checker.checkCollected(c, generation)
-	})
+	checker.Lock()
+	defer checker.Unlock()
+	if !checker.prepared.Load() && checker.checkCollected(c, checker.afterReset.Load()) {
+		checker.prepared.Store(true)
+	}
+	return checker.prepared.Load()
 }
 
 // checkCollected runs under the preparation lock.
-func (checker *prepareChecker) checkCollected(c *core.BasicCluster, generation *core.RegionCacheGeneration) bool {
-	if time.Since(generation.StartedAt) > CollectTimeout {
+func (checker *prepareChecker) checkCollected(c *core.BasicCluster, afterReset bool) bool {
+	if time.Since(checker.start) > CollectTimeout {
 		return true
 	}
 	notLoadedFromRegionsCnt := c.GetNotFromStorageRegionsCnt()
@@ -70,11 +67,11 @@ func (checker *prepareChecker) checkCollected(c *core.BasicCluster, generation *
 	if notLoadedFromRegionsCnt < totalRegionCount {
 		return false
 	}
-	if !areStoreRegionsCollected(c, 1, generation.AfterReset) {
+	if !areStoreRegionsCollected(c, 1, afterReset) {
 		return false
 	}
 	// Establish full key coverage before checking its leaders and store counts.
-	if generation.AfterReset && (notLoadedFromRegionsCnt == 0 || c.HasRangeHoles()) {
+	if afterReset && (notLoadedFromRegionsCnt == 0 || c.HasRangeHoles()) {
 		return false
 	}
 	// Synced metadata can be complete while some leaders are still unknown.
@@ -122,10 +119,52 @@ func (checker *prepareChecker) AreStoresPrepared() bool {
 	}
 	checker.RLock()
 	defer checker.RUnlock()
-	return checker.RegionCacheState.IsPrepared() || checker.generation == checker.Generation() && checker.storesPrepared
+	return checker.prepared.Load() || checker.storesPrepared
 }
 
 // IsPrepared reports whether the coordinator is prepared.
 func (checker *prepareChecker) IsPrepared() bool {
-	return checker != nil && checker.RegionCacheState.IsPrepared()
+	return checker != nil && checker.prepared.Load()
+}
+
+// RunIfPrepared runs fn while readiness remains valid, skipping busy checks or resets.
+// fn must not re-enter methods that acquire the preparation lock.
+func (checker *prepareChecker) RunIfPrepared(fn func()) bool {
+	if checker == nil || !checker.TryRLock() {
+		return false
+	}
+	defer checker.RUnlock()
+	if !checker.prepared.Load() {
+		return false
+	}
+	fn()
+	return true
+}
+
+// SetPrepared marks scheduling readiness.
+func (checker *prepareChecker) SetPrepared() {
+	checker.Lock()
+	defer checker.Unlock()
+	checker.prepared.Store(true)
+}
+
+// WasReset reports whether preparation follows a cache reset.
+func (checker *prepareChecker) WasReset() bool {
+	return checker.afterReset.Load()
+}
+
+// ResetAndRun starts collection while fencing decisions and checks.
+// afterReset marks cache invalidation; false retains the existing reset policy.
+func (checker *prepareChecker) ResetAndRun(afterReset bool, fn func()) {
+	checker.Lock()
+	defer checker.Unlock()
+	checker.prepared.Store(false)
+	checker.storesPrepared = false
+	checker.start = time.Now()
+	if afterReset {
+		checker.afterReset.Store(true)
+	}
+	if fn != nil {
+		fn()
+	}
 }

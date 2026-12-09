@@ -40,6 +40,18 @@ import (
 	"github.com/tikv/pd/pkg/statistics/utils"
 )
 
+type testPrepareChecker struct{ prepared bool }
+
+func (c *testPrepareChecker) IsPrepared() bool { return c.prepared }
+func (*testPrepareChecker) WasReset() bool     { return true }
+func (c *testPrepareChecker) RunIfPrepared(fn func()) bool {
+	if !c.prepared {
+		return false
+	}
+	fn()
+	return true
+}
+
 const (
 	splitScatterObservedRegionID      uint64 = 101
 	splitScatterTestTableID           int64  = 42
@@ -141,12 +153,12 @@ func TestDispatchSplitScatterKeepsPendingUntilSplitHeartbeat(t *testing.T) {
 	setSplitScatterNextDispatchAt(t, controller, time.Now().Add(-time.Second))
 	re.ElementsMatch([]uint64{100, 101}, pendingRegionIDs(controller.collectTopPendingSplitScatter(2)))
 
-	preparation := &core.RegionCacheState{}
-	oc.SetRegionCacheState(preparation)
+	preparation := &testPrepareChecker{}
+	oc.SetPrepareChecker(preparation)
 	controller.dispatchSplitScatterRegions()
 	re.Empty(oc.GetOperators())
 	re.Equal(2, splitScatterPendingCount(controller))
-	preparation.SetPrepared()
+	preparation.prepared = true
 	controller.dispatchSplitScatterRegions()
 
 	op := oc.GetOperator(101)
