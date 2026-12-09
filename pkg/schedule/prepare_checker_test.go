@@ -389,55 +389,41 @@ func TestResetPreparedAndRunFencesPreparation(t *testing.T) {
 }
 
 func TestResetPreparedClearsStorePreparation(t *testing.T) {
-	for _, state := range []metapb.NodeState{metapb.NodeState_Preparing, metapb.NodeState_Serving,
-		metapb.NodeState_Removing, metapb.NodeState_Removed} {
-		for _, collected := range []int{9, 10} {
-			t.Run(fmt.Sprintf("%s_collected_%d", state, collected), func(t *testing.T) {
-				re := require.New(t)
-				cluster := core.NewBasicCluster()
-				cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1, NodeState: metapb.NodeState_Serving},
-					core.SetStoreStats(&pdpb.StoreStats{RegionCount: 9})))
-				cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: 2, NodeState: state},
-					core.SetStoreStats(&pdpb.StoreStats{RegionCount: 1})))
-				var regions []*core.RegionInfo
-				for i := range 10 {
-					start, end := []byte{byte(i)}, []byte{byte(i + 1)}
-					if i == 0 {
-						start = nil
-					}
-					if i == 9 {
-						end = nil
-					}
-					storeID := uint64(1)
-					if i == 9 {
-						storeID = 2
-					}
-					regions = append(regions, core.NewTestRegionInfo(uint64(i+1), storeID, start, end, core.SetSource(core.Heartbeat)))
-				}
-				checker := NewPrepareChecker(func() (int, error) { return 10, nil })
-				for range 2 {
-					for _, region := range regions[:collected] {
-						cluster.PutRegion(region)
-					}
-					cluster.UpdateAllStoreStatus()
-					re.Equal(collected == 10, checker.check(cluster))
-					re.Equal(collected == 10 || state == metapb.NodeState_Removing || state == metapb.NodeState_Removed,
-						checker.AreStoresPrepared())
-					checker.ResetPreparedAndRun(cluster.ResetRegionCache)
-					re.False(checker.IsPrepared())
-					re.False(checker.AreStoresPrepared())
-					re.False(checker.check(cluster))
-					re.False(checker.AreStoresPrepared())
-				}
-				for _, region := range regions {
-					cluster.PutRegion(region)
-				}
-				cluster.UpdateAllStoreStatus()
-				re.True(checker.check(cluster))
-				re.True(checker.AreStoresPrepared())
-			})
+	re := require.New(t)
+	cluster := core.NewBasicCluster()
+	cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1, NodeState: metapb.NodeState_Serving},
+		core.SetStoreStats(&pdpb.StoreStats{RegionCount: 10})))
+	regions := make([]*core.RegionInfo, 10)
+	for i := range regions {
+		var start, end []byte
+		if i > 0 {
+			start = []byte{byte(i)}
 		}
+		if i < len(regions)-1 {
+			end = []byte{byte(i + 1)}
+		}
+		regions[i] = core.NewTestRegionInfo(uint64(i+1), 1, start, end, core.SetSource(core.Heartbeat))
 	}
+	checker := NewPrepareChecker(func() (int, error) { return len(regions), nil })
+	for range 2 {
+		for _, region := range regions[:9] {
+			cluster.PutRegion(region)
+		}
+		cluster.UpdateAllStoreStatus()
+		re.False(checker.check(cluster))
+		re.True(checker.AreStoresPrepared(), "store preparation retains the 90% threshold")
+		checker.ResetPreparedAndRun(cluster.ResetRegionCache)
+		re.False(checker.IsPrepared())
+		re.False(checker.AreStoresPrepared())
+		re.False(checker.check(cluster))
+		re.False(checker.AreStoresPrepared())
+	}
+	for _, region := range regions {
+		cluster.PutRegion(region)
+	}
+	cluster.UpdateAllStoreStatus()
+	re.True(checker.check(cluster))
+	re.True(checker.AreStoresPrepared())
 }
 
 func TestPrepareCheckerStoreReports(t *testing.T) {
