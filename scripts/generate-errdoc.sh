@@ -21,7 +21,13 @@ set -euo pipefail
 
 cd -P .
 
-cp errors.toml errors.toml.before
-errdoc-gen --source . --module github.com/tikv/pd --output errors.toml --ignore ./client/errs,./tools
-diff -q errors.toml errors.toml.before
-rm errors.toml.before
+tmp_file=$(mktemp ./errors.toml.XXXXXX)
+trap 'rm -f "$tmp_file"' EXIT
+
+errdoc-gen --source . --module github.com/tikv/pd --output "$tmp_file" --ignore ./client/errs,./tools
+# Publish the updated file for inspection while keeping a mismatch fatal to make check.
+diff_status=0
+diff -q errors.toml "$tmp_file" || diff_status=$?
+chmod 644 "$tmp_file"
+mv "$tmp_file" errors.toml
+exit "$diff_status"

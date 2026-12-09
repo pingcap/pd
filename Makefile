@@ -204,7 +204,7 @@ install-tools: install-easyjson
 	@grep '_' tools.go | sed 's/"//g' | awk '$$2 != "$(EASYJSON_PACKAGE)" {print $$2}' | xargs go install
 
 install-test-tools:
-	@mkdir -p $(GO_TOOLS_BIN_PATH)
+	@mkdir -p "$(GO_TOOLS_BIN_PATH)"
 	@go install github.com/pingcap/failpoint/failpoint-ctl
 
 .PHONY: install-easyjson install-tools install-test-tools

@@ -112,7 +112,7 @@ class GotestScriptTest(unittest.TestCase):
             lock_key = "{}:{}".format(st.st_dev, st.st_ino)
             lock_id = hashlib.sha256(lock_key.encode("ascii")).hexdigest()[:16]
             lock = Path("/tmp/pd-failpoint-{}.lock".format(lock_id))
-            env = dict(os.environ, GOMAXPROCS="2", GOENV="off", GOFLAGS="")
+            env = dict(os.environ, GOMAXPROCS="2", GOENV="off", GOFLAGS="", GOWORK="off")
             env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
             try:
                 result = subprocess.run(
@@ -159,7 +159,7 @@ esac
 """)
 
                 command = ["bash", "../scripts/gotest.sh", "./empty"]
-                env = dict(os.environ, IMPORT_DIR=str(directory), WORKTREE=str(root))
+                env = dict(os.environ, GOWORK="off", IMPORT_DIR=str(directory), WORKTREE=str(root))
                 first = subprocess.Popen(command, cwd=str(module), env=dict(env, FIRST_RUN="1"))
                 second = None
                 try:
@@ -189,12 +189,12 @@ esac
                                 process.kill()
                                 process.wait()
 
-    def check_run_filter(self, args, goflags="", persist_goflags=False, no_tests=False):
+    def check_run_filter(self, args, goflags="", persist_goflags=False, no_tests=False, package_dir=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             module = self.make_fixture(root)
             env = os.environ.copy()
-            env.update(GOMAXPROCS="2", GOENV="off", GOFLAGS=goflags)
+            env.update(GOMAXPROCS="2", GOENV="off", GOFLAGS=goflags, GOWORK="off")
             if persist_goflags:
                 del env["GOFLAGS"]
                 env["GOENV"] = str(root / "go.env")
@@ -208,8 +208,8 @@ esac
                 self.assertEqual(setup.returncode, 0, setup.stdout.decode("utf-8", errors="replace"))
 
             result = subprocess.run(
-                ["bash", "../scripts/gotest.sh"] + args,
-                cwd=str(module),
+                ["bash", str(root / "scripts" / "gotest.sh")] + args,
+                cwd=str(module / package_dir if package_dir else module),
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -227,6 +227,9 @@ esac
 
     def test_no_matching_tests(self):
         self.check_run_filter(["./matches", "-run", "^Missing$"], no_tests=True)
+
+    def test_no_matching_tests_in_package_directory(self):
+        self.check_run_filter(["-run", "^Missing$", "-count=1"], no_tests=True, package_dir="matches")
 
     def test_no_test_files(self):
         self.check_run_filter(["./empty", "--run=^TestNonExistent$"], no_tests=True)

@@ -42,8 +42,10 @@ test: failpoint-enable
 # gotest runs a targeted go test with automatic failpoint cleanup. Preserve regex anchors in GOTEST_ARGS.
 # Usage: make gotest GOTEST_ARGS='./... -run TestFoo -count=1'
 GOTEST_ARGS ?= ./...
+.PHONY: gotest
 gotest:
-	GOTOOLCHAIN=$(GO_EFFECTIVE_TOOLCHAIN) $(ROOT_PATH)/scripts/gotest.sh $(value GOTEST_ARGS)
+	$(MAKE) -C .. install-test-tools
+	GOTOOLCHAIN=$(GO_EFFECTIVE_TOOLCHAIN) "$(CURDIR)/../scripts/gotest.sh" $(value GOTEST_ARGS)
 
 ci-test-job:
 	if [ -f covprofile ]; then rm covprofile; fi

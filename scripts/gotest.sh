@@ -400,8 +400,14 @@ with output_path.open(encoding="utf-8", errors="replace") as output:
         ran = matches_run(split_regexp(flags["run"]), test_names(output, json_mode),
                           output_path.parent)
     else:
-        ran = any(re.match(r"^ok\s+", line) and not line.rstrip("\n").endswith("[no tests to run]")
-                  for line in output)
+        ran = False
+        for line in output:
+            line = line.rstrip("\n")
+            if line == "testing: warning: no tests to run":
+                break
+            if re.match(r"^ok\s+", line) and not line.endswith("[no tests to run]"):
+                ran = True
+                break
 sys.exit(not ran)
 PYTHON
 }
