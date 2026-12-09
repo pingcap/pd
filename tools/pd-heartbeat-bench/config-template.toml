@@ -1,44 +1,17 @@
+# One steady workload: 100 stores, 2 million logical regions, 3 copies per region.
+# Start with the smaller quick-start example in README.md to check connectivity.
 store-count = 100
 region-count = 2000000
 replica = 3
-region-size = "256MiB"
-region-keys = 2560000
-store-capacity = "20TiB"
-random-seed = 1
-execute-operators = true
 
-# Preload reports every region once over 60 seconds. These measured phases start
-# only after all preload sends complete and PD reports the expected region count.
-# report-ratio is the background active population. Hot regions are also awake.
-[[phases]]
+# Measure for 5 minutes AFTER preload (at least 60 seconds); then drain sends.
 duration = "5m"
-report-ratio = 0.05
-hot-read-ratio = 0.005
-hot-write-ratio = 0.005
-read-bytes-per-second = 65536
-write-bytes-per-second = 131072
 
-[[phases]]
-duration = "5m"
+# 10% of ALL regions stay awake and report every 60s; 90% refresh every 300s.
+# Hot regions, wakes and unfinished operations can keep extra regions awake.
 report-ratio = 0.1
-hot-read-ratio = 0.005
-hot-write-ratio = 0.005
-wake-rate = 100
-leader-rate = 1000
-peer-rate = 100
 
-[[phases]]
-duration = "2m"
-report-ratio = 0.05
-wake-ratio = 0.5
-hot-read-ratio = 0.02
-hot-write-ratio = 0.005
-
-[[phases]]
-duration = "5m"
-report-ratio = 0.1
-hot-read-ratio = 0.02
-hot-write-ratio = 0.02
-hot-seed = 2
-read-bytes-per-second = 1048576
-write-bytes-per-second = 524288
+# Defaults: 256MiB and 2,560,000 keys per region, 20TiB capacity per store,
+# random-seed = 1, execute-operators = true. PD scheduling commands are applied;
+# no synthetic changes or hot traffic are injected unless configured.
+# See README.md for event rates, hotspots, wake bursts and timed phases.

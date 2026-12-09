@@ -1,119 +1,223 @@
 # pd-heartbeat-bench
 
-Simulate the PD-visible behavior of many TiKV stores and regions over real gRPC
-heartbeat streams. A single state owner advances a one-second timing wheel;
-independent store workers send immutable snapshots. There is no global send-round
-barrier and no goroutine or timer per region.
+Simulate many TiKV stores and regions using real gRPC heartbeat streams. Choose
+the cluster size first, then add idle regions, metadata changes, wakes or hotspots
+to the workload you want to measure.
 
 ## Run
 
 Use a dedicated PD-only cluster. The tool bootstraps mock metadata and executes
 scheduling commands; its stores do not contain real data.
 
+Start a PD-only cluster in another terminal:
+
 ```sh
-make pd-heartbeat-bench
-# In another terminal:
 tiup playground nightly --pd 1 --kv 0 --db 0 --without-monitor
-bin/pd-heartbeat-bench --pd-endpoints 127.0.0.1:2379 \
-  --config tools/pd-heartbeat-bench/config-template.toml
 ```
 
-Pin the PD binary/version when comparing revisions. For a small initial run:
+From the repository root, build the tool and run a small workload:
 
-```toml
+```sh
+make pd-heartbeat-bench
+cat > /tmp/pd-heartbeat-bench.toml <<'TOML'
 store-count = 10
 region-count = 10000
 replica = 3
 duration = "2m"
-report-ratio = 0.1
-hot-read-ratio = 0.01
-hot-write-ratio = 0.01
-wake-rate = 20
-leader-rate = 20
-peer-rate = 2
-execute-operators = true
+TOML
+bin/pd-heartbeat-bench --pd-endpoints 127.0.0.1:2379 \
+  --config /tmp/pd-heartbeat-bench.toml
 ```
 
-`--duration` caps measured time, including when timed phases are configured.
-Without phases or a duration, the workload runs until interrupted. The status
-server defaults to `127.0.0.1:20180`; TLS flags are `--cacert`, `--cert`, `--key`.
+This creates 10 stores and 10,000 logical regions, with three replicas per region.
+By default all regions report every 60 seconds, no hot traffic or synthetic
+changes are injected, and PD's scheduling commands are executed. Initialization
+reports every region once over 60 seconds and waits for PD's region count before
+starting the two-minute measurement. Allow up to 30 seconds to drain sends at
+the end. Logs mark the start and end of measurement.
+
+For 100 stores and two million regions, the template runs one steady workload
+with 10% background active regions and 90% idle regions:
+
+```sh
+bin/pd-heartbeat-bench --pd-endpoints 127.0.0.1:2379 \
+  --config tools/pd-heartbeat-bench/config-template.toml
+curl -fsS http://127.0.0.1:20180/metrics
+```
+
+Pin the PD binary/version and use a fresh PD data directory for each controlled
+comparison. Keep the configuration, PD schedulers and generator resources the same.
 Each store opens its own connection, so provision the generator's memory, CPU,
 and file descriptor limit for the selected topology.
 
-## Workload
+## Choose a workload
+
+Cluster and workload parameters go in the TOML file. Only connection, status,
+logging, TLS, epoch and duration options have command-line flags; for example,
+use `region-count = 1000000` in TOML, not `--region-count`.
+
+| TOML parameter | Default | Meaning and unit |
+| --- | --- | --- |
+| `store-count` | `50` | Number of simulated TiKV stores |
+| `region-count` | `1000000` | Total logical regions; does not count their replica copies |
+| `replica` | `3` | Copies per region, including its leader; cannot exceed `store-count` |
+| `duration` | `"0s"` | Measured time, excluding preload and drain; zero runs until interrupted, or until the last phase ends |
+| `report-ratio` | `1.0` | Fraction of **all regions** kept awake: `0.1` means 10% report every 60s; the remaining idle regions report every 300s |
+| `hot-read-ratio`, `hot-write-ratio` | `0` | Independent fractions of **all regions** with read/write traffic; hot regions also stay awake |
+| `read-bytes-per-second`, `write-bytes-per-second` | `0` | Bytes/s **per selected hot region**, not cluster totals; `65536` = 64 KiB/s. Zero uses 16 KiB/s; set the corresponding hot ratio to zero to disable traffic |
+| `wake-rate` | `0` | Random wake attempts/s across all regions; a wake triggers a report and keeps the region awake for 60s |
+| `leader-rate` | `0` | Injected leader-transfer attempts/s across all regions; needs an eligible non-leader voter |
+| `peer-rate` | `0` | Injected replica-move attempts/s across all regions; needs a spare store. Adds a learner, waits 5s for its snapshot, promotes it, then removes the old peer 1s later |
+| `execute-operators` | `true` | Execute PD's scheduling responses. Set false to measure a fixed external workload without applying those responses |
+
+Ratios are in `[0, 1]`; event rates are non-negative and may be fractional. The active,
+hot-read and hot-write sets can overlap, so their ratios do not add up to a total.
+Hot regions, temporary wakes and unfinished operations can keep additional
+regions awake. Rates count **event attempts, not heartbeats or guaranteed unique
+regions**. Busy regions or ineligible topologies can prevent a change. PD's own
+commands are additional to injected changes when `execute-operators = true`;
+setting `leader-rate = 0` and `peer-rate = 0` only disables injected changes.
+
+| Scenario | What to change |
+| --- | --- |
+| More regions / more stores | Increase `region-count` / `store-count` independently |
+| Mostly idle regions | Set `report-ratio = 0.01`; omit hot ratios and injected event rates |
+| Frequent metadata updates | Add `leader-rate = 1000` and/or `peer-rate = 100` |
+| Continuous wakes | Add `wake-rate = 100`; repeated selections can hit an already awake region |
+| Read/write hotspots | Set `hot-read-ratio = 0.01` and/or `hot-write-ratio = 0.01`, then choose their byte rates |
+| A simultaneous wake burst / moving hotspots | Use timed phases below |
+
+Without hotspots, injected changes or PD scheduling, periodic region heartbeat
+rate is approximately `N * (a / 60 + (1 - a) / 300)` per second, where `N` is
+`region-count` and `a` is `report-ratio`. For one million regions and `a = 0.1`,
+that is about 4,667/s. This excludes preload and store heartbeats; actual delivered
+load also depends on queueing and coalescing.
+
+### Timed phases
+
+Use this as a **complete alternative configuration** to test several scenarios
+in one run. Global topology stays fixed. Each `[[phases]]` entry replaces the
+entire workload: omitted workload fields become zero, and do not inherit values
+from the top level or the previous phase. Hot byte rates of zero still mean
+16 KiB/s per hot region.
+
+```toml
+store-count = 100
+region-count = 2000000
+replica = 3
+
+# 1. Mostly idle: only 5% stay awake.
+[[phases]]
+duration = "2m"
+report-ratio = 0.05
+
+# 2. Keep that background; inject leader and replica changes each second.
+[[phases]]
+duration = "2m"
+report-ratio = 0.05
+leader-rate = 1000
+peer-rate = 100
+
+# 3. Stop injecting changes; wake 50% once on entry and add hotspots.
+[[phases]]
+duration = "1m"
+report-ratio = 0.05
+wake-ratio = 0.5
+hot-read-ratio = 0.01
+hot-write-ratio = 0.01
+read-bytes-per-second = 65536
+write-bytes-per-second = 131072
+
+# 4. Keep the same hot traffic, but select different hot regions.
+[[phases]]
+duration = "2m"
+report-ratio = 0.05
+hot-read-ratio = 0.01
+hot-write-ratio = 0.01
+read-bytes-per-second = 65536
+write-bytes-per-second = 131072
+hot-seed = 1
+```
+
+Phase `duration` must be a positive whole number of seconds. `wake-ratio` is a
+one-off fraction of **all regions** woken on phase entry; `wake-rate` is continuous
+attempts/s. `hot-seed` defaults to zero; changing it reselects the hot regions
+without changing placement. Existing pending operations finish across phase
+boundaries. The example measures seven minutes after preload and stops after
+the last phase. A top-level `duration` or explicit `--duration` can cap the total
+measured time, including when phases are configured.
+
+### Other settings
+
+| TOML parameter | Default | Purpose |
+| --- | --- | --- |
+| `region-size`, `region-keys` | `"256MiB"`, `2560000` | Initial size and key count of each region, used in heartbeat metadata and store inventory |
+| `store-capacity` | `"20TiB"` | Reported capacity per store; choose it to fit the replica inventory |
+| `random-seed` | `1` | Seed for placement, population selection and injected events; keep it fixed for comparisons |
+| `epoch-ver` | `1` | Minimum initial region epoch version; initialization raises it above existing metadata |
+
+Command-line flags are `--config`, `--pd-endpoints` (one PD leader address),
+`--duration`, `--status-addr` (default `127.0.0.1:20180`), `--log-file`,
+`--epoch-ver`, and TLS flags `--cacert`, `--cert`, `--key`. Explicit flags override
+the corresponding file settings. Legacy options are described below.
+
+## Model and limits
+
+A single state owner advances a one-second timing wheel; independent store
+workers send immutable snapshots. There is no global send-round barrier and no
+goroutine or timer per region. Store heartbeats run every 10 seconds independently
+of region heartbeats. Periodic reports are spread across stores and time.
+Background and hot populations are stable, seeded and independent of the current
+leader's store. Event generation follows wall-clock time independently of send
+progress. A one-replica region transfers leadership before removing its old peer.
 
 Initialization allocates region/peer IDs through PD and scans old metadata in
-bounded pages. Repeated runs use fresh IDs and an epoch above the existing
-regions, rather than replaying stale terms. Reuse assumes the same mock store
-population; use a fresh PD data directory for controlled version comparisons.
+bounded pages. Repeated runs use fresh IDs and an epoch above existing regions,
+rather than replaying stale terms. Reuse assumes the same mock store population.
 With at least three regions, initial ranges include default APIv2 keyspace
 boundaries so PD need not split the inventory during initialization.
-The initial inventory is reported over 60 seconds. Measurement starts after all
-initial sends complete and PD's region count reaches the configured count.
 
-- Awake regions report every 60 seconds; idle regions still refresh every
-  300 seconds. Their initial offsets are distributed across stores and time.
-- `report-ratio` selects a stable background active population. Independent
-  `hot-read-ratio` and `hot-write-ratio` select regions that also stay awake.
-  Temporary wakes and pending operations can enlarge the active population.
-  Selection is seeded and independent of the current leader's store.
-- `wake-rate`, `leader-rate`, and `peer-rate` are attempted events per second,
-  independently of send progress. Wakes last 60 seconds. A peer move adds a
-  learner, reports a five-second pending snapshot, promotes it, then removes
-  the old peer one second later. A one-replica region transfers leadership
-  before removing its old replica. Busy regions and topologies without an
-  eligible destination cannot complete an injected move.
-- Flow is integrated over the actual reporting interval. Read/write byte rates
-  are independent and default to 16 KiB/s per selected hot region. This compact
-  profile derives keys at 64 bytes/key and queries at 128 bytes/query. Logical
-  read traffic is leader-local; write bytes are attributed to all replicas.
-  Read-peer reports apply a reporting floor and bounded selection. Their three
-  rankings agree because this profile derives keys and queries from bytes.
-- Store region count and used space include idle replicas. Changes update store
-  inventory and rates incrementally. Pending snapshots update send/receive
-  snapshot counts. Region and store heartbeats have independent flow intervals.
+Flow is integrated over the actual reporting interval. This compact profile
+derives keys at 64 bytes/key and queries at 128 bytes/query. Logical read traffic
+is leader-local; write bytes are attributed to all replicas. Read-peer reports
+apply a reporting floor and bounded selection; their three rankings agree because
+keys and queries are derived from bytes. Store inventory includes idle replicas;
+pending snapshots update send/receive snapshot counts. Region and store
+heartbeats have independent flow intervals.
 
-`[[phases]]` entries replace the entire workload at a timed boundary; unspecified
-workload fields are zero. Each phase needs a positive whole-second `duration`.
-`wake-ratio` wakes a seeded fraction of all regions once on entry; `hot-seed`
-changes the hot population. The template demonstrates idle load, sustained
-churn, a wake burst, and moving hotspots. Phase boundaries are logged.
-
-PD's transfer-leader, ChangePeer and ChangePeerV2 responses are applied to the
-same state transitions as injected changes, with epoch checks and immutable
-metadata. Joint consensus roles and pending learners are reported back to PD.
-Joint entry can retain a demoting leader; joint exit waits for leadership to move.
-Commands for a region undergoing an injected peer move wait for that move to
-finish. `execute-operators = false` provides a fixed external workload for
-comparisons without executing PD's control responses. Configure PD scheduling
-consistently across runs; operators can remain outstanding in that mode.
+PD's transfer-leader, ChangePeer and ChangePeerV2 responses use the same state
+transitions as injected changes, with epoch checks and immutable metadata. Joint
+entry can retain a demoting leader; joint exit waits for leadership to move.
+Commands for a region undergoing an injected peer move wait for it to finish.
+With `execute-operators = false`, PD operators can remain outstanding; configure
+PD scheduling consistently across runs.
 
 This profile models control-plane state, not Raft or disk execution. Snapshot
 progress uses fixed delays; CPU, buckets, follower reads, split/merge, witnesses,
 and leader reconnection are not modeled. An unsupported split/merge/witness
-operator or an unexpected transport/PD error fails the run. Stop generation
-at the end of measurement and allow up to
-30 seconds for pending sends to drain.
+operator or an unexpected transport/PD error fails the run.
 
 ### Legacy configuration
 
-Existing topology, size, seed, TLS, and status options remain available.
-`leader-update-ratio`, `epoch-update-ratio` and `space-update-ratio` are converted
-into attempted leader, peer-move and size-change events per 60 seconds against
-the total region count. They are no longer selected once per send round or
-limited to the background active set. Explicit `leader-rate`/`peer-rate` add to
-these legacy rates. `flow-update-ratio` and `hot-store-count` select a stable
-legacy hot population using **initial** placement; leadership changes do not
-change a region's heat. Prefer the independent read/write ratios for new runs.
-`round` is retained as measured minutes when no phase/duration is supplied.
-The default workload has no injected churn. `sample` no longer retains raw
-latency samples. `delete-operators` requires `execute-operators = false` and is
-only useful for deliberately synthetic operator churn.
+For new configurations, use the parameters above. The following older options
+remain readable:
+
+- `leader-update-ratio`, `epoch-update-ratio`, `space-update-ratio`: default zero;
+  converted to attempted leader, replica-move and size-change events per second
+  as `region-count * ratio / 60`. Explicit `leader-rate`/`peer-rate` add to them.
+- `flow-update-ratio` and `hot-store-count`: default zero; select a stable legacy
+  hot population using initial placement when both modern hot ratios are zero.
+  Prefer independent read/write ratios for new runs.
+- `round`: default zero; measured minutes when no phase/duration is supplied.
+- `sample` and `metrics-addr` (also `--metrics-addr`): accepted but have no effect.
+  Metrics are exported by the status server.
+- `delete-operators`: default false; requires `execute-operators = false` and is
+  only useful for deliberately synthetic operator churn.
 
 ## Results
 
-The tool exports `/metrics`, `/config`, and pprof endpoints. `PUT /config`
-atomically updates workload fields when no timed phases are configured; with
+The status server exports `/metrics`, `/config`, and pprof endpoints. `PUT /config`
+atomically updates supplied workload fields when no timed phases are configured; with
 phases, `GET /config` shows the active phase's workload.
 
 Use these generator metrics alongside PD's own heartbeat receive/ok/error
@@ -135,19 +239,18 @@ counters, processing histograms, asynchronous task backlog, CPU, heap and GC:
 | `phase` | Phase index; -1 preload, -2 drain |
 
 A region occupies at most one pending queue position, including across leader
-changes. Slow stores coalesce triggers into the latest region state; queues do
-not grow with every missed update. Rising coalescing, queue length or lag means
-the configured load is not being delivered as separate heartbeats. A successful
-`Send` is not PD acceptance: RegionHeartbeat has no per-message success ACK.
-Heartbeats from old/new leader streams can arrive out of order. PD stale-region
-rejections are counted separately and do not stop the workload; include them in
-the difference between sent and accepted traffic.
+changes. Slow stores coalesce triggers into the latest state. Rising coalescing,
+queue length or lag means the configured load is not being delivered as separate
+heartbeats. A successful `Send` is not PD acceptance: RegionHeartbeat has no
+per-message success ACK. Old/new leader streams can arrive out of order; PD
+stale-region rejections are counted separately. Include these in the difference
+between sent and accepted traffic.
 
-Client logs report wall-time send rates, not a burst rate divided by batch
-sending time. Histogram data remains bounded. Query PD histogram buckets over
-the complete measured phase to compute p99; do not average per-window p99s.
-The old in-process Prometheus polling and `/metrics-collect` summaries have been
-replaced by exported metrics so scraping cannot control heartbeat generation.
+Client logs report wall-time send rates. Histogram data remains bounded. Query
+PD histogram buckets over the complete measured phase to compute p99; do not
+average per-window p99s. The old in-process Prometheus polling and
+`/metrics-collect` summaries have been replaced by exported metrics so scraping
+cannot control heartbeat generation.
 
 ## Validation
 
