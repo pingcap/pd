@@ -253,12 +253,9 @@ tsoBatchLoop:
 			}
 			// Check stream and retry if necessary.
 			if stream == nil {
-				// Subscribe before checking availability so a concurrent publication
-				// cannot be missed while waiting to retry.
+				// Foreground recovery rechecks availability. Subscribe first so a
+				// background publication during or after that attempt wakes this wait.
 				updated := conCtxMgr.Updated()
-				if conCtxMgr.Size() > 0 {
-					continue streamChoosingLoop
-				}
 				log.Info("[tso] tso stream is not ready")
 				if provider.updateConnectionCtxs(ctx) {
 					continue streamChoosingLoop

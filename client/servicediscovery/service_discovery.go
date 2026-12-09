@@ -126,6 +126,9 @@ type ServiceDiscovery interface {
 	GetAllServiceClients() []ServiceClient
 	// GetOrCreateGRPCConn returns the corresponding grpc client connection of the given url.
 	GetOrCreateGRPCConn(url string) (*grpc.ClientConn, error)
+	// GetOrCreateGRPCConnWithContext bounds connection setup by the caller's context.
+	// Returned connections remain owned by the service discovery implementation.
+	GetOrCreateGRPCConnWithContext(ctx context.Context, url string) (*grpc.ClientConn, error)
 	// RemoveClientConn removes and closes the gRPC connection of the given URL.
 	RemoveClientConn(url string)
 	// ScheduleCheckMemberChanged is used to trigger a check to see if there is any membership change
@@ -915,8 +918,6 @@ func (c *serviceDiscovery) updateMember() error {
 				continue
 			}
 		}
-		c.updateURLs(members.GetMembers())
-
 		return c.updateServiceClient(members.GetMembers(), members.GetLeader())
 	}
 	return errs.ErrClientGetMember.FastGenByArgs()
@@ -994,7 +995,7 @@ func (c *serviceDiscovery) getMembers(ctx context.Context, url string, timeout t
 	}
 }
 
-func (c *serviceDiscovery) updateURLs(members []*pdpb.Member) {
+func (c *serviceDiscovery) updateURLs(members []*pdpb.Member) bool {
 	urls := make([]string, 0, len(members))
 	for _, m := range members {
 		urls = append(urls, m.GetClientUrls()...)
@@ -1004,12 +1005,11 @@ func (c *serviceDiscovery) updateURLs(members []*pdpb.Member) {
 	oldURLs := c.GetServiceURLs()
 	// the url list is same.
 	if reflect.DeepEqual(oldURLs, urls) {
-		return
+		return false
 	}
 	c.urls.Store(urls)
-	// Run callbacks to reflect the membership changes in the leader and followers.
-	c.callbacks.onMembersChanged()
 	log.Info("[pd] update member urls", zap.Strings("old-sorted-urls", oldURLs), zap.Strings("new-sorted-urls", urls))
+	return true
 }
 
 func (c *serviceDiscovery) switchLeader(url string) (bool, error) {
@@ -1038,13 +1038,9 @@ func (c *serviceDiscovery) updateFollowers(members []*pdpb.Member, leaderID uint
 		followers[key.(string)] = value.(*serviceClient)
 		return true
 	})
-	var followerURLs []string
 	for _, member := range members {
 		if member.GetMemberId() != leaderID {
 			if len(member.GetClientUrls()) > 0 {
-				// Now we don't apply ServiceClient for TSO Follower Proxy, so just keep the all URLs.
-				followerURLs = append(followerURLs, member.GetClientUrls()...)
-
 				// FIXME: How to safely compare sortedUrls(also for leader)? For now, only allows one client url.
 				url := tlsutil.PickMatchedURL(member.GetClientUrls(), c.tlsCfg)
 				if client, ok := c.followers.Load(url); ok {
@@ -1077,11 +1073,21 @@ func (c *serviceDiscovery) updateFollowers(members []*pdpb.Member, leaderID uint
 			c.followers.Delete(key)
 		}
 	}
-	c.followerURLs.Store(followerURLs)
 	return
 }
 
 func (c *serviceDiscovery) updateServiceClient(members []*pdpb.Member, leader *pdpb.Member) error {
+	membersChanged := c.updateURLs(members)
+	var followerURLs []string
+	for _, member := range members {
+		if member.GetMemberId() != leader.GetMemberId() {
+			followerURLs = append(followerURLs, member.GetClientUrls()...)
+		}
+	}
+	c.followerURLs.Store(followerURLs)
+	if membersChanged {
+		c.callbacks.onMembersChanged()
+	}
 	// FIXME: How to safely compare leader sortedUrls? For now, only allows one client url.
 	leaderURL := tlsutil.PickMatchedURL(leader.GetClientUrls(), c.tlsCfg)
 	leaderChanged, err := c.switchLeader(leaderURL)
@@ -1110,7 +1116,12 @@ func (c *serviceDiscovery) updateServiceClient(members []*pdpb.Member, leader *p
 
 // GetOrCreateGRPCConn returns the corresponding grpc client connection of the given URL.
 func (c *serviceDiscovery) GetOrCreateGRPCConn(url string) (*grpc.ClientConn, error) {
-	return grpcutil.GetOrCreateGRPCConn(c.ctx, &c.clientConns, url, c.tlsCfg, c.option.GRPCDialOptions...)
+	return c.GetOrCreateGRPCConnWithContext(c.ctx, url)
+}
+
+// GetOrCreateGRPCConnWithContext bounds connection setup by the caller's context.
+func (c *serviceDiscovery) GetOrCreateGRPCConnWithContext(ctx context.Context, url string) (*grpc.ClientConn, error) {
+	return grpcutil.GetOrCreateGRPCConn(ctx, &c.clientConns, url, c.tlsCfg, c.option.GRPCDialOptions...)
 }
 
 // RemoveClientConn removes and closes the grpc client connection of the given URL.

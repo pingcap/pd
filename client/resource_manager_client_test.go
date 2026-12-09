@@ -79,6 +79,12 @@ func (*testServiceDiscovery) GetServiceClient() sd.ServiceClient                
 func (*testServiceDiscovery) GetServiceClientByKind(sd.APIKind) sd.ServiceClient { return nil }
 func (*testServiceDiscovery) GetAllServiceClients() []sd.ServiceClient           { return nil }
 func (t *testServiceDiscovery) GetOrCreateGRPCConn(url string) (*grpc.ClientConn, error) {
+	return t.GetOrCreateGRPCConnWithContext(context.Background(), url)
+}
+func (t *testServiceDiscovery) GetOrCreateGRPCConnWithContext(ctx context.Context, url string) (*grpc.ClientConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	t.getOrCreateHookMu.RLock()
 	hook := t.getOrCreateHook
 	t.getOrCreateHookMu.RUnlock()
