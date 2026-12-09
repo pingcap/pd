@@ -15,15 +15,28 @@
 package server
 
 import (
+	"context"
+	"net"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
+	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/member"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/server/cluster"
+	"github.com/tikv/pd/server/config"
 )
 
 func TestMain(m *testing.M) {
@@ -43,4 +56,81 @@ func TestNewSchedulingAskBatchSplitRequestPreservesReason(t *testing.T) {
 	re.Equal(uint64(100), req.GetRegion().GetId())
 	re.Equal(uint32(3), req.GetSplitCount())
 	re.Equal(pdpb.SplitReason_LOAD, req.GetReason())
+}
+
+func TestQueryRegionReturnsUnavailableWhenServerIsNotRunning(t *testing.T) {
+	re := require.New(t)
+	previousClusterID := keypath.ClusterID()
+	t.Cleanup(func() { keypath.SetClusterID(previousClusterID) })
+	const clusterID = 12345
+	keypath.SetClusterID(clusterID)
+
+	grpcServer := &GrpcServer{Server: &Server{
+		member:                          &member.Member{},
+		serviceMiddlewarePersistOptions: config.NewServiceMiddlewarePersistOptions(&config.ServiceMiddlewareConfig{}),
+	}}
+	listener := bufconn.Listen(1024 * 1024)
+	transport := grpc.NewServer()
+	pdpb.RegisterPDServer(transport, grpcServer)
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- transport.Serve(listener)
+	}()
+	t.Cleanup(func() {
+		transport.Stop()
+		re.NoError(<-serveErr)
+	})
+	conn, err := grpc.NewClient(
+		"passthrough:///bufnet",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return listener.Dial() }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	re.NoError(err)
+	t.Cleanup(func() { re.NoError(conn.Close()) })
+	client := pdpb.NewPDClient(conn)
+
+	// 1. Pre-start (isRunning == 0, s.cluster == nil): both empty CloseSend probe and
+	// data request must return Unavailable (ErrNotStarted) rather than succeeding or panicking.
+	t.Run("probe before server starts", func(t *testing.T) {
+		re := require.New(t)
+		probeStream, err := client.QueryRegion(t.Context())
+		re.NoError(err)
+		re.NoError(probeStream.CloseSend())
+		_, err = probeStream.Recv()
+		re.Equal(codes.Unavailable, status.Code(err))
+		re.ErrorContains(err, errs.ErrNotStarted.Error())
+	})
+
+	req := &pdpb.QueryRegionRequest{
+		Header: &pdpb.RequestHeader{ClusterId: clusterID},
+		Keys:   [][]byte{[]byte("a")},
+	}
+	t.Run("query before server starts", func(t *testing.T) {
+		re := require.New(t)
+		preStartStream, err := client.QueryRegion(t.Context())
+		re.NoError(err)
+		_ = preStartStream.Send(req)
+		_, err = preStartStream.Recv()
+		re.Equal(codes.Unavailable, status.Code(err))
+		re.ErrorContains(err, errs.ErrNotStarted.Error())
+	})
+
+	// 2. Active stream opened while running must also return Unavailable once the server closes.
+	t.Run("query after server closes", func(t *testing.T) {
+		re := require.New(t)
+		grpcServer.cluster = &cluster.RaftCluster{}
+		atomic.StoreInt64(&grpcServer.isRunning, 1)
+		activeStream, err := client.QueryRegion(t.Context())
+		re.NoError(err)
+		re.NoError(activeStream.Send(req))
+		resp, err := activeStream.Recv()
+		re.NoError(err)
+		re.Equal(pdpb.ErrorType_REGION_NOT_FOUND, resp.GetHeader().GetError().GetType())
+
+		atomic.StoreInt64(&grpcServer.isRunning, 0)
+		re.NoError(activeStream.Send(req))
+		_, err = activeStream.Recv()
+		re.Equal(codes.Unavailable, status.Code(err))
+		re.ErrorContains(err, errs.ErrNotStarted.Error())
+	})
 }
