@@ -457,10 +457,6 @@ type serviceDiscovery struct {
 	option *opt.Option
 
 	flight singleflight.Group
-
-	memberProbeMu     sync.RWMutex
-	memberProbeCtx    context.Context
-	memberProbeCancel context.CancelFunc
 }
 
 // NewDefaultServiceDiscovery returns a new default service discovery-based client.
@@ -481,7 +477,6 @@ func NewServiceDiscovery(
 	keyspaceID uint32,
 	urls []string, tlsCfg *tls.Config, option *opt.Option,
 ) ServiceDiscovery {
-	memberProbeCtx, memberProbeCancel := context.WithCancel(ctx)
 	pdsd := &serviceDiscovery{
 		checkMembershipCh:    make(chan struct{}, 1),
 		ctx:                  ctx,
@@ -494,8 +489,6 @@ func NewServiceDiscovery(
 		tlsCfg:               tlsCfg,
 		option:               option,
 		flight:               singleflight.Group{},
-		memberProbeCtx:       memberProbeCtx,
-		memberProbeCancel:    memberProbeCancel,
 	}
 	pdsd.callbacks.setServiceModeUpdateCallback(serviceModeUpdateCb)
 	urls = tlsutil.AddrsToURLs(urls, tlsCfg)
@@ -662,21 +655,13 @@ func (c *serviceDiscovery) Close() {
 	}
 	c.closeOnce.Do(func() {
 		log.Info("[pd] close service discovery client")
-		// Drain canceled probes before connection callbacks can reenter discovery.
-		c.memberProbeCancel()
-		c.memberProbeMu.Lock()
-		var conns []*grpc.ClientConn
 		c.clientConns.Range(func(key, cc any) bool {
-			conns = append(conns, cc.(*grpc.ClientConn))
+			if err := cc.(*grpc.ClientConn).Close(); err != nil {
+				log.Warn("[pd] failed to close grpc clientConn", errs.ZapError(errs.ErrCloseGRPCConn, err))
+			}
 			c.clientConns.Delete(key)
 			return true
 		})
-		c.memberProbeMu.Unlock()
-		for _, cc := range conns {
-			if err := cc.Close(); err != nil {
-				log.Warn("[pd] failed to close grpc clientConn", errs.ZapError(errs.ErrCloseGRPCConn, err))
-			}
-		}
 	})
 }
 
@@ -908,10 +893,8 @@ func (c *serviceDiscovery) checkServiceModeChanged() error {
 }
 
 func (c *serviceDiscovery) updateMember() error {
-	// A slow healthy endpoint must not fan out membership RPCs during client bursts.
-	// Advance only after a response fails validation, an RPC fails, or its timeout expires.
 	for _, url := range c.GetServiceURLs() {
-		members, err := c.probeMember(url)
+		members, err := c.getMembers(c.ctx, url, UpdateMemberTimeout)
 		// Check the cluster ID.
 		updatedClusterID := members.GetHeader().GetClusterId()
 		if err == nil && updatedClusterID != c.clusterID {
@@ -938,18 +921,6 @@ func (c *serviceDiscovery) updateMember() error {
 		return c.updateServiceClient(members.GetMembers(), members.GetLeader())
 	}
 	return errs.ErrClientGetMember.FastGenByArgs()
-}
-
-func (c *serviceDiscovery) probeMember(url string) (*pdpb.GetMembersResponse, error) {
-	c.memberProbeMu.RLock()
-	defer c.memberProbeMu.RUnlock()
-	if c.memberProbeCtx.Err() != nil {
-		return nil, context.Canceled
-	}
-
-	// Close cancels this discovery's calls without canceling its owner's context.
-	// Each call keeps its own timeout when sharing a GetMembers RPC with another waiter.
-	return c.getMembers(c.memberProbeCtx, url, UpdateMemberTimeout)
 }
 
 func (c *serviceDiscovery) getClusterInfo(ctx context.Context, url string, timeout time.Duration) (*pdpb.GetClusterInfoResponse, error) {
@@ -991,7 +962,7 @@ func (c *serviceDiscovery) getClusterInfo(ctx context.Context, url string, timeo
 func (c *serviceDiscovery) getMembers(ctx context.Context, url string, timeout time.Duration) (*pdpb.GetMembersResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cc, err := grpcutil.GetOrCreateGRPCConn(ctx, &c.clientConns, url, c.tlsCfg, c.option.GRPCDialOptions...)
+	cc, err := c.GetOrCreateGRPCConn(url)
 	if err != nil {
 		return nil, err
 	}
