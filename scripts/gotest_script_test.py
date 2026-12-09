@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -102,12 +103,17 @@ class GotestScriptTest(unittest.TestCase):
             for name in ("flock", "sha256sum", "sort"):
                 self.write_tool(root, name, "exit 127\n")
 
+            bin_dir = root / ".tools" / "bin"
+            if sys.platform == "darwin" and os.path.exists("/bin/bash"):
+                # Use the system Bash for both the initial run and the lock re-exec.
+                (bin_dir / "bash").symlink_to("/bin/bash")
+
             st = root.stat()
             lock_key = "{}:{}".format(st.st_dev, st.st_ino)
             lock_id = hashlib.sha256(lock_key.encode("ascii")).hexdigest()[:16]
             lock = Path("/tmp/pd-failpoint-{}.lock".format(lock_id))
             env = dict(os.environ, GOMAXPROCS="2", GOENV="off", GOFLAGS="")
-            env["PATH"] = str(root / ".tools" / "bin") + os.pathsep + env["PATH"]
+            env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
             try:
                 result = subprocess.run(
                     ["bash", "../scripts/gotest.sh", "./matches", "-run", "^TestSample$", "-count=1"],
