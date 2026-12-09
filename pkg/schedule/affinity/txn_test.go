@@ -628,9 +628,13 @@ func TestTargetCASAndLostReplyWithEtcd(t *testing.T) {
 	test.storage = store
 	beforeRetry := read().ModRevision
 	target.Expected.VoterStoreIDs = []uint64{3, 2, 1}
-	test.write([]string{"g"}, target)
+	retried, err := test.UpdateAffinityGroupTargets(ctx, []GroupTarget{target})
+	test.NoError(err)
+	test.Empty(retried.WrittenGroupIDs)
+	test.Equal([]string{"g"}, retried.StaleGroupIDs)
 	test.Equal(*target.result(), state("g").Group)
-	test.Equal(beforeRetry, read().ModRevision, "idempotent retries do not put again")
+	test.Equal(beforeRetry, read().ModRevision, "stale retries do not put again")
+	target.ExpectedModRevision = beforeRetry
 
 	test.NoError(test.UpdateAffinityGroupKeyRanges([]GroupKeyRanges{{GroupID: "g", KeyRanges: []keyutil.KeyRange{targetTestRange}}}, nil))
 	test.GetAndCacheRegionAffinityGroupState(targetRegion(3, 1, 2))
@@ -661,7 +665,7 @@ func TestUpdateAffinityGroupTargetsSkipsRangeConflict(t *testing.T) {
 
 	rule := MakeLabelRule(GroupKeyRanges{GroupID: "h", KeyRanges: testKeyRanges("b", "c")})
 	test.NoError(test.regionLabeler.SetLabelRule(rule))
-	test.NoError(test.SyncKeyRangesFromEtcd(rule))
+	test.SyncKeyRangesBatch([]LabelRuleChange{NewLabelRuleChange(rule.ID, rule)})
 	test.ReconcileRangeConflicts()
 	test.True(test.GetAffinityGroupState("g").rangeConflict)
 	test.Equal(revision, readGroupRevision(), "only the label rule changed")
@@ -671,7 +675,7 @@ func TestUpdateAffinityGroupTargetsSkipsRangeConflict(t *testing.T) {
 	test.Equal(unchanged.result(), test.stored("g"))
 
 	test.NoError(test.regionLabeler.DeleteLabelRule(rule.ID))
-	test.SyncKeyRangesDeleteFromEtcd(rule.ID)
+	test.SyncKeyRangesBatch([]LabelRuleChange{{ID: rule.ID}})
 	test.ReconcileRangeConflicts()
 	test.False(test.GetAffinityGroupState("g").rangeConflict)
 	test.write([]string{"g"}, changed)
@@ -754,13 +758,15 @@ func TestLoadOverlappingAffinityRanges(t *testing.T) {
 	}
 }
 
-func TestParseKeyRangesFromDataInvalidHex(t *testing.T) {
+func TestAffinityLabelInvalidHex(t *testing.T) {
 	re := require.New(t)
-	_, err := parseKeyRangesFromData([]*labeler.KeyRangeRule{
-		{StartKeyHex: "zz", EndKeyHex: "10"},
-	}, "g1")
+	rule := MakeLabelRule(GroupKeyRanges{GroupID: "g1"})
+	rule.Data = labeler.MakeKeyRanges("zz", "10")
+	data, err := json.Marshal(rule)
+	re.NoError(err)
+	_, err = labeler.LoadLabelRuleFromJSON(data)
 	re.Error(err)
-	re.ErrorContains(err, "invalid hex start key")
+	re.ErrorIs(err, errs.ErrHexDecodingString)
 }
 
 func TestAffinityPersistenceWithLabeler(t *testing.T) {

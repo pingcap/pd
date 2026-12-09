@@ -1828,6 +1828,16 @@ func (suite *affinityHandlerTestSuite) TestAffinityGroupTargets() {
 		re.Equal([]string{"targets"}, result.WrittenGroupIDs)
 		re.Equal(stored.Kvs[0].ModRevision, result.WrittenRevisions["targets"])
 
+		target.ExpectedModRevision = stored.Kvs[0].ModRevision
+		result = writeTarget(target)
+		re.Equal([]string{"targets"}, result.WrittenGroupIDs)
+		re.Equal(target.ExpectedModRevision, result.WrittenRevisions["targets"])
+		target.ExpectedModRevision--
+		result = writeTarget(target)
+		re.Empty(result.WrittenGroupIDs)
+		re.Equal([]string{"targets"}, result.StaleGroupIDs)
+		re.Empty(result.WrittenRevisions)
+
 		const scopedID = "_tidb_ks42_t_1001"
 		lower := codec.EncodeKeyspaceBoundary(codec.TxnKeyspaceModePrefix, 42)
 		upper := codec.EncodeKeyspaceBoundary(codec.TxnKeyspaceModePrefix, 43)
@@ -1854,7 +1864,7 @@ func (suite *affinityHandlerTestSuite) TestAffinityGroupTargets() {
 		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, endpoint, []byte(`{}`), testutil.Status(re, http.StatusBadRequest)))
 
 		data, err := json.Marshal(affinity.GroupTargetsRequest{Targets: []affinity.GroupTarget{
-			{Expected: want, LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}},
+			{Expected: want, ExpectedModRevision: stored.Kvs[0].ModRevision, LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}},
 			{Expected: expected, LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}},
 		}})
 		re.NoError(err)

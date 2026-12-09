@@ -419,7 +419,7 @@ func (m *Manager) publishGroupCreationsLocked(plan *labeler.Plan, creations []gr
 		if create.group != nil {
 			id := create.group.ID
 			m.initGroupLocked(create.group)
-			m.updateGroupLabelRuleLocked(id, create.rule, false)
+			m.updateGroupRangeCountLocked(id, len(create.ranges.KeyRanges), false)
 			states[id] = newGroupState(m.groups[id])
 		}
 	}
@@ -676,7 +676,7 @@ func (m *Manager) updateGroupPeers(reqCtx context.Context, groupID string, obser
 			}
 			m.RLock()
 			current := m.groups[groupID]
-			if !observation.matches(current) {
+			if !observation.matches(current) || (current.IsAvailable() && current.hasTarget()) {
 				m.RUnlock()
 				return m.GetAffinityGroupState(groupID), nil
 			}
@@ -712,7 +712,7 @@ func (m *Manager) updateGroupPeers(reqCtx context.Context, groupID string, obser
 		}
 		// Recheck the persisted target and policy before a classic first-win write.
 		target := GroupTarget{Expected: group.Group, LeaderStoreID: leaderStoreID, VoterStoreIDs: voterStoreIDs}
-		if _, _, _, err := m.updateGroupTargetLocked(m.ctx, target, observed); err != nil {
+		if _, _, _, _, err := m.updateGroupTargetLocked(m.ctx, target, observed); err != nil {
 			return nil, err
 		}
 		return m.GetAffinityGroupState(groupID), nil
@@ -733,15 +733,10 @@ func (m *Manager) updateGroupPeers(reqCtx context.Context, groupID string, obser
 	}
 
 	// Step 3: Save the information in memory.
-	m.targetWriteMutex.Lock()
-	defer m.targetWriteMutex.Unlock()
 	m.Lock()
 	defer m.Unlock()
 	groupInfo := m.groups[groupID]
-	groupInfo.lastSentWritten = false
-	groupInfo.confirmedRevision = 0
-	groupInfo.awaitingTarget = false
-	delete(m.sendingTargets, groupID)
+	groupInfo.awaitingTarget = nil
 	return newGroupState(m.applyAdminGroupTargetLocked(groupInfo, &group.Group)), nil
 }
 
@@ -889,9 +884,8 @@ func (m *Manager) loadAffinityGroupInTxn(txn kv.Txn, groupID string) (*Group, er
 }
 
 type plannedRangeUpdate struct {
-	ranges    GroupKeyRanges
-	labelRule *labeler.LabelRule
-	isRemove  bool
+	ranges   GroupKeyRanges
+	isRemove bool
 }
 
 // UpdateAffinityGroupKeyRanges batch modifies key ranges for multiple affinity groups.
@@ -971,8 +965,7 @@ func (m *Manager) UpdateAffinityGroupKeyRangesWithContext(reqCtx context.Context
 			return err
 		}
 		if len(item.ranges.KeyRanges) > 0 {
-			item.labelRule = MakeLabelRule(item.ranges)
-			if err := plan.SetLabelRule(item.labelRule); err != nil {
+			if err := plan.SetLabelRule(MakeLabelRule(item.ranges)); err != nil {
 				return err
 			}
 		} else if err := plan.DeleteLabelRule(GetLabelRuleID(item.ranges.GroupID)); err != nil {
@@ -1006,7 +999,7 @@ func (m *Manager) UpdateAffinityGroupKeyRangesWithContext(reqCtx context.Context
 	m.Lock()
 	defer m.Unlock()
 	for _, item := range planned {
-		m.updateGroupLabelRuleLocked(item.ranges.GroupID, item.labelRule, item.isRemove)
+		m.updateGroupRangeCountLocked(item.ranges.GroupID, len(item.ranges.KeyRanges), item.isRemove)
 	}
 	if m.hasRangeConflicts {
 		m.reconcileRangeConflictsLocked(conflicts)
@@ -1072,49 +1065,6 @@ func applyRemoveOps(currentRanges GroupKeyRanges, removes GroupKeyRanges) (Group
 	}, nil
 }
 
-// parseKeyRangesFromData parses key ranges from []*labeler.KeyRangeRule format (from label rule).
-func parseKeyRangesFromData(data []*labeler.KeyRangeRule, groupID string) (GroupKeyRanges, error) {
-	if len(data) == 0 {
-		return GroupKeyRanges{GroupID: groupID}, nil
-	}
-
-	var keyRanges []keyutil.KeyRange
-	for _, item := range data {
-		if item == nil {
-			continue
-		}
-		startKey, err := decodeHexKey(item.StartKeyHex, groupID, "start")
-		if err != nil {
-			return GroupKeyRanges{}, err
-		}
-
-		endKey, err := decodeHexKey(item.EndKeyHex, groupID, "end")
-		if err != nil {
-			return GroupKeyRanges{}, err
-		}
-		keyRanges = append(keyRanges, keyutil.KeyRange{
-			StartKey: startKey,
-			EndKey:   endKey,
-		})
-	}
-	return GroupKeyRanges{
-		KeyRanges: keyRanges,
-		GroupID:   groupID,
-	}, nil
-}
-
-// decodeHexKey decodes a hex string and returns an error if decoding fails.
-func decodeHexKey(hexStr, groupID, keyType string) ([]byte, error) {
-	if hexStr == "" {
-		return nil, nil
-	}
-	decoded, err := hex.DecodeString(hexStr)
-	if err != nil {
-		return nil, errs.ErrInvalidKeyFormat.FastGenByArgs(keyType, hexStr, groupID)
-	}
-	return decoded, nil
-}
-
 // extractKeyRangesFromLabelRule extracts key ranges from a label rule data.
 // This function expects the rule to have already been processed by checkAndAdjust(),
 // which guarantees that rule.Data is of type []*labeler.KeyRangeRule.
@@ -1134,7 +1084,14 @@ func extractKeyRangesFromLabelRule(rule *labeler.LabelRule) (GroupKeyRanges, err
 			fmt.Sprintf("invalid label rule data type for group %s, got type %T", groupID, rule.Data))
 	}
 
-	return parseKeyRangesFromData(data, groupID)
+	ranges := GroupKeyRanges{GroupID: groupID, KeyRanges: make([]keyutil.KeyRange, 0, len(data))}
+	for _, item := range data {
+		ranges.KeyRanges = append(ranges.KeyRanges, keyutil.KeyRange{
+			StartKey: slices.Clone(item.StartKey),
+			EndKey:   slices.Clone(item.EndKey),
+		})
+	}
+	return ranges, nil
 }
 
 // checkKeyRangesOverlap checks if two key ranges overlap.
@@ -1315,7 +1272,7 @@ func (m *Manager) loadRegionLabel() {
 		}
 
 		// Associate the label rule with the group
-		m.updateGroupLabelRuleLocked(groupID, rule, false)
+		m.updateGroupRangeCountLocked(groupID, len(gkr.KeyRanges), false)
 
 		return true
 	})

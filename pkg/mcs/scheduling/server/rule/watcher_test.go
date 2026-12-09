@@ -344,27 +344,20 @@ func TestRegionLabelWatcherClearsAffinityCache(t *testing.T) {
 	re.NoError(err)
 	re.NoError(rw.initializeRegionLabelWatcher())
 	affinityManager.SyncGroupFromEtcd(&affinity.Group{ID: groupID, LeaderStoreID: 1, VoterStoreIDs: []uint64{1}})
-	// The affinity label watcher applies the same rule to the Manager.
-	initialRule, err := labeler.NewLabelRuleFromJSON(makeRule(oldRange, otherRange))
-	re.NoError(err)
-	re.NoError(affinityManager.SyncKeyRangesFromEtcd(initialRule))
+	re.Equal(2, affinityManager.GetAffinityGroupState(groupID).RangeCount)
 	affinityManager.RestoreAffinityGroup(groupID)
 	fixture.cluster.AddLeaderRegionWithRange(100, "a", "b", 1)
 	region := fixture.cluster.GetRegion(100)
 
-	// The affinity label watcher removes oldRange before the region label watcher.
-	newRule := makeRule(otherRange)
-	labelRule, err := labeler.NewLabelRuleFromJSON(newRule)
-	re.NoError(err)
-	re.NoError(affinityManager.SyncKeyRangesFromEtcd(labelRule))
 	group, _ := affinityManager.GetAndCacheRegionAffinityGroupState(region)
-	re.NotNil(group, "the region labeler still has the old label rule")
+	re.NotNil(group)
 	re.Equal(1, affinityManager.GetAffinityGroupState(groupID).RegionCount)
 
-	_, err = client.Put(ctx, ruleKey, string(newRule))
+	_, err = client.Put(ctx, ruleKey, string(makeRule(otherRange)))
 	re.NoError(err)
 	testutil.Eventually(re, func() bool {
-		return affinityManager.GetAffinityGroupState(groupID).RegionCount == 0
+		state := affinityManager.GetAffinityGroupState(groupID)
+		return state.RangeCount == 1 && state.RegionCount == 0
 	})
 	group, _ = affinityManager.GetAndCacheRegionAffinityGroupState(region)
 	re.Nil(group)
