@@ -151,7 +151,8 @@ func (stat *HotPeerStat) Log(str string) {
 	if log.GetLevel() <= zap.DebugLevel {
 		log.Debug(str,
 			zap.Uint64("region-id", stat.RegionID),
-			zap.Bool("is-leader", stat.sampledLeader),
+			zap.Bool("is-leader", stat.IsLeader()),
+			zap.Bool("sampled-leader", stat.sampledLeader),
 			zap.Float64s("loads", stat.GetLoads()),
 			zap.Float64s("loads-instant", stat.Loads),
 			zap.Int("hot-degree", stat.HotDegree),

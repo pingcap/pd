@@ -1521,6 +1521,8 @@ func TestGetRegionsByIDs(t *testing.T) {
 		}
 	}
 	re.Equal(got, regions.LoadRegionsByIDsInto(ids, nil))
+	re.Equal([]*RegionInfo{nil, nil}, new(RegionsInfo).LoadRegionsByIDsInto(ids[:2], buffer),
+		"an uninitialized cache must clear reused results")
 }
 
 func TestLoadRegionLifecycle(t *testing.T) {

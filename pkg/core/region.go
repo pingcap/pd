@@ -1200,12 +1200,22 @@ func (r *RegionsInfo) getRegionItem(regionID uint64) *regionEntry {
 // It replaces dst's contents and reuses its capacity. The result is not an
 // atomic snapshot across Regions.
 func (r *RegionsInfo) LoadRegionsByIDsInto(ids []uint64, dst []*RegionInfo) []*RegionInfo {
-	dst = dst[:0]
 	if cap(dst) < len(ids) {
-		dst = make([]*RegionInfo, 0, len(ids))
+		dst = make([]*RegionInfo, len(ids))
+	} else {
+		dst = dst[:len(ids)]
 	}
-	for _, id := range ids {
-		dst = append(dst, r.LoadRegion(id))
+	index := r.regionReadIndex.Load()
+	if index == nil {
+		clear(dst)
+		return dst
+	}
+	for i, id := range ids {
+		if item, ok := index.load(id); ok {
+			dst[i] = item.current.Load()
+		} else {
+			dst[i] = nil
+		}
 	}
 	return dst
 }

@@ -899,6 +899,52 @@ func TestRegionFlowTasksMatchOriginalForAnyPeerCount(t *testing.T) {
 	}
 }
 
+func BenchmarkHotReadPeerStats(b *testing.B) {
+	for _, regionCount := range []int{1000, 100000} {
+		for _, transferred := range []bool{false, true} {
+			b.Run(fmt.Sprintf("regions=%d/transferred=%t", regionCount, transferred), func(b *testing.B) {
+				cluster := core.NewBasicCluster()
+				cache := NewHotPeerCache(b.Context(), cluster, utils.Read)
+				cache.managedRead = true
+				cache.topNTTL = time.Hour
+				regions := make([]*core.RegionInfo, regionCount)
+				for i := range regions {
+					regionID := uint64(i + 1)
+					region := newBenchmarkRegion(regionID, 3).Clone(
+						core.WithStartKey(fmt.Appendf(nil, "%020d", regionID)),
+						core.WithEndKey(fmt.Appendf(nil, "%020d", regionID+1)),
+					)
+					cluster.PutRegion(region)
+					regions[i] = region
+					for _, peer := range region.GetPeers() {
+						cache.putItem(&HotPeerStat{
+							StoreID: peer.GetStoreId(), RegionID: regionID, peerID: peer.GetId(),
+							sampledLeader: peer.GetStoreId() == region.GetLeader().GetStoreId(),
+							HotDegree:     4, AntiCount: utils.Read.DefaultAntiCount(),
+							Loads: []float64{1 << 20, 1024, 0, 0},
+						})
+					}
+				}
+				cache.getReadHotPeerStats(3)
+				if transferred {
+					for _, region := range regions {
+						cluster.PutRegion(core.NewRegionInfo(region.GetMeta(), region.GetPeers()[1]))
+					}
+				}
+				cache.getReadHotPeerStats(3)
+				b.ReportAllocs()
+				for b.Loop() {
+					stats := cache.getReadHotPeerStats(3)
+					if len(stats[1]) != regionCount || len(stats[2]) != regionCount || len(stats[3]) != regionCount {
+						b.Fatal("metadata reconciliation lost read samples")
+					}
+					benchmarkHotPeerStats = stats
+				}
+			})
+		}
+	}
+}
+
 func BenchmarkPendingRegionHeartbeatTasks(b *testing.B) {
 	for _, peerCount := range []int{1, 3, 5} {
 		b.Run(fmt.Sprintf("%d-peers", peerCount), func(b *testing.B) {
