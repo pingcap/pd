@@ -21,6 +21,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
@@ -32,9 +33,12 @@ import (
 
 	"github.com/pingcap/log"
 
+	rm "github.com/tikv/pd/pkg/mcs/resourcemanager/server"
 	cfg "github.com/tikv/pd/pkg/mcs/scheduling/server/config"
 	"github.com/tikv/pd/pkg/ratelimit"
 	sc "github.com/tikv/pd/pkg/schedule/config"
+	"github.com/tikv/pd/pkg/schedule/placement"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 	"github.com/tikv/pd/pkg/versioninfo"
@@ -194,6 +198,331 @@ func (suite *configTestSuite) TearDownSuite() {
 
 func (suite *configTestSuite) TestConfigAll() {
 	suite.env.RunTest(suite.checkConfigAll)
+}
+
+func (suite *configTestSuite) TestConfigBatchValidation() {
+	suite.env.RunTest(suite.checkConfigBatchValidation)
+}
+
+func (suite *configTestSuite) checkConfigBatchValidation(cluster *tests.TestCluster) {
+	re := suite.Require()
+	leader := cluster.GetLeaderServer()
+	svr := leader.GetServer()
+	addr := leader.GetAddr() + "/pd/api/v1/config"
+	seed := fmt.Appendf(nil, `{"schedule.merge-schedule-limit":%d}`, svr.GetScheduleConfig().MergeScheduleLimit)
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, seed, testutil.StatusOK(re)))
+	before := svr.GetConfig()
+	ruleManager := svr.GetRaftCluster().GetRuleManager()
+	rulesBefore := ruleManager.GetAllRules()
+	var persistedBefore map[string]any
+	exists, err := svr.GetStorage().LoadConfig(&persistedBefore)
+	re.NoError(err)
+	re.True(exists)
+
+	for _, testCase := range []struct {
+		key   string
+		value any
+		err   string
+	}{
+		{"schedule.schedulers", []map[string]string{{"type": "balance-leader"}}, "config item schedulers not found"},
+		{"unknown-item", true, "not found"},
+		{"replication.unknown-item", 1, "not found"},
+		{"replication.location-labels", 123, "invalid syntax"},
+		{"max-replicas", "invalid", "cannot unmarshal"},
+		{"replication.max-replicas", 0, "invalid count 0"},
+		{"replication.isolation-level", "unknown-label", "isolation-level must be one of location-labels"},
+		{"schedule.high-space-ratio", 1, "low-space-ratio should be larger"},
+		{"pd-server.gc-state-cache-warmup-concurrency", 0, "gc-state-cache-warmup-concurrency must be between"},
+		{"pd-server.dashboard-address", "http://127.0.0.1:1", "is not the client url of any member"},
+		{"replication-mode.replication-mode", "invalid", "invalid replication mode"},
+		{"keyspace.check-region-split-interval", "0s", "check-region-split-interval should between"},
+		{"keyspace.meta-service-groups", map[string]string{"": "http://127.0.0.1:2379"}, "group ID cannot be empty"},
+		{"micro-service.enable-resource-manager-fallback", strconv.FormatBool(!before.Microservice.EnableResourceManagerFallback), "cannot update config item"},
+		{"log.level", "invalid", "log level invalid is illegal"},
+		{"cluster-version", 1, "input value 1 is illegal"},
+		{"controller.enable-controller-trace-log", true, "cannot unmarshal bool"},
+	} {
+		attempts := 1
+		if testCase.key == "schedule.schedulers" {
+			attempts = 8 // Exercise map iteration order for the original reproducer.
+		}
+		for range attempts {
+			patch := map[string]any{
+				"replication.max-replicas":      before.Replication.MaxReplicas + 1,
+				"pd-server.metric-storage":      "http://127.0.0.1:9999",
+				"schedule.merge-schedule-limit": before.Schedule.MergeScheduleLimit + 1,
+				"log.level":                     "debug",
+			}
+			patch[testCase.key] = testCase.value
+			data, err := json.Marshal(patch)
+			re.NoError(err)
+			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, data,
+				testutil.Status(re, http.StatusBadRequest), testutil.StringContain(re, testCase.err)))
+			re.Equal(before, svr.GetConfig(), "rejected item: %s", testCase.key)
+			re.Equal(rulesBefore, ruleManager.GetAllRules(), "rejected item: %s", testCase.key)
+			var persistedAfter map[string]any
+			exists, err := svr.GetStorage().LoadConfig(&persistedAfter)
+			re.NoError(err)
+			re.True(exists)
+			re.Equal(persistedBefore, persistedAfter, "rejected item: %s", testCase.key)
+		}
+	}
+
+	ttlData := []byte(`{"schedule.max-merge-region-size":100}`)
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr+"?ttlSecond=60", ttlData, testutil.StatusOK(re)))
+	defer func() {
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr+"?ttlSecond=0", ttlData, testutil.StatusOK(re)))
+	}()
+	data, err := json.Marshal(map[string]any{
+		"replication.max-replicas":       before.Replication.MaxReplicas + 1,
+		"schedule.max-merge-region-size": before.Schedule.MaxMergeRegionSize + 1,
+	})
+	re.NoError(err)
+	re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, data,
+		testutil.Status(re, http.StatusBadRequest), testutil.StringContain(re, "need to clean up TTL first")))
+	re.Equal(before, svr.GetConfig())
+	re.Equal(rulesBefore, ruleManager.GetAllRules())
+	var persistedAfter map[string]any
+	exists, err = svr.GetStorage().LoadConfig(&persistedAfter)
+	re.NoError(err)
+	re.True(exists)
+	re.Equal(persistedBefore, persistedAfter)
+}
+
+func (suite *configTestSuite) TestConfigBatchSchedulerArgs() {
+	suite.env.RunTest(func(cluster *tests.TestCluster) {
+		re := suite.Require()
+		svr := cluster.GetLeaderServer().GetServer()
+		before := svr.GetScheduleConfig()
+		defer func() { re.NoError(svr.SetScheduleConfig(*before)) }()
+		seed := before.Clone()
+		seed.Schedulers = sc.SchedulerConfigs{{Type: "evict-leader", Args: []string{"1"}}}
+		re.NoError(svr.SetScheduleConfig(*seed))
+		var persistedBefore map[string]any
+		exists, err := svr.GetStorage().LoadConfig(&persistedBefore)
+		re.NoError(err)
+		re.True(exists)
+		for _, invalid := range []map[string]any{
+			{"schedule.high-space-ratio": 1},
+			{"controller.ru-version-policy": map[string]int{"default": 0}},
+		} {
+			invalid["schedule.schedulers-v2"] = sc.SchedulerConfigs{{Type: "evict-leader", Args: []string{"2"}}}
+			data, err := json.Marshal(invalid)
+			re.NoError(err)
+			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, cluster.GetLeaderServer().GetAddr()+"/pd/api/v1/config", data,
+				testutil.Status(re, http.StatusBadRequest)))
+			// Compare with an independent value, not another potentially aliased config.
+			re.Equal([]string{"1"}, svr.GetScheduleConfig().Schedulers[0].Args)
+			var persistedAfter map[string]any
+			exists, err := svr.GetStorage().LoadConfig(&persistedAfter)
+			re.NoError(err)
+			re.True(exists)
+			re.Equal(persistedBefore, persistedAfter)
+		}
+	})
+}
+
+func (suite *configTestSuite) TestConfigBatchObjectAliases() {
+	suite.env.RunTest(func(cluster *tests.TestCluster) {
+		re := suite.Require()
+		leader := cluster.GetLeaderServer()
+		svr := leader.GetServer()
+		addr := leader.GetAddr() + "/pd/api/v1/config"
+		before := svr.GetConfig().Keyspace
+		re.Empty(before.MetaServiceGroups)
+		defer func() {
+			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, []byte(`{"keyspace.meta-service-groups":null}`), testutil.StatusOK(re)))
+		}()
+		for _, invalid := range []string{
+			`{"keyspace.meta-service-groups":123,"meta-service-groups":{"alias-b":"http://127.0.0.1:2379"}}`,
+			`{"keyspace.meta-service-groups":{"alias-a":"http://127.0.0.1:2379"},"meta-service-groups":123}`,
+			`{"schedule.merge-schedule-limit":1,"merge-schedule-limit":2}`,
+		} {
+			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, []byte(invalid), testutil.Status(re, http.StatusBadRequest)))
+			re.Equal(before, svr.GetConfig().Keyspace)
+		}
+		data := fmt.Appendf(nil, `{"keyspace.meta-service-groups":{"alias-a":%q},"meta-service-groups":{"alias-b":%q}}`, leader.GetAddr(), leader.GetAddr())
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, data, testutil.StatusOK(re)))
+		groups := svr.GetConfig().Keyspace.MetaServiceGroups
+		re.Equal(leader.GetAddr(), groups["alias-a"])
+		re.Equal(leader.GetAddr(), groups["alias-b"])
+		var persisted config.Config
+		exists, err := svr.GetStorage().LoadConfig(&persisted)
+		re.NoError(err)
+		re.True(exists)
+		re.Equal(groups, persisted.Keyspace.MetaServiceGroups)
+
+		controllerURL := leader.GetAddr() + "/resource-manager/api/v1/config/controller"
+		var controller rm.ControllerConfig
+		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, controllerURL, &controller))
+		defer func() {
+			data, err := json.Marshal(map[string]any{"controller.ru-version-policy": controller.RUVersionPolicy})
+			re.NoError(err)
+			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, data, testutil.StatusOK(re)))
+		}()
+		data = []byte(`{"controller.ru-version-policy":{"default":2},"ru-version-policy":{"overrides":{"42":1}}}`)
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, data, testutil.StatusOK(re)))
+		var updated rm.ControllerConfig
+		re.NoError(testutil.ReadGetJSON(re, tests.TestDialClient, controllerURL, &updated))
+		re.Equal(rm.RUVersion(2), updated.RUVersionPolicy.Default)
+		re.Equal(rm.RUVersion(1), updated.RUVersionPolicy.Overrides[42])
+	})
+}
+
+func TestConfigBatchEnablePlacementRules(t *testing.T) {
+	for _, testCase := range []struct {
+		name        string
+		witness     bool
+		storedCount int
+	}{
+		{name: "new-rules"},
+		{name: "witness-rules", witness: true},
+		{name: "stored-default", storedCount: 3},
+		{name: "custom-default", storedCount: 5},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			re := require.New(t)
+			cluster, err := tests.NewTestCluster(t.Context(), 1, func(cfg *config.Config, _ string) {
+				cfg.Keyspace.WaitRegionSplit = false
+				cfg.Replication.EnablePlacementRules = false
+				cfg.Schedule.EnableWitness = testCase.witness
+			})
+			re.NoError(err)
+			defer cluster.Destroy()
+			re.NoError(cluster.RunInitialServers())
+			re.NotEmpty(cluster.WaitLeader())
+			leader := cluster.GetLeaderServer()
+			re.NoError(leader.BootstrapCluster())
+			svr := leader.GetServer()
+			manager := svr.GetRaftCluster().GetRuleManager()
+			re.False(manager.IsInitialized())
+			storage := svr.GetStorage()
+			if testCase.storedCount != 0 {
+				rule := &placement.Rule{GroupID: placement.DefaultGroupID, ID: placement.DefaultRuleID, Role: placement.Voter, Count: testCase.storedCount}
+				re.NoError(storage.RunInTxn(t.Context(), func(txn kv.Txn) error { return storage.SaveRule(txn, rule.StoreKey(), rule) }))
+			}
+			re.NoError(svr.SetScheduleConfig(*svr.GetScheduleConfig()))
+			before := svr.GetConfig()
+			var persistedBefore map[string]any
+			exists, err := storage.LoadConfig(&persistedBefore)
+			re.NoError(err)
+			re.True(exists)
+			rulesBefore := make(map[string]string)
+			re.NoError(storage.LoadRules(func(k, v string) { rulesBefore[k] = v }))
+			post := func(count int, status int) {
+				data := fmt.Appendf(nil, `{"pd-server.metric-storage":"http://127.0.0.1:9999","replication.enable-placement-rules":"true","replication.max-replicas":%d,"location-labels":"zone","replication.isolation-level":"zone"}`, count)
+				re.NoError(testutil.CheckPostJSON(tests.TestDialClient, leader.GetAddr()+"/pd/api/v1/config", data, testutil.Status(re, status)))
+			}
+			assertUnchanged := func() {
+				re.False(manager.IsInitialized())
+				re.Equal(before, svr.GetConfig())
+				var persistedAfter map[string]any
+				exists, err := storage.LoadConfig(&persistedAfter)
+				re.NoError(err)
+				re.True(exists)
+				re.Equal(persistedBefore, persistedAfter)
+				rulesAfter := make(map[string]string)
+				re.NoError(storage.LoadRules(func(k, v string) { rulesAfter[k] = v }))
+				re.Equal(rulesBefore, rulesAfter)
+			}
+			post(0, http.StatusBadRequest)
+			assertUnchanged()
+			post(4, http.StatusOK)
+			after := svr.GetConfig()
+			re.True(after.Replication.EnablePlacementRules)
+			re.Equal(uint64(4), after.Replication.MaxReplicas)
+			re.Equal("http://127.0.0.1:9999", after.PDServerCfg.MetricStorage)
+			count := 0
+			for _, rule := range manager.GetAllRules() {
+				count += rule.Count
+				if testCase.storedCount == 0 {
+					re.Equal([]string{"zone"}, rule.LocationLabels)
+					re.Equal("zone", rule.IsolationLevel)
+				}
+			}
+			if testCase.storedCount == 0 {
+				re.Equal(4, count)
+			} else {
+				// Enabling preserves existing rules, including custom replica counts.
+				re.Equal(testCase.storedCount, count)
+				rulesAfter := make(map[string]string)
+				re.NoError(storage.LoadRules(func(k, v string) { rulesAfter[k] = v }))
+				re.Equal(rulesBefore, rulesAfter)
+			}
+			var persisted config.Config
+			exists, err = storage.LoadConfig(&persisted)
+			re.NoError(err)
+			re.True(exists)
+			re.Equal(after.Replication, persisted.Replication)
+			if testCase.name == "new-rules" {
+				data := []byte(`{"replication.enable-placement-rules":"false"}`)
+				re.NoError(testutil.CheckPostJSON(tests.TestDialClient, leader.GetAddr()+"/pd/api/v1/config", data, testutil.StatusOK(re)))
+				post(5, http.StatusOK)
+				re.Equal(uint64(5), svr.GetReplicationConfig().MaxReplicas)
+				re.Equal(4, manager.GetRule(placement.DefaultGroupID, placement.DefaultRuleID).Count)
+			}
+		})
+	}
+}
+
+func (suite *configTestSuite) TestConfigBatchRelatedFields() {
+	suite.env.RunTest(suite.checkConfigBatchRelatedFields)
+}
+
+func (suite *configTestSuite) checkConfigBatchRelatedFields(cluster *tests.TestCluster) {
+	re := suite.Require()
+	leader := cluster.GetLeaderServer()
+	svr := leader.GetServer()
+	addr := leader.GetAddr() + "/pd/api/v1/config"
+	before := svr.GetConfig()
+	post := func(patch map[string]any) {
+		data, err := json.Marshal(patch)
+		re.NoError(err)
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, addr, data, testutil.StatusOK(re)))
+	}
+	defer func() {
+		post(map[string]any{
+			"replication.location-labels":          before.Replication.LocationLabels,
+			"replication.isolation-level":          before.Replication.IsolationLevel,
+			"schedule.high-space-ratio":            before.Schedule.HighSpaceRatio,
+			"schedule.low-space-ratio":             before.Schedule.LowSpaceRatio,
+			"schedule.merge-schedule-limit":        before.Schedule.MergeScheduleLimit,
+			"keyspace.wait-region-split-timeout":   before.Keyspace.WaitRegionSplitTimeout.String(),
+			"keyspace.check-region-split-interval": before.Keyspace.CheckRegionSplitInterval.String(),
+		})
+	}()
+	// Alternate complete, valid combinations. Applying isolation-level or
+	// the interval individually can fail against the previous combination.
+	for _, label := range []string{"batch-zone", "batch-rack"} {
+		patch := map[string]any{
+			"location-labels":                      label,
+			"replication.isolation-level":          label,
+			"high-space-ratio":                     0.9,
+			"schedule.low-space-ratio":             0.95,
+			"merge-schedule-limit":                 0,
+			"keyspace.wait-region-split-timeout":   "100ms",
+			"keyspace.check-region-split-interval": "50ms",
+		}
+		if label == "batch-rack" {
+			delete(patch, "location-labels")
+			patch["replication.LOCATION-LABELS"] = label
+		}
+		post(patch)
+		after := svr.GetConfig()
+		re.Equal([]string{label}, []string(after.Replication.LocationLabels))
+		re.Equal(label, after.Replication.IsolationLevel)
+		re.Equal(0.9, after.Schedule.HighSpaceRatio)
+		re.Equal(0.95, after.Schedule.LowSpaceRatio)
+		re.Zero(after.Schedule.MergeScheduleLimit)
+		re.Equal(100*time.Millisecond, after.Keyspace.WaitRegionSplitTimeout.Duration)
+		re.Equal(50*time.Millisecond, after.Keyspace.CheckRegionSplitInterval.Duration)
+		var persisted config.Config
+		exists, err := svr.GetStorage().LoadConfig(&persisted)
+		re.NoError(err)
+		re.True(exists)
+		re.Equal(after.Replication, persisted.Replication)
+		re.Equal(after.Keyspace, persisted.Keyspace)
+	}
 }
 
 func (suite *configTestSuite) TestKeyspaceConfigUpdate() {
