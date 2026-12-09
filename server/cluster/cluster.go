@@ -216,9 +216,8 @@ type RaftCluster struct {
 	stopGCStateManager       func()
 	resetSchedulingCacheFunc func(context.Context) error
 	// Keep remote invalidation pending independently of unsafe recovery's stage.
-	// Separate versions prevent an in-flight reset from acknowledging a newer one.
-	schedulingCacheResetVersion   atomic.Uint64
-	schedulingCacheResetCompleted atomic.Uint64
+	// A successful reset clears only the request version it observed.
+	schedulingCacheResetVersion atomic.Uint64
 	// Serialize remote resets without making recovery wait on network I/O.
 	schedulingCacheResetMu syncutil.Mutex
 
@@ -3136,7 +3135,7 @@ func (c *RaftCluster) ResetPreparedAndResetRegionCache(ctx context.Context) erro
 // IsSchedulingCacheResetPending reports whether independent cache invalidation
 // remains unacknowledged, including while scheduling has fallen back to PD.
 func (c *RaftCluster) IsSchedulingCacheResetPending() bool {
-	return c.schedulingCacheResetCompleted.Load() < c.schedulingCacheResetVersion.Load()
+	return c.schedulingCacheResetVersion.Load() != 0
 }
 
 func (c *RaftCluster) runSchedulingCacheResetJob() {
@@ -3170,7 +3169,7 @@ func (c *RaftCluster) resetSchedulingCache(ctx context.Context) error {
 
 func (c *RaftCluster) resetSchedulingCacheLocked(ctx context.Context) error {
 	version := c.schedulingCacheResetVersion.Load()
-	if c.schedulingCacheResetCompleted.Load() >= version {
+	if version == 0 {
 		return nil
 	}
 	if !c.IsServiceIndependent(constant.SchedulingServiceName) {
@@ -3182,7 +3181,7 @@ func (c *RaftCluster) resetSchedulingCacheLocked(ctx context.Context) error {
 	if err := c.resetSchedulingCacheFunc(ctx); err != nil {
 		return err
 	}
-	c.schedulingCacheResetCompleted.Store(version)
+	c.schedulingCacheResetVersion.CompareAndSwap(version, 0)
 	return nil
 }
 
