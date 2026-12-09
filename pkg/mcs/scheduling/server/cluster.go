@@ -91,13 +91,8 @@ type Cluster struct {
 	configWatcher     *config.Watcher
 	ruleWatcher       *rule.Watcher
 	affinityWatcher   *mcsaffinity.Watcher
-<<<<<<< HEAD
-	keyspaceWatcher   *keyspace_meta.Watcher
-	keyspaceCache     *keyspace.Cache
-=======
 	keyspaceWatcher   *keyspace.BoundaryWatcher
 	keyspaceCache     keyspace.BoundaryCache
->>>>>>> 64f747922f (keyspace, server: watch boundaries in embedded scheduling (#11806))
 	coordinator       *schedule.Coordinator
 	checkMembershipCh chan struct{}
 	pdLeader          atomic.Value
@@ -168,7 +163,6 @@ func NewCluster(
 		regionStats:       statistics.NewRegionStatistics(basicCluster, persistConfig, ruleManager),
 		storage:           storage,
 		hbStreams:         hbStreams,
-		keyspaceCache:     keyspace.NewCache(),
 		checkMembershipCh: checkMembershipCh,
 		httpClient:        httpClient,
 		backendAddress:    backendAddress,
@@ -248,11 +242,6 @@ func (c *Cluster) GetAffinityManager() *affinity.Manager {
 	return c.affinityManager
 }
 
-<<<<<<< HEAD
-// GetKeyspaceCache returns the keyspace cache.
-func (c *Cluster) GetKeyspaceCache() *keyspace.Cache {
-	return c.keyspaceCache
-=======
 // GetKeyspaceBoundaryCache returns the keyspace boundary cache.
 func (c *Cluster) GetKeyspaceBoundaryCache() *keyspace.BoundaryCache {
 	return &c.keyspaceCache
@@ -261,7 +250,6 @@ func (c *Cluster) GetKeyspaceBoundaryCache() *keyspace.BoundaryCache {
 // GetKeyspaceBoundaryIDs looks up both boundary modes for standalone scheduling.
 func (c *Cluster) GetKeyspaceBoundaryIDs(raw, txn *keyspace.IDRange, limit int, includeUnknown bool) (rawIDs, txnIDs []uint32, ready bool) {
 	return c.keyspaceCache.Lookup(raw, txn, limit, c.persistConfig.GetKeyspaceFallbackKeyType(), includeUnknown)
->>>>>>> 64f747922f (keyspace, server: watch boundaries in embedded scheduling (#11806))
 }
 
 // GetRegionSplitter returns the region splitter.

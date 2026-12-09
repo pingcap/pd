@@ -600,16 +600,11 @@ func (s *Server) startCluster(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-<<<<<<< HEAD
-	// keyspaceWatcher is not started yet: nothing consumes cluster.GetKeyspaceCache()
-	// for merge/split decisions. A follow-up PR wires it up and starts it here.
-=======
 	keyspaceWatcher = keyspace.StartBoundaryWatcher(ctx, s.GetClient(), "scheduling-keyspace-meta-watcher",
 		cluster.GetKeyspaceBoundaryCache(), cluster.GetCoordinator().GetCheckerController().AddSuspectKeyRange, false /* retryInitialLoad */)
 	if err = keyspaceWatcher.WaitLoad(); err != nil {
 		return err
 	}
->>>>>>> 64f747922f (keyspace, server: watch boundaries in embedded scheduling (#11806))
 
 	cluster.SetRuntimeResources(metaWatcher, configWatcher, ruleWatcher, affinityWatcher, keyspaceWatcher)
 	// Set watchers to nil to avoid being closed in defer when cluster initialization is successful,

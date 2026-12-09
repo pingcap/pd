@@ -267,8 +267,7 @@ func (suite *operatorTestSuite) TestAdminMergeKeyspaceBoundaries() {
 					{Id: id, StoreId: 1}, {Id: id + 1000, StoreId: 2}, {Id: id + 2000, StoreId: 3},
 				}))
 		}
-		// Each side of the rejected merges contains a complete keyspace, so
-		// NextGen's structural rule alone would allow both of these merges.
+		// Align the rejected merges with complete keyspaces to isolate the watched boundary check.
 		addRegion(100, fence(knownID), fence(knownID+1))
 		addRegion(101, fence(knownID+1), fence(knownID+2))
 		addRegion(102, fence(unknownID-1), fence(unknownID))

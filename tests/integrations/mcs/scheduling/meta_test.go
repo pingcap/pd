@@ -15,19 +15,35 @@
 package scheduling
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/suite"
+	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 
+	"github.com/tikv/pd/pkg/codec"
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/core/constant"
+	"github.com/tikv/pd/pkg/keyspace"
+	keyspaceconstant "github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/meta"
+	"github.com/tikv/pd/pkg/schedule/checker"
+	"github.com/tikv/pd/pkg/schedule/operator"
+	"github.com/tikv/pd/pkg/schedule/schedulers"
+	"github.com/tikv/pd/pkg/schedule/types"
+	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/storage/kv"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
+	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 	"github.com/tikv/pd/server/cluster"
 	"github.com/tikv/pd/tests"
 )
@@ -120,8 +136,6 @@ func (suite *metaTestSuite) TestStoreWatch() {
 	})
 }
 
-<<<<<<< HEAD
-=======
 func (suite *metaTestSuite) TestMetadataBoundaryScheduling() {
 	re := suite.Require()
 	const skip = "github.com/tikv/pd/pkg/schedule/checker/skipCheckSuspectRanges"
@@ -331,7 +345,6 @@ func (suite *metaTestSuite) TestMetadataBoundaryScheduling() {
 	checkAdjacentMerge(nil, 2)
 }
 
->>>>>>> 64f747922f (keyspace, server: watch boundaries in embedded scheduling (#11806))
 func (suite *metaTestSuite) getRaftCluster() *cluster.RaftCluster {
 	re := suite.Require()
 	leaderName := suite.cluster.WaitLeader()

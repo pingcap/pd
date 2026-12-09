@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/schedule/affinity"
@@ -764,8 +765,6 @@ func TestAffinityCheckerMergePath(t *testing.T) {
 	re.Contains(ops[0].Desc(), "merge")
 }
 
-<<<<<<< HEAD
-=======
 type affinityBoundaryCluster struct {
 	*mockcluster.Cluster
 	txnBoundaryID *uint32
@@ -810,7 +809,7 @@ func TestAffinityMergeRespectsKeyspaceMetadata(t *testing.T) {
 	})
 	manager.SyncGroupFromEtcd(group)
 	re.NoError(regionLabeler.SetLabelRule(rule))
-	manager.SyncKeyRangesBatch([]affinity.LabelRuleChange{affinity.NewLabelRuleChange(rule.ID, rule)})
+	re.NoError(manager.SyncKeyRangesFromEtcd(rule))
 	re.Empty(regionLabeler.GetSplitKeys(left.TxnLeftBound, right.TxnRightBound))
 	_, err := manager.UpdateAffinityGroupPeers(group.ID, group.LeaderStoreID, group.VoterStoreIDs)
 	re.NoError(err)
@@ -828,7 +827,6 @@ func TestAffinityMergeRespectsKeyspaceMetadata(t *testing.T) {
 	re.Equal("affinity-merge-region", ops[0].Desc())
 }
 
->>>>>>> 64f747922f (keyspace, server: watch boundaries in embedded scheduling (#11806))
 // TestAffinityMergeCheckNoTarget tests merge when no valid target exists.
 func TestAffinityMergeCheckNoTarget(t *testing.T) {
 	re := require.New(t)

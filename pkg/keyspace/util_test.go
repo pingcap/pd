@@ -273,8 +273,6 @@ func TestKeyTypeToRegionBoundType(t *testing.T) {
 	re.Equal(txnRegionBound, keyTypeToRegionBoundType(coreconstant.Txn))
 }
 
-<<<<<<< HEAD
-=======
 func TestMetadataSplitBounds(t *testing.T) {
 	raw := func(id uint32) []byte { return MakeRegionBound(id).RawLeftBound }
 	txn := func(id uint32) []byte { return MakeRegionBound(id).TxnLeftBound }
@@ -361,7 +359,6 @@ func (f rawFallbackFinder) GetKeyspaceBoundaryIDs(raw, txn *IDRange, limit int, 
 	return f.cache.Lookup(raw, txn, limit, coreconstant.Raw, includeUnknown)
 }
 
->>>>>>> 64f747922f (keyspace, server: watch boundaries in embedded scheduling (#11806))
 func TestParseKeyspaceIDFromLabelRule(t *testing.T) {
 	re := require.New(t)
 	testCases := []struct {

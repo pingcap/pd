@@ -28,9 +28,12 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
+	"github.com/pingcap/kvproto/pkg/metapb"
 
+	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
+	"github.com/tikv/pd/pkg/schedule/checker"
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/storage/endpoint"
@@ -104,8 +107,6 @@ func (suite *keyspaceTestSuite) TestRegionLabeler() {
 	}
 }
 
-<<<<<<< HEAD
-=======
 func (suite *keyspaceTestSuite) TestMetadataModeOnCreate() {
 	opts := suite.server.GetPersistOptions()
 	original := opts.GetPDServerConfig()
@@ -196,7 +197,6 @@ func (suite *keyspaceTestSuite) checkEmbeddedLabelBoundaries(id uint32) {
 	})
 }
 
->>>>>>> 64f747922f (keyspace, server: watch boundaries in embedded scheduling (#11806))
 func checkLabelRule(re *require.Assertions, id uint32, regionLabeler *labeler.RegionLabeler) {
 	labelID := "keyspaces/" + strconv.FormatUint(uint64(id), endpoint.SpaceIDBase)
 	loadedLabel := regionLabeler.GetLabelRule(labelID)
