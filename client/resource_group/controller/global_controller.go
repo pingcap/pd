@@ -139,7 +139,7 @@ func WithDegradedModeWaitDuration(d time.Duration) ResourceControlCreateOption {
 // WithDegradedRUSettings is the option to set the degraded RU settings for the resource group.
 func WithDegradedRUSettings(degradedRUSettings *rmpb.GroupRequestUnitSettings) ResourceControlCreateOption {
 	return func(controller *ResourceGroupsController) {
-		controller.degradedRUSettings = degradedRUSettings
+		controller.degradedRUSettings.Store(degradedRUSettings)
 	}
 }
 
@@ -182,7 +182,7 @@ type ResourceGroupsController struct {
 	// a cache for ru config and make concurrency safe.
 	safeRuConfig atomic.Pointer[RUConfig]
 
-	degradedRUSettings *rmpb.GroupRequestUnitSettings
+	degradedRUSettings atomic.Pointer[rmpb.GroupRequestUnitSettings]
 
 	// ruVersion stores the current RU calculation version for this keyspace.
 	// 0 means not loaded or not configured (treated as v1).
@@ -599,7 +599,7 @@ func isResourceGroupNotFoundError(err error) bool {
 }
 
 func (c *ResourceGroupsController) shouldUseDegradedResourceGroup(err error) bool {
-	if c.degradedRUSettings == nil || err == nil {
+	if c.degradedRUSettings.Load() == nil || err == nil {
 		return false
 	}
 	if isResourceGroupNotFoundError(err) {
@@ -626,7 +626,7 @@ func (c *ResourceGroupsController) getDegradedResourceGroup(resourceGroupName st
 	group := &rmpb.ResourceGroup{
 		Name:       resourceGroupName,
 		Mode:       rmpb.GroupMode_RUMode,
-		RUSettings: c.degradedRUSettings,
+		RUSettings: c.degradedRUSettings.Load(),
 	}
 	return group
 }
@@ -665,8 +665,8 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 			return nil, NewResourceGroupNotExistErr(name)
 		}
 		// Check again to prevent initializing the same resource group concurrently.
-		if gc, ok = c.loadGroupController(name); ok {
-			return gc, nil
+		if _, ok := c.loadGroupController(name); ok {
+			continue
 		}
 		c.groupMetaMu.RLock()
 		if !isUseDegradedResourceGroup && generation != c.groupMetaGeneration {
@@ -690,7 +690,10 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 			gc, loaded = c.loadOrStoreGroupController(name, gc)
 		}
 		c.groupMetaMu.RUnlock()
-		if !isUseDegradedResourceGroup && !loaded {
+		if loaded {
+			continue
+		}
+		if !isUseDegradedResourceGroup {
 			metrics.ResourceGroupStatusGauge.WithLabelValues(name, group.Name).Set(1)
 			log.Info("[resource group controller] create resource group cost controller", zap.String("name", name))
 		}

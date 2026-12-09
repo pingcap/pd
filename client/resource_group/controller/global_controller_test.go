@@ -22,7 +22,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strconv"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -567,14 +566,23 @@ func TestTryGetControllerConcurrentCreation(t *testing.T) {
 }
 
 func TestTryGetControllerDuringSnapshotReload(t *testing.T) {
-	for _, deleted := range []bool{false, true} {
-		t.Run(strconv.FormatBool(deleted), func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		deleted bool
+		cached  bool
+	}{
+		{name: "updated"},
+		{name: "deleted", deleted: true},
+		{name: "cached-deleted", deleted: true, cached: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			re := require.New(t)
 			ctx := t.Context()
 			provider := &MockResourceGroupProvider{}
 			provider.On("Get", mock.Anything, mock.Anything, mock.Anything).Return(&meta_storagepb.GetResponse{}, nil)
 			controller, err := NewResourceGroupController(ctx, 1, provider, nil, constants.NullKeyspaceID)
 			re.NoError(err)
+			controller.loopCtx = ctx
 			group := func(priority uint32) *rmpb.ResourceGroup {
 				return &rmpb.ResourceGroup{Name: "g", Priority: priority, Mode: rmpb.GroupMode_RUMode,
 					RUSettings: &rmpb.GroupRequestUnitSettings{RU: &rmpb.TokenBucket{Settings: &rmpb.TokenLimitSettings{FillRate: 1000}}}}
@@ -584,8 +592,14 @@ func TestTryGetControllerDuringSnapshotReload(t *testing.T) {
 				close(started)
 				<-release
 			}).Return(group(1), nil).Once()
+			if tc.cached {
+				provider.On("GetResourceGroup", mock.Anything, "g", mock.Anything).Return(group(1), nil).Once()
+				defaultGroup := group(1)
+				defaultGroup.Name = defaultResourceGroupName
+				provider.On("GetResourceGroup", mock.Anything, defaultResourceGroupName, mock.Anything).Return(defaultGroup, nil)
+			}
 			var current *rmpb.ResourceGroup
-			if !deleted {
+			if !tc.deleted {
 				current = group(8)
 			}
 			var snapshot []*rmpb.ResourceGroup
@@ -600,14 +614,21 @@ func TestTryGetControllerDuringSnapshotReload(t *testing.T) {
 				result <- err
 			}()
 			<-started
+			if tc.cached {
+				_, err = controller.tryGetResourceGroupController(ctx, "g", false)
+				re.NoError(err)
+			}
 			_, err = controller.reloadResourceGroupMeta(ctx)
 			re.NoError(err)
 			close(release)
 			err = <-result
 			cached, ok := controller.loadGroupController("g")
-			if deleted {
+			if tc.deleted {
 				re.Error(err)
-				re.False(ok, "a deleted group must not be resurrected by an older read")
+				re.Equal(tc.cached, ok, "a deleted group must not be resurrected by an older read")
+				if tc.cached {
+					re.True(cached.tombstone.Load())
+				}
 			} else {
 				re.NoError(err)
 				re.True(ok)
@@ -717,6 +738,26 @@ func TestGetResourceGroup(t *testing.T) {
 		},
 	}
 	degradedResourceGroup := newResourceGroup("test-group", 50, 100)
+
+	t.Run("config-reload-during-degraded-lookups", func(t *testing.T) {
+		re := require.New(t)
+		mockProvider := newMockResourceGroupProvider()
+		controller := newController(t, mockProvider, WithDegradedRUSettings(degradedRUSettings))
+		mockProvider.On("GetResourceGroup", mock.Anything, "test-group", mock.Anything).
+			Return((*rmpb.ResourceGroup)(nil), status.Error(codes.Unavailable, "resource manager unavailable"))
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for range 32 {
+				controller.applyConfig(DefaultConfig())
+			}
+		})
+		defer wg.Wait()
+		for range 32 {
+			gc, err := controller.tryGetResourceGroupController(ctx, "test-group", false)
+			re.NoError(err)
+			re.Equal(degradedResourceGroup, gc.getMeta())
+		}
+	})
 
 	t.Run("transient-rm-unavailability-uses-degraded-and-recovers", func(t *testing.T) {
 		re := require.New(t)
