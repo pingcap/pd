@@ -230,7 +230,7 @@ func checkFailpointResidue(t *testing.T, root *os.Root, paths []string) {
 		}
 		if entry.IsDir() {
 			name := entry.Name()
-			if name == ".git" || name == ".tools" || name == "bin" || strings.HasPrefix(name, ".dashboard") {
+			if name == ".git" || name == ".tools" || name == "bin" || name == "vendor" || strings.HasPrefix(name, ".dashboard") {
 				return fs.SkipDir
 			}
 		} else if _, seen := tracked[path]; !seen {
