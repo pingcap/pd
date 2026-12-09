@@ -95,7 +95,6 @@ type Cluster struct {
 	keyspaceWatcher   *keyspace_meta.Watcher
 	keyspaceCache     *keyspace.Cache
 	coordinator       *schedule.Coordinator
-	prepareChecker    *schedule.PrepareChecker
 	checkMembershipCh chan struct{}
 	pdLeader          atomic.Pointer[pdLeaderClient]
 	running           atomic.Bool
@@ -182,8 +181,7 @@ func NewCluster(
 	// PD stores the affinity targets this service decides, like all other affinity metadata.
 	affinityManager.SetTargetWriter(mcsaffinity.NewTargetWriter(httpClient, c.getPDLeaderURL, c.triggerMembershipCheck))
 
-	c.prepareChecker = schedule.NewPrepareChecker(c.GetPrepareRegionCount)
-	c.coordinator = schedule.NewCoordinatorWithPrepareChecker(ctx, c, hbStreams, c.prepareChecker)
+	c.coordinator = schedule.NewCoordinator(ctx, c, hbStreams)
 	err = c.ruleManager.Initialize(persistConfig.GetMaxReplicas(), persistConfig.GetLocationLabels(), persistConfig.GetIsolationLevel(), true)
 	if err != nil {
 		storage.Close()
@@ -1062,7 +1060,7 @@ func (c *Cluster) SetPrepared() {
 // ResetPreparedAndResetRegionCache atomically pauses scheduling and clears the
 // region cache.
 func (c *Cluster) ResetPreparedAndResetRegionCache() {
-	c.prepareChecker.ResetPreparedAndRun(c.ResetRegionCache)
+	c.coordinator.GetPrepareChecker().ResetPreparedAndRun(c.ResetRegionCache)
 }
 
 // IsSchedulingHalted returns whether the scheduling is halted.
