@@ -49,7 +49,7 @@ func TestPrometheusMetricsContract(t *testing.T) {
 			return err
 		}
 		name := entry.Name()
-		if entry.IsDir() && path != "." && (strings.HasPrefix(name, ".") || name == "bin" || name == "vendor" || name == "testdata") {
+		if entry.IsDir() && path != "." && (strings.HasPrefix(name, ".") || name == "bin" || name == "vendor" || name == "testdata" || name == "_errdoc-generator") {
 			return fs.SkipDir
 		}
 		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {

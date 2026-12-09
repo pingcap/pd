@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-exec python3 - "$@" <<'PYTHON'
+exec python3 -B - "$@" <<'PYTHON'
 import argparse
 from pathlib import Path
 import re

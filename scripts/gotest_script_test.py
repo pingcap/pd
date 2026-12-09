@@ -47,7 +47,7 @@ class GotestScriptTest(unittest.TestCase):
     def fixture(self):
         for name, data in {
             "scripts/gotest.sh": (ROOT / "scripts" / "gotest.sh").read_bytes(),
-            "go.mod": b"module example.com/gotest\n\ngo 1.27.3\n",
+            "go.mod": b"module example.com/gotest\n\ngo 1.25\n",
             "sample/sample_test.go": TEST_SOURCE.encode("utf-8"),
             "empty/empty.go": b"package empty\n",
         }.items():
@@ -74,6 +74,7 @@ class GotestScriptTest(unittest.TestCase):
         self.run_command(["git", "init", "-q"], self.root)
         match, miss = "^TestSample$", "^Missing$"
         nested = match + "/^Inner$/"
+        grouped = "^Test(Sample)$/^Inner$"
         cases = [
             ("matches", ".", ["./sample", "-run", match], 0),
             ("matches from package", "sample", ["-run", match], 0),
@@ -83,8 +84,12 @@ class GotestScriptTest(unittest.TestCase):
             ("some packages match", ".", ["./empty", "./sample", "-run", match], 0),
             ("verbose subtest", ".", ["./sample", "-v", "-run", nested + "^Leaf$"], 0),
             ("verbose missing subtest", ".", ["./sample", "-v", "-run", nested + miss], 1),
+            ("verbose grouped subtest", ".", ["./sample", "-v", "-run", grouped], 0),
+            ("verbose grouped missing subtest", ".", ["./sample", "-v", "-run", grouped + "/" + miss], 1),
+            ("verbose top-level alternation", ".", ["./sample", "-v", "-run", match + "|^TestOther$/^Sub$"], 0),
             ("JSON subtest", ".", ["./sample", "-json", "-run", nested + "^Leaf$"], 0),
             ("JSON missing subtest", ".", ["./sample", "-json", "-run", nested + miss], 1),
+            ("JSON grouped missing subtest", ".", ["./sample", "-json", "-run", grouped + "/" + miss], 1),
             ("JSON missing test", ".", ["./sample", "-json", "-run", miss], 1),
             ("benchmark only", ".", ["./sample", "-run", miss, "-bench", ".", "-benchtime=1x"], 0),
             ("list", ".", ["./sample", "-run", miss, "-list", "."], 0),
@@ -108,7 +113,7 @@ class GotestScriptTest(unittest.TestCase):
         repo = self.root / "repo"
         self.run_command(["git", "init", "-q", str(repo)], self.root)
         self.run_command(["git", "-c", "user.name=PD", "-c", "user.email=pd@example.com",
-                          "commit", "-qm", "fixture", "--allow-empty"], repo)
+                          "commit", "-qm", "fixture", "--allow-empty", "--no-gpg-sign"], repo)
         root = self.root / "worktree"
         self.run_command(["git", "worktree", "add", "-q", "--detach", str(root)], repo)
         self.root = root

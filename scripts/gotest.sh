@@ -78,14 +78,37 @@ def test_flags(args):
     return flags
 
 
+def run_depth(pattern):
+    # Match the separators in Go's testing.splitRegexp.
+    cs = cp = 0
+    branches = [0]
+    chars = iter(pattern)
+    for char in chars:
+        if char == "\\":
+            next(chars, None)
+        elif char == "[":
+            cs += 1
+        elif char == "]":
+            cs = max(0, cs - 1)
+        elif cs == 0:
+            if char == "(":
+                cp += 1
+            elif char == ")":
+                cp -= 1
+            elif cp == 0 and char == "/":
+                branches[-1] += 1
+            elif cp == 0 and char == "|":
+                branches.append(0)
+    return min(branches)
+
+
 def matched_tests(output, flags):
     enabled = {"1", "t", "T", "true", "True", "TRUE"}
     if "run" not in flags or flags.get("c") in enabled or any(flags.get(f) for f in ("list", "bench", "fuzz")):
         return True
-    pattern = flags["run"]
-    # Parent tests run to discover subtests. For an unambiguous path, count
-    # only events that reach the requested depth.
-    depth = 0 if any(c in pattern for c in ("(", "[", "|", r"\/")) else pattern.count("/")
+    # Parent tests run to discover subtests. Count events that reach at least
+    # the shallowest branch of the pattern.
+    depth = run_depth(flags["run"])
     if flags.get("json") in enabled:
         event = re.compile(rb'^\{.*"Action"\s*:\s*"run".*"Test"\s*:\s*"((?:\\.|[^"\\])+)"')
     elif flags.get("v") in enabled | {"test2json"}:
@@ -128,7 +151,7 @@ with open(lock_path, "ab") as lock, tempfile.TemporaryFile() as output:
     fcntl.flock(lock, fcntl.LOCK_EX)
     dirs = failpoint_dirs(root)
     check_residue(root)
-    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
         signal.signal(signum, forward_signal)
     status = 0
     restore = False
