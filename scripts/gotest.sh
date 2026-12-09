@@ -170,7 +170,8 @@ def test_flags(args, goflags):
         if not arg.startswith("-"):
             continue
         flag, equals, value = arg.lstrip("-").partition("=")
-        flag = flag.removeprefix("test.")
+        if flag.startswith("test."):
+            flag = flag[len("test."):]
         if not equals:
             value = next(args, "") if flag in takes_value else "true"
         flags[flag] = value
@@ -277,11 +278,12 @@ func main() {
     try:
         # Override any target configured in the environment or GOENV.
         host_os, host_arch = subprocess.check_output(
-            ["go", "env", "GOHOSTOS", "GOHOSTARCH"], text=True,
+            ["go", "env", "GOHOSTOS", "GOHOSTARCH"], universal_newlines=True,
         ).splitlines()
         # A nonempty whitespace value overrides persisted GOFLAGS without adding flags.
         result = subprocess.run(
-            ["go", "run", helper], cwd=workdir, check=True, stdout=subprocess.PIPE, text=True,
+            ["go", "run", helper], cwd=workdir, check=True, stdout=subprocess.PIPE,
+            universal_newlines=True,
             input=json.dumps({"Patterns": list(patterns), "Parts": list(parts)}),
             env={**os.environ, "GOOS": host_os, "GOARCH": host_arch,
                  "GOFLAGS": " ", "GO111MODULE": "off", "GOWORK": "off"},
@@ -322,7 +324,8 @@ def matches_run(chains, names, workdir):
 
 try:
     result = subprocess.run(
-        ["go", "env", "-json", "GOFLAGS"], check=True, stdout=subprocess.PIPE, text=True,
+        ["go", "env", "-json", "GOFLAGS"], check=True, stdout=subprocess.PIPE,
+        universal_newlines=True,
     )
     goflags = json.loads(result.stdout)["GOFLAGS"]
 except (OSError, subprocess.CalledProcessError, ValueError, KeyError) as error:

@@ -213,7 +213,7 @@ check: tidy static generate-errdoc test-scripts
 
 test-scripts:
 	@ echo "test-scripts ..."
-	@ python3 -m unittest discover -s scripts -p '*_test.py' -v
+	@ python3 -B -m unittest discover -s scripts -p '*_test.py' -v
 
 static: install-tools pre-build
 	@ echo "gofmt ..."
