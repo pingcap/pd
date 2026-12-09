@@ -295,6 +295,12 @@ func (p *Participant) SetCampaignChecker(checker leadershipCheckFunc) {
 	p.campaignChecker.Store(checker)
 }
 
+// CanCampaign reports whether this participant currently meets its additional
+// election constraints, without accessing etcd.
+func (p *Participant) CanCampaign() bool {
+	return p.campaignCheck()
+}
+
 // NewParticipantByService creates a new participant by service name.
 func NewParticipantByService(serviceName string) (p participant) {
 	switch serviceName {

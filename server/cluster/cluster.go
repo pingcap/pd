@@ -127,12 +127,6 @@ const (
 	syncRegionTaskRunner = "sync-region-async"
 )
 
-const (
-	tsoDynamicSwitchingStateUnknown int32 = iota
-	tsoDynamicSwitchingStateEnabled
-	tsoDynamicSwitchingStateDisabled
-)
-
 // Server is the interface for cluster.
 type Server interface {
 	GetAllocator() id.Allocator
@@ -174,13 +168,12 @@ type RaftCluster struct {
 	etcdClient *clientv3.Client
 	httpClient *http.Client
 
-	running                  bool
-	isKeyspaceGroupEnabled   bool
-	tsoDynamicSwitchingState atomic.Int32
-	meta                     *metapb.Cluster
-	storage                  storage.Storage
-	minResolvedTS            atomic.Value // Store as uint64
-	externalTS               atomic.Value // Store as uint64
+	running                bool
+	isKeyspaceGroupEnabled bool
+	meta                   *metapb.Cluster
+	storage                storage.Storage
+	minResolvedTS          atomic.Value // Store as uint64
+	externalTS             atomic.Value // Store as uint64
 
 	// Boundary lookups must bypass both the cluster and scheduling controller locks during shutdown.
 	boundaryWatcher atomic.Pointer[embeddedBoundaryWatcher]
@@ -206,8 +199,6 @@ type RaftCluster struct {
 	hbstreams                *hbstream.HeartbeatStreams
 	tsoAllocator             *tso.Allocator
 	onTSOReady               func(*election.Lease)
-	checkTSOHandoff          func() bool
-	tsoHandoffLock           sync.Locker
 
 	// heartbeatRunner is used to process the subtree update task asynchronously.
 	heartbeatRunner ratelimit.Runner
@@ -239,13 +230,6 @@ func (c *RaftCluster) SetOnStoreBuried(fn func(storeID string)) {
 // and nil before reset.
 func (c *RaftCluster) SetTSOReadyCallback(fn func(*election.Lease)) {
 	c.onTSOReady = fn
-}
-
-// SetTSOHandoffCheck installs the opt-in controller before cluster loops start.
-// The callback returns true when it owns TSO reconciliation.
-func (c *RaftCluster) SetTSOHandoffCheck(fn func() bool, lock sync.Locker) {
-	c.checkTSOHandoff = fn
-	c.tsoHandoffLock = lock
 }
 
 // Status saves some state information.
@@ -646,41 +630,13 @@ func (c *RaftCluster) checkSchedulingService() {
 
 // checkTSOService checks the TSO service.
 func (c *RaftCluster) checkTSOService() {
-	if c.tsoHandoffLock != nil {
-		c.tsoHandoffLock.Lock()
-		defer c.tsoHandoffLock.Unlock()
-	}
-	if c.checkTSOHandoff != nil && c.checkTSOHandoff() {
-		return
-	}
 	if c.isKeyspaceGroupEnabled {
-		if c.opt.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled() {
-			prev := c.tsoDynamicSwitchingState.Swap(tsoDynamicSwitchingStateEnabled)
-			if prev == tsoDynamicSwitchingStateDisabled {
-				log.Info("TSO dynamic switching is enabled, resuming TSO service checks")
-			}
-			servers, err := discovery.Discover(c.etcdClient, constant.TSOServiceName)
-			if err != nil || len(servers) == 0 {
-				if err := c.startTSOJobsIfNeeded(); err != nil {
-					log.Error("failed to start TSO jobs", errs.ZapError(err))
-					return
-				}
-				if c.IsServiceIndependent(constant.TSOServiceName) {
-					log.Info("TSO is provided by PD")
-					c.UnsetServiceIndependent(constant.TSOServiceName)
-				}
-			} else {
-				c.stopTSOJobsIfNeeded()
-				if !c.IsServiceIndependent(constant.TSOServiceName) {
-					log.Info("TSO is provided by TSO server")
-					c.SetServiceIndependent(constant.TSOServiceName)
-				}
-			}
+		// API-mode allocators own their initialization and cleanup through the
+		// shared TSO primary election, independently of RaftCluster bootstrap.
+		if c.tsoAllocator.GetMember().IsServing() {
+			c.UnsetServiceIndependent(constant.TSOServiceName)
 		} else {
-			prev := c.tsoDynamicSwitchingState.Swap(tsoDynamicSwitchingStateDisabled)
-			if prev != tsoDynamicSwitchingStateDisabled {
-				log.Info("TSO dynamic switching is disabled by config, skipping TSO service checks")
-			}
+			c.SetServiceIndependent(constant.TSOServiceName)
 		}
 		return
 	}
@@ -757,6 +713,9 @@ func (c *RaftCluster) startTSOJobsIfNeeded() error {
 }
 
 func (c *RaftCluster) stopTSOJobsIfNeeded() {
+	if c.isKeyspaceGroupEnabled {
+		return
+	}
 	if c.onTSOReady != nil {
 		c.onTSOReady(nil)
 	}

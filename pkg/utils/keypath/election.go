@@ -20,11 +20,6 @@ import (
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 )
 
-// TSOHandoffPath is separate from legacy service-mode configuration.
-func TSOHandoffPath() string {
-	return fmt.Sprintf("/pd/%d/tso_handoff/state", ClusterID())
-}
-
 // ElectionPath returns the election path.
 func ElectionPath(p *MsParam) string {
 	if p == nil || p.ServiceName == "" {

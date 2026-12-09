@@ -112,14 +112,6 @@ func NewService(srv *tsoserver.Service) *Service {
 	s.RegisterHealthRouter()
 	s.RegisterConfigRouter()
 	s.RegisterPrimaryRouter()
-	root.GET("/handoff", func(c *gin.Context) {
-		capability, err := srv.GetTSOHandoffCapability(c.Request.Context())
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusServiceUnavailable, err.Error())
-			return
-		}
-		c.JSON(http.StatusOK, capability)
-	})
 	return s
 }
 

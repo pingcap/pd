@@ -809,6 +809,11 @@ func (m *GroupManager) GetTSOServiceAddrs() []string {
 	return m.nodesBalancer.GetAll()
 }
 
+// HasTSOService reports whether an independent TSO server is registered.
+func (m *GroupManager) HasTSOService() bool {
+	return m != nil && m.nodesBalancer != nil && m.nodesBalancer.Len() > 0
+}
+
 // GetKeyspaceGroups gets keyspace groups from the start ID with limit.
 // If limit is 0, it will load all keyspace groups from the start ID.
 func (m *GroupManager) GetKeyspaceGroups(startID uint32, limit int) ([]*endpoint.KeyspaceGroup, error) {

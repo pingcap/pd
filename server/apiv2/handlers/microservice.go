@@ -24,7 +24,6 @@ import (
 	"github.com/tikv/pd/pkg/audit"
 	"github.com/tikv/pd/pkg/mcs/discovery"
 	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
-	"github.com/tikv/pd/pkg/tso/handoff"
 	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/pkg/utils/grpcutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
@@ -42,40 +41,6 @@ func RegisterMicroservice(r *gin.RouterGroup) {
 	router.GET("members/:service", middlewares.Audit("GetMicroserviceMembers", audit.PrometheusHistogram), GetMembers)
 	router.GET("primary/:service", middlewares.Audit("GetPrimary", audit.PrometheusHistogram), GetPrimary)
 	router.POST("tso/primary/evict", middlewares.Audit("EvictTSOPrimary", audit.LocalLogLabel, audit.PrometheusHistogram), EvictTSOPrimary)
-	router.POST("tso/handoff", RequestTSOHandoff)
-}
-
-// GetTSOHandoff reports local support and observation without leader redirection.
-func GetTSOHandoff(c *gin.Context) {
-	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
-	capability, err := svr.GetTSOHandoffCapability(c.Request.Context())
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusServiceUnavailable, err.Error())
-		return
-	}
-	c.JSON(http.StatusOK, capability)
-}
-
-// RequestTSOHandoff submits one durable operation, including initial activation.
-func RequestTSOHandoff(c *gin.Context) {
-	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
-	var input struct {
-		Target handoff.Provider `json:"target"`
-	}
-	if err := c.ShouldBindJSON(&input); err != nil {
-		c.AbortWithStatusJSON(http.StatusBadRequest, err.Error())
-		return
-	}
-	if input.Target != handoff.Embedded && input.Target != handoff.Independent {
-		c.AbortWithStatusJSON(http.StatusBadRequest, "target must be pd or tso")
-		return
-	}
-	state, err := svr.RequestTSOHandoff(c.Request.Context(), input.Target)
-	if err != nil {
-		c.AbortWithStatusJSON(http.StatusConflict, err.Error())
-		return
-	}
-	c.JSON(http.StatusAccepted, state)
 }
 
 // GetMembers gets all members of the cluster for the specified service.

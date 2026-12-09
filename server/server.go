@@ -84,7 +84,6 @@ import (
 	"github.com/tikv/pd/pkg/syncer"
 	"github.com/tikv/pd/pkg/systimemon"
 	"github.com/tikv/pd/pkg/tso"
-	"github.com/tikv/pd/pkg/tso/handoff"
 	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/grpcutil"
@@ -193,7 +192,6 @@ type Server struct {
 	basicCluster *core.BasicCluster
 	// for tso.
 	tsoAllocator *tso.Allocator
-	tsoHandoff   *tsoHandoffController
 	// for raft cluster
 	cluster *cluster.RaftCluster
 	// For async region heartbeat.
@@ -247,6 +245,7 @@ type Server struct {
 	registry                         *registry.ServiceRegistry
 	isKeyspaceGroupEnabled           bool
 	servicePrimaryMap                sync.Map /* Store as map[string]string */
+	embeddedTSOPrimary               atomic.Bool
 	tsoPrimaryWatcher                *etcdutil.LoopWatcher
 	schedulingPrimaryWatcher         *etcdutil.LoopWatcher
 	resourceManagerPrimaryWatcher    *etcdutil.LoopWatcher
@@ -548,16 +547,8 @@ func (s *Server) startServer(ctx context.Context, migrationCutoff int64) error {
 	s.pdProtoFactory = &tsoutil.PDProtoFactory{}
 	tsoStorage := storage.NewStorageWithEtcdBackend(s.electionClient)
 	s.tsoMember = &embeddedTSOMember{Member: s.member}
-	s.tsoHandoff = newTSOHandoffController(s)
-	if err := s.tsoHandoff.observer.Refresh(ctx); err != nil {
-		return err
-	}
-	if s.tsoHandoff.observer.Enabled() && !s.IsKeyspaceGroupEnabled() {
-		return fmt.Errorf("active TSO handoff requires PD API mode")
-	}
 	if s.IsKeyspaceGroupEnabled() {
-		s.tsoAllocator = tso.NewAllocatorWithHandoff(s.ctx, constant.DefaultKeyspaceGroupID, s.tsoMember, tsoStorage, s,
-			s.tsoHandoff.store, s.tsoHandoff.observer, handoff.Embedded, strings.Split(s.cfg.AdvertiseClientUrls, ",")[0])
+		s.tsoAllocator = s.newAPIEmbeddedTSOAllocator(tsoStorage)
 	} else {
 		s.tsoAllocator = tso.NewAllocator(s.ctx, constant.DefaultKeyspaceGroupID, s.tsoMember, tsoStorage, s)
 	}
@@ -570,7 +561,6 @@ func (s *Server) startServer(ctx context.Context, migrationCutoff int64) error {
 			s.tsoMember.endTerm()
 		}
 	})
-	s.cluster.SetTSOHandoffCheck(s.tsoHandoff.reconcile, &s.tsoHandoff.mu)
 	// This package's own heartbeat/bucket-report metrics can't be cleaned up from
 	// within RaftCluster's bury path without an import cycle, so RaftCluster invokes
 	// this callback instead.
@@ -789,14 +779,10 @@ func (s *Server) startServerLoop(ctx context.Context) {
 	go s.serverMetricsLoop()
 	go s.encryptionKeyManagerLoop()
 	if s.IsKeyspaceGroupEnabled() {
-		s.serverLoopWg.Add(1)
-		go func() {
-			defer s.serverLoopWg.Done()
-			s.tsoHandoff.observer.Run(s.serverLoopCtx)
-		}()
 		s.initTSOPrimaryWatcher()
 		s.initSchedulingPrimaryWatcher()
 		s.initResourceManagerPrimaryWatcher()
+		s.tsoAllocator.StartPrimaryElectionLoop()
 	}
 }
 
@@ -1344,9 +1330,6 @@ func (s *Server) GetMicroserviceConfig() *config.MicroserviceConfig {
 // SetMicroserviceConfig sets the microservice config information.
 func (s *Server) SetMicroserviceConfig(cfg config.MicroserviceConfig) error {
 	old := s.persistOptions.GetMicroserviceConfig()
-	if s.tsoHandoff != nil && s.tsoHandoff.observer.Enabled() && old.EnableTSODynamicSwitching != cfg.EnableTSODynamicSwitching {
-		return fmt.Errorf("TSO handoff is active; change provider through %s", handoff.PDPath)
-	}
 	s.persistOptions.SetMicroserviceConfig(&cfg)
 	if err := s.persistOptions.Persist(s.storage); err != nil {
 		s.persistOptions.SetMicroserviceConfig(old)
@@ -1805,12 +1788,14 @@ func (s *Server) GetRaftCluster() *cluster.RaftCluster {
 // IsServiceIndependent returns whether the service is independent.
 func (s *Server) IsServiceIndependent(name string) bool {
 	if s.isKeyspaceGroupEnabled && !s.IsClosed() {
-		if name == mcs.TSOServiceName && s.tsoHandoff != nil && s.tsoHandoff.observer.Enabled() {
-			state := s.tsoHandoff.observer.Snapshot()
-			return state == nil || state.Owner == handoff.Independent
-		}
-		if name == mcs.TSOServiceName && !s.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled() {
-			return true
+		if name == mcs.TSOServiceName {
+			if s.tsoAllocator != nil && s.tsoAllocator.GetMember().IsServing() {
+				return false
+			}
+			if _, ok := s.servicePrimaryMap.Load(name); ok {
+				return !s.embeddedTSOPrimary.Load()
+			}
+			return !s.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled() || s.keyspaceGroupManager.HasTSOService()
 		}
 		return s.cluster.IsServiceIndependent(name)
 	}
@@ -2203,6 +2188,11 @@ func (s *Server) campaignLeader() {
 		}
 	}
 
+	// The API-mode TSO election may run before bootstrap, but it must use the
+	// configuration loaded by this PD term rather than startup defaults.
+	if s.IsKeyspaceGroupEnabled() {
+		s.tsoMember.beginTerm(s.member.GetLeadership().GetLease())
+	}
 	// Try to create raft cluster.
 	createRaftClusterStart := time.Now()
 	if err := s.createRaftCluster(); err != nil {
@@ -2589,6 +2579,9 @@ func (s *Server) initServicePrimaryWatcher(serviceName string, primaryKey string
 		if len(listenUrls) > 0 {
 			// listenUrls[0] is the primary service endpoint of the keyspace group
 			s.servicePrimaryMap.Store(serviceName, listenUrls[0])
+			if serviceName == mcs.TSOServiceName {
+				s.embeddedTSOPrimary.Store(strings.HasPrefix(primary.GetName(), embeddedTSONamePrefix))
+			}
 			log.Info("update service primary", zap.String("service-name", serviceName), zap.String("primary", listenUrls[0]))
 		}
 		return nil
@@ -2601,6 +2594,9 @@ func (s *Server) initServicePrimaryWatcher(serviceName string, primaryKey string
 		}
 		log.Info("delete service primary", zap.String("service-name", serviceName), zap.String("old-primary", oldPrimary))
 		s.servicePrimaryMap.Delete(serviceName)
+		if serviceName == mcs.TSOServiceName {
+			s.embeddedTSOPrimary.Store(false)
+		}
 		return nil
 	}
 	name := fmt.Sprintf("%s-primary-watcher", serviceName)

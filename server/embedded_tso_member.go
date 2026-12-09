@@ -15,18 +15,45 @@
 package server
 
 import (
+	"strings"
 	"sync/atomic"
 
 	"github.com/pingcap/kvproto/pkg/pdpb"
+	"github.com/pingcap/kvproto/pkg/tsopb"
 
 	"github.com/tikv/pd/pkg/election"
 	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/member"
+	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/tso"
+	"github.com/tikv/pd/pkg/utils/keypath"
+	"github.com/tikv/pd/pkg/utils/memberutil"
 )
 
+const embeddedTSONamePrefix = "pd/embedded-tso/"
+
+// API-mode embedded TSO participates in the independent service's election.
+// Discovery determines preference; only the shared primary lease grants the
+// right to initialize a window and issue timestamps.
+func (s *Server) newAPIEmbeddedTSOAllocator(storage endpoint.TSOStorage) *tso.Allocator {
+	p := member.NewParticipant(s.electionClient, keypath.MsParam{ServiceName: mcs.TSOServiceName})
+	name := embeddedTSONamePrefix + s.Name()
+	p.InitInfo(&tsopb.Participant{
+		Name: name, Id: memberutil.GenerateUniqueID(name),
+		ListenUrls: strings.Split(s.cfg.AdvertiseClientUrls, ","),
+	}, "embedded TSO primary election")
+	p.SetCampaignChecker(func(*election.Leadership) bool {
+		return s.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled() &&
+			s.tsoMember.IsServing() &&
+			!s.keyspaceGroupManager.HasTSOService()
+	})
+	return tso.NewAllocator(s.ctx, 0, p, storage, s)
+}
+
 // embeddedTSOMember keeps TSO's lease checks independent of full PD readiness.
-// RaftCluster enables it only after timestamp initialization succeeds. Campaigns
-// and their cleanup remain serialized by Server.leaderLoop.
+// Regular PD enables it after timestamp initialization. API-mode PD uses it to
+// admit TSO primary campaigns only after the PD term has loaded its configuration.
+// Campaigns and their cleanup remain serialized by Server.leaderLoop.
 type embeddedTSOMember struct {
 	*member.Member
 	term atomic.Pointer[election.Lease]
@@ -65,9 +92,9 @@ func (s *Server) getTSOLeader() *pdpb.Member {
 	if leader := s.GetLeader(); leader != nil {
 		return leader
 	}
-	if !s.IsClosed() && s.tsoMember != nil &&
+	if !s.IsClosed() && s.tsoAllocator != nil &&
 		!s.IsServiceIndependent(mcs.TSOServiceName) &&
-		s.tsoMember.IsServing() {
+		s.tsoAllocator.GetMember().IsServing() {
 		return s.member.Member()
 	}
 	return nil

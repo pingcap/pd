@@ -38,6 +38,35 @@ type staleUpdateElection struct {
 	resigned chan struct{}
 }
 
+type termChangingElection struct {
+	staleUpdateElection
+	leadership *election.Leadership
+}
+
+func (m *termChangingElection) GetLeadership() *election.Leadership { return m.leadership }
+
+func TestGenerateTSORejectsChangedLease(t *testing.T) {
+	re := require.New(t)
+	m := &termChangingElection{leadership: election.NewLeadership(nil, "/test/primary", "test TSO", "primary")}
+	m.serving.Store(true)
+	m.leadership.SetLease(new(election.Lease))
+	a := NewAllocator(t.Context(), 0, m, &staleUpdateStorage{}, &TestServiceConfig{
+		TSOSaveInterval: time.Minute, TSOUpdatePhysicalInterval: time.Hour,
+	})
+	t.Cleanup(a.Close)
+	re.NoError(a.Initialize())
+	const hook = "github.com/tikv/pd/pkg/tso/afterGenerateTSOServingCheck"
+	re.NoError(failpoint.EnableCall(hook, func() {
+		m.leadership.SetLease(new(election.Lease))
+	}))
+	t.Cleanup(func() { _ = failpoint.Disable(hook) })
+	_, err := a.GenerateTSO(t.Context(), 1)
+	re.ErrorContains(err, "not leader")
+	re.NoError(failpoint.Disable(hook))
+	_, err = a.GenerateTSO(t.Context(), 1)
+	re.NoError(err)
+}
+
 func (m *staleUpdateElection) IsServing() bool { return m.serving.Load() }
 func (m *staleUpdateElection) PromoteSelf()    { m.serving.Store(true) }
 func (m *staleUpdateElection) Resign() {

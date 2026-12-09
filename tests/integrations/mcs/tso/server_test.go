@@ -50,6 +50,7 @@ import (
 	tso "github.com/tikv/pd/pkg/mcs/tso/server"
 	tsoapi "github.com/tikv/pd/pkg/mcs/tso/server/apis/v1"
 	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
+	"github.com/tikv/pd/pkg/member"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
@@ -874,6 +875,20 @@ func TestTSOServiceSwitch(t *testing.T) {
 	re.NotEmpty(leaderName)
 	pdLeader := tc.GetServer(leaderName)
 	backendEndpoints := pdLeader.GetAddr()
+	// Embedded TSO owns the same primary key as the independent service, even
+	// before RaftCluster bootstrap starts its background jobs.
+	embedded := pdLeader.GetServer().GetTSOAllocator()
+	testutil.Eventually(re, func() bool { return embedded.GetMember().IsServing() })
+	re.Nil(pdLeader.GetServer().GetRaftCluster())
+	primaryKey := keypath.ElectionPath(&keypath.MsParam{ServiceName: mcs.TSOServiceName})
+	primary, err := pdLeader.GetServer().GetClient().Get(ctx, primaryKey)
+	re.NoError(err)
+	re.Len(primary.Kvs, 1)
+	re.Equal(int64(embedded.GetMember().GetLeadership().GetLease().GetID()), primary.Kvs[0].Lease)
+	re.NotEqual(pdLeader.GetServer().GetMember().GetLeadership().GetLease().GetID(),
+		embedded.GetMember().GetLeadership().GetLease().GetID())
+	_, err = embedded.GenerateTSO(ctx, 1)
+	re.NoError(err)
 	re.NoError(pdLeader.BootstrapCluster())
 	pdClient, err := pd.NewClientWithContext(ctx, caller.TestComponent,
 		[]string{backendEndpoints}, pd.SecurityOption{})
@@ -885,10 +900,43 @@ func TestTSOServiceSwitch(t *testing.T) {
 	// Initially, TSO service should be provided by PD
 	re.NoError(checkTSOMonotonic(ctx, pdClient, &globalLastTS, 10))
 
-	// Start TSO server
+	// Keep an old allocation in flight while another provider wins the primary.
+	entered, release := make(chan struct{}), make(chan struct{})
+	var enteredOnce, releaseOnce sync.Once
+	releaseSource := func() { releaseOnce.Do(func() { close(release) }) }
+	const sourceHook = "github.com/tikv/pd/pkg/tso/afterGenerateTSOServingCheck"
+	re.NoError(failpoint.EnableCall(sourceHook, func() {
+		enteredOnce.Do(func() { close(entered) })
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}))
+	t.Cleanup(func() { releaseSource(); _ = failpoint.Disable(sourceHook) })
+	oldAllocation := make(chan error, 1)
+	go func() {
+		_, err := embedded.GenerateTSO(ctx, 1)
+		oldAllocation <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("embedded allocation did not start")
+	}
+
+	// Start TSO server. It must acquire the shared key before initializing.
 	tsoCluster, err := tests.NewTestTSOCluster(ctx, 1, pdLeader.GetAddr())
 	re.NoError(err)
-	tsoCluster.WaitForDefaultPrimaryServing(re)
+	t.Cleanup(tsoCluster.Destroy)
+	tsoPrimary := tsoCluster.WaitForDefaultPrimaryServing(re)
+	releaseSource()
+	re.NoError(failpoint.Disable(sourceHook))
+	select {
+	case err := <-oldAllocation:
+		re.Error(err, "an allocation from the old provider must not succeed")
+	case <-time.After(5 * time.Second):
+		t.Fatal("old allocation did not finish")
+	}
 
 	// Verify PD is not providing TSO service
 	testutil.Eventually(re, func() bool {
@@ -897,6 +945,27 @@ func TestTSOServiceSwitch(t *testing.T) {
 	})
 
 	err = checkTSOMonotonic(ctx, pdClient, &globalLastTS, 10)
+	re.NoError(err)
+
+	// A lost registry entry makes PD eligible, but the live TSO primary lease
+	// still excludes it. Watching that primary proves PD attempted election.
+	client := pdLeader.GetServer().GetClient()
+	registryKey := keypath.RegistryPath(mcs.TSOServiceName, tsoPrimary.GetAddr())
+	registration, err := client.Get(ctx, registryKey)
+	re.NoError(err)
+	re.Len(registration.Kvs, 1)
+	_, err = client.Delete(ctx, registryKey)
+	re.NoError(err)
+	tsoAllocator, err := tsoPrimary.GetTSOAllocator(0)
+	re.NoError(err)
+	testutil.Eventually(re, func() bool {
+		return embedded.GetMember().(*member.Participant).GetPrimaryID() == tsoAllocator.GetMember().ID()
+	})
+	re.False(embedded.IsInitialize())
+	re.True(tsoAllocator.GetMember().IsServing())
+	re.True(pdLeader.GetServer().IsServiceIndependent(mcs.TSOServiceName))
+	re.NoError(checkTSOMonotonic(ctx, pdClient, &globalLastTS, 10))
+	_, err = client.Put(ctx, registryKey, string(registration.Kvs[0].Value), clientv3.WithLease(clientv3.LeaseID(registration.Kvs[0].Lease)))
 	re.NoError(err)
 
 	// Disable TSO switching

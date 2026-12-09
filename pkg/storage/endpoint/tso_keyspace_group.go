@@ -17,7 +17,6 @@ package endpoint
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"slices"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -191,15 +190,6 @@ func (*StorageEndpoint) LoadKeyspaceGroup(txn kv.Txn, id uint32) (*KeyspaceGroup
 
 // SaveKeyspaceGroup saves the keyspace group.
 func (*StorageEndpoint) SaveKeyspaceGroup(txn kv.Txn, kg *KeyspaceGroup) error {
-	if kg.ID != 0 || kg.IsSplitting() || kg.IsMerging() {
-		state, err := txn.Load(keypath.TSOHandoffPath())
-		if err != nil {
-			return err
-		}
-		if state != "" {
-			return fmt.Errorf("TSO handoff v1 only supports the default keyspace group without split or merge")
-		}
-	}
 	return saveJSONInTxn(txn, keypath.KeyspaceGroupIDPath(kg.ID), kg)
 }
 
