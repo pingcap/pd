@@ -32,7 +32,12 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 )
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
 
 func TestRepoHygieneAndContracts(t *testing.T) {
 	dir, err := filepath.Abs("../..")
