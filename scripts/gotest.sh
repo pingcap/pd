@@ -164,7 +164,6 @@ with open(lock_path, "ab") as lock, tempfile.TemporaryFile() as output:
             restore = True
             with ctl:
                 status = ctl.wait()
-            os.environ["PD_FAILPOINTS_ENABLED"] = "1"
         if not status and not interrupted:
             with subprocess.Popen(["go", "test"] + sys.argv[2:], stdin=3, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, start_new_session=True) as child:

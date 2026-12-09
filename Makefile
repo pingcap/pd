@@ -211,7 +211,11 @@ install-test-tools:
 
 #### Static checks ####
 
-check: tidy static generate-errdoc test-scripts
+check:
+	$(MAKE) -j1 tidy static generate-errdoc check-repo test-scripts
+
+check-repo:
+	@ go run ./scripts/repochk
 
 test-scripts:
 	@ echo "test-scripts ..."
@@ -257,7 +261,7 @@ generate-easyjson: install-easyjson
 	@echo "generating easyjson..."
 	easyjson -all ./pkg/response/region.go
 
-.PHONY: check static tidy generate-errdoc check-plugin test-scripts
+.PHONY: check check-repo static tidy generate-errdoc check-plugin test-scripts
 
 #### Test utils ####
 
@@ -279,7 +283,7 @@ failpoint-disable: install-tools
 ut: install-test-tools pd-ut
 	@$(FAILPOINT_ENABLE)
 	# only run unit tests
-	PD_FAILPOINTS_ENABLED=1 ./bin/pd-ut run --ignore tests --race --junitfile ./junitfile
+	./bin/pd-ut run --ignore tests --race --junitfile ./junitfile
 	@$(CLEAN_UT_BINARY)
 	@$(FAILPOINT_DISABLE)
 
@@ -288,19 +292,19 @@ TEST_PKGS = $(filter $(shell find . -iname "*_test.go" -exec dirname {} \; | \
                      sort -u | sed -e "s/^\./github.com\/tikv\/pd/"),$(PACKAGES))
 BASIC_TEST_PKGS = $(filter-out $(PD_PKG)/tests%,$(TEST_PKGS))
 
-SUBMODULES := $(filter $(shell find . -iname "go.mod" -exec dirname {} \;),\
-				$(filter-out .,$(shell find . -iname "Makefile" -exec dirname {} \;)))
+SUBMODULES := $(filter $(shell find . -path './.git' -prune -o -iname "go.mod" -exec dirname {} \;),\
+				$(filter-out .,$(shell find . -path './.git' -prune -o -iname "Makefile" -exec dirname {} \;)))
 
 test: install-tools
 	# testing all pkgs...
 	@$(FAILPOINT_ENABLE)
-	PD_FAILPOINTS_ENABLED=1 CGO_ENABLED=1 go test -tags deadlock -timeout 20m -race -cover $(TEST_PKGS) || { $(FAILPOINT_DISABLE); exit 1; }
+	CGO_ENABLED=1 go test -tags deadlock -timeout 20m -race -cover $(TEST_PKGS) || { $(FAILPOINT_DISABLE); exit 1; }
 	@$(FAILPOINT_DISABLE)
 
 basic-test: install-tools
 	# testing basic pkgs...
 	@$(FAILPOINT_ENABLE)
-	PD_FAILPOINTS_ENABLED=1 go test $(BASIC_TEST_PKGS) || { $(FAILPOINT_DISABLE); exit 1; }
+	go test $(BASIC_TEST_PKGS) || { $(FAILPOINT_DISABLE); exit 1; }
 	@$(FAILPOINT_DISABLE)
 
 # gotest runs a targeted go test with failpoints automatically enabled/disabled.
@@ -314,7 +318,7 @@ JOB_COUNT ?= 10
 JOB_LAYOUT ?= standard
 ci-test-job: install-test-tools dashboard-ui pd-ut
 	@$(FAILPOINT_ENABLE)
-	PD_FAILPOINTS_ENABLED=1 ./scripts/ci-subtask.sh $(JOB_INDEX) $(JOB_COUNT) $(JOB_LAYOUT) || { $(FAILPOINT_DISABLE); exit 1; }
+	./scripts/ci-subtask.sh $(JOB_INDEX) $(JOB_COUNT) $(JOB_LAYOUT) || { $(FAILPOINT_DISABLE); exit 1; }
 	@$(FAILPOINT_DISABLE)
 
 TSO_FUNCTION_TEST_PKGS := $(PD_PKG)/tests/server/tso
@@ -322,7 +326,7 @@ TSO_FUNCTION_TEST_PKGS := $(PD_PKG)/tests/server/tso
 test-tso-function: install-test-tools
 	# testing TSO function...
 	@$(FAILPOINT_ENABLE)
-	PD_FAILPOINTS_ENABLED=1 CGO_ENABLED=1 go test -count=1 -race -tags without_dashboard,deadlock $(TSO_FUNCTION_TEST_PKGS) || { $(FAILPOINT_DISABLE); exit 1; }
+	CGO_ENABLED=1 go test -count=1 -race -tags without_dashboard,deadlock $(TSO_FUNCTION_TEST_PKGS) || { $(FAILPOINT_DISABLE); exit 1; }
 	@$(FAILPOINT_DISABLE)
 
 REAL_CLUSTER_TEST_PATH := $(ROOT_PATH)/tests/integrations/realcluster
@@ -344,7 +348,7 @@ TASK_ID=1
 test-with-cover-parallel: install-tools dashboard-ui split
 	@$(FAILPOINT_ENABLE)
 	set -euo pipefail;\
-	PD_FAILPOINTS_ENABLED=1 CGO_ENABLED=1 GO111MODULE=on gotestsum --junitfile report.xml -- -v --race -covermode=atomic -coverprofile=coverage $(shell cat package.list)  2>&1 || { $(FAILPOINT_DISABLE); }; \
+	CGO_ENABLED=1 GO111MODULE=on gotestsum --junitfile report.xml -- -v --race -covermode=atomic -coverprofile=coverage $(shell cat package.list)  2>&1 || { $(FAILPOINT_DISABLE); }; \
 	gocov convert coverage | gocov-xml >> coverage.xml;\
 	@$(FAILPOINT_DISABLE)
 
