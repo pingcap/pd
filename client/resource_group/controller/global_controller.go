@@ -149,13 +149,13 @@ var _ ResourceGroupKVInterceptor = (*ResourceGroupsController)(nil)
 
 // ResourceGroupsController implements ResourceGroupKVInterceptor.
 type ResourceGroupsController struct {
-	clientUniqueID      uint64
-	provider            ResourceGroupProvider
-	groupsController    sync.Map
-	groupMetaMu         *semaphore.Weighted // Lookups acquire one token; snapshot reloads acquire all tokens.
-	groupMetaGeneration uint64
-	ruConfig            *RUConfig
-	keyspaceID          uint32
+	clientUniqueID    uint64
+	provider          ResourceGroupProvider
+	groupsController  sync.Map
+	groupMetaMu       *semaphore.Weighted // Lookups acquire one token; snapshot reloads acquire all tokens.
+	groupMetaRevision int64
+	ruConfig          *RUConfig
+	keyspaceID        uint32
 
 	loopCtx    context.Context
 	loopCancel func()
@@ -508,8 +508,7 @@ func (c *ResourceGroupsController) reloadResourceGroupMeta(ctx context.Context) 
 		c.groupMetaMu.Release(math.MaxInt64)
 		return 0, err
 	}
-	// Invalidate cache-miss reads begun before this snapshot before scanning the cache.
-	c.groupMetaGeneration++
+	c.groupMetaRevision = revision
 	present := make(map[string]struct{}, len(groups))
 	for _, group := range groups {
 		present[group.GetName()] = struct{}{}
@@ -643,6 +642,38 @@ func (c *ResourceGroupsController) getDegradedResourceGroup(resourceGroupName st
 	return group
 }
 
+func (c *ResourceGroupsController) loadResourceGroupMeta(ctx context.Context, name string) (*rmpb.ResourceGroup, int64, error) {
+	if c.GetConfig().isSingleGroupByKeyspace {
+		group, err := c.provider.GetResourceGroup(ctx, name)
+		return group, 0, err
+	}
+	// Use the same authoritative metadata source as snapshot recovery, rather than
+	// the independent resource manager's asynchronously updated cache.
+	key := strings.TrimSuffix(string(pd.GroupSettingsPathPrefixBytes(c.keyspaceID)), "/") + "/" + name
+	resp, err := c.provider.Get(ctx, []byte(key))
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+		return nil, 0, err
+	}
+	revision := resp.GetHeader().GetRevision()
+	if len(resp.GetKvs()) == 0 {
+		if name == defaultResourceGroupName {
+			// The reserved default group can be initialized lazily by the RM.
+			group, err := c.provider.GetResourceGroup(ctx, name)
+			return group, revision, err
+		}
+		return nil, revision, nil
+	}
+	group := &rmpb.ResourceGroup{}
+	if err := proto.Unmarshal(resp.Kvs[0].Value, group); err != nil {
+		return nil, 0, err
+	}
+	group.RUStats = nil // Match the metadata-only RM read, which does not request RU statistics.
+	return group, revision, nil
+}
+
 // tryGetResourceGroupController will try to get the resource group controller from local cache first.
 // If the local cache misses, it will then call gRPC to fetch the resource group info from the remote server.
 // If `useTombstone` is true, it will return the resource group controller even if it is marked as tombstone.
@@ -659,14 +690,8 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 			return gc, nil
 		}
 
-		if err := c.groupMetaMu.Acquire(ctx, 1); err != nil {
-			return nil, err
-		}
-		generation := c.groupMetaGeneration
-		c.groupMetaMu.Release(1)
 		isUseDegradedResourceGroup := false
-		// Call gRPC to fetch the resource group info.
-		group, err := c.provider.GetResourceGroup(ctx, name)
+		group, revision, err := c.loadResourceGroupMeta(ctx, name)
 		if err != nil {
 			if c.shouldUseDegradedResourceGroup(err) {
 				isUseDegradedResourceGroup = true
@@ -685,7 +710,7 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 		if err := c.groupMetaMu.Acquire(ctx, 1); err != nil {
 			return nil, err
 		}
-		if !isUseDegradedResourceGroup && generation != c.groupMetaGeneration {
+		if !isUseDegradedResourceGroup && revision < c.groupMetaRevision {
 			c.groupMetaMu.Release(1)
 			continue
 		}
