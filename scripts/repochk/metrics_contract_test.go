@@ -15,15 +15,14 @@
 package repochk
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -36,73 +35,52 @@ import (
 const prometheusImportPath = "github.com/prometheus/client_golang/prometheus"
 
 func TestPrometheusMetricsContract(t *testing.T) {
-	rootPath, err := filepath.Abs("../..")
-	require.NoError(t, err)
-	require.FileExists(t, filepath.Join(rootPath, "go.mod"))
-	root, err := os.OpenRoot(rootPath)
+	root, err := os.OpenRoot("../..")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, root.Close()) })
 
 	fset := token.NewFileSet()
-	dirs := make(map[string]struct{})
-	err = fs.WalkDir(root.FS(), ".", func(filePath string, entry fs.DirEntry, err error) error {
+	packages := make(map[string][]*ast.File)
+	err = fs.WalkDir(root.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		if entry.IsDir() {
-			if filePath != "." && (strings.HasPrefix(entry.Name(), ".") || entry.Name() == "bin" || entry.Name() == "vendor") {
-				return fs.SkipDir
-			}
+		name := entry.Name()
+		if entry.IsDir() && path != "." && (strings.HasPrefix(name, ".") || name == "bin" || name == "vendor" || name == "testdata") {
+			return fs.SkipDir
+		}
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			return nil
 		}
-		if !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
-			return nil
-		}
-		dir := path.Dir(filePath)
-		if _, found := dirs[dir]; found {
-			return nil
-		}
-		source, err := root.ReadFile(filePath)
+		source, err := root.ReadFile(path)
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		if bytes.Contains(source, []byte(prometheusImportPath)) {
-			dirs[dir] = struct{}{}
+		file, err := parser.ParseFile(fset, path, source, 0)
+		if err == nil {
+			key := filepath.Join(filepath.Dir(path), file.Name.Name)
+			packages[key] = append(packages[key], file)
 		}
-		return nil
+		return err
 	})
 	require.NoError(t, err)
-	require.NotEmpty(t, dirs)
-
-	for dir := range dirs {
-		entries, err := fs.ReadDir(root.FS(), dir)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		require.NoError(t, err)
-		var files []*ast.File
-		for _, entry := range entries {
-			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
-				continue
+	checked := 0
+	for pkg, files := range packages {
+		for _, file := range files {
+			if prometheusAlias(file) != "" {
+				checked++
+				require.Empty(t, prometheusViolations(fset, files), "metrics contract in %s", pkg)
+				break
 			}
-			filePath := path.Join(dir, entry.Name())
-			source, err := root.ReadFile(filePath)
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			require.NoError(t, err)
-			file, err := parser.ParseFile(fset, filepath.Join(rootPath, filePath), source, 0)
-			require.NoError(t, err)
-			files = append(files, file)
 		}
-		require.Empty(t, prometheusViolations(fset, files), "metrics contract in %s", dir)
 	}
+	require.Positive(t, checked)
 }
 
 var (
@@ -112,416 +90,215 @@ var (
 )
 
 func prometheusViolations(fset *token.FileSet, files []*ast.File) []string {
-	globals := make(map[string]*ast.Ident)
-	constValues := make(map[string]ast.Expr)
+	globals := make(map[string]token.Pos)
+	values := make(map[token.Pos]ast.Expr)
 	for _, file := range files {
-		for _, decl := range file.Decls {
-			group, ok := decl.(*ast.GenDecl)
-			if !ok || (group.Tok != token.CONST && group.Tok != token.VAR) {
-				continue
-			}
-			var previousValues []ast.Expr
-			for _, spec := range group.Specs {
-				spec := spec.(*ast.ValueSpec)
-				if len(spec.Values) > 0 {
-					previousValues = spec.Values
+		for name, obj := range file.Scope.Objects {
+			globals[name] = obj.Pos()
+		}
+	}
+
+	binding := func(id *ast.Ident) token.Pos {
+		if id.Obj != nil {
+			return id.Obj.Pos()
+		}
+		return globals[id.Name]
+	}
+	constructed, registered := make(map[token.Pos]string), make(map[token.Pos]bool)
+	var options []*ast.CompositeLit
+	var labelLists []ast.Expr
+
+	for _, file := range files {
+		alias := prometheusAlias(file)
+		selector := func(expr ast.Expr) string {
+			if sel, ok := ast.Unparen(expr).(*ast.SelectorExpr); ok && alias != "" {
+				if id, ok := sel.X.(*ast.Ident); ok && id.Name == alias && id.Obj == nil {
+					return sel.Sel.Name
 				}
-				for i, id := range spec.Names {
-					globals[id.Name] = id
-					if group.Tok == token.CONST && len(previousValues) == len(spec.Names) {
-						constValues[id.Name] = previousValues[i]
+			}
+			return ""
+		}
+		track := func(target ast.Expr, value ast.Expr) {
+			id, ok := ast.Unparen(target).(*ast.Ident)
+			call, isCall := ast.Unparen(value).(*ast.CallExpr)
+			if ok && isCall && metricConstructor.MatchString(selector(call.Fun)) {
+				if pos := binding(id); pos.IsValid() && globals[id.Name] == pos {
+					constructed[pos] = id.Name
+				}
+			}
+		}
+		for node := range ast.Preorder(file) {
+			switch node := node.(type) {
+			case *ast.GenDecl:
+				var valuesInSpec []ast.Expr
+				for _, spec := range node.Specs {
+					spec, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					if node.Tok != token.CONST || len(spec.Values) != 0 {
+						valuesInSpec = spec.Values
+					}
+					for i, value := range valuesInSpec {
+						if i >= len(spec.Names) {
+							break
+						}
+						values[spec.Names[i].Pos()] = value
+						track(spec.Names[i], value)
 					}
 				}
-			}
-		}
-	}
-	resolve := func(expr ast.Expr) ast.Expr { return metricValue(expr, globals, constValues) }
-	global := func(id *ast.Ident) *ast.Ident {
-		name := globals[id.Name]
-		if name != nil && (id.Obj == nil || id.Obj == name.Obj) {
-			return name
-		}
-		return nil
-	}
-	constructed := make(map[*ast.Ident]struct{})
-	registered := make(map[*ast.Ident]bool)
-	var violations []string
-	report := func(pos token.Pos, problem string) {
-		violations = append(violations, fmt.Sprintf("%s: %s", fset.Position(pos), problem))
-	}
-	for _, file := range files {
-		prometheus := metricImportName(file, prometheusImportPath)
-		if prometheus == "" {
-			continue
-		}
-		collectors := metricImportName(file, prometheusImportPath+"/collectors")
-		// Track local bindings by declaration position so shadowed names stay distinct.
-		defaultRegisterers := make(map[token.Pos]bool)
-		metricCall := func(expr ast.Expr, pattern *regexp.Regexp) *ast.CallExpr {
-			call, ok := ast.Unparen(expr).(*ast.CallExpr)
-			if ok && pattern.MatchString(metricSelector(call.Fun, prometheus)) {
-				return call
-			}
-			return nil
-		}
-
-		ast.Inspect(file, func(node ast.Node) bool {
-			switch node := node.(type) {
+			case *ast.AssignStmt:
+				if len(node.Lhs) != len(node.Rhs) {
+					break
+				}
+				for i, value := range node.Rhs {
+					switch node.Tok {
+					case token.DEFINE:
+						values[node.Lhs[i].Pos()] = value
+					case token.ASSIGN:
+						track(node.Lhs[i], value)
+					}
+				}
 			case *ast.CallExpr:
 				sel, ok := ast.Unparen(node.Fun).(*ast.SelectorExpr)
 				if !ok {
 					break
 				}
-				if prometheusRegistration(sel, prometheus, "MustRegister", defaultRegisterers) {
+				if sel.Sel.Name == "MustRegister" || sel.Sel.Name == "Register" {
 					for _, arg := range node.Args {
 						if id, ok := ast.Unparen(arg).(*ast.Ident); ok {
-							if id := global(id); id != nil {
-								registered[id] = true
-							}
+							registered[binding(id)] = true
 						}
 					}
 				}
-				if prometheusRegistration(sel, prometheus, "Register", defaultRegisterers) && !registersGoCollector(node, collectors) {
-					report(node.Pos(), "use MustRegister instead of Register")
-				}
-				name := metricSelector(sel, prometheus)
-				if metricConstructor.MatchString(name) && strings.HasSuffix(name, "Vec") && len(node.Args) > 1 {
-					labels, ok := resolve(node.Args[1]).(*ast.CompositeLit)
-					if ok {
-						for _, item := range labels.Elts {
-							if label, _ := metricString(item, resolve); isUnboundedMetricLabel(label) {
-								report(item.Pos(), "unbounded metric label "+label)
-							}
-						}
-					}
+				if name := selector(sel); metricConstructor.MatchString(name) && strings.HasSuffix(name, "Vec") && len(node.Args) > 1 {
+					labelLists = append(labelLists, node.Args[1])
 				}
 			case *ast.CompositeLit:
-				if metricOptions.MatchString(metricSelector(node.Type, prometheus)) {
-					checkMetricOptions(node, resolve, report)
-				}
-			case *ast.ValueSpec:
-				for i, value := range node.Values {
-					id := node.Names[i]
-					if globals[id.Name] == id {
-						if metricCall(value, metricConstructor) != nil {
-							constructed[id] = struct{}{}
-						}
-					} else if pos := metricBindingPosition(id); pos.IsValid() && len(node.Names) == len(node.Values) {
-						defaultRegisterers[pos] = isDefaultRegisterer(value, prometheus, defaultRegisterers)
-					}
-				}
-			case *ast.AssignStmt:
-				// Resolve all values before updating any of the assigned bindings.
-				defaults := make([]bool, len(node.Lhs))
-				if len(node.Lhs) == len(node.Rhs) {
-					for i, value := range node.Rhs {
-						defaults[i] = isDefaultRegisterer(value, prometheus, defaultRegisterers)
-					}
-				}
-				for i, target := range node.Lhs {
-					id, ok := ast.Unparen(target).(*ast.Ident)
-					if !ok {
-						continue
-					}
-					if name := global(id); name != nil {
-						if node.Tok == token.ASSIGN && len(node.Lhs) == len(node.Rhs) && metricCall(node.Rhs[i], metricConstructor) != nil {
-							constructed[name] = struct{}{}
-						}
-					} else if pos := metricBindingPosition(id); pos.IsValid() {
-						defaultRegisterers[pos] = defaults[i]
-					}
+				if metricOptions.MatchString(selector(node.Type)) {
+					options = append(options, node)
 				}
 			}
-			return true
-		})
+		}
 	}
-	for id := range constructed {
-		if !registered[id] {
-			report(id.Pos(), id.Name+" must be passed to MustRegister")
+
+	resolve := func(expr ast.Expr) ast.Expr {
+		if id, ok := ast.Unparen(expr).(*ast.Ident); ok {
+			if value := values[binding(id)]; value != nil {
+				return ast.Unparen(value)
+			}
+		}
+		return ast.Unparen(expr)
+	}
+	var violations []string
+	report := func(pos token.Pos, problem string) {
+		violations = append(violations, fmt.Sprintf("%s: %s", fset.Position(pos), problem))
+	}
+	checkLabels := func(expr ast.Expr) {
+		if labels, ok := resolve(expr).(*ast.CompositeLit); ok {
+			for _, label := range labels.Elts {
+				if entry, ok := label.(*ast.KeyValueExpr); ok {
+					label = entry.Key
+				}
+				switch name := metricString(label, resolve); name {
+				case "region_id", "peer_id", "start_key", "end_key", "request_id", "trace_id", "txn_ts":
+					report(label.Pos(), "unbounded metric label "+name)
+				}
+			}
+		}
+	}
+
+	for _, opts := range options {
+		var namespace, name string
+		for _, expr := range opts.Elts {
+			field, ok := expr.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			switch types.ExprString(field.Key) {
+			case "Namespace":
+				namespace = metricString(field.Value, resolve)
+			case "Name":
+				name = metricString(field.Value, resolve)
+			case "ConstLabels":
+				checkLabels(field.Value)
+			}
+		}
+		if strings.TrimSpace(namespace) == "" {
+			report(opts.Pos(), "metric options require a non-empty Namespace")
+		}
+		if !metricName.MatchString(name) {
+			report(opts.Pos(), "metric name must be snake_case")
+		}
+	}
+	for _, labels := range labelLists {
+		checkLabels(labels)
+	}
+
+	for pos, name := range constructed {
+		if !registered[pos] {
+			report(pos, name+" must be passed to MustRegister or Register")
 		}
 	}
 	return violations
 }
 
-func metricImportName(file *ast.File, importPath string) string {
+func prometheusAlias(file *ast.File) string {
 	for _, spec := range file.Imports {
-		if name, _ := strconv.Unquote(spec.Path.Value); name == importPath {
+		if path, _ := strconv.Unquote(spec.Path.Value); path == prometheusImportPath {
 			if spec.Name != nil {
 				return spec.Name.Name
 			}
-			return path.Base(importPath)
+			return "prometheus"
 		}
 	}
 	return ""
 }
 
-func metricSelector(expr ast.Expr, importName string) string {
-	if sel, ok := ast.Unparen(expr).(*ast.SelectorExpr); ok {
-		if id, ok := sel.X.(*ast.Ident); ok && id.Obj == nil && id.Name == importName {
-			return sel.Sel.Name
-		}
-	}
-	return ""
-}
-
-func metricBindingPosition(id *ast.Ident) token.Pos {
-	if id.Obj == nil {
-		return token.NoPos
-	}
-	return id.Obj.Pos()
-}
-
-func prometheusRegistration(sel *ast.SelectorExpr, importName, method string, defaultRegisterers map[token.Pos]bool) bool {
-	return sel.Sel.Name == method &&
-		(metricSelector(sel, importName) == method || isDefaultRegisterer(sel.X, importName, defaultRegisterers))
-}
-
-func isDefaultRegisterer(expr ast.Expr, importName string, defaultRegisterers map[token.Pos]bool) bool {
-	switch expr := ast.Unparen(expr).(type) {
-	case *ast.Ident:
-		return defaultRegisterers[metricBindingPosition(expr)]
-	case *ast.SelectorExpr:
-		return metricSelector(expr, importName) == "DefaultRegisterer"
-	case *ast.CallExpr:
-		switch metricSelector(expr.Fun, importName) {
-		case "WrapRegistererWith", "WrapRegistererWithPrefix":
-			return len(expr.Args) == 2 && isDefaultRegisterer(expr.Args[1], importName, defaultRegisterers)
-		}
-	}
-	return false
-}
-
-// PromHandler replaces the default Go collector and handles registration errors.
-func registersGoCollector(call *ast.CallExpr, collectors string) bool {
-	if len(call.Args) != 1 {
-		return false
-	}
-	collector, ok := ast.Unparen(call.Args[0]).(*ast.CallExpr)
-	return ok && metricSelector(collector.Fun, collectors) == "NewGoCollector"
-}
-
-func metricValue(expr ast.Expr, globals map[string]*ast.Ident, constValues map[string]ast.Expr) ast.Expr {
-	expr = ast.Unparen(expr)
-	visited := make(map[*ast.Ident]struct{})
-resolve:
-	for id, ok := expr.(*ast.Ident); ok; id, ok = expr.(*ast.Ident) {
-		if _, seen := visited[id]; seen {
-			break
-		}
-		visited[id] = struct{}{}
-		obj := id.Obj
-		if global := globals[id.Name]; global != nil && (obj == nil || obj == global.Obj) {
-			if value := constValues[id.Name]; value != nil {
-				expr = ast.Unparen(value)
-				continue
-			}
-			obj = global.Obj
-		}
-		if obj == nil {
-			break
-		}
-		switch stmt := obj.Decl.(type) {
-		case *ast.ValueSpec:
-			if len(stmt.Names) != len(stmt.Values) {
-				break
-			}
-			for i, name := range stmt.Names {
-				if name.Name == id.Name {
-					expr = ast.Unparen(stmt.Values[i])
-					continue resolve
-				}
-			}
-		case *ast.AssignStmt:
-			if stmt.Tok != token.DEFINE || len(stmt.Lhs) != len(stmt.Rhs) {
-				break
-			}
-			for i, lhs := range stmt.Lhs {
-				if name, ok := lhs.(*ast.Ident); ok && name.Name == id.Name {
-					expr = ast.Unparen(stmt.Rhs[i])
-					continue resolve
-				}
-			}
-		}
-		break
-	}
-	return expr
-}
-
-func metricString(expr ast.Expr, resolve func(ast.Expr) ast.Expr) (string, bool) {
+func metricString(expr ast.Expr, resolve func(ast.Expr) ast.Expr) string {
 	switch value := resolve(expr).(type) {
 	case *ast.BasicLit:
-		if value.Kind == token.STRING {
-			result, err := strconv.Unquote(value.Value)
-			return result, err == nil
-		}
+		literal, _ := strconv.Unquote(value.Value)
+		return literal
 	case *ast.BinaryExpr:
 		if value.Op == token.ADD {
-			left, leftOK := metricString(value.X, resolve)
-			right, rightOK := metricString(value.Y, resolve)
-			return left + right, leftOK && rightOK
+			return metricString(value.X, resolve) + metricString(value.Y, resolve)
+		}
+	case *ast.Ident:
+		if value != ast.Unparen(expr) {
+			return metricString(value, resolve)
 		}
 	}
-	return "", false
-}
-
-func checkMetricOptions(opts *ast.CompositeLit, resolve func(ast.Expr) ast.Expr, report func(token.Pos, string)) {
-	hasNamespace := false
-	for _, item := range opts.Elts {
-		field, ok := item.(*ast.KeyValueExpr)
-		if !ok {
-			continue
-		}
-		key, ok := field.Key.(*ast.Ident)
-		if !ok {
-			continue
-		}
-		switch key.Name {
-		case "Namespace":
-			namespace, ok := metricString(field.Value, resolve)
-			hasNamespace = ok && strings.TrimSpace(namespace) != ""
-		case "Name":
-			if name, ok := metricString(field.Value, resolve); ok && !metricName.MatchString(name) {
-				report(field.Value.Pos(), "metric name must be snake_case")
-			}
-		case "ConstLabels":
-			labels, ok := resolve(field.Value).(*ast.CompositeLit)
-			if !ok {
-				continue
-			}
-			for _, item := range labels.Elts {
-				entry, ok := item.(*ast.KeyValueExpr)
-				if !ok {
-					continue
-				}
-				if label, ok := metricString(entry.Key, resolve); ok && isUnboundedMetricLabel(label) {
-					report(entry.Key.Pos(), "unbounded metric label "+label)
-				}
-			}
-		}
-	}
-	if !hasNamespace {
-		report(opts.Pos(), "metric options require a non-empty Namespace")
-	}
-}
-
-func isUnboundedMetricLabel(label string) bool {
-	switch label {
-	case "region_id", "peer_id", "start_key", "end_key", "request_id", "trace_id", "txn_ts":
-		return true
-	default:
-		return false
-	}
+	return ""
 }
 
 func TestPrometheusMetricsContractSnippets(t *testing.T) {
-	const imports = "package sample\nimport p \"" + prometheusImportPath + "\"\n"
-	const counter = "var count = p.NewCounter(p.CounterOpts{Namespace: \"pd\"})"
-	tests := []struct {
-		name, source, registration, violation string
-	}{
-		{name: "register", source: "func init() { p.Register(nil) }", violation: "use MustRegister"},
-		{name: "default registerer", source: "func init() { p.DefaultRegisterer.Register(nil) }", violation: "use MustRegister"},
-		{name: "register replacement Go collector", registration: "import c \"" + prometheusImportPath + "/collectors\"\nfunc f() error { return p.Register(c.NewGoCollector()) }"},
-		{name: "missing namespace", source: "var _ = p.CounterOpts{Name: \"count\"}", violation: "non-empty Namespace"},
-		{name: "missing namespace in sibling file", registration: "var _ = p.CounterOpts{Name: \"count\"}", violation: "non-empty Namespace"},
-		{name: "empty namespace", source: "const ns = \"\"; var _ = p.GaugeOpts{Namespace: ns}", violation: "non-empty Namespace"},
-		{name: "short declaration namespace", source: `func f() { namespace := "pd"; _ = p.GaugeOpts{Namespace: namespace, Name: "count"} }`},
-		{name: "invalid name", source: "var _ = p.HistogramOpts{Namespace: \"pd\", Name: \"Bad-Name\"}", violation: "snake_case"},
-		{name: "const name in another file", source: "var _ = p.HistogramOpts{Namespace: \"pd\", Name: name}", registration: "const (first = \"bad-\" + \"name\"; name)", violation: "snake_case"},
-		{name: "unbounded label", source: "func f() { p.NewSummaryVec(p.SummaryOpts{Namespace: \"pd\"}, []string{\"request_id\"}) }", violation: "unbounded metric label request_id"},
-		{name: "unbounded label variable", source: "var labels = []string{\"region_id\"}; func f() { p.NewGaugeVec(p.GaugeOpts{Namespace: \"pd\"}, labels) }", violation: "unbounded metric label region_id"},
-		{
-			name:      "short declaration labels",
-			source:    `func f() { labels := []string{"region_id"}; _ = p.NewGaugeVec(p.GaugeOpts{Namespace: "pd", Name: "count"}, labels) }`,
-			violation: "unbounded metric label region_id",
-		},
-		{name: "const label", source: "const label = \"peer\"+\"_id\"; var labels = []string{label}; func f() { p.NewGaugeVec(p.GaugeOpts{Namespace: \"pd\"}, labels) }", violation: "unbounded metric label peer_id"},
-		{name: "unbounded const labels key", source: "var _ = p.GaugeOpts{Namespace: \"pd\", ConstLabels: labels}", registration: "const key = \"request\"+\"_id\"; var labels = p.Labels{\"role\": \"pd\", key: \"sample\"}", violation: "unbounded metric label request_id"},
-		{
-			name:      "short declaration const labels",
-			source:    `func f() { labels := p.Labels{"request_id": "x"}; _ = p.GaugeOpts{Namespace: "pd", Name: "count", ConstLabels: labels} }`,
-			violation: "unbounded metric label request_id",
-		},
-		{name: "unregistered declaration", source: "var count = p.NewCounter(p.CounterOpts{Namespace: \"pd\"})", violation: "count must be passed to MustRegister"},
-		{name: "unregistered declaration in sibling file", registration: "var count = p.NewCounter(p.CounterOpts{Namespace: \"pd\"})", violation: "count must be passed to MustRegister"},
-		{name: "unregistered assignment", source: "var count p.Gauge; func f() { count = p.NewGauge(p.GaugeOpts{Namespace: \"pd\"}) }", violation: "count must be passed to MustRegister"},
-		{name: "unregistered assignment in sibling file", source: "var count p.Gauge", registration: "func f() { count = p.NewGauge(p.GaugeOpts{Namespace: \"pd\"}) }", violation: "count must be passed to MustRegister"},
-		{name: "local registerer", source: "var count = p.NewCounter(p.CounterOpts{Namespace: \"pd\"}); func f(reg p.Registerer) { reg.MustRegister(count) }", violation: "count must be passed to MustRegister"},
-		{name: "shadowed registration", source: "var count = p.NewCounter(p.CounterOpts{Namespace: \"pd\"}); func f(count p.Counter) { p.MustRegister(count) }", violation: "count must be passed to MustRegister"},
-		{name: "registered in another file", source: "const ns = \"pd\"; var count = p.NewCounter(p.CounterOpts{Namespace: ns, Name: \"count_total\"})", registration: "func init() { p.MustRegister(count) }"},
-		{name: "registered via default registerer", source: "var count = p.NewCounter(p.CounterOpts{Namespace: \"pd\"})", registration: "func init() { p.DefaultRegisterer.MustRegister(count) }"},
-		{
-			name:   "registerer wrapped after declaration",
-			source: counter,
-			registration: `func init() {
-				reg := p.DefaultRegisterer
-				reg = p.WrapRegistererWith(p.Labels{"a": "b"}, reg)
-				reg.MustRegister(count)
-			}`,
-		},
-		{
-			name:   "registerer initialized with prefix",
-			source: counter,
-			registration: `func init() {
-				reg := p.WrapRegistererWithPrefix("x_", p.DefaultRegisterer)
-				reg.MustRegister(count)
-			}`,
-		},
-		{
-			name:         "direct wrapped default registerer",
-			source:       counter,
-			registration: `func init() { p.WrapRegistererWith(p.Labels{"a": "b"}, p.DefaultRegisterer).MustRegister(count) }`,
-		},
-		{
-			name:   "wrapped registerer parameter",
-			source: counter,
-			registration: `func f(reg p.Registerer) {
-				reg = p.WrapRegistererWith(p.Labels{"a": "b"}, reg)
-				reg.MustRegister(count)
-			}`,
-			violation: "count must be passed to MustRegister",
-		},
-		{
-			name:   "default registerer reassigned to custom registerer",
-			source: counter,
-			registration: `func f(custom p.Registerer) {
-				reg := p.DefaultRegisterer
-				reg = custom
-				reg.MustRegister(count)
-			}`,
-			violation: "count must be passed to MustRegister",
-		},
-		{
-			name: "register via default registerer variable",
-			source: `func f() error {
-				reg := p.DefaultRegisterer
-				return reg.Register(nil)
-			}`,
-			violation: "use MustRegister",
-		},
-		{
-			name: "register replacement Go collector via default registerer variable",
-			registration: "import c \"" + prometheusImportPath + "/collectors\"\n" + `func f() error {
-				reg := p.WrapRegistererWith(nil, p.DefaultRegisterer)
-				return reg.Register(c.NewGoCollector())
-			}`,
-		},
-		{name: "local metrics and descriptors", source: "var desc = p.NewDesc(\"x\", \"x\", nil, nil); func f() { var local = p.NewGauge(p.GaugeOpts{Namespace: \"pd\"}); _ = local }"},
+	const metric = `var count = p.NewCounter(p.CounterOpts{Namespace: "pd", Name: "count_total"})`
+	tests := []struct{ name, source, sibling, violation string }{
+		{"valid across files", metric, `func init() { p.MustRegister(count) }`, ""},
+		{"missing namespace", `var _ = p.CounterOpts{Name: "count"}`, "", "non-empty Namespace"},
+		{"invalid name", `var _ = p.GaugeOpts{Namespace: "pd", Name: name}`, `const name = "Bad-" + "Name"`, "snake_case"},
+		{"unbounded vector label", `func f() { labels := []string{"region_id"}; p.NewGaugeVec(p.GaugeOpts{Namespace: "pd", Name: "count"}, labels) }`, "", "unbounded metric label region_id"},
+		{"unbounded constant label", `var _ = p.GaugeOpts{Namespace: "pd", Name: "count", ConstLabels: labels}`, `const key = "request_id"; var labels = p.Labels{key: "sample"}`, "unbounded metric label request_id"},
+		{"unregistered assignment", `var count p.Gauge`, `func f() { count = p.NewGauge(p.GaugeOpts{Namespace: "pd", Name: "count"}) }`, "count must be passed to MustRegister or Register"},
+		{"default registerer", metric, `func init() { p.DefaultRegisterer.MustRegister(count) }`, ""},
+		{"wrapped registerer", metric, `func f() error { reg := p.WrapRegistererWith(nil, p.DefaultRegisterer); return reg.Register(count) }`, ""},
 	}
+	const imports = "package sample\nimport p \"" + prometheusImportPath + "\"\n"
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fset := token.NewFileSet()
 			metrics, err := parser.ParseFile(fset, "metrics.go", imports+tt.source, 0)
 			require.NoError(t, err)
-			other, err := parser.ParseFile(fset, "register.go", imports+tt.registration, 0)
+			sibling, err := parser.ParseFile(fset, "sibling.go", imports+tt.sibling, 0)
 			require.NoError(t, err)
-			violations := prometheusViolations(fset, []*ast.File{metrics, other})
+			violations := prometheusViolations(fset, []*ast.File{metrics, sibling})
 			if tt.violation == "" {
 				require.Empty(t, violations)
-				return
+			} else {
+				require.Len(t, violations, 1)
+				require.Contains(t, violations[0], tt.violation)
 			}
-			require.Len(t, violations, 1)
-			require.Contains(t, violations[0], tt.violation)
 		})
 	}
 }

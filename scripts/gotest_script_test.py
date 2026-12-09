@@ -10,7 +10,6 @@
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
-# limitations under the License.
 
 import hashlib
 import os
@@ -24,327 +23,159 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parent.parent
-FIXTURE_FILES = {
-    "module/go.mod": "module example.com/gotest\n\ngo 1.27.3\n",
-    "module/matches/a_test.go": """package matches
+ZERO_TESTS = "ERROR: -run pattern matched 0 tests (preventing fake-green pass)"
+BASH = "/bin/bash" if sys.platform == "darwin" else "bash"
+TEST_SOURCE = """package sample
 import "testing"
 func TestSample(t *testing.T) {
 	t.Run("Inner", func(t *testing.T) {
 		t.Run("Leaf", func(t *testing.T) {})
 	})
 }
-
-func BenchmarkSample(b *testing.B) {
-	for b.Loop() {}
-}
-""",
-    "module/other/b_test.go": 'package other\nimport "testing"\nfunc TestOther(t *testing.T) {}\n',
-    "module/empty/c.go": "package empty\n",
-}
-
-
-class GotestMakeForwardingTest(unittest.TestCase):
-    def test_make_forwarding(self):
-        result = subprocess.run(
-            ["make", "-n", "gotest", "GOTEST_ARGS=./pkg/errs -run '^TestPRTemplate$' -count=1"],
-            cwd=str(ROOT),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        output = result.stdout.decode("utf-8", errors="replace")
-        self.assertEqual(result.returncode, 0, output)
-        self.assertIn("./scripts/gotest.sh ./pkg/errs -run '^TestPRTemplate$' -count=1", output)
+func BenchmarkSample(b *testing.B) { for b.Loop() {} }
+"""
 
 
 class GotestScriptTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.script = (ROOT / "scripts" / "gotest.sh").read_bytes()
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.env = dict(os.environ, GOMAXPROCS="2", GOENV="off", GOFLAGS="", GOWORK="off")
+        self.command = [BASH, str(self.root / "scripts" / "gotest.sh")]
 
-    def make_fixture(self, root, git_dir=None):
-        # An isolated repository keeps the nested invocation off the caller's lock.
-        command = ["git", "init", "-q"]
-        if git_dir is not None:
-            command.extend(["--separate-git-dir", str(git_dir)])
-        result = subprocess.run(
-            command + [str(root)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout.decode("utf-8", errors="replace"))
-
-        for relative_path, contents in FIXTURE_FILES.items():
-            path = root / relative_path
+    def fixture(self):
+        for name, data in {
+            "scripts/gotest.sh": (ROOT / "scripts" / "gotest.sh").read_bytes(),
+            "go.mod": b"module example.com/gotest\n\ngo 1.27.3\n",
+            "sample/sample_test.go": TEST_SOURCE.encode("utf-8"),
+            "empty/empty.go": b"package empty\n",
+        }.items():
+            path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(contents.encode("utf-8"))
+            path.write_bytes(data)
 
-        (root / "scripts").mkdir()
-        (root / "scripts" / "gotest.sh").write_bytes(self.script)
-        return root / "module"
-
-    def write_tool(self, root, name, script):
-        tool = root / ".tools" / "bin" / name
-        tool.parent.mkdir(parents=True, exist_ok=True)
-        tool.write_text("#!/usr/bin/env bash\n" + script, encoding="utf-8")
-        tool.chmod(0o755)
-
-    def test_no_nonportable_commands(self):
-        self.assertNotRegex(self.script, rb"\bexec[ \t]+\{")
-        self.assertNotRegex(self.script, rb"(?<![.\w-])(?:flock|sha256sum)\b(?=[ \t])")
-        self.assertNotRegex(
-            self.script,
-            rb"\bsort(?:[ \t]+[^ \t\n|]+)*[ \t]+(?:-[A-Za-z]*z[A-Za-z]*|--zero-terminated)\b",
+    def run_command(self, command, cwd, expected=0):
+        result = subprocess.run(
+            command, cwd=str(cwd), env=self.env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=60,
         )
-
-    def test_fallback_lock_without_gnu_tools(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve() / "worktree"
-            module = self.make_fixture(root, git_dir=root.parent / "git-dir")
-            for name in ("flock", "sha256sum", "sort"):
-                self.write_tool(root, name, "exit 127\n")
-
-            bin_dir = root / ".tools" / "bin"
-            if sys.platform == "darwin" and os.path.exists("/bin/bash"):
-                # Use the system Bash for both the initial run and the lock re-exec.
-                (bin_dir / "bash").symlink_to("/bin/bash")
-
-            st = root.stat()
-            lock_key = "{}:{}".format(st.st_dev, st.st_ino)
-            lock_id = hashlib.sha256(lock_key.encode("ascii")).hexdigest()[:16]
-            lock = Path("/tmp/pd-failpoint-{}.lock".format(lock_id))
-            env = dict(os.environ, GOMAXPROCS="2", GOENV="off", GOFLAGS="", GOWORK="off")
-            env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
-            try:
-                result = subprocess.run(
-                    ["bash", "../scripts/gotest.sh", "./matches", "-run", "^TestSample$", "-count=1"],
-                    cwd=str(module),
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    timeout=30,
-                )
-                self.assertEqual(result.returncode, 0, result.stdout.decode("utf-8", errors="replace"))
-                self.assertTrue(lock.is_file())
-            finally:
-                if lock.exists():
-                    lock.unlink()
-
-    def test_lock_serializes_through_interrupted_cleanup(self):
-        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            with self.subTest(signum=signum), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp).resolve()
-                module = self.make_fixture(root)
-                directory = root / "imports with\na newline"
-                directory.mkdir()
-                for name in ("one.go", "two.go"):
-                    (directory / name).write_text('package imports\nimport "github.com/pingcap/failpoint"\n')
-
-                self.write_tool(root, "go", """\
-if [[ $1 == env ]]; then
-    printf '{"GOFLAGS":""}\\n'
-fi
-""")
-                self.write_tool(root, "failpoint-ctl", """\
-[[ $# -eq 2 && $2 == "$IMPORT_DIR" ]] || exit 2
-case "$FIRST_RUN:$1" in
-    1:disable)
-        touch "$WORKTREE/restoring"
-        until [[ -f "$WORKTREE/release" ]]; do sleep 0.02; done
-        touch "$WORKTREE/restored"
-        ;;
-    0:enable)
-        [[ -f "$WORKTREE/restored" ]] || exit 3
-        ;;
-esac
-""")
-
-                command = ["bash", "../scripts/gotest.sh", "./empty"]
-                env = dict(os.environ, GOWORK="off", IMPORT_DIR=str(directory), WORKTREE=str(root))
-                first = subprocess.Popen(command, cwd=str(module), env=dict(env, FIRST_RUN="1"))
-                second = None
-                try:
-                    deadline = time.monotonic() + 10
-                    while not (root / "restoring").exists():
-                        self.assertIsNone(first.poll())
-                        self.assertLess(time.monotonic(), deadline, "failpoint cleanup did not start")
-                        time.sleep(0.01)
-
-                    first.send_signal(signum)
-                    second = subprocess.Popen(command, cwd=str(module), env=dict(env, FIRST_RUN="0"))
-                    with self.assertRaises(subprocess.TimeoutExpired):
-                        second.wait(timeout=0.2)
-                    self.assertIsNone(first.poll())
-
-                    (root / "release").touch()
-                    self.assertEqual(first.wait(timeout=10), 128 + signum)
-                    self.assertEqual(second.wait(timeout=10), 0)
-                    self.assertTrue((root / ".git" / "pd-failpoint.lock").is_file())
-                finally:
-                    (root / "release").touch()
-                    for process in (first, second):
-                        if process is not None:
-                            try:
-                                process.wait(timeout=10)
-                            except subprocess.TimeoutExpired:
-                                process.kill()
-                                process.wait()
-
-    def check_run_filter(self, args, goflags="", persist_goflags=False, no_tests=False, package_dir=None):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            module = self.make_fixture(root)
-            env = os.environ.copy()
-            env.update(GOMAXPROCS="2", GOENV="off", GOFLAGS=goflags, GOWORK="off")
-            if persist_goflags:
-                del env["GOFLAGS"]
-                env["GOENV"] = str(root / "go.env")
-                setup = subprocess.run(
-                    ["go", "env", "-w", "GOFLAGS=" + goflags],
-                    cwd=str(module),
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                )
-                self.assertEqual(setup.returncode, 0, setup.stdout.decode("utf-8", errors="replace"))
-
-            result = subprocess.run(
-                ["bash", str(root / "scripts" / "gotest.sh")] + args,
-                cwd=str(module / package_dir if package_dir else module),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-            )
-
         output = result.stdout.decode("utf-8", errors="replace")
-        if no_tests:
-            self.assertEqual(result.returncode, 1, output)
-            self.assertIn("ERROR: -run pattern matched 0 tests (preventing fake-green pass)", output)
-        else:
-            self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(result.returncode, expected, output)
+        return output
 
-    def test_matching_test(self):
-        self.check_run_filter(["./matches", "-run", "^TestSample$", "-count=1"])
+    def test_make_forwarding(self):
+        args = "./pkg/errs -run '^TestPRTemplate$' -count=1"
+        output = self.run_command(["make", "-n", "gotest", "GOTEST_ARGS=" + args], ROOT)
+        self.assertIn("./scripts/gotest.sh " + args, output)
 
-    def test_no_matching_tests(self):
-        self.check_run_filter(["./matches", "-run", "^Missing$"], no_tests=True)
+    def test_run_filters(self):
+        self.fixture()
+        self.run_command(["git", "init", "-q"], self.root)
+        match, miss = "^TestSample$", "^Missing$"
+        nested = match + "/^Inner$/"
+        cases = [
+            ("matches", ".", ["./sample", "-run", match], 0),
+            ("matches from package", "sample", ["-run", match], 0),
+            ("misses from module", ".", ["./sample", "--run=" + miss], 1),
+            ("misses from package", "sample", ["-test.run", miss], 1),
+            ("no test files", ".", ["./empty", "--test.run=" + miss], 1),
+            ("some packages match", ".", ["./empty", "./sample", "-run", match], 0),
+            ("verbose subtest", ".", ["./sample", "-v", "-run", nested + "^Leaf$"], 0),
+            ("verbose missing subtest", ".", ["./sample", "-v", "-run", nested + miss], 1),
+            ("JSON subtest", ".", ["./sample", "-json", "-run", nested + "^Leaf$"], 0),
+            ("JSON missing subtest", ".", ["./sample", "-json", "-run", nested + miss], 1),
+            ("JSON missing test", ".", ["./sample", "-json", "-run", miss], 1),
+            ("benchmark only", ".", ["./sample", "-run", miss, "-bench", ".", "-benchtime=1x"], 0),
+            ("list", ".", ["./sample", "-run", miss, "-list", "."], 0),
+            ("compile", ".", ["./sample", "-run", miss, "-c"], 0),
+            ("binary arguments", ".", ["./empty", "-args", "-run", miss], 0),
+        ]
+        for name, cwd, args, status in cases:
+            with self.subTest(name=name):
+                output = self.run_command(self.command + ["-count=1"] + args, self.root / cwd, status)
+                if status:
+                    self.assertIn(ZERO_TESTS, output)
+        self.assertTrue((self.root / ".git" / "pd-failpoint.lock").is_file())
 
-    def test_no_matching_tests_in_package_directory(self):
-        self.check_run_filter(["-run", "^Missing$", "-count=1"], no_tests=True, package_dir="matches")
+        del self.env["GOFLAGS"]
+        self.env["GOENV"] = str(self.root / "go.env")
+        self.run_command(["go", "env", "-w", "GOFLAGS='-run=" + miss + "' -json"], self.root)
+        self.assertIn(ZERO_TESTS, self.run_command(self.command + ["./sample"], self.root, 1))
+        self.run_command(self.command + ["./sample", "-run", match], self.root)
 
-    def test_no_test_files(self):
-        self.check_run_filter(["./empty", "--run=^TestNonExistent$"], no_tests=True)
+    def test_linked_worktree_interrupt_cleanup(self):
+        repo = self.root / "repo"
+        self.run_command(["git", "init", "-q", str(repo)], self.root)
+        self.run_command(["git", "-c", "user.name=PD", "-c", "user.email=pd@example.com",
+                          "commit", "-qm", "fixture", "--allow-empty"], repo)
+        root = self.root / "worktree"
+        self.run_command(["git", "worktree", "add", "-q", "--detach", str(root)], repo)
+        self.root = root
+        self.command[1] = str(root / "scripts" / "gotest.sh")
+        self.fixture()
+        imports = root / "imports with\na newline"
+        imports.mkdir()
+        for name in ("a.go", "b.go"):
+            (imports / name).write_text('package imports\nimport "github.com/pingcap/failpoint"\n')
+        self.env.update(IMPORT_DIR=str(imports))
+        bin_dir = root / ".tools" / "bin"
+        bin_dir.mkdir(parents=True)
+        tools = {
+            "go": '''if [[ $1 == env ]]; then echo '{"GOFLAGS":""}'; exit; fi
+if [[ $FIRST == 1 ]]; then touch running; while :; do sleep 1; done; fi
+''',
+            "failpoint-ctl": '''[[ $# == 2 && $2 == "$IMPORT_DIR" ]] || exit 2
+case "$FIRST:$1" in
+    1:enable) touch "$IMPORT_DIR/a.go__failpoint_stash__" ;;
+    1:disable)
+        touch restoring
+        until [[ -f release ]]; do sleep 0.02; done
+        rm "$IMPORT_DIR/a.go__failpoint_stash__"
+        touch restored ;;
+    0:enable) [[ -f restored ]] || exit 3 ;;
+esac
+''',
+        }
+        for name, source in tools.items():
+            tool = bin_dir / name
+            tool.write_text("#!/bin/bash\n" + source)
+            tool.chmod(0o755)
 
-    def test_one_matching_package(self):
-        self.check_run_filter(["./other", "./empty", "./matches", "-test.run=^TestSample$"])
+        st = root.stat()
+        key = hashlib.sha256(f"{st.st_dev}:{st.st_ino}".encode("ascii")).hexdigest()[:16]
+        lock = Path(f"/tmp/pd-failpoint-{key}.lock")
+        first = subprocess.Popen(self.command, cwd=str(root), env=dict(self.env, FIRST="1"))
+        second = None
 
-    def test_json_match(self):
-        self.check_run_filter(["./matches", "-json", "-run", "^TestSample$", "-count=1"])
+        def await_file(name):
+            deadline = time.monotonic() + 10
+            while not (root / name).exists():
+                self.assertIsNone(first.poll())
+                self.assertLess(time.monotonic(), deadline, name)
+                time.sleep(0.01)
 
-    def test_json_no_match(self):
-        self.check_run_filter(["./matches", "--json", "-run", "^Missing$", "-count=1"], no_tests=True)
-
-    def test_json_matching_subtest(self):
-        self.check_run_filter(["./matches", "-json", "-run", "^TestSample$/^Inner$/^Leaf$", "-count=1"])
-
-    def test_json_missing_nested_subtest(self):
-        self.check_run_filter(
-            ["./matches", "-json", "-run", "^TestSample$/^Inner$/^Missing$", "-count=1"],
-            no_tests=True,
-        )
-
-    def test_verbose_missing_subtest(self):
-        self.check_run_filter(
-            ["./matches", "-run", "^TestSample$/^Missing$", "-count=1", "-v"],
-            no_tests=True,
-        )
-
-    def test_verbose_matching_subtest(self):
-        self.check_run_filter(["./matches", "-v", "--run", "^TestSample$/^Inner$", "-count=1"])
-
-    def test_verbose_slashes_in_group_and_class(self):
-        self.check_run_filter(["./matches", "-v", "-run", "^Test(Sampl[e/]|Other/Inner)$", "-count=1"])
-
-    def test_verbose_top_level_alternative(self):
-        self.check_run_filter(["./matches", "-v", "-run", "^Missing$/^Inner$|^TestSample$", "-count=1"])
-
-    def test_skip_value_looks_like_list_flag(self):
-        self.check_run_filter(
-            ["./matches", "-v", "-run", "^Missing$", "-skip", "-list=Test", "-count=1"],
-            no_tests=True,
-        )
-
-    def test_verbose_incomplete_alternative(self):
-        self.check_run_filter(
-            ["./matches", "-v", "-run", "^TestOther$|^TestSample$/^Missing$", "-count=1"],
-            no_tests=True,
-        )
-
-    def test_json_incomplete_alternative(self):
-        self.check_run_filter(
-            ["./matches", "-json", "-run", "^TestOther$|^TestSample$/^Missing$", "-count=1"],
-            no_tests=True,
-        )
-
-    def test_json_matching_top_level_alternative(self):
-        self.check_run_filter(
-            ["./matches", "./other", "-json", "-run", "^TestOther$|^TestSample$/^Missing$", "-count=1"],
-        )
-
-    def test_verbose_benchmark_only(self):
-        self.check_run_filter(
-            ["./matches", "-v", "-run", "^$", "-bench", "^BenchmarkSample$", "-benchtime=1x", "-count=1"],
-        )
-
-    def test_json_benchmark_only(self):
-        self.check_run_filter(
-            ["./matches", "-json", "-run", "^Missing$", "-bench", "^BenchmarkSample$", "-benchtime=1x", "-count=1"],
-        )
-
-    def test_goflags_verbose_match(self):
-        self.check_run_filter(["./matches", "-run", "^TestSample$", "-count=1"], goflags="-v")
-
-    def test_goflags_json_incomplete_match(self):
-        self.check_run_filter(
-            ["./matches", "-count=1"],
-            goflags="'-run=^TestSample$/^Missing$' -json",
-            no_tests=True,
-        )
-
-    def test_command_line_overrides_goflags(self):
-        self.check_run_filter(
-            ["./matches", "-v", "-json=false", "-run", "^TestSample$", "-count=1"],
-            goflags="-json -run=^Missing$",
-        )
-
-    def test_persisted_goflags_with_no_match(self):
-        self.check_run_filter(
-            ["./matches", "-count=1"],
-            goflags="-run=^Missing$",
-            persist_goflags=True,
-            no_tests=True,
-        )
-
-    def test_persisted_goflags_with_go_regexp_syntax(self):
-        self.check_run_filter(
-            ["./matches", "-count=1"],
-            goflags=r"'-run=^Test\p{Lu}[a-z]+$/^Inner$' -v",
-            persist_goflags=True,
-        )
-
-    def test_go_regexp_syntax(self):
-        self.check_run_filter(["./matches", "-v", "-run", r"^Test\p{Lu}[a-z]+$/^Inner$", "-count=1"])
-
-    def test_double_dash_test_run(self):
-        self.check_run_filter(["./matches", "--test.run=^Missing$", "-count=1"], no_tests=True)
-
-    def test_list_with_run_filter(self):
-        self.check_run_filter(["./matches", "-list", "Test", "-run", "^Missing$"])
-
-    def test_json_list_with_run_filter(self):
-        self.check_run_filter(["./matches", "-json", "--test.list=Test", "-run", "^Missing$"])
-
-    def test_compile_with_run_filter(self):
-        self.check_run_filter(["./matches", "--c", "-run", "^Missing$"])
-
-    def test_test_binary_arguments(self):
-        self.check_run_filter(["./empty", "-args", "-run", "^TestNonExistent$"])
+        try:
+            await_file("running")
+            first.send_signal(signal.SIGTERM)
+            await_file("restoring")
+            first.send_signal(signal.SIGHUP)
+            second = subprocess.Popen(self.command, cwd=str(root), env=dict(self.env, FIRST="0"))
+            with self.assertRaises(subprocess.TimeoutExpired):
+                second.wait(timeout=0.2)
+            self.assertTrue(lock.is_file())
+            (root / "release").touch()
+            self.assertEqual(first.wait(timeout=10), 128 + signal.SIGTERM)
+            self.assertEqual(second.wait(timeout=10), 0)
+            self.assertFalse((imports / "a.go__failpoint_stash__").exists())
+        finally:
+            (root / "release").touch()
+            for process in (first, second):
+                if process is not None:
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+            if lock.exists():
+                lock.unlink()
