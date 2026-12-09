@@ -16,16 +16,68 @@
 set -euo pipefail
 
 ROOT_PATH=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+
+# Keep the lock through the child shell's EXIT trap, including failpoint cleanup.
+if [[ ${PD_GOTEST_LOCKED:-} != "$ROOT_PATH" ]]; then
+    exec python3 -B - "$ROOT_PATH" "${BASH_SOURCE[0]}" "$@" 3<&0 <<'PYTHON'
+import fcntl
+import hashlib
+import os
+import signal
+import subprocess
+import sys
+
+root, script = sys.argv[1:3]
+child = None
+starting = False
+pending_signal = None
+
+
+def forward_signal(signum, _frame):
+    global pending_signal
+    if child is None:
+        if not starting:
+            sys.exit(128 + signum)
+        pending_signal = signum
+    elif child.returncode is None:
+        # Avoid reentering Popen's wait path from a signal handler.
+        try:
+            os.killpg(child.pid, signum)
+        except ProcessLookupError:
+            pass
+
+
+for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(signum, forward_signal)
+
+try:
+    lock = open(os.path.join(root, ".git", "pd-failpoint.lock"), "ab")
+except OSError:
+    # A linked worktree has a .git file in place of the directory.
+    st = os.stat(root)
+    lock_key = "{}:{}".format(st.st_dev, st.st_ino)
+    lock_id = hashlib.sha256(lock_key.encode("ascii")).hexdigest()[:16]
+    lock = open("/tmp/pd-failpoint-{}.lock".format(lock_id), "ab")
+
+with lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    env = dict(os.environ, PD_GOTEST_LOCKED=root)
+    starting = True
+    # Isolate the shell from terminal signals so it can manage its own cleanup.
+    child = subprocess.Popen(
+        ["bash", "--", script] + sys.argv[3:], stdin=3, env=env, start_new_session=True,
+    )
+    os.close(3)
+    if pending_signal is not None:
+        forward_signal(pending_signal, None)
+    status = child.wait()
+sys.exit(status if status >= 0 else 128 - status)
+PYTHON
+fi
+unset PD_GOTEST_LOCKED
 export PATH="$ROOT_PATH/.tools/bin:$PATH"
 
-# A linked worktree has a .git file in place of the directory.
-if ! { exec {lock_fd}>> "$ROOT_PATH/.git/pd-failpoint.lock"; } 2>/dev/null; then
-    lock_id=$(printf '%s' "$ROOT_PATH" | sha256sum | cut -c1-16)
-    exec {lock_fd}>> "/tmp/pd-failpoint-$lock_id.lock"
-fi
-flock "$lock_fd"
-
-tmp_dir=$(mktemp -d)
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/pd-gotest.XXXXXXXXXX")
 failpoint_dirs=()
 test_pid=
 restore_failpoints=false
@@ -35,7 +87,7 @@ interrupted=0
 check_residue() {
     local residue
     residue=$(find "$@" \( -type d \( -name .git -o -name .tools -o -name bin -o -name '.dashboard*' \) \) -prune \
-        -o \( -name '*__failpoint_stash__*' -o -name '*__failpoint_binding__*' \) -print -quit) || return 1
+        -o \( -name '*__failpoint_stash__*' -o -name '*__failpoint_binding__*' \) -print) || return 1
     if [[ -n $residue ]]; then
         printf 'ERROR: failpoint residue at %s\n' "$residue" >&2
         return 1
@@ -86,18 +138,21 @@ trap 'handle_signal 129' HUP
 git -C "$ROOT_PATH" grep --untracked -lz -F \
     -e '"github.com/pingcap/failpoint"' -e '`github.com/pingcap/failpoint`' -- '*.go' \
     > "$tmp_dir/files" || [[ $? -eq 1 ]]
-while IFS= read -r -d '' file; do
-    dir=.
-    if [[ $file == */* ]]; then
-        dir=${file%/*}
-    fi
-    printf '%s\0' "$ROOT_PATH/$dir"
-done < "$tmp_dir/files" | sort -zu > "$tmp_dir/dirs"
+python3 -B - "$ROOT_PATH" "$tmp_dir/files" > "$tmp_dir/dirs" <<'PYTHON'
+import os
+import sys
+
+root = os.fsencode(sys.argv[1])
+with open(sys.argv[2], "rb") as files:
+    dirs = {os.path.dirname(path) or b"." for path in files.read().split(b"\0") if path}
+for directory in sorted(dirs):
+    sys.stdout.buffer.write(os.path.join(root, directory) + b"\0")
+PYTHON
 while IFS= read -r -d '' dir; do
     failpoint_dirs+=("$dir")
 done < "$tmp_dir/dirs"
 
-if [[ ${#failpoint_dirs[@]} -gt 0 ]]; then
+if [[ -n ${failpoint_dirs[0]:-} ]]; then
     if ! command -v failpoint-ctl > /dev/null; then
         echo "ERROR: failpoint-ctl is required. Run make install-test-tools." >&2
         exit 1
@@ -140,7 +195,7 @@ wait "$test_pid" || status=$?
 test_pid=
 
 check_run_filter() {
-    python3 - "$tmp_dir/output" "$@" <<'PYTHON'
+    python3 -B - "$tmp_dir/output" "$@" <<'PYTHON'
 import json
 import os
 from pathlib import Path

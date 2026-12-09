@@ -12,10 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -52,15 +55,18 @@ class GotestMakeForwardingTest(unittest.TestCase):
         self.assertIn("./scripts/gotest.sh ./pkg/errs -run '^TestPRTemplate$' -count=1", output)
 
 
-class GotestScriptRunFilterTest(unittest.TestCase):
+class GotestScriptTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.script = (ROOT / "scripts" / "gotest.sh").read_bytes()
 
-    def make_fixture(self, root):
+    def make_fixture(self, root, git_dir=None):
         # An isolated repository keeps the nested invocation off the caller's lock.
+        command = ["git", "init", "-q"]
+        if git_dir is not None:
+            command.extend(["--separate-git-dir", str(git_dir)])
         result = subprocess.run(
-            ["git", "init", "-q", str(root)],
+            command + [str(root)],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
@@ -74,6 +80,108 @@ class GotestScriptRunFilterTest(unittest.TestCase):
         (root / "scripts").mkdir()
         (root / "scripts" / "gotest.sh").write_bytes(self.script)
         return root / "module"
+
+    def write_tool(self, root, name, script):
+        tool = root / ".tools" / "bin" / name
+        tool.parent.mkdir(parents=True, exist_ok=True)
+        tool.write_text("#!/usr/bin/env bash\n" + script, encoding="utf-8")
+        tool.chmod(0o755)
+
+    def test_no_nonportable_commands(self):
+        self.assertNotRegex(self.script, rb"\bexec[ \t]+\{")
+        self.assertNotRegex(self.script, rb"(?<![.\w-])(?:flock|sha256sum)\b(?=[ \t])")
+        self.assertNotRegex(
+            self.script,
+            rb"\bsort(?:[ \t]+[^ \t\n|]+)*[ \t]+(?:-[A-Za-z]*z[A-Za-z]*|--zero-terminated)\b",
+        )
+
+    def test_fallback_lock_without_gnu_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "worktree"
+            module = self.make_fixture(root, git_dir=root.parent / "git-dir")
+            for name in ("flock", "sha256sum", "sort"):
+                self.write_tool(root, name, "exit 127\n")
+
+            st = root.stat()
+            lock_key = "{}:{}".format(st.st_dev, st.st_ino)
+            lock_id = hashlib.sha256(lock_key.encode("ascii")).hexdigest()[:16]
+            lock = Path("/tmp/pd-failpoint-{}.lock".format(lock_id))
+            env = dict(os.environ, GOMAXPROCS="2", GOENV="off", GOFLAGS="")
+            env["PATH"] = str(root / ".tools" / "bin") + os.pathsep + env["PATH"]
+            try:
+                result = subprocess.run(
+                    ["bash", "../scripts/gotest.sh", "./matches", "-run", "^TestSample$", "-count=1"],
+                    cwd=str(module),
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout.decode("utf-8", errors="replace"))
+                self.assertTrue(lock.is_file())
+            finally:
+                if lock.exists():
+                    lock.unlink()
+
+    def test_lock_serializes_through_interrupted_cleanup(self):
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signum=signum), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                module = self.make_fixture(root)
+                directory = root / "imports with\na newline"
+                directory.mkdir()
+                for name in ("one.go", "two.go"):
+                    (directory / name).write_text('package imports\nimport "github.com/pingcap/failpoint"\n')
+
+                self.write_tool(root, "go", """\
+if [[ $1 == env ]]; then
+    printf '{"GOFLAGS":""}\\n'
+fi
+""")
+                self.write_tool(root, "failpoint-ctl", """\
+[[ $# -eq 2 && $2 == "$IMPORT_DIR" ]] || exit 2
+case "$FIRST_RUN:$1" in
+    1:disable)
+        touch "$WORKTREE/restoring"
+        until [[ -f "$WORKTREE/release" ]]; do sleep 0.02; done
+        touch "$WORKTREE/restored"
+        ;;
+    0:enable)
+        [[ -f "$WORKTREE/restored" ]] || exit 3
+        ;;
+esac
+""")
+
+                command = ["bash", "../scripts/gotest.sh", "./empty"]
+                env = dict(os.environ, IMPORT_DIR=str(directory), WORKTREE=str(root))
+                first = subprocess.Popen(command, cwd=str(module), env=dict(env, FIRST_RUN="1"))
+                second = None
+                try:
+                    deadline = time.monotonic() + 10
+                    while not (root / "restoring").exists():
+                        self.assertIsNone(first.poll())
+                        self.assertLess(time.monotonic(), deadline, "failpoint cleanup did not start")
+                        time.sleep(0.01)
+
+                    first.send_signal(signum)
+                    second = subprocess.Popen(command, cwd=str(module), env=dict(env, FIRST_RUN="0"))
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        second.wait(timeout=0.2)
+                    self.assertIsNone(first.poll())
+
+                    (root / "release").touch()
+                    self.assertEqual(first.wait(timeout=10), 128 + signum)
+                    self.assertEqual(second.wait(timeout=10), 0)
+                    self.assertTrue((root / ".git" / "pd-failpoint.lock").is_file())
+                finally:
+                    (root / "release").touch()
+                    for process in (first, second):
+                        if process is not None:
+                            try:
+                                process.wait(timeout=10)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
+                                process.wait()
 
     def check_run_filter(self, args, goflags="", persist_goflags=False, no_tests=False):
         with tempfile.TemporaryDirectory() as tmp:
