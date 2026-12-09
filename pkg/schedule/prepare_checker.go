@@ -125,28 +125,18 @@ func (checker *PrepareChecker) IsPrepared() bool {
 	return checker != nil && checker.Preparation.IsPrepared()
 }
 
-// RunIfPrepared runs fn while readiness remains valid.
-func (checker *PrepareChecker) RunIfPrepared(fn func()) bool {
-	return checker != nil && checker.Preparation.RunIfPrepared(fn)
-}
-
 // Restart starts a new collection period while retaining the cache's reset policy.
 // The previous coordinator must be stopped first.
 func (checker *PrepareChecker) Restart() {
-	checker.RestartAndRun(func() {
+	checker.ResetAndRun(false, func() {
 		checker.storesPrepared = false
 		checker.start = time.Now()
 	})
 }
 
-// ResetPrepared pauses scheduling until cluster information is collected again.
-func (checker *PrepareChecker) ResetPrepared() {
-	checker.ResetPreparedAndRun(nil)
-}
-
 // ResetPreparedAndRun resets collection state and runs fn while scheduling is fenced.
 func (checker *PrepareChecker) ResetPreparedAndRun(fn func()) {
-	checker.ResetAndRun(func() {
+	checker.ResetAndRun(true, func() {
 		checker.storesPrepared = false
 		checker.start = time.Now()
 		if fn != nil {

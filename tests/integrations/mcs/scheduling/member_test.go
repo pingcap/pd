@@ -161,9 +161,8 @@ func TestAllocIDAfterFirstPDMemberStops(t *testing.T) {
 	re.Same(op, coordinator.GetOperatorController().GetOperator(region.GetID()))
 
 	coordinator.GetHeartbeatStreams().BindStream(1, stream)
-	cluster.PutRegion(region)
-	cluster.SetPrepared()
-	testutil.Eventually(re, func() bool { return stream.Recv() != nil })
+	tests.MustPutRegionInfo(re, pd, region.Clone(core.SetSource(core.Heartbeat)))
+	testutil.Eventually(re, func() bool { return stream.Recv() != nil && cluster.IsPrepared() })
 	re.Same(op, coordinator.GetOperatorController().GetOperator(region.GetID()))
 	re.NoError(rc.Start(newLeader.GetServer(), false))
 	re.False(rc.IsSchedulingCacheResetPending(), "starting an already running cluster must not request another reset")

@@ -130,23 +130,15 @@ func (p *Preparation) WasReset() bool {
 	return p.afterReset.Load()
 }
 
-// ResetAndRun invalidates readiness and runs fn while decisions and checks are fenced.
-func (p *Preparation) ResetAndRun(fn func()) {
+// ResetAndRun invalidates readiness while fencing decisions and checks.
+// afterReset marks cache invalidation; false retains the existing reset policy.
+func (p *Preparation) ResetAndRun(afterReset bool, fn func()) {
 	p.Lock()
 	defer p.Unlock()
 	p.prepared.Store(false)
-	p.afterReset.Store(true)
-	if fn != nil {
-		fn()
+	if afterReset {
+		p.afterReset.Store(true)
 	}
-}
-
-// RestartAndRun starts a new collection period without changing the cache's reset policy.
-// It excludes scheduling decisions and readiness checks while fn runs.
-func (p *Preparation) RestartAndRun(fn func()) {
-	p.Lock()
-	defer p.Unlock()
-	p.prepared.Store(false)
 	if fn != nil {
 		fn()
 	}

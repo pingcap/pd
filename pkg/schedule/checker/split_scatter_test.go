@@ -121,34 +121,6 @@ func TestCheckSplitScatterRegionsCreatesScatterOperator(t *testing.T) {
 	re.Equal(group, batchGroup)
 }
 
-func TestDispatchSplitScatterRegionsRequiresPrepared(t *testing.T) {
-	re := require.New(t)
-	controller, tc, oc, cleanup := newTestSplitScatterController(t)
-	defer cleanup()
-
-	controller.RecordSplitScatterBatch(100, splitScatterTestSplitVersion, []uint64{101, 102})
-	putSplitScatterRegion(tc, 101, "m", "t")
-	putSplitScatterRegion(tc, 102, "t", "")
-	advanceSplitScatterSourceVersion(t, tc)
-
-	preparation := &operator.Preparation{}
-	oc.SetPrepareChecker(preparation)
-	controller.dispatchSplitScatterRegions()
-	for _, regionID := range []uint64{100, 101, 102} {
-		re.Nil(oc.GetOperator(regionID))
-	}
-
-	preparation.SetPrepared()
-	controller.dispatchSplitScatterRegions()
-	var op *operator.Operator
-	for _, regionID := range []uint64{100, 101, 102} {
-		if op = oc.GetOperator(regionID); op != nil {
-			break
-		}
-	}
-	re.NotNil(op)
-}
-
 func TestDispatchSplitScatterKeepsPendingUntilSplitHeartbeat(t *testing.T) {
 	re := require.New(t)
 	controller, tc, oc, cleanup := newTestSplitScatterController(t)
@@ -169,6 +141,12 @@ func TestDispatchSplitScatterKeepsPendingUntilSplitHeartbeat(t *testing.T) {
 	setSplitScatterNextDispatchAt(t, controller, time.Now().Add(-time.Second))
 	re.ElementsMatch([]uint64{100, 101}, pendingRegionIDs(controller.collectTopPendingSplitScatter(2)))
 
+	preparation := &operator.Preparation{}
+	oc.SetPrepareChecker(preparation)
+	controller.dispatchSplitScatterRegions()
+	re.Empty(oc.GetOperators())
+	re.Equal(2, splitScatterPendingCount(controller))
+	preparation.SetPrepared()
 	controller.dispatchSplitScatterRegions()
 
 	op := oc.GetOperator(101)
