@@ -20,6 +20,7 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
 )
@@ -50,6 +51,11 @@ func IsCalleeMismatch(err error) bool {
 // IsNetworkError returns true if the error is a network error.
 func IsNetworkError(code codes.Code) bool {
 	return code == codes.Unavailable || code == codes.DeadlineExceeded
+}
+
+// IsUnimplemented reports whether err has gRPC status code Unimplemented.
+func IsUnimplemented(err error) bool {
+	return status.Code(errors.Cause(err)) == codes.Unimplemented
 }
 
 // ZapError is used to make the log output easier.

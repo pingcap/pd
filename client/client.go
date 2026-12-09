@@ -172,6 +172,17 @@ type serviceModeKeeper struct {
 
 func (k *serviceModeKeeper) close() {
 	k.Lock()
+	routerClient := k.routerClient
+	k.routerClient = nil
+	k.Unlock()
+	// Close routerClient outside the keeper lock (matching disableRouterClient)
+	// so waiting on dispatcher exit cannot deadlock with setServiceMode, while
+	// still stopping router streams before closing discovery connections.
+	if routerClient != nil {
+		routerClient.Close()
+	}
+
+	k.Lock()
 	defer k.Unlock()
 	// Stop TSO connection updates before closing the discovery's connections.
 	k.tsoClient.Close()
@@ -747,12 +758,13 @@ func (c *client) GetRegion(ctx context.Context, key []byte, opts ...opt.GetRegio
 	ctx, cancel := context.WithTimeout(ctx, c.inner.option.Timeout)
 	defer cancel()
 
+	var option opt.GetRegionOp
+	option.Apply(opts...)
 	if routerClient := c.getRouterClient(); routerClient != nil {
-		return routerClient.GetRegion(ctx, key, opts...)
-	}
-	option := &opt.GetRegionOp{}
-	for _, opt := range opts {
-		opt(option)
+		region, err := routerClient.GetRegionWithOp(ctx, key, option)
+		if !errs.IsUnimplemented(err) {
+			return region, err
+		}
 	}
 	req := &pdpb.GetRegionRequest{
 		Header:      c.requestHeader(),
@@ -763,7 +775,7 @@ func (c *client) GetRegion(ctx context.Context, key []byte, opts ...opt.GetRegio
 		resp *pdpb.GetRegionResponse
 		err  error
 	)
-	serviceClient, cctx, isRouterServiceClient := c.inner.getServiceClient(ctx, option)
+	serviceClient, cctx, isRouterServiceClient := c.inner.getServiceClient(ctx, &option)
 	if serviceClient == nil {
 		return nil, errs.ErrClientGetProtoClient
 	}
@@ -799,14 +811,15 @@ func (c *client) GetPrevRegion(ctx context.Context, key []byte, opts ...opt.GetR
 	ctx, cancel := context.WithTimeout(ctx, c.inner.option.Timeout)
 	defer cancel()
 
+	var option opt.GetRegionOp
+	option.Apply(opts...)
 	if routerClient := c.getRouterClient(); routerClient != nil {
-		return routerClient.GetPrevRegion(ctx, key, opts...)
+		region, err := routerClient.GetPrevRegionWithOp(ctx, key, option)
+		if !errs.IsUnimplemented(err) {
+			return region, err
+		}
 	}
 
-	option := &opt.GetRegionOp{}
-	for _, opt := range opts {
-		opt(option)
-	}
 	req := &pdpb.GetRegionRequest{
 		Header:      c.requestHeader(),
 		RegionKey:   key,
@@ -816,7 +829,7 @@ func (c *client) GetPrevRegion(ctx context.Context, key []byte, opts ...opt.GetR
 		resp *pdpb.GetRegionResponse
 		err  error
 	)
-	serviceClient, cctx, isRouterServiceClient := c.inner.getServiceClient(ctx, option)
+	serviceClient, cctx, isRouterServiceClient := c.inner.getServiceClient(ctx, &option)
 	if serviceClient == nil {
 		return nil, errs.ErrClientGetProtoClient
 	}
@@ -850,14 +863,15 @@ func (c *client) GetRegionByID(ctx context.Context, regionID uint64, opts ...opt
 	ctx, cancel := context.WithTimeout(ctx, c.inner.option.Timeout)
 	defer cancel()
 
+	var option opt.GetRegionOp
+	option.Apply(opts...)
 	if routerClient := c.getRouterClient(); routerClient != nil {
-		return routerClient.GetRegionByID(ctx, regionID, opts...)
+		region, err := routerClient.GetRegionByIDWithOp(ctx, regionID, option)
+		if !errs.IsUnimplemented(err) {
+			return region, err
+		}
 	}
 
-	option := &opt.GetRegionOp{}
-	for _, opt := range opts {
-		opt(option)
-	}
 	req := &pdpb.GetRegionByIDRequest{
 		Header:      c.requestHeader(),
 		RegionId:    regionID,
@@ -867,7 +881,7 @@ func (c *client) GetRegionByID(ctx context.Context, regionID uint64, opts ...opt
 		resp *pdpb.GetRegionResponse
 		err  error
 	)
-	serviceClient, cctx, isRouterServiceClient := c.inner.getServiceClient(ctx, option)
+	serviceClient, cctx, isRouterServiceClient := c.inner.getServiceClient(ctx, &option)
 	if serviceClient == nil {
 		return nil, errs.ErrClientGetProtoClient
 	}

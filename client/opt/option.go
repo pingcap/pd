@@ -307,6 +307,13 @@ type GetRegionOp struct {
 	AllowRouterServiceHandle     bool
 }
 
+// Apply applies the given options to op.
+func (op *GetRegionOp) Apply(opts ...GetRegionOption) {
+	for _, opt := range opts {
+		opt(op)
+	}
+}
+
 // GetRegionOption configures GetRegionOp.
 type GetRegionOption func(op *GetRegionOp)
 

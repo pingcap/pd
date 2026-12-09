@@ -22,6 +22,7 @@ import (
 
 	"github.com/pingcap/errors"
 
+	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/metrics"
 	"github.com/tikv/pd/client/opt"
 )
@@ -41,7 +42,7 @@ type Request struct {
 	// id is the requested Region ID when both key and prevKey are nil.
 	id uint64
 
-	options *opt.GetRegionOp
+	options opt.GetRegionOp
 
 	done chan error
 	// region will be set after the request is done.
@@ -68,6 +69,9 @@ func (req *Request) wait() (*Region, error) {
 		defer trace.StartRegion(req.requestCtx, "pdclient.regionReqDone").End()
 		now := time.Now()
 		if err != nil {
+			if errs.IsUnimplemented(err) {
+				return nil, err
+			}
 			metrics.CmdFailedDurationQueryRegionWait.Observe(now.Sub(start).Seconds())
 			metrics.CmdFailedDurationQueryRegion.Observe(now.Sub(req.start).Seconds())
 			return nil, errors.WithStack(err)
@@ -84,7 +88,17 @@ func (req *Request) wait() (*Region, error) {
 
 // GetRegion implements the Client interface.
 func (c *Cli) GetRegion(ctx context.Context, key []byte, opts ...opt.GetRegionOption) (*Region, error) {
-	req := c.newRequest(ctx, opts...)
+	var op opt.GetRegionOp
+	op.Apply(opts...)
+	return c.GetRegionWithOp(ctx, key, op)
+}
+
+// GetRegionWithOp gets a region using pre-resolved options.
+func (c *Cli) GetRegionWithOp(ctx context.Context, key []byte, op opt.GetRegionOp) (*Region, error) {
+	if !c.canRoute(op) {
+		return nil, errQueryRegionUnimplemented
+	}
+	req := c.newRequest(ctx, op)
 	// handle nil key as empty key
 	if key == nil {
 		key = []byte{}
@@ -97,7 +111,17 @@ func (c *Cli) GetRegion(ctx context.Context, key []byte, opts ...opt.GetRegionOp
 
 // GetPrevRegion implements the Client interface.
 func (c *Cli) GetPrevRegion(ctx context.Context, key []byte, opts ...opt.GetRegionOption) (*Region, error) {
-	req := c.newRequest(ctx, opts...)
+	var op opt.GetRegionOp
+	op.Apply(opts...)
+	return c.GetPrevRegionWithOp(ctx, key, op)
+}
+
+// GetPrevRegionWithOp gets the previous region using pre-resolved options.
+func (c *Cli) GetPrevRegionWithOp(ctx context.Context, key []byte, op opt.GetRegionOp) (*Region, error) {
+	if !c.canRoute(op) {
+		return nil, errQueryRegionUnimplemented
+	}
+	req := c.newRequest(ctx, op)
 	// handle nil key as empty key
 	if key == nil {
 		key = []byte{}
@@ -110,7 +134,17 @@ func (c *Cli) GetPrevRegion(ctx context.Context, key []byte, opts ...opt.GetRegi
 
 // GetRegionByID implements the Client interface.
 func (c *Cli) GetRegionByID(ctx context.Context, regionID uint64, opts ...opt.GetRegionOption) (*Region, error) {
-	req := c.newRequest(ctx, opts...)
+	var op opt.GetRegionOp
+	op.Apply(opts...)
+	return c.GetRegionByIDWithOp(ctx, regionID, op)
+}
+
+// GetRegionByIDWithOp gets a region by ID using pre-resolved options.
+func (c *Cli) GetRegionByIDWithOp(ctx context.Context, regionID uint64, op opt.GetRegionOp) (*Region, error) {
+	if !c.canRoute(op) {
+		return nil, errQueryRegionUnimplemented
+	}
+	req := c.newRequest(ctx, op)
 	req.id = regionID
 
 	c.requestCh <- req
