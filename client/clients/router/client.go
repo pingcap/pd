@@ -633,6 +633,9 @@ func (c *Cli) updateConnection(ctx context.Context) {
 		cc, url = c.getLeaderClientConn()
 	}
 	if !leaderAvailable || !c.supportsQueryRegion(url) {
+		if len(url) == 0 {
+			url = c.getLeaderURL()
+		}
 		log.Debug("[router] skip leader router stream connection during cooldown", zap.String("url", url))
 	} else if cc == nil || len(url) == 0 {
 		log.Warn("[router] got an invalid leader client connection", zap.String("url", url))
@@ -704,7 +707,7 @@ func (c *Cli) updateConnection(ctx context.Context) {
 		}
 		// Remove the stale follower router stream connections.
 		c.conCtxMgr.GC(func(url string) bool {
-			if !c.available() || !c.supportsQueryRegion(url) {
+			if !c.supportsQueryRegion(url) {
 				return true
 			}
 			if _, ok := conns[url]; !ok {

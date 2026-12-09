@@ -797,13 +797,14 @@ func TestUpdateConnectionGCsNonLeaderStreamsDuringLeaderCooldown(t *testing.T) {
 		re.False(client.conCtxMgr.Exist("http://legacy-b"))
 	})
 
-	t.Run("follower-handle mode also cancels open streams when leader rolls back to cooldown URL", func(t *testing.T) {
+	t.Run("follower-handle mode keeps active supported streams when leader rolls back to cooldown URL", func(t *testing.T) {
 		re := require.New(t)
 		ctx := t.Context()
 
 		var conns sync.Map
 		conns.Store("http://upgraded-a", &grpc.ClientConn{})
 		conns.Store("http://legacy-b", &grpc.ClientConn{})
+		conns.Store("http://legacy-follower", &grpc.ClientConn{})
 
 		option := opt.NewOption()
 		option.SetEnableFollowerHandle(true)
@@ -815,13 +816,19 @@ func TestUpdateConnectionGCsNonLeaderStreamsDuringLeaderCooldown(t *testing.T) {
 		}
 		client.leaderURL.Store("http://legacy-b")
 		re.True(client.markUnsupported("http://legacy-b"))
+		re.True(client.markUnsupported("http://legacy-follower"))
 
 		streamCtx, streamCancel := context.WithCancel(ctx)
+		t.Cleanup(streamCancel)
 		re.True(client.conCtxMgr.Store(streamCtx, streamCancel, "http://upgraded-a", &queryRegionTestStream{}))
+		legacyFollowerCtx, legacyFollowerCancel := context.WithCancel(ctx)
+		re.True(client.conCtxMgr.Store(legacyFollowerCtx, legacyFollowerCancel, "http://legacy-follower", &queryRegionTestStream{}))
 
 		client.updateConnection(ctx)
-		re.False(client.conCtxMgr.Exist("http://upgraded-a"))
-		re.ErrorIs(streamCtx.Err(), context.Canceled)
+		re.True(client.conCtxMgr.Exist("http://upgraded-a"))
+		re.NoError(streamCtx.Err())
+		re.False(client.conCtxMgr.Exist("http://legacy-follower"))
+		re.ErrorIs(legacyFollowerCtx.Err(), context.Canceled)
 		re.False(client.conCtxMgr.Exist("http://legacy-b"))
 	})
 
