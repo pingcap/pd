@@ -431,6 +431,7 @@ func TestResetRegionCacheResetsPrepared(t *testing.T) {
 				cluster.UnsetServiceIndependent(constant.SchedulingServiceName)
 				coordinator := cluster.GetCoordinator()
 				re.NotSame(previous, coordinator)
+				re.Same(previous.GetPrepareChecker(), coordinator.GetPrepareChecker())
 				re.True(cluster.IsSchedulingControllerRunning())
 				re.NoError(cluster.putRegion(first))
 				if tc.complete {
@@ -448,10 +449,22 @@ func TestResetRegionCacheResetsPrepared(t *testing.T) {
 		})
 	}
 	t.Run("before coordinator initialization", func(t *testing.T) {
-		sc := &schedulingController{BasicCluster: core.NewBasicCluster()}
-		sc.PutRegion(core.NewTestRegionInfo(1, 1, nil, nil))
-		sc.ResetRegionCache()
-		require.Zero(t, sc.GetTotalRegionCount())
+		re := require.New(t)
+		_, opt, err := newTestScheduleConfig()
+		re.NoError(err)
+		cluster := newTestRaftCluster(t.Context(), mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+		cluster.PutRegion(core.NewTestRegionInfo(1, 1, nil, nil))
+		cluster.ResetRegionCache()
+		re.Zero(cluster.GetTotalRegionCount())
+		cluster.initCoordinator(t.Context(), cluster, nil)
+		t.Cleanup(cluster.GetCoordinator().Stop)
+		first := core.NewTestRegionInfo(1, 1, nil, []byte("m"), core.SetSource(core.Heartbeat))
+		re.NoError(cluster.putRegion(first))
+		cluster.UpdateAllStoreStatus()
+		re.False(cluster.GetCoordinator().ShouldRun(), "the first coordinator must retain the cache reset policy")
+		re.NoError(cluster.putRegion(core.NewTestRegionInfo(2, 1, []byte("m"), nil, core.SetSource(core.Heartbeat))))
+		cluster.UpdateAllStoreStatus()
+		re.True(cluster.GetCoordinator().ShouldRun())
 	})
 	t.Run("prepared coordinator", func(t *testing.T) {
 		cluster, _ := newSplitScatterTestCluster(t)

@@ -377,7 +377,7 @@ func (c *RaftCluster) initClusterWithStorage(
 	c.hbstreams = hbstreams
 	c.ruleManager = placement.NewRuleManager(c.ctx, metadataStorage, c, c.GetOpts())
 	c.keyRangeManager = keyrange.NewManager()
-	c.schedulingController = newSchedulingController(c.ctx, c.BasicCluster, c.opt, c.ruleManager)
+	c.schedulingController = newSchedulingController(c.ctx, c.BasicCluster, c.opt, c.ruleManager, c.GetPrepareRegionCount)
 	return nil
 }
 
@@ -989,8 +989,9 @@ func (c *RaftCluster) loadClusterInfoWithConditions(conditions []clientv3.Cmp) (
 	if len(conditions) > 0 && !c.opt.IsUseRegionStorage() {
 		// Followers do not synchronize this backend. Rebuild from storage on
 		// each term, including cache mutations left by an interrupted load.
-		// This local rebuild does not invalidate the scheduling service's cache.
-		c.schedulingController.ResetRegionCache()
+		// Scheduling has not started; retain normal startup preparation.
+		c.prepareChecker.Restart()
+		c.BasicCluster.ResetRegionCache()
 	}
 	if err = storage.TryLoadRegionsOnceWithConditions(c.ctx, c.storage, c.CheckAndPutRegion, conditions...); err != nil {
 		return nil, err

@@ -125,7 +125,7 @@ func (p *Preparation) SetPrepared() {
 	p.prepared.Store(true)
 }
 
-// WasReset reports whether this coordinator has had its cache reset.
+// WasReset reports whether the cache has been reset.
 func (p *Preparation) WasReset() bool {
 	return p.afterReset.Load()
 }
@@ -136,6 +136,17 @@ func (p *Preparation) ResetAndRun(fn func()) {
 	defer p.Unlock()
 	p.prepared.Store(false)
 	p.afterReset.Store(true)
+	if fn != nil {
+		fn()
+	}
+}
+
+// RestartAndRun starts a new collection period without changing the cache's reset policy.
+// It excludes scheduling decisions and readiness checks while fn runs.
+func (p *Preparation) RestartAndRun(fn func()) {
+	p.Lock()
+	defer p.Unlock()
+	p.prepared.Store(false)
 	if fn != nil {
 		fn()
 	}

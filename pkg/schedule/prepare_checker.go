@@ -25,27 +25,30 @@ import (
 	"github.com/tikv/pd/pkg/schedule/operator"
 )
 
-type prepareChecker struct {
+// PrepareChecker tracks whether the Region cache is ready for scheduling.
+// Its owner retains it across coordinator replacements.
+type PrepareChecker struct {
 	operator.Preparation
 	start              time.Time
 	totalRegionCountFn func() (int, error)
 	storesPrepared     bool
 }
 
-func newPrepareChecker(totalRegionCountFn func() (int, error)) *prepareChecker {
-	return &prepareChecker{
+// NewPrepareChecker creates preparation state for a Region cache.
+func NewPrepareChecker(totalRegionCountFn func() (int, error)) *PrepareChecker {
+	return &PrepareChecker{
 		start:              time.Now(),
 		totalRegionCountFn: totalRegionCountFn,
 	}
 }
 
 // check reports whether cluster information has been collected.
-func (checker *prepareChecker) check(c *core.BasicCluster) bool {
+func (checker *PrepareChecker) check(c *core.BasicCluster) bool {
 	return checker.Check(func(afterReset bool) bool { return checker.checkCollected(c, afterReset) })
 }
 
 // checkCollected runs under the preparation lock.
-func (checker *prepareChecker) checkCollected(c *core.BasicCluster, afterReset bool) bool {
+func (checker *PrepareChecker) checkCollected(c *core.BasicCluster, afterReset bool) bool {
 	if time.Since(checker.start) > CollectTimeout {
 		return true
 	}
@@ -108,7 +111,7 @@ func areStoreRegionsCollected(c *core.BasicCluster, factor float64, includeRemov
 }
 
 // AreStoresPrepared reports whether the original collection thresholds have been met.
-func (checker *prepareChecker) AreStoresPrepared() bool {
+func (checker *PrepareChecker) AreStoresPrepared() bool {
 	if checker == nil {
 		return false
 	}
@@ -118,22 +121,31 @@ func (checker *prepareChecker) AreStoresPrepared() bool {
 }
 
 // IsPrepared reports whether the coordinator is prepared.
-func (checker *prepareChecker) IsPrepared() bool {
+func (checker *PrepareChecker) IsPrepared() bool {
 	return checker != nil && checker.Preparation.IsPrepared()
 }
 
 // RunIfPrepared runs fn while readiness remains valid.
-func (checker *prepareChecker) RunIfPrepared(fn func()) bool {
+func (checker *PrepareChecker) RunIfPrepared(fn func()) bool {
 	return checker != nil && checker.Preparation.RunIfPrepared(fn)
 }
 
+// Restart starts a new collection period while retaining the cache's reset policy.
+// The previous coordinator must be stopped first.
+func (checker *PrepareChecker) Restart() {
+	checker.RestartAndRun(func() {
+		checker.storesPrepared = false
+		checker.start = time.Now()
+	})
+}
+
 // ResetPrepared pauses scheduling until cluster information is collected again.
-func (checker *prepareChecker) ResetPrepared() {
+func (checker *PrepareChecker) ResetPrepared() {
 	checker.ResetPreparedAndRun(nil)
 }
 
 // ResetPreparedAndRun resets collection state and runs fn while scheduling is fenced.
-func (checker *prepareChecker) ResetPreparedAndRun(fn func()) {
+func (checker *PrepareChecker) ResetPreparedAndRun(fn func()) {
 	checker.ResetAndRun(func() {
 		checker.storesPrepared = false
 		checker.start = time.Now()
