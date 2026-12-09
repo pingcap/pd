@@ -95,12 +95,12 @@ func (k *keyspaceGroupSvcDiscovery) update(
 	newPrimaryURL string,
 	secondaryURLs, urls []string,
 	modRevision uint64,
-) (oldPrimaryURL string, primarySwitched, metaChanged, membersChanged bool) {
+) (oldPrimaryURL string, primarySwitched, metaChanged bool) {
 	k.Lock()
 	defer k.Unlock()
 	// the mod revision just ensures the member use is the latest one, and the primary can't be protected by the mod revision.
 	if k.getModRevision() > modRevision {
-		return "", false, false, false
+		return "", false, false
 	}
 	// If the new primary URL is empty, we don't switch the primary URL.
 	oldPrimaryURL = k.primaryURL
@@ -109,9 +109,6 @@ func (k *keyspaceGroupSvcDiscovery) update(
 		k.primaryURL = newPrimaryURL
 	}
 	metaChanged = true
-	oldURLs := slices.Compact(slices.Sorted(slices.Values(k.urls)))
-	newURLs := slices.Compact(slices.Sorted(slices.Values(urls)))
-	membersChanged = primarySwitched || !slices.Equal(oldURLs, newURLs)
 	if !reflect.DeepEqual(k.secondaryURLs, secondaryURLs) {
 		k.secondaryURLs = secondaryURLs
 	}
@@ -154,7 +151,6 @@ type tsoServiceDiscovery struct {
 
 	// tsoLeaderUpdatedCb will be called when the TSO leader is updated.
 	tsoLeaderUpdatedCb LeaderSwitchedCallbackFunc
-	callbacks          serviceCallbacks
 
 	checkMembershipCh chan struct{}
 
@@ -331,12 +327,7 @@ func (c *tsoServiceDiscovery) GetBackupURLs() []string {
 
 // GetOrCreateGRPCConn returns the corresponding grpc client connection of the given URL.
 func (c *tsoServiceDiscovery) GetOrCreateGRPCConn(url string) (*grpc.ClientConn, error) {
-	return c.GetOrCreateGRPCConnWithContext(c.ctx, url)
-}
-
-// GetOrCreateGRPCConnWithContext bounds connection setup by the caller's context.
-func (c *tsoServiceDiscovery) GetOrCreateGRPCConnWithContext(ctx context.Context, url string) (*grpc.ClientConn, error) {
-	return grpcutil.GetOrCreateGRPCConn(ctx, &c.clientConns, url, c.tlsCfg, c.option.GRPCDialOptions...)
+	return grpcutil.GetOrCreateGRPCConn(c.ctx, &c.clientConns, url, c.tlsCfg, c.option.GRPCDialOptions...)
 }
 
 // RemoveClientConn removes and closes the gRPC connection of the given URL.
@@ -425,9 +416,7 @@ func (*tsoServiceDiscovery) AddLeaderSwitchedCallback(LeaderSwitchedCallbackFunc
 
 // AddMembersChangedCallback adds callbacks which will be called when any primary/secondary
 // in a primary/secondary configured cluster is changed.
-func (c *tsoServiceDiscovery) AddMembersChangedCallback(cb func()) {
-	c.callbacks.addMembersChangedCallback(cb)
-}
+func (*tsoServiceDiscovery) AddMembersChangedCallback(func()) {}
 
 // GetServiceClient implements ServiceDiscovery
 func (c *tsoServiceDiscovery) GetServiceClient() ServiceClient {
@@ -672,11 +661,8 @@ func (c *tsoServiceDiscovery) updateMemberInner(tsoServerURL string) error {
 		}
 	}
 
-	oldPrimary, primarySwitched, metaChanged, membersChanged :=
+	oldPrimary, primarySwitched, metaChanged :=
 		c.keyspaceGroupSD.update(keyspaceGroup, primaryURL, secondaryURLs, urls, modRevision)
-	if membersChanged {
-		defer c.callbacks.onMembersChanged()
-	}
 
 	if primarySwitched {
 		log.Info("[tso] updated keyspace group service discovery info",

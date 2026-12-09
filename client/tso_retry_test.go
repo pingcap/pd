@@ -227,8 +227,8 @@ func (d *tsoRetryTestDiscovery) ExecAndAddLeaderSwitchedCallback(cb sd.LeaderSwi
 	_ = cb(d.conn.Target())
 }
 
-func (d *tsoRetryTestDiscovery) GetOrCreateGRPCConnWithContext(ctx context.Context, _ string) (*grpc.ClientConn, error) {
-	return d.conn, ctx.Err()
+func (d *tsoRetryTestDiscovery) GetOrCreateGRPCConn(string) (*grpc.ClientConn, error) {
+	return d.conn, nil
 }
 
 type tsoRetryTestServer struct {

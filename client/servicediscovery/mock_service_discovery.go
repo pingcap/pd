@@ -15,7 +15,6 @@
 package servicediscovery
 
 import (
-	"context"
 	"crypto/tls"
 	"sync"
 
@@ -93,11 +92,6 @@ func (*mockServiceDiscovery) GetServiceClientByKind(APIKind) ServiceClient { ret
 // GetOrCreateGRPCConn implements the ServiceDiscovery interface.
 func (*mockServiceDiscovery) GetOrCreateGRPCConn(string) (*grpc.ClientConn, error) {
 	return nil, nil
-}
-
-// GetOrCreateGRPCConnWithContext implements the ServiceDiscovery interface.
-func (*mockServiceDiscovery) GetOrCreateGRPCConnWithContext(ctx context.Context, _ string) (*grpc.ClientConn, error) {
-	return nil, ctx.Err()
 }
 
 // RemoveClientConn implements the ServiceDiscovery interface.

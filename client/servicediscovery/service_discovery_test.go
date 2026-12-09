@@ -21,7 +21,6 @@ import (
 	"log"
 	"net"
 	"net/url"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -454,27 +453,6 @@ func TestGRPCDialOption(t *testing.T) {
 	re.Greater(time.Since(start), 500*time.Millisecond)
 }
 
-func TestRouterServiceDiscoveryConnectionOwnership(t *testing.T) {
-	const url = "http://127.0.0.1:1"
-	conn, err := grpc.NewClient(url, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, conn.Close()) })
-	discovery := &routerServiceDiscovery{
-		ServiceDiscovery: NewMockServiceDiscovery(nil, nil),
-		ctx:              t.Context(),
-		option:           opt.NewOption(),
-	}
-	discovery.clientConns.Store(url, conn)
-
-	// The embedded discovery must not supply connections from a different owner.
-	got, err := discovery.GetOrCreateGRPCConnWithContext(t.Context(), url)
-	require.NoError(t, err)
-	require.Same(t, conn, got)
-	got, err = discovery.GetOrCreateGRPCConn(url)
-	require.NoError(t, err)
-	require.Same(t, conn, got)
-}
-
 func TestExecWithBackoffLimitsCalls(t *testing.T) {
 	re := require.New(t)
 	for _, maxRetryTimes := range []int{0, 1, 3} {
@@ -485,40 +463,5 @@ func TestExecWithBackoffLimitsCalls(t *testing.T) {
 		})
 		re.Error(err)
 		re.Equal(max(maxRetryTimes, 1), calls)
-	}
-}
-
-func TestUpdateServiceClientNotifiesBeforeFollowerDial(t *testing.T) {
-	const leaderURL, oldURL, newURL = "http://leader", "http://old", "http://new"
-	leader := &pdpb.Member{MemberId: 1, ClientUrls: []string{leaderURL}}
-	follower := func(url string) *pdpb.Member { return &pdpb.Member{MemberId: 2, ClientUrls: []string{url}} }
-	ctx, cancel := context.WithCancel(t.Context())
-	cli := NewDefaultServiceDiscovery(ctx, cancel, []string{leaderURL}, nil).(*serviceDiscovery)
-	t.Cleanup(func() { cancel(); cli.Close() })
-	require.NoError(t, cli.updateServiceClient([]*pdpb.Member{leader, follower(oldURL)}, leader))
-	observed, dialStarted := make(chan []string, 1), make(chan struct{})
-	cli.AddMembersChangedCallback(func() { observed <- cli.GetBackupURLs() })
-	var once sync.Once
-	cli.option.GRPCDialOptions = []grpc.DialOption{
-		grpc.WithBlock(), //nolint:staticcheck // Exercise the supported blocking dial option.
-		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-			once.Do(func() { close(dialStarted) })
-			<-ctx.Done()
-			return nil, ctx.Err()
-		}),
-	}
-	done := make(chan struct{})
-	go func() { _ = cli.updateServiceClient([]*pdpb.Member{leader, follower(newURL)}, leader); close(done) }()
-	defer func() { cancel(); <-done }()
-	select {
-	case <-dialStarted:
-	case <-time.After(time.Second):
-		t.Fatal("new follower dial did not start")
-	}
-	select {
-	case backups := <-observed:
-		require.ElementsMatch(t, []string{newURL}, backups)
-	default:
-		t.Fatal("publish membership and notify before dialing a new follower")
 	}
 }

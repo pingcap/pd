@@ -36,7 +36,7 @@ func TestKeyspaceGroupSvcDiscoveryUpdateKeepsPrimary(t *testing.T) {
 	}
 	k.modRevision.Store(10)
 
-	oldPrimaryURL, primarySwitched, metaChanged, membersChanged := k.update(
+	oldPrimaryURL, primarySwitched, metaChanged := k.update(
 		newGroup,
 		"http://primary-2",
 		[]string{"http://secondary-2"},
@@ -47,7 +47,6 @@ func TestKeyspaceGroupSvcDiscoveryUpdateKeepsPrimary(t *testing.T) {
 	re.Empty(oldPrimaryURL)
 	re.False(primarySwitched)
 	re.False(metaChanged)
-	re.False(membersChanged)
 	re.Equal("http://primary-1", k.primaryURL)
 	re.Equal([]string{"http://secondary-1"}, k.secondaryURLs)
 	re.Equal([]string{"http://primary-1", "http://secondary-1"}, k.urls)
@@ -66,7 +65,7 @@ func TestKeyspaceGroupSvcDiscoveryUpdateUpdatesAllFieldsOnFreshRevision(t *testi
 	}
 	k.modRevision.Store(10)
 
-	oldPrimaryURL, primarySwitched, metaChanged, membersChanged := k.update(
+	oldPrimaryURL, primarySwitched, metaChanged := k.update(
 		newGroup,
 		"http://primary-2",
 		[]string{"http://secondary-2"},
@@ -77,37 +76,9 @@ func TestKeyspaceGroupSvcDiscoveryUpdateUpdatesAllFieldsOnFreshRevision(t *testi
 	re.Equal("http://primary-1", oldPrimaryURL)
 	re.True(primarySwitched)
 	re.True(metaChanged)
-	re.True(membersChanged)
 	re.Equal("http://primary-2", k.primaryURL)
 	re.Equal([]string{"http://secondary-2"}, k.secondaryURLs)
 	re.Equal([]string{"http://primary-2", "http://secondary-2"}, k.urls)
 	re.Same(newGroup, k.group)
 	re.Equal(uint64(11), k.getModRevision())
-}
-
-func TestKeyspaceGroupMemberChanges(t *testing.T) {
-	const primary, old, added = "primary", "old-secondary", "added-secondary"
-	k := &keyspaceGroupSvcDiscovery{primaryURL: primary, urls: []string{primary, old}}
-	for _, tc := range []struct {
-		urls    []string
-		changed bool
-	}{
-		{[]string{old, primary}, false}, {[]string{primary, primary, old}, false},
-		{[]string{primary, old, old}, false}, {[]string{primary, old, added}, true},
-		{[]string{added, old, primary}, false}, {[]string{primary, added, added}, true},
-		{[]string{primary}, true}, {[]string{primary, old}, true},
-	} {
-		_, _, _, changed := k.update(nil, primary, nil, tc.urls, k.getModRevision()+1)
-		require.Equal(t, tc.changed, changed, "members %v", tc.urls)
-		require.Equal(t, tc.urls, k.urls)
-	}
-	_, switched, _, changed := k.update(nil, "", nil, k.urls, k.getModRevision()+1)
-	require.False(t, switched)
-	require.False(t, changed)
-	require.Equal(t, primary, k.primaryURL, "outside-group replies must retain the known primary")
-	discovery := &tsoServiceDiscovery{}
-	notified := false
-	discovery.AddMembersChangedCallback(func() { notified = true })
-	discovery.callbacks.onMembersChanged()
-	require.True(t, notified, "MCS must register membership callbacks")
 }
