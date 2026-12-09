@@ -103,6 +103,7 @@ type newGCStateManagerForTestOptions struct {
 	etcdServerCfgModifier   func(cfg *embed.Config)
 	etcdClientCfgModifier   etcdutil.CreateEtcdClientOpt
 	useEnabledKeyspaceIndex bool
+	disableWarmupWorkers    bool
 	beforeLeader            func(*clientv3.Client)
 	metaServiceGroups       map[string]string
 }
@@ -134,7 +135,15 @@ func newGCStateManagerForTest(t testing.TB, opt newGCStateManagerForTestOptions)
 	if numNodes <= 0 {
 		numNodes = 1
 	}
-	_, client, clean := etcdutil.NewTestEtcdCluster(t, numNodes, &etcdClusterOpt)
+	_, client, closeEtcd := etcdutil.NewTestEtcdCluster(t, numNodes, &etcdClusterOpt)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		// The caller only takes ownership after setup succeeds.
+		if clean == nil {
+			cancel()
+			closeEtcd()
+		}
+	}()
 	kvBase := kv.NewEtcdKVBase(client)
 
 	// Simulate a member which id.Allocator may need to check.
@@ -148,7 +157,6 @@ func newGCStateManagerForTest(t testing.TB, opt newGCStateManagerForTestOptions)
 		Member: "member1",
 		Step:   keyspace.AllocStep,
 	})
-	ctx, cancel := context.WithCancel(context.Background())
 	kgm := keyspace.NewKeyspaceGroupManager(ctx, s, client)
 	var mgm *keyspace.MetaServiceGroupManager
 	if len(opt.metaServiceGroups) > 0 {
@@ -160,12 +168,6 @@ func newGCStateManagerForTest(t testing.TB, opt newGCStateManagerForTestOptions)
 		}
 	}
 	keyspaceManager := keyspace.NewKeyspaceManager(ctx, s, mockcluster.NewCluster(ctx, config.NewPersistOptions(cfg)), allocator, &config.KeyspaceConfig{}, kgm, mgm)
-	gcStateManager = NewGCStateManager(s.GetGCStateProvider(), cfg.PDServerCfg, keyspaceManager, mgm)
-	if opt.useEnabledKeyspaceIndex {
-		gcStateManager.SetEtcdClient(client)
-	}
-	t.Cleanup(gcStateManager.CloseBarrierMetrics)
-
 	err = kgm.Bootstrap(ctx)
 	re.NoError(err)
 	err = keyspaceManager.Bootstrap()
@@ -222,11 +224,22 @@ func newGCStateManagerForTest(t testing.TB, opt newGCStateManagerForTestOptions)
 	if opt.beforeLeader != nil {
 		opt.beforeLeader(client)
 	}
+	var gcClient *clientv3.Client
+	var cutoff int64
+	if opt.useEnabledKeyspaceIndex {
+		gcClient = client
+		cutoff, err = LoadMigrationCutoff(ctx, client)
+		re.NoError(err)
+	}
+	if opt.disableWarmupWorkers {
+		cfg.PDServerCfg.GCStateCacheWarmupConcurrency = 0
+	}
+	gcStateManager = NewGCStateManager(s.GetGCStateProvider(), cfg.PDServerCfg, keyspaceManager, mgm, gcClient, cutoff)
+	t.Cleanup(gcStateManager.CloseBarrierMetrics)
 	stopGCStateManager := gcStateManager.OnNodeBecomesLeader()
-	originalClean := clean
 	clean = func() {
 		stopGCStateManager()
-		originalClean()
+		closeEtcd()
 	}
 
 	return s, s.GetGCStateProvider(), gcStateManager, clean, cancel
@@ -432,7 +445,7 @@ func (s *gcStateManagerTestSuite) ensureMarkedLeader() {
 }
 
 func (s *gcStateManagerTestSuite) TestGCStateWatchRequiresActiveLeadership() {
-	follower := NewGCStateManager(s.provider, s.manager.cfg, s.manager.keyspaceManager, nil)
+	follower := NewGCStateManager(s.provider, s.manager.cfg, s.manager.keyspaceManager, nil, nil, 0)
 	_, err := follower.WatchGCStates(context.Background(), true)
 	s.Require().ErrorIs(err, errs.ErrNotLeader)
 }
@@ -465,7 +478,7 @@ func TestGCStateLeadershipClearsCacheBeforeEnablingReads(t *testing.T) {
 			_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
 			defer clean()
 			provider := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil).GetGCStateProvider()
-			manager := NewGCStateManager(provider, config.PDServerConfig{}, nil, nil)
+			manager := NewGCStateManager(provider, config.PDServerConfig{}, nil, nil, nil, 0)
 			defer manager.CloseBarrierMetrics()
 			if replacingLeader {
 				stop := manager.OnNodeBecomesLeader()
@@ -1675,6 +1688,7 @@ func (s *gcStateManagerTestSuite) TestGlobalGCBarriers() {
 
 	_, err = s.manager.SetGlobalGCBarrier(context.Background(), "b1", 15, time.Hour, now)
 	re.NoError(err)
+<<<<<<< HEAD
 	for _, keyspaceID := range s.keyspacePresets.manageable {
 		// AdvanceTxnSafePoint advances the txn safe point as much as possible.
 		res, err := s.manager.AdvanceTxnSafePoint(keyspaceID, 20, now)
@@ -1683,6 +1697,107 @@ func (s *gcStateManagerTestSuite) TestGlobalGCBarriers() {
 		re.Equal(uint64(15), res.NewTxnSafePoint)
 		re.Equal(uint64(20), res.Target)
 		re.Contains(res.BlockerDescription, "BarrierID: \"b1\"")
+=======
+	res, err = s.manager.AdvanceTxnSafePoint(id, gcTestTS(160), now)
+	re.NoError(err)
+	re.Equal(b.BarrierTS, res.NewTxnSafePoint)
+}
+
+func (s *gcStateManagerTestSuite) TestGlobalGCBarrierSkipsKeyspaces() {
+	re := s.Require()
+	ctx := context.Background()
+	now := time.Now()
+
+	// Registration must work even when an individual safe point cannot be decoded.
+	re.NoError(s.storage.Save(keypath.TxnSafePointPath(2), "malformed"))
+	// A manager with only GC storage cannot enumerate keyspace metadata.
+	manager := NewGCStateManager(s.provider, s.manager.cfg, nil, nil, nil, 0)
+	s.T().Cleanup(manager.CloseBarrierMetrics)
+	b, err := manager.SetGlobalGCBarrier(ctx, "backup", 0, time.Hour, now)
+	re.NoError(err)
+	re.Equal(gcTestTS(1), b.BarrierTS)
+	// The active minimum also avoids reading the TSO window.
+	re.NoError(s.storage.Remove(keypath.TimestampPath(constant.DefaultKeyspaceGroupID)))
+	renewed, err := manager.SetGlobalGCBarrier(ctx, "backup", b.BarrierTS, 2*time.Hour, now)
+	re.NoError(err)
+	re.Equal(b.BarrierTS, renewed.BarrierTS)
+	inherited, err := manager.SetGlobalGCBarrier(ctx, "other", 0, time.Hour, now)
+	re.NoError(err)
+	re.Equal(b.BarrierTS, inherited.BarrierTS)
+}
+
+func (s *gcStateManagerTestSuite) prepareGlobalGCBarrierRevisionConflict(ctx context.Context, now time.Time) {
+	s.T().Helper()
+	re := s.Require()
+	initial, err := s.manager.SetGlobalGCBarrier(ctx, "source", 0, time.Hour, now)
+	re.NoError(err)
+	re.Equal(gcTestTS(1), initial.BarrierTS)
+	setTestTSOWindow(s.T(), s.storage, 2)
+
+	// Remove the last active barrier after the request reads it and before its first commit.
+	store := &barrierMetricsTestKV{Base: s.storage.Base}
+	store.beforeCommit = sync.OnceFunc(func() {
+		re.NoError(s.provider.RunInGCStateTransaction(func(wb *endpoint.GCStateWriteBatch) error {
+			return wb.DeleteGlobalGCBarrier("source")
+		}))
+	})
+	s.manager.gcMetaStorage = endpoint.NewStorageEndpoint(store, nil).GetGCStateProvider()
+}
+
+func (s *gcStateManagerTestSuite) TestGlobalGCBarrierRechecksFloorOnRevisionConflict() {
+	re := s.Require()
+	ctx := context.Background()
+	now := time.Now()
+	s.prepareGlobalGCBarrierRevisionConflict(ctx, now)
+
+	_, err := s.manager.SetGlobalGCBarrier(ctx, "copy", gcTestTS(1), time.Hour, now)
+	re.ErrorIs(err, errs.ErrGlobalGCBarrierTSUnsafe)
+	re.Nil(s.getGlobalGCBarrier("copy"))
+}
+
+func (s *gcStateManagerTestSuite) TestLegacyNativeBRReturnsFloorAfterRevisionConflict() {
+	re := s.Require()
+	ctx := s.T().Context()
+	now := time.Now()
+	s.prepareGlobalGCBarrierRevisionConflict(ctx, now)
+
+	// The rejection at the old floor conflicts with the removal of the last active barrier.
+	minimum, updated, err := s.manager.UpdateServiceSafePointV1(ctx, keypath.NativeBRServiceSafePointID, gcTestTS(1)-1, 60, now)
+	re.NoError(err)
+	re.False(updated)
+	re.Equal(gcTestTS(2), minimum.SafePoint)
+	re.Nil(s.getGlobalGCBarrier(keypath.NativeBRServiceSafePointID))
+}
+
+func (s *gcStateManagerTestSuite) TestGlobalGCBarrierReselectsTSOnRevisionConflict() {
+	re := s.Require()
+	ctx := context.Background()
+	now := time.Now()
+	s.prepareGlobalGCBarrierRevisionConflict(ctx, now)
+
+	b, err := s.manager.SetGlobalGCBarrier(ctx, "copy", 0, time.Hour, now)
+	re.NoError(err)
+	re.Equal(gcTestTS(2), b.BarrierTS)
+	re.Equal(b, s.getGlobalGCBarrier("copy"))
+}
+
+func (s *gcStateManagerTestSuite) TestQueuedGlobalGCBarrierUsesCurrentTime() {
+	re := s.Require()
+	ctx := context.Background()
+	old, err := s.manager.SetGlobalGCBarrier(ctx, "backup", 0, 2*time.Second, time.Now())
+	re.NoError(err)
+	setTestTSOWindow(s.T(), s.storage, 2)
+
+	const hook = "github.com/tikv/pd/pkg/gc/beforeSetGlobalGCBarrierLock"
+	atLock := make(chan time.Time, 1)
+	re.NoError(failpoint.EnableCall(hook, func() { atLock <- time.Now() }))
+	defer func() { re.NoError(failpoint.Disable(hook)) }()
+
+	s.manager.mu.Lock()
+	type result struct {
+		barrier *endpoint.GlobalGCBarrier
+		err     error
+>>>>>>> aac8cfd3a8 (gc: migrate transaction safe points on demand during Starter upgrades (#11648))
 	}
 
 	// Multiple GC barriers
@@ -2554,6 +2669,8 @@ func (s *gcStateManagerTestSuite) TestGetGCStateWithGlobalGCBarriersRejectsRevis
 		s.manager.cfg,
 		s.manager.keyspaceManager,
 		nil,
+		nil,
+		0,
 	)
 	s.T().Cleanup(otherManager.CloseBarrierMetrics)
 	stopOtherManager := otherManager.OnNodeBecomesLeader()
