@@ -630,9 +630,9 @@ func (c *RaftCluster) checkSchedulingService() {
 
 // checkTSOService checks the TSO service.
 func (c *RaftCluster) checkTSOService() {
-	if c.isKeyspaceGroupEnabled {
-		// API-mode allocators own their initialization and cleanup through the
-		// shared TSO primary election, independently of RaftCluster bootstrap.
+	if _, electionManaged := c.tsoAllocator.GetMember().(*member.Participant); electionManaged {
+		// Participant-backed allocators own initialization and cleanup through
+		// their shared primary election, independently of RaftCluster bootstrap.
 		if c.tsoAllocator.GetMember().IsServing() {
 			c.UnsetServiceIndependent(constant.TSOServiceName)
 		} else {
@@ -713,8 +713,10 @@ func (c *RaftCluster) startTSOJobsIfNeeded() error {
 }
 
 func (c *RaftCluster) stopTSOJobsIfNeeded() {
-	if c.isKeyspaceGroupEnabled {
-		return
+	if c.tsoAllocator != nil {
+		if _, electionManaged := c.tsoAllocator.GetMember().(*member.Participant); electionManaged {
+			return
+		}
 	}
 	if c.onTSOReady != nil {
 		c.onTSOReady(nil)

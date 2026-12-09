@@ -262,7 +262,7 @@ func (s *GrpcServer) GetClusterInfo(context.Context, *pdpb.GetClusterInfoRequest
 	svcModes := make([]pdpb.ServiceMode, 0)
 	if s.IsServiceIndependent(constant.TSOServiceName) {
 		svcModes = append(svcModes, pdpb.ServiceMode_API_SVC_MODE)
-		tsoServiceAddrs = s.keyspaceGroupManager.GetTSOServiceAddrs()
+		tsoServiceAddrs = s.getTSOServiceDiscovery().GetTSOServiceAddrs()
 		if len(tsoServiceAddrs) == 0 {
 			// Registration loss does not invalidate a live primary lease.
 			if primary, ok := s.servicePrimaryMap.Load(constant.TSOServiceName); ok {
@@ -333,7 +333,7 @@ func (s *GrpcServer) GetMinTSFromTSOService() (*pdpb.Timestamp, error) {
 	if s.IsClosed() {
 		return nil, errs.ErrNotStarted
 	}
-	addrs := s.keyspaceGroupManager.GetTSOServiceAddrs()
+	addrs := s.getTSOServiceDiscovery().GetTSOServiceAddrs()
 	if len(addrs) == 0 {
 		return &pdpb.Timestamp{}, errs.ErrGetMinTS.FastGenByArgs("no tso servers/pods discovered")
 	}

@@ -184,6 +184,7 @@ type Server struct {
 	keyspaceManager *keyspace.Manager
 	// keyspace group manager
 	keyspaceGroupManager *keyspace.GroupManager
+	tsoServiceDiscovery  *keyspace.GroupManager
 	// meta-service group manager
 	metaServiceGroupManager *keyspace.MetaServiceGroupManager
 	// metering writer
@@ -547,11 +548,7 @@ func (s *Server) startServer(ctx context.Context, migrationCutoff int64) error {
 	s.pdProtoFactory = &tsoutil.PDProtoFactory{}
 	tsoStorage := storage.NewStorageWithEtcdBackend(s.electionClient)
 	s.tsoMember = &embeddedTSOMember{Member: s.member}
-	if s.IsKeyspaceGroupEnabled() {
-		s.tsoAllocator = s.newAPIEmbeddedTSOAllocator(tsoStorage)
-	} else {
-		s.tsoAllocator = tso.NewAllocator(s.ctx, constant.DefaultKeyspaceGroupID, s.tsoMember, tsoStorage, s)
-	}
+	s.tsoAllocator = s.newEmbeddedTSOAllocator(tsoStorage)
 	s.basicCluster = core.NewBasicCluster()
 	s.cluster = cluster.NewRaftCluster(ctx, s.GetMember(), s.GetBasicCluster(), s.GetStorage(), syncer.NewRegionSyncer(s), s.client, s.httpClient, s.tsoAllocator)
 	s.cluster.SetTSOReadyCallback(func(lease *election.Lease) {
@@ -571,8 +568,11 @@ func (s *Server) startServer(ctx context.Context, migrationCutoff int64) error {
 		Member: s.member.MemberValue(),
 		Step:   keyspace.AllocStep,
 	})
+	// Ordinary PD also watches TSO discovery, without enabling group assignment
+	// or the other microservices for its keyspace manager.
+	s.tsoServiceDiscovery = keyspace.NewKeyspaceGroupManager(s.ctx, s.storage, s.client)
 	if s.IsKeyspaceGroupEnabled() {
-		s.keyspaceGroupManager = keyspace.NewKeyspaceGroupManager(s.ctx, s.storage, s.client)
+		s.keyspaceGroupManager = s.tsoServiceDiscovery
 	}
 	s.metaServiceGroupManager = keyspace.NewMetaServiceGroupManager(
 		s.storage,
@@ -666,8 +666,8 @@ func (s *Server) Close() {
 	if s.gcStateManager != nil {
 		s.gcStateManager.CloseBarrierMetrics()
 	}
-	if s.IsKeyspaceGroupEnabled() {
-		s.keyspaceGroupManager.Close()
+	if discovery := s.getTSOServiceDiscovery(); discovery != nil {
+		discovery.Close()
 	}
 	if s.tsoAllocator != nil {
 		s.tsoAllocator.Close()
@@ -778,11 +778,11 @@ func (s *Server) startServerLoop(ctx context.Context) {
 	go s.etcdLeaderLoop()
 	go s.serverMetricsLoop()
 	go s.encryptionKeyManagerLoop()
+	s.initTSOPrimaryWatcher()
+	s.tsoAllocator.StartPrimaryElectionLoop()
 	if s.IsKeyspaceGroupEnabled() {
-		s.initTSOPrimaryWatcher()
 		s.initSchedulingPrimaryWatcher()
 		s.initResourceManagerPrimaryWatcher()
-		s.tsoAllocator.StartPrimaryElectionLoop()
 	}
 }
 
@@ -1787,7 +1787,7 @@ func (s *Server) GetRaftCluster() *cluster.RaftCluster {
 
 // IsServiceIndependent returns whether the service is independent.
 func (s *Server) IsServiceIndependent(name string) bool {
-	if s.isKeyspaceGroupEnabled && !s.IsClosed() {
+	if !s.IsClosed() {
 		if name == mcs.TSOServiceName {
 			if s.tsoAllocator != nil && s.tsoAllocator.GetMember().IsServing() {
 				return false
@@ -1795,9 +1795,12 @@ func (s *Server) IsServiceIndependent(name string) bool {
 			if _, ok := s.servicePrimaryMap.Load(name); ok {
 				return !s.embeddedTSOPrimary.Load()
 			}
-			return !s.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled() || s.keyspaceGroupManager.HasTSOService()
+			dynamic := s.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled()
+			return (s.isKeyspaceGroupEnabled && !dynamic) || (dynamic && s.getTSOServiceDiscovery().HasTSOService())
 		}
-		return s.cluster.IsServiceIndependent(name)
+		if s.isKeyspaceGroupEnabled {
+			return s.cluster.IsServiceIndependent(name)
+		}
 	}
 	return false
 }
@@ -2188,11 +2191,9 @@ func (s *Server) campaignLeader() {
 		}
 	}
 
-	// The API-mode TSO election may run before bootstrap, but it must use the
-	// configuration loaded by this PD term rather than startup defaults.
-	if s.IsKeyspaceGroupEnabled() {
-		s.tsoMember.beginTerm(s.member.GetLeadership().GetLease())
-	}
+	// TSO election may run before bootstrap, but it must use the configuration
+	// loaded by this PD term rather than startup defaults.
+	s.tsoMember.beginTerm(s.member.GetLeadership().GetLease())
 	// Try to create raft cluster.
 	createRaftClusterStart := time.Now()
 	if err := s.createRaftCluster(); err != nil {

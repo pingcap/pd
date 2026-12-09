@@ -39,6 +39,7 @@ import (
 
 	"github.com/tikv/pd/pkg/election"
 	"github.com/tikv/pd/pkg/errs"
+	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
@@ -1167,7 +1168,7 @@ func TestTSOAllocatorResignsBeforeBlockingReset(t *testing.T) {
 			svr := leader.GetServer()
 			resumeInitialization := func() {}
 			if early {
-				wait, resume := pauseAfterTSOInitialization(t, leader.GetServerID())
+				wait, resume := pauseAfterTSOInitialization(t, leader)
 				resumeInitialization = resume
 				leader.ResetPDLeader()
 				wait()
@@ -1177,16 +1178,25 @@ func TestTSOAllocatorResignsBeforeBlockingReset(t *testing.T) {
 			stream := earlyTSOStream(t, client, "")
 			previous := requestEarlyTSO(t, stream, leader.GetClusterID())
 
-			oldLease := svr.GetMember().GetLeadership().GetLease()
+			pdLease := svr.GetMember().GetLeadership().GetLease()
+			oldLease := svr.GetTSOAllocator().GetMember().GetLeadership().GetLease()
 			re.NotNil(oldLease)
 			re.NotEqual(clientv3.NoLease, oldLease.GetID())
 
 			// Capture the log the same way TestPDLeaderResignsBeforeLoggingStepDown
 			// does, and for the same reasons.
 			fname := testutil.InitTempFileLogger(t, "info")
-			const campaignHook = "github.com/tikv/pd/server/leaderLoopCheckAgain"
-			re.NoError(failpoint.Enable(campaignHook, fmt.Sprintf(`return("%d")`, leader.GetServerID())))
-			t.Cleanup(func() { re.NoError(failpoint.Disable(campaignHook)) })
+			// Hold re-election at the existing transfer-affinity guard until the
+			// withdrawn timestamp state and blocked cleanup have been inspected.
+			expectedKey := keypath.ExpectedPrimaryPath(&keypath.MsParam{ServiceName: mcs.TSOServiceName})
+			_, err = svr.GetClient().Put(ctx, expectedKey, "unavailable-primary")
+			re.NoError(err)
+			t.Cleanup(func() {
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				_, err := svr.GetClient().Delete(cleanupCtx, expectedKey)
+				re.NoError(err)
+			})
 
 			const resetMsg = "reset the timestamp in memory"
 
@@ -1205,8 +1215,8 @@ func TestTSOAllocatorResignsBeforeBlockingReset(t *testing.T) {
 			// The allocator's resign has started - the leader and the published lease
 			// are gone while cleanup of the captured old lease is still blocked.
 			waitClose()
-			m := svr.GetMember()
-			re.Nil(m.GetLeader())
+			m := svr.GetTSOAllocator().GetMember()
+			re.Empty(m.GetServingUrls())
 			re.False(m.GetLeadership().Check())
 			re.Nil(m.GetLeadership().GetLease())
 			re.True(svr.GetTSOAllocator().IsInitialize())
@@ -1231,11 +1241,13 @@ func TestTSOAllocatorResignsBeforeBlockingReset(t *testing.T) {
 			}, testutil.WithWaitFor(30*time.Second))
 			testutil.Eventually(re, func() bool { return !svr.GetTSOAllocator().IsInitialize() })
 			re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/tso/failedToUpdateTimestamp"))
-			re.NoError(failpoint.Disable(campaignHook))
+			_, err = svr.GetClient().Delete(ctx, expectedKey)
+			re.NoError(err)
 			testutil.Eventually(re, func() bool {
 				lease := m.GetLeadership().GetLease()
-				return lease != nil && lease != oldLease && svr.IsServing()
+				return lease != nil && lease != oldLease && m.IsServing() && svr.IsServing()
 			})
+			re.Same(pdLease, svr.GetMember().GetLeadership().GetLease())
 			next := requestEarlyTSO(t, earlyTSOStream(t, client, ""), leader.GetClusterID())
 			re.Negative(tsoutil.CompareTimestamp(previous, next))
 		})
@@ -1273,6 +1285,7 @@ func TestPDLeaderRejectsPromotionAfterWithdrawal(t *testing.T) {
 	oldLease := svr.GetMember().GetLeadership().GetLease()
 	re.NotNil(oldLease)
 	re.False(svr.IsServing())
+	testutil.Eventually(re, svr.GetTSOAllocator().GetMember().IsServing)
 	stream := earlyTSOStream(t, client, "")
 	requestEarlyTSO(t, stream, leader.GetClusterID())
 
@@ -1300,13 +1313,11 @@ func TestPDLeaderRejectsPromotionAfterWithdrawal(t *testing.T) {
 		}
 	}))
 	t.Cleanup(func() { re.NoError(failpoint.Disable(serviceCheckHook)) })
-	const updateHook = "github.com/tikv/pd/pkg/tso/failedToUpdateTimestamp"
-	re.NoError(failpoint.Enable(updateHook, "return(true)"))
-	t.Cleanup(func() { re.NoError(failpoint.Disable(updateHook)) })
+	go svr.GetMember().Resign()
 	select {
 	case <-withdrawn:
 	case <-time.After(30 * time.Second):
-		t.Fatal("TSO updater did not withdraw leadership")
+		t.Fatal("PD member did not withdraw leadership")
 	}
 	m := svr.GetMember()
 	re.Nil(m.GetLeader())
@@ -1349,11 +1360,10 @@ func TestPDLeaderRejectsPromotionAfterWithdrawal(t *testing.T) {
 
 	re.NoError(failpoint.Disable(promotionHook))
 	re.NoError(failpoint.Disable(attemptHook))
-	re.NoError(failpoint.Disable(updateHook))
 	resumeWithdrawal()
 	testutil.Eventually(re, func() bool {
 		lease := m.GetLeadership().GetLease()
-		return lease != nil && lease != oldLease && svr.IsServing()
+		return lease != nil && lease != oldLease && svr.IsServing() && svr.GetTSOAllocator().GetMember().IsServing()
 	})
 	next := requestEarlyTSO(t, earlyTSOStream(t, client, ""), leader.GetClusterID())
 	re.Negative(tsoutil.CompareTimestamp(previous, next))

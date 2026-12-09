@@ -273,14 +273,14 @@ func (a *Allocator) resetAllocatorLocked(resetLeadership bool) {
 }
 
 // StartPrimaryElectionLoop starts primary election for a Participant-backed
-// allocator. Embedded API-mode TSO and independent TSO use the same election.
+// allocator. Embedded PD TSO and independent TSO use the same election.
 func (a *Allocator) StartPrimaryElectionLoop() {
 	a.wg.Add(1)
 	go a.primaryElectionLoop()
 }
 
 // primaryElectionLoop is used to maintain the TSO primary election and TSO's
-// running allocator. It is only used in microservice env.
+// running allocator for PD and independent TSO.
 func (a *Allocator) primaryElectionLoop() {
 	defer logutil.LogPanic()
 	defer a.wg.Done()
@@ -293,14 +293,6 @@ func (a *Allocator) primaryElectionLoop() {
 		default:
 		}
 		m := a.member.(*member.Participant)
-		if !m.CanCampaign() {
-			select {
-			case <-a.ctx.Done():
-				return
-			case <-time.After(constant.PrimaryTickInterval):
-				continue
-			}
-		}
 		primary, checkAgain := m.CheckPrimary()
 		if checkAgain {
 			continue
@@ -312,6 +304,14 @@ func (a *Allocator) primaryElectionLoop() {
 			primary.Watch(a.ctx)
 			log.Info("the tso primary has changed, try to re-campaign a primary",
 				append(a.logFields, zap.Stringer("old-tso-primary", primary))...)
+		}
+		if !m.CanCampaign() {
+			select {
+			case <-a.ctx.Done():
+				return
+			case <-time.After(constant.PrimaryTickInterval):
+				continue
+			}
 		}
 
 		// To make sure the expected primary(if existed) and new primary are on the same server.
@@ -398,6 +398,8 @@ func (a *Allocator) campaignPrimary(expectedPrimary string) {
 		// Primary will be reset in `resetPrimaryOnce` later.
 		a.Reset(false)
 	}()
+
+	failpoint.InjectCall("afterTSOInitializationBeforeReady", a.member.ID())
 
 	// The ready log is written before the promotion for the same reason as in
 	// campaignLeader: between the promotion and the loop below nothing checks

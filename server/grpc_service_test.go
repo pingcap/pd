@@ -139,6 +139,7 @@ func TestGetMinTSClassicAllocatorError(t *testing.T) {
 		member:                          pdMember,
 		tsoMember:                       tsoMember,
 		tsoAllocator:                    allocator,
+		persistOptions:                  config.NewPersistOptions(config.NewConfig()),
 		serviceMiddlewarePersistOptions: config.NewServiceMiddlewarePersistOptions(&config.ServiceMiddlewareConfig{}),
 	}}
 	grpcServer.isRunning.Store(1)

@@ -857,13 +857,28 @@ func (suite *CommonTestSuite) TestBootstrapDefaultKeyspaceGroup() {
 // When the TSO server is stopped, the PD should resume providing the TSO service if `EnableTSODynamicSwitching` is enabled.
 // If `EnableTSODynamicSwitching` is disabled, the PD should not provide TSO service after the TSO server is stopped.
 func TestTSOServiceSwitch(t *testing.T) {
+	runTSOServiceSwitch(t, true)
+}
+
+func TestMonolithicTSOServiceSwitch(t *testing.T) {
+	runTSOServiceSwitch(t, false)
+}
+
+func runTSOServiceSwitch(t *testing.T, apiMode bool) {
 	re := require.New(t)
 	re.NoError(failpoint.Enable("github.com/tikv/pd/client/servicediscovery/fastUpdateServiceMode", `return(true)`))
 	ctx := t.Context()
+	re.NoError(failpoint.Enable("github.com/tikv/pd/server/skipKeyspaceRegionCheck", "return"))
+	t.Cleanup(func() { re.NoError(failpoint.Disable("github.com/tikv/pd/server/skipKeyspaceRegionCheck")) })
 
-	tc, err := tests.NewTestClusterWithKeyspaceGroup(ctx, 1,
+	newCluster := tests.NewTestCluster
+	if apiMode {
+		newCluster = tests.NewTestClusterWithKeyspaceGroup
+	}
+	tc, err := newCluster(ctx, 1,
 		func(conf *config.Config, _ string) {
-			conf.Microservice.EnableTSODynamicSwitching = true
+			conf.Microservice.EnableTSODynamicSwitching = apiMode
+			conf.Keyspace.WaitRegionSplit = false
 		},
 	)
 	re.NoError(err)
@@ -875,6 +890,8 @@ func TestTSOServiceSwitch(t *testing.T) {
 	re.NotEmpty(leaderName)
 	pdLeader := tc.GetServer(leaderName)
 	backendEndpoints := pdLeader.GetAddr()
+	pdLease := pdLeader.GetServer().GetMember().GetLeadership().GetLease()
+	re.Equal(apiMode, pdLeader.GetServer().IsKeyspaceGroupEnabled())
 	// Embedded TSO owns the same primary key as the independent service, even
 	// before RaftCluster bootstrap starts its background jobs.
 	embedded := pdLeader.GetServer().GetTSOAllocator()
@@ -890,6 +907,11 @@ func TestTSOServiceSwitch(t *testing.T) {
 	_, err = embedded.GenerateTSO(ctx, 1)
 	re.NoError(err)
 	re.NoError(pdLeader.BootstrapCluster())
+	const keyspaceName = "dynamic_switch_user"
+	_, err = pdLeader.GetServer().GetKeyspaceManager().CreateKeyspace(&keyspace.CreateKeyspaceRequest{Name: keyspaceName})
+	re.NoError(err)
+	keyspaceClient := utils.SetupClientWithAPIContext(ctx, re, pd.NewAPIContextV2(keyspaceName), []string{backendEndpoints})
+	defer keyspaceClient.Close()
 	pdClient, err := pd.NewClientWithContext(ctx, caller.TestComponent,
 		[]string{backendEndpoints}, pd.SecurityOption{})
 	re.NoError(err)
@@ -897,8 +919,27 @@ func TestTSOServiceSwitch(t *testing.T) {
 	defer pdClient.Close()
 
 	var globalLastTS uint64
-	// Initially, TSO service should be provided by PD
+	// The legacy PD RPC remains usable in every provider mode.
+	legacy, legacyConn := testutil.MustNewGrpcClient(re, backendEndpoints)
+	defer legacyConn.Close()
+	checkLegacyTSO := func() {
+		requestCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		stream, err := legacy.Tso(requestCtx)
+		re.NoError(err)
+		defer func() { _ = stream.CloseSend() }()
+		re.NoError(stream.Send(&pdpb.TsoRequest{Header: testutil.NewRequestHeader(pdLeader.GetClusterID()), Count: 1}))
+		response, err := stream.Recv()
+		re.NoError(err)
+		re.Nil(response.GetHeader().GetError())
+		next := tsoutil.ComposeTS(response.GetTimestamp().GetPhysical(), response.GetTimestamp().GetLogical())
+		re.Greater(next, globalLastTS)
+		globalLastTS = next
+	}
+	// Initially, TSO service should be provided by PD.
 	re.NoError(checkTSOMonotonic(ctx, pdClient, &globalLastTS, 10))
+	re.NoError(checkTSOMonotonic(ctx, keyspaceClient, &globalLastTS, 10))
+	checkLegacyTSO()
 
 	// Keep an old allocation in flight while another provider wins the primary.
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -928,6 +969,14 @@ func TestTSOServiceSwitch(t *testing.T) {
 	tsoCluster, err := tests.NewTestTSOCluster(ctx, 1, pdLeader.GetAddr())
 	re.NoError(err)
 	t.Cleanup(tsoCluster.Destroy)
+	if !apiMode {
+		// Enable live switching on an ordinary PD that started with the default
+		// disabled setting, while the independent service already exists.
+		re.True(embedded.GetMember().IsServing())
+		cfg := pdLeader.GetServer().GetMicroserviceConfig().Clone()
+		cfg.EnableTSODynamicSwitching = true
+		re.NoError(pdLeader.GetServer().SetMicroserviceConfig(*cfg))
+	}
 	tsoPrimary := tsoCluster.WaitForDefaultPrimaryServing(re)
 	releaseSource()
 	re.NoError(failpoint.Disable(sourceHook))
@@ -946,6 +995,9 @@ func TestTSOServiceSwitch(t *testing.T) {
 
 	err = checkTSOMonotonic(ctx, pdClient, &globalLastTS, 10)
 	re.NoError(err)
+	re.NoError(checkTSOMonotonic(ctx, keyspaceClient, &globalLastTS, 10))
+	checkPDLeaderAPIAvailable(ctx, re, pdLeader)
+	checkLegacyTSO()
 
 	// A lost registry entry makes PD eligible, but the live TSO primary lease
 	// still excludes it. Watching that primary proves PD attempted election.
@@ -978,11 +1030,17 @@ func TestTSOServiceSwitch(t *testing.T) {
 
 	// Wait for the configuration change to take effect
 	time.Sleep(300 * time.Millisecond)
-	// Verify PD is not providing TSO service multiple times
-	for range 10 {
-		err = checkTSOMonotonic(ctx, pdClient, &globalLastTS, 1)
-		re.Error(err, "TSO service should not be available")
-		time.Sleep(10 * time.Millisecond)
+	if apiMode {
+		// Fixed independent mode must not fall back to embedded TSO.
+		for range 10 {
+			err = checkTSOMonotonic(ctx, pdClient, &globalLastTS, 1)
+			re.Error(err, "TSO service should not be available")
+			time.Sleep(10 * time.Millisecond)
+		}
+	} else {
+		// Ordinary PD keeps serving without independent TSO when switching is disabled.
+		utils.WaitForTSOServiceAvailable(ctx, re, pdClient)
+		re.NoError(checkTSOMonotonic(ctx, pdClient, &globalLastTS, 10))
 	}
 
 	// Now enable TSO switching
@@ -1000,6 +1058,10 @@ func TestTSOServiceSwitch(t *testing.T) {
 
 	// Verify PD is now providing TSO service and timestamps are monotonically increasing
 	re.NoError(checkTSOMonotonic(ctx, pdClient, &globalLastTS, 10))
+	re.NoError(checkTSOMonotonic(ctx, keyspaceClient, &globalLastTS, 10))
+	checkLegacyTSO()
+	re.Same(pdLease, pdLeader.GetServer().GetMember().GetLeadership().GetLease())
+	re.Equal(apiMode, pdLeader.GetServer().IsKeyspaceGroupEnabled())
 	re.NoError(failpoint.Disable("github.com/tikv/pd/client/servicediscovery/fastUpdateServiceMode"))
 }
 
@@ -1109,7 +1171,14 @@ func TestPDModeSwitchBetweenMicroserviceAndMonolithMultipleTimes(t *testing.T) {
 				close(cleanupRelease)
 			})
 		}
-		waitTSOServiceReady(re, tsoCluster)
+		// Disabled switching keeps the shared primary on ordinary PD. A standby
+		// TSO server must not issue timestamps concurrently under another lease.
+		testutil.Eventually(re, pdServer.GetServer().GetTSOAllocator().GetMember().IsServing)
+		for _, standby := range tsoCluster.GetServers() {
+			allocator, err := standby.GetTSOAllocator(0)
+			re.NoError(err)
+			re.False(allocator.GetMember().IsServing())
+		}
 		checkPDTSOAvailable(ctx, re, pdServer)
 		checkKeyspaceTSOAvailable(ctx, re, pdServer, modeSwitchUserKeyspaceName)
 		waitDefaultKeyspaceGroupMembers(re, pdServer, nil)

@@ -26,11 +26,40 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/tsopb"
 
 	"github.com/tikv/pd/pkg/election"
+	"github.com/tikv/pd/pkg/mcs/utils/constant"
+	"github.com/tikv/pd/pkg/member"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 )
+
+func TestIneligibleAllocatorWatchesPrimary(t *testing.T) {
+	re := require.New(t)
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	t.Cleanup(clean)
+	msParam := keypath.MsParam{ServiceName: constant.TSOServiceName}
+	primary := member.NewParticipant(client, msParam)
+	primary.InitInfo(&tsopb.Participant{Id: 1, Name: "primary", ListenUrls: []string{"http://primary"}}, "test TSO")
+	re.NoError(primary.Campaign(t.Context(), 10))
+	primary.PromoteSelf()
+	t.Cleanup(primary.Resign)
+
+	follower := member.NewParticipant(client, msParam)
+	follower.InitInfo(&tsopb.Participant{Id: 2, Name: "follower"}, "test TSO")
+	follower.SetCampaignChecker(func(*election.Leadership) bool { return false })
+	a := NewAllocator(t.Context(), 0, follower, &staleUpdateStorage{}, &TestServiceConfig{
+		TSOSaveInterval: time.Minute, TSOUpdatePhysicalInterval: time.Hour,
+	})
+	t.Cleanup(a.Close)
+	a.StartPrimaryElectionLoop()
+	testutil.Eventually(re, func() bool { return follower.GetPrimaryID() == primary.ID() })
+	re.Equal(primary.GetServingUrls(), follower.GetServingUrls())
+	re.False(follower.IsServing())
+}
 
 type staleUpdateElection struct {
 	mockElection

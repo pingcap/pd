@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/tsopb"
 
 	"github.com/tikv/pd/pkg/election"
+	"github.com/tikv/pd/pkg/keyspace"
 	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/member"
 	"github.com/tikv/pd/pkg/storage/endpoint"
@@ -32,10 +33,10 @@ import (
 
 const embeddedTSONamePrefix = "pd/embedded-tso/"
 
-// API-mode embedded TSO participates in the independent service's election.
+// Embedded TSO participates in the independent service's election in every PD mode.
 // Discovery determines preference; only the shared primary lease grants the
 // right to initialize a window and issue timestamps.
-func (s *Server) newAPIEmbeddedTSOAllocator(storage endpoint.TSOStorage) *tso.Allocator {
+func (s *Server) newEmbeddedTSOAllocator(storage endpoint.TSOStorage) *tso.Allocator {
 	p := member.NewParticipant(s.electionClient, keypath.MsParam{ServiceName: mcs.TSOServiceName})
 	name := embeddedTSONamePrefix + s.Name()
 	p.InitInfo(&tsopb.Participant{
@@ -43,17 +44,29 @@ func (s *Server) newAPIEmbeddedTSOAllocator(storage endpoint.TSOStorage) *tso.Al
 		ListenUrls: strings.Split(s.cfg.AdvertiseClientUrls, ","),
 	}, "embedded TSO primary election")
 	p.SetCampaignChecker(func(*election.Leadership) bool {
-		return s.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled() &&
-			s.tsoMember.IsServing() &&
-			!s.keyspaceGroupManager.HasTSOService()
+		if !s.tsoMember.IsServing() {
+			return false
+		}
+		dynamic := s.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled()
+		if !dynamic {
+			return !s.IsKeyspaceGroupEnabled()
+		}
+		return !s.getTSOServiceDiscovery().HasTSOService()
 	})
 	return tso.NewAllocator(s.ctx, 0, p, storage, s)
 }
 
-// embeddedTSOMember keeps TSO's lease checks independent of full PD readiness.
-// Regular PD enables it after timestamp initialization. API-mode PD uses it to
-// admit TSO primary campaigns only after the PD term has loaded its configuration.
-// Campaigns and their cleanup remain serialized by Server.leaderLoop.
+// getTSOServiceDiscovery reuses group discovery in API mode while ordinary PD
+// keeps its existing keyspace assignment and API behavior.
+func (s *Server) getTSOServiceDiscovery() *keyspace.GroupManager {
+	if s.keyspaceGroupManager != nil {
+		return s.keyspaceGroupManager
+	}
+	return s.tsoServiceDiscovery
+}
+
+// embeddedTSOMember admits TSO primary campaigns only after the PD term has
+// loaded its configuration. Campaigns and cleanup are serialized by leaderLoop.
 type embeddedTSOMember struct {
 	*member.Member
 	term atomic.Pointer[election.Lease]
@@ -71,7 +84,7 @@ func (m *embeddedTSOMember) endTerm() {
 	m.term.Store(nil)
 }
 
-// IsServing checks that the initialized TSO still owns its live leadership lease.
+// IsServing checks that the configured PD term still owns its live lease.
 func (m *embeddedTSOMember) IsServing() bool {
 	lease := m.term.Load()
 	// Recheck withdrawal here as well: Resign can run between beginTerm's
