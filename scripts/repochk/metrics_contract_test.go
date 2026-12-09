@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package metricutil
+package repochk
 
 import (
 	"bytes"
@@ -35,7 +35,7 @@ import (
 const prometheusImportPath = "github.com/prometheus/client_golang/prometheus"
 
 func TestPrometheusMetricsContract(t *testing.T) {
-	rootPath, err := filepath.Abs("../../..")
+	rootPath, err := filepath.Abs("../..")
 	require.NoError(t, err)
 	require.FileExists(t, filepath.Join(rootPath, "go.mod"))
 	root, err := os.OpenRoot(rootPath)
