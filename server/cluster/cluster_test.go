@@ -6483,18 +6483,34 @@ func TestBoundaryLookupDuringSchedulingControllerReinit(t *testing.T) {
 	allocator := mockid.NewIDAllocator()
 	cluster := newTestRaftCluster(t.Context(), allocator, opt, storage.NewStorageWithMemoryBackend())
 
-	// The old session has stopped scheduling, but an in-flight request can
-	// still look up boundaries while the next session replaces the controller.
+	// The old session has no watcher. Keep lookups running while the next
+	// session replaces the controller to catch unsynchronized controller reads.
+	started := make(chan struct{})
+	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		const id = keyspaceconstant.StartKeyspaceID
 		ids := &keyspace.IDRange{Start: id, End: id}
-		_, _, ready := cluster.GetKeyspaceBoundaryIDs(nil, ids, 1, true)
-		assert.False(t, ready)
+		lookup := func() {
+			_, _, ready := cluster.GetKeyspaceBoundaryIDs(nil, ids, 1, true)
+			assert.False(t, ready)
+		}
+		lookup()
+		close(started)
+		for {
+			lookup()
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
 	})
+	<-started
 	cluster.Lock()
 	err = cluster.InitCluster(allocator, opt, nil, nil)
 	cluster.Unlock()
+	close(stop)
 	wg.Wait()
 	re.NoError(err)
 }
