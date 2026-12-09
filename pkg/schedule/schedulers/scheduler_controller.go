@@ -27,6 +27,7 @@ import (
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/keyspace"
 	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/schedule/operator"
@@ -643,15 +644,25 @@ type cacheCluster struct {
 	stores []*core.StoreInfo
 }
 
+// cacheClusterWithKeyspaceBoundaries preserves the optional metadata lookup.
+type cacheClusterWithKeyspaceBoundaries struct {
+	cacheCluster
+	keyspace.BoundaryFinder
+}
+
 // GetStores returns store infos from cache
 func (c *cacheCluster) GetStores() []*core.StoreInfo {
 	return c.stores
 }
 
 // newCacheCluster constructor for cache
-func newCacheCluster(c sche.SchedulerCluster) *cacheCluster {
-	return &cacheCluster{
+func newCacheCluster(c sche.SchedulerCluster) sche.SchedulerCluster {
+	cached := cacheCluster{
 		SchedulerCluster: c,
 		stores:           c.GetStores(),
 	}
+	if finder, ok := c.(keyspace.BoundaryFinder); ok {
+		return &cacheClusterWithKeyspaceBoundaries{cacheCluster: cached, BoundaryFinder: finder}
+	}
+	return &cached
 }

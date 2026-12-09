@@ -26,12 +26,12 @@ import (
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/schedule/config"
 	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/filter"
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/schedule/operator"
-	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/utils/logutil"
 )
@@ -229,35 +229,18 @@ func (c *MergeChecker) checkTarget(region, adjacent *core.RegionInfo) bool {
 	return true
 }
 
-// AllowMerge returns true if two regions can be merged according to the key type.
+// AllowMerge reports whether regular scheduling can merge two regions.
 func AllowMerge(cluster sche.SharedCluster, region, adjacent *core.RegionInfo) bool {
-	var start, end []byte
-	if bytes.Equal(region.GetEndKey(), adjacent.GetStartKey()) && len(region.GetEndKey()) != 0 {
-		start, end = region.GetStartKey(), adjacent.GetEndKey()
-	} else if bytes.Equal(adjacent.GetEndKey(), region.GetStartKey()) && len(adjacent.GetEndKey()) != 0 {
-		start, end = adjacent.GetStartKey(), region.GetEndKey()
-	} else {
+	start, end, ok := mergeKeyRange(region, adjacent)
+	if !ok {
 		return false
 	}
 
-	// The interface probe is used here to get the rule manager and region
-	// labeler because AllowMerge is also used by the random merge scheduler,
-	// where it is not easy to get references to concrete objects.
-	// We can consider using dependency injection techniques to optimize in
-	// the future.
-
-	if cluster.GetSharedConfig().IsPlacementRulesEnabled() {
-		cl, ok := cluster.(interface{ GetRuleManager() *placement.RuleManager })
-		if !ok || len(cl.GetRuleManager().GetSplitKeys(start, end)) > 0 {
-			return false
-		}
+	l := cluster.GetRegionLabeler()
+	if !allowMergeAcrossBoundaries(cluster, l, start, end) {
+		return false
 	}
-
-	if cl, ok := cluster.(interface{ GetRegionLabeler() *labeler.RegionLabeler }); ok {
-		l := cl.GetRegionLabeler()
-		if len(l.GetSplitKeys(start, end)) > 0 {
-			return false
-		}
+	if l != nil {
 		if l.GetRegionLabel(region, mergeOptionLabel) == mergeOptionValueDeny || l.GetRegionLabel(adjacent, mergeOptionLabel) == mergeOptionValueDeny {
 			return false
 		}
@@ -277,6 +260,38 @@ func AllowMerge(cluster sche.SharedCluster, region, adjacent *core.RegionInfo) b
 	default:
 		return isSameTableIdentity(region, adjacent)
 	}
+}
+
+func mergeKeyRange(region, adjacent *core.RegionInfo) (start, end []byte, ok bool) {
+	if leftEnd := region.GetEndKey(); len(leftEnd) != 0 && bytes.Equal(leftEnd, adjacent.GetStartKey()) {
+		return region.GetStartKey(), adjacent.GetEndKey(), true
+	}
+	if leftEnd := adjacent.GetEndKey(); len(leftEnd) != 0 && bytes.Equal(leftEnd, region.GetStartKey()) {
+		return adjacent.GetStartKey(), region.GetEndKey(), true
+	}
+	return nil, nil, false
+}
+
+// allowMergeAcrossBoundaries checks the hard limits shared by regular and affinity merges.
+func allowMergeAcrossBoundaries(cluster sche.SharedCluster, l *labeler.RegionLabeler, start, end []byte) bool {
+	if cluster.GetSharedConfig().IsPlacementRulesEnabled() && len(cluster.GetRuleManager().GetSplitKeys(start, end)) > 0 {
+		return false
+	}
+	if l != nil && len(l.GetSplitKeys(start, end)) > 0 {
+		return false
+	}
+	allowed, _ := AllowMergeAcrossKeyspaceBoundaries(cluster, start, end)
+	return allowed
+}
+
+// AllowMergeAcrossKeyspaceBoundaries checks the watched keyspace boundaries
+// in the combined range [start, end). Both results are false if required
+// metadata is unavailable.
+func AllowMergeAcrossKeyspaceBoundaries(cluster sche.SharedCluster, start, end []byte) (allowed, ready bool) {
+	if finder, ok := cluster.(keyspace.BoundaryFinder); ok {
+		return keyspace.CanMergeAcrossMetadata(start, end, finder)
+	}
+	return true, true
 }
 
 // isSameTableIdentity reports whether two regions belong to the same logical

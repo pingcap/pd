@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/schedule/affinity"
@@ -762,6 +763,68 @@ func TestAffinityCheckerMergePath(t *testing.T) {
 	re.NotNil(ops)
 	re.Len(ops, 2)
 	re.Contains(ops[0].Desc(), "merge")
+}
+
+type affinityBoundaryCluster struct {
+	*mockcluster.Cluster
+	txnBoundaryID *uint32
+}
+
+func (c *affinityBoundaryCluster) GetKeyspaceBoundaryIDs(_, txn *keyspace.IDRange, _ int, _ bool) (rawIDs, txnIDs []uint32, ready bool) {
+	if c.txnBoundaryID != nil && txn != nil && txn.Start <= *c.txnBoundaryID && *c.txnBoundaryID <= txn.End {
+		return nil, []uint32{*c.txnBoundaryID}, true
+	}
+	return nil, nil, true
+}
+
+func TestAffinityMergeRespectsKeyspaceMetadata(t *testing.T) {
+	re := require.New(t)
+	opt := newAffinityTestOptions()
+	opt.SetMaxAffinityMergeRegionSize(20)
+	cluster := &affinityBoundaryCluster{Cluster: mockcluster.NewCluster(t.Context(), opt)}
+	for id := uint64(1); id <= 3; id++ {
+		cluster.AddRegionStore(id, 100)
+	}
+
+	const id = 42
+	left, right := keyspace.MakeRegionBound(id), keyspace.MakeRegionBound(id+1)
+	region := func(id uint64, start, end []byte) *core.RegionInfo {
+		r := cluster.AddLeaderRegion(id, 1, 2, 3).Clone(
+			core.WithStartKey(start), core.WithEndKey(end), core.SetApproximateSize(5), core.SetApproximateKeys(5),
+		)
+		cluster.PutRegion(r)
+		return r
+	}
+	source := region(1, left.TxnLeftBound, left.TxnRightBound)
+	region(2, right.TxnLeftBound, right.TxnRightBound)
+
+	// Persist a legacy group spanning both keyspaces before replaying its watch events.
+	manager, regionLabeler := cluster.GetAffinityManager(), cluster.GetRegionLabeler()
+	group := &affinity.Group{ID: "legacy-group", LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}}
+	store := cluster.GetStorage()
+	re.NoError(store.SaveAffinityGroup(store, group.ID, group))
+	rule := affinity.MakeLabelRule(affinity.GroupKeyRanges{
+		GroupID:   group.ID,
+		KeyRanges: []keyutil.KeyRange{{StartKey: left.TxnLeftBound, EndKey: right.TxnRightBound}},
+	})
+	manager.SyncGroupFromEtcd(group)
+	re.NoError(regionLabeler.SetLabelRule(rule))
+	re.NoError(manager.SyncKeyRangesFromEtcd(rule))
+	re.Empty(regionLabeler.GetSplitKeys(left.TxnLeftBound, right.TxnRightBound))
+	_, err := manager.UpdateAffinityGroupPeers(group.ID, group.LeaderStoreID, group.VoterStoreIDs)
+	re.NoError(err)
+	groupState, aligned := manager.GetRegionAffinityGroupState(source)
+	re.True(aligned)
+
+	checker := newTestAffinityChecker(t.Context(), cluster, opt)
+	boundaryID := uint32(id + 1)
+	cluster.txnBoundaryID = &boundaryID
+	re.Empty(checker.mergeCheck(source, groupState))
+
+	cluster.txnBoundaryID = nil
+	ops := checker.mergeCheck(source, groupState)
+	re.Len(ops, 2)
+	re.Equal("affinity-merge-region", ops[0].Desc())
 }
 
 // TestAffinityMergeCheckNoTarget tests merge when no valid target exists.
