@@ -22,34 +22,39 @@ import (
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/core"
-	"github.com/tikv/pd/pkg/schedule/operator"
 )
 
-// PrepareChecker tracks whether the Region cache is ready for scheduling.
-// Its owner retains it across coordinator replacements.
-type PrepareChecker struct {
-	operator.Preparation
-	start              time.Time
+type prepareChecker struct {
+	*core.RegionCacheState
+	generation         *core.RegionCacheGeneration
 	totalRegionCountFn func() (int, error)
 	storesPrepared     bool
 }
 
-// NewPrepareChecker creates preparation state for a Region cache.
-func NewPrepareChecker(totalRegionCountFn func() (int, error)) *PrepareChecker {
-	return &PrepareChecker{
-		start:              time.Now(),
+func newPrepareChecker(c *core.BasicCluster, totalRegionCountFn func() (int, error)) *prepareChecker {
+	state := &c.RegionCacheState
+	state.ResetAndRun(false, nil)
+	return &prepareChecker{
+		RegionCacheState:   state,
+		generation:         state.Generation(),
 		totalRegionCountFn: totalRegionCountFn,
 	}
 }
 
 // check reports whether cluster information has been collected.
-func (checker *PrepareChecker) check(c *core.BasicCluster) bool {
-	return checker.Check(func(afterReset bool) bool { return checker.checkCollected(c, afterReset) })
+func (checker *prepareChecker) check(c *core.BasicCluster) bool {
+	return checker.Check(func(generation *core.RegionCacheGeneration) bool {
+		if checker.generation != generation {
+			checker.generation = generation
+			checker.storesPrepared = false
+		}
+		return checker.checkCollected(c, generation)
+	})
 }
 
 // checkCollected runs under the preparation lock.
-func (checker *PrepareChecker) checkCollected(c *core.BasicCluster, afterReset bool) bool {
-	if time.Since(checker.start) > CollectTimeout {
+func (checker *prepareChecker) checkCollected(c *core.BasicCluster, generation *core.RegionCacheGeneration) bool {
+	if time.Since(generation.StartedAt) > CollectTimeout {
 		return true
 	}
 	notLoadedFromRegionsCnt := c.GetNotFromStorageRegionsCnt()
@@ -65,11 +70,11 @@ func (checker *PrepareChecker) checkCollected(c *core.BasicCluster, afterReset b
 	if notLoadedFromRegionsCnt < totalRegionCount {
 		return false
 	}
-	if !areStoreRegionsCollected(c, 1, afterReset) {
+	if !areStoreRegionsCollected(c, 1, generation.AfterReset) {
 		return false
 	}
 	// Establish full key coverage before checking its leaders and store counts.
-	if afterReset && (notLoadedFromRegionsCnt == 0 || c.HasRangeHoles()) {
+	if generation.AfterReset && (notLoadedFromRegionsCnt == 0 || c.HasRangeHoles()) {
 		return false
 	}
 	// Synced metadata can be complete while some leaders are still unknown.
@@ -111,36 +116,16 @@ func areStoreRegionsCollected(c *core.BasicCluster, factor float64, includeRemov
 }
 
 // AreStoresPrepared reports whether the original collection thresholds have been met.
-func (checker *PrepareChecker) AreStoresPrepared() bool {
+func (checker *prepareChecker) AreStoresPrepared() bool {
 	if checker == nil {
 		return false
 	}
 	checker.RLock()
 	defer checker.RUnlock()
-	return checker.Preparation.IsPrepared() || checker.storesPrepared
+	return checker.RegionCacheState.IsPrepared() || checker.generation == checker.Generation() && checker.storesPrepared
 }
 
 // IsPrepared reports whether the coordinator is prepared.
-func (checker *PrepareChecker) IsPrepared() bool {
-	return checker != nil && checker.Preparation.IsPrepared()
-}
-
-// Restart starts a new collection period while retaining the cache's reset policy.
-// The previous coordinator must be stopped first.
-func (checker *PrepareChecker) Restart() {
-	checker.ResetAndRun(false, func() {
-		checker.storesPrepared = false
-		checker.start = time.Now()
-	})
-}
-
-// ResetPreparedAndRun resets collection state and runs fn while scheduling is fenced.
-func (checker *PrepareChecker) ResetPreparedAndRun(fn func()) {
-	checker.ResetAndRun(true, func() {
-		checker.storesPrepared = false
-		checker.start = time.Now()
-		if fn != nil {
-			fn()
-		}
-	})
+func (checker *prepareChecker) IsPrepared() bool {
+	return checker != nil && checker.RegionCacheState.IsPrepared()
 }

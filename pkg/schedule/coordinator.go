@@ -70,7 +70,7 @@ type Coordinator struct {
 	schedulersInitialized bool
 
 	cluster           sche.ClusterInformer
-	prepareChecker    *PrepareChecker
+	prepareChecker    *prepareChecker
 	checkers          *checker.Controller
 	regionScatterer   *scatter.RegionScatterer
 	regionSplitter    *splitter.RegionSplitter
@@ -83,16 +83,10 @@ type Coordinator struct {
 
 // NewCoordinator creates a new Coordinator.
 func NewCoordinator(parentCtx context.Context, cluster sche.ClusterInformer, hbStreams *hbstream.HeartbeatStreams) *Coordinator {
-	return NewCoordinatorWithPrepareChecker(parentCtx, cluster, hbStreams, NewPrepareChecker(cluster.GetPrepareRegionCount))
-}
-
-// NewCoordinatorWithPrepareChecker creates a coordinator using its cache owner's
-// preparation state. The previous coordinator must be stopped before replacement.
-func NewCoordinatorWithPrepareChecker(parentCtx context.Context, cluster sche.ClusterInformer, hbStreams *hbstream.HeartbeatStreams, prepareChecker *PrepareChecker) *Coordinator {
 	ctx, cancel := context.WithCancel(parentCtx)
-	prepareChecker.Restart()
+	prepareChecker := newPrepareChecker(cluster.GetBasicCluster(), cluster.GetPrepareRegionCount)
 	opController := operator.NewController(ctx, cluster.GetBasicCluster(), cluster.GetSharedConfig(), hbStreams)
-	opController.SetPrepareChecker(&prepareChecker.Preparation)
+	opController.SetRegionCacheState(prepareChecker.RegionCacheState)
 	schedulers := schedulers.NewController(ctx, cluster, cluster.GetStorage(), opController)
 	checkers := checker.NewController(ctx, cluster, cluster.GetCheckerConfig(), opController)
 
@@ -710,7 +704,7 @@ func (c *Coordinator) GetRuleChecker() *checker.RuleChecker {
 }
 
 // GetPrepareChecker returns the prepare checker.
-func (c *Coordinator) GetPrepareChecker() *PrepareChecker {
+func (c *Coordinator) GetPrepareChecker() *prepareChecker {
 	return c.prepareChecker
 }
 

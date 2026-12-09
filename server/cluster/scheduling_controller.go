@@ -58,12 +58,10 @@ type schedulingController struct {
 	hotStat     *statistics.HotStat
 	slowStat    *statistics.SlowStat
 	running     bool
-
-	prepareChecker *schedule.PrepareChecker
 }
 
 // newSchedulingController creates a new scheduling controller.
-func newSchedulingController(parentCtx context.Context, basicCluster *core.BasicCluster, opt sc.ConfProvider, ruleManager *placement.RuleManager, totalRegionCountFn func() (int, error)) *schedulingController {
+func newSchedulingController(parentCtx context.Context, basicCluster *core.BasicCluster, opt sc.ConfProvider, ruleManager *placement.RuleManager) *schedulingController {
 	ctx, cancel := context.WithCancel(parentCtx)
 	return &schedulingController{
 		parentCtx:    parentCtx,
@@ -75,8 +73,6 @@ func newSchedulingController(parentCtx context.Context, basicCluster *core.Basic
 		hotStat:      statistics.NewHotStat(parentCtx, basicCluster),
 		slowStat:     statistics.NewSlowStat(),
 		regionStats:  statistics.NewRegionStatistics(basicCluster, opt, ruleManager),
-
-		prepareChecker: schedule.NewPrepareChecker(totalRegionCountFn),
 	}
 }
 
@@ -118,7 +114,7 @@ func (sc *schedulingController) initCoordinator(ctx context.Context, cluster sch
 
 func (sc *schedulingController) initCoordinatorLocked(ctx context.Context, cluster sche.ClusterInformer, hbstreams *hbstream.HeartbeatStreams) {
 	sc.ctx, sc.cancel = context.WithCancel(ctx)
-	sc.coordinator = schedule.NewCoordinatorWithPrepareChecker(sc.ctx, cluster, hbstreams, sc.prepareChecker)
+	sc.coordinator = schedule.NewCoordinator(sc.ctx, cluster, hbstreams)
 }
 
 // runCoordinator runs the main scheduling loop.
@@ -545,7 +541,7 @@ func (sc *schedulingController) SetPrepared() {
 
 // ResetRegionCache clears the local Region cache and resets scheduling readiness.
 func (sc *schedulingController) ResetRegionCache() {
-	sc.prepareChecker.ResetPreparedAndRun(sc.BasicCluster.ResetRegionCache)
+	sc.RegionCacheState.ResetAndRun(true, sc.BasicCluster.ResetRegionCache)
 }
 
 // IsSchedulingControllerRunning returns whether the scheduling controller is running. Only for test purpose.

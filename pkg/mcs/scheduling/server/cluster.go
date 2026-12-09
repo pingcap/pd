@@ -1060,7 +1060,7 @@ func (c *Cluster) SetPrepared() {
 // ResetPreparedAndResetRegionCache atomically pauses scheduling and clears the
 // region cache.
 func (c *Cluster) ResetPreparedAndResetRegionCache() {
-	c.coordinator.GetPrepareChecker().ResetPreparedAndRun(c.ResetRegionCache)
+	c.RegionCacheState.ResetAndRun(true, c.ResetRegionCache)
 }
 
 // IsSchedulingHalted returns whether the scheduling is halted.

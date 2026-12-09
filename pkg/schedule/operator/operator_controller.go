@@ -19,7 +19,6 @@ import (
 	"context"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -81,77 +80,14 @@ func (c *opCounter) getCountByKind(kind OpKind) uint64 {
 	return c.count[kind]
 }
 
-// Preparation fences new scheduling decisions against cache invalidation.
-// The coordinator shares it with the checker and scheduler controllers.
-type Preparation struct {
-	syncutil.RWMutex
-	prepared   atomic.Bool
-	afterReset atomic.Bool
-}
-
-// Check evaluates readiness while excluding reset and scheduling decisions.
-func (p *Preparation) Check(check func(afterReset bool) bool) bool {
-	p.Lock()
-	defer p.Unlock()
-	if !p.prepared.Load() && check(p.afterReset.Load()) {
-		p.prepared.Store(true)
-	}
-	return p.prepared.Load()
-}
-
-// IsPrepared reports the published readiness state.
-func (p *Preparation) IsPrepared() bool {
-	return p != nil && p.prepared.Load()
-}
-
-// RunIfPrepared runs fn while readiness remains valid, skipping busy checks or resets.
-// fn must not re-enter methods that acquire the preparation lock.
-func (p *Preparation) RunIfPrepared(fn func()) bool {
-	if p == nil || !p.TryRLock() {
-		return false
-	}
-	defer p.RUnlock()
-	if !p.prepared.Load() {
-		return false
-	}
-	fn()
-	return true
-}
-
-// SetPrepared marks readiness for tests that do not run the coordinator.
-func (p *Preparation) SetPrepared() {
-	p.Lock()
-	defer p.Unlock()
-	p.prepared.Store(true)
-}
-
-// WasReset reports whether the cache has been reset.
-func (p *Preparation) WasReset() bool {
-	return p.afterReset.Load()
-}
-
-// ResetAndRun invalidates readiness while fencing decisions and checks.
-// afterReset marks cache invalidation; false retains the existing reset policy.
-func (p *Preparation) ResetAndRun(afterReset bool, fn func()) {
-	p.Lock()
-	defer p.Unlock()
-	p.prepared.Store(false)
-	if afterReset {
-		p.afterReset.Store(true)
-	}
-	if fn != nil {
-		fn()
-	}
-}
-
 // Controller is used to limit the speed of scheduling.
 type Controller struct {
-	operators      sync.Map
-	ctx            context.Context
-	config         config.SharedConfigProvider
-	cluster        *core.BasicCluster
-	hbStreams      *hbstream.HeartbeatStreams
-	prepareChecker *Preparation
+	operators  sync.Map
+	ctx        context.Context
+	config     config.SharedConfigProvider
+	cluster    *core.BasicCluster
+	hbStreams  *hbstream.HeartbeatStreams
+	cacheState *core.RegionCacheState
 
 	// fast path, TTLUint64 is safe for concurrent.
 	fastOperators *cache.TTLUint64
@@ -190,24 +126,24 @@ func NewController(ctx context.Context, cluster *core.BasicCluster, config confi
 	}
 }
 
-// SetPrepareChecker binds new scheduling decisions to the coordinator's readiness.
+// SetRegionCacheState binds scheduling to its Region cache readiness.
 // It must be called before the controller starts running.
-func (oc *Controller) SetPrepareChecker(checker *Preparation) {
-	oc.prepareChecker = checker
+func (oc *Controller) SetRegionCacheState(state *core.RegionCacheState) {
+	oc.cacheState = state
 }
 
 // IsPrepared reports readiness, or true for a standalone controller.
 func (oc *Controller) IsPrepared() bool {
-	return oc.prepareChecker == nil || oc.prepareChecker.IsPrepared()
+	return oc.cacheState == nil || oc.cacheState.IsPrepared()
 }
 
 // RunIfPrepared runs a scheduling decision while the cluster remains prepared.
 func (oc *Controller) RunIfPrepared(fn func()) bool {
-	if oc.prepareChecker == nil {
+	if oc.cacheState == nil {
 		fn()
 		return true
 	}
-	return oc.prepareChecker.RunIfPrepared(fn)
+	return oc.cacheState.RunIfPrepared(fn)
 }
 
 // SetSuccessCallbacks sets callbacks for operator success.
@@ -373,7 +309,7 @@ func (oc *Controller) pollNeedDispatchRegion() (r *core.RegionInfo, next bool) {
 	r, reason = oc.checkOperatorLightly(op)
 	// During recollection, a missing Region does not establish that it disappeared.
 	// Keep its operator in the notifier queue without extending its timeout.
-	if reason == RegionNotFound && oc.prepareChecker != nil && oc.prepareChecker.WasReset() && !oc.IsPrepared() {
+	if reason == RegionNotFound && oc.cacheState != nil && oc.cacheState.WasReset() && !oc.IsPrepared() {
 		if op.CheckTimeout() {
 			reason = Timeout
 		} else if !op.IsEnd() {

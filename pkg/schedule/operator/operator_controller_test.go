@@ -597,9 +597,9 @@ func (suite *operatorControllerTestSuite) TestPollDispatchRegion() {
 		re.Nil(r)
 		re.False(next)
 
-		preparation := &Preparation{}
+		preparation := &core.RegionCacheState{}
 		preparation.ResetAndRun(true, nil)
-		oc.SetPrepareChecker(preparation)
+		oc.SetRegionCacheState(preparation)
 		addMissing := func() *Operator {
 			op := NewTestOperator(3, &metapb.RegionEpoch{}, OpLeader, TransferLeader{ToStore: 2})
 			op.LimitTimeout(time.Second)

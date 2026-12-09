@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
@@ -137,6 +138,14 @@ func TestAllocIDAfterFirstPDMemberStops(t *testing.T) {
 	re.True(rc.IsSchedulingCacheResetPending())
 	re.True(cluster.IsPrepared())
 	re.NotNil(cluster.GetRegion(region.GetID()))
+	re.NoError(rc.HandleRegionHeartbeat(region.Clone(core.SetSource(core.Heartbeat))))
+	_, err = rc.HandleAskSplit(&pdpb.AskSplitRequest{Region: region.GetMeta()})
+	re.NoError(err, "pending remote invalidation must not reject split ID allocation")
+	_, err = rc.HandleAskBatchSplit(&pdpb.AskBatchSplitRequest{Region: region.GetMeta(), SplitCount: 1, Reason: pdpb.SplitReason_SIZE})
+	re.NoError(err)
+	attempted := attempts.Load()
+	testutil.Eventually(re, func() bool { return attempts.Load() > attempted })
+	re.NotNil(rc.GetRegion(region.GetID()), "failed retries must retain recollected metadata")
 
 	re.NoError(leader.Stop())
 	re.NotEmpty(pd.WaitLeaderChange(leaderName))
@@ -152,8 +161,10 @@ func TestAllocIDAfterFirstPDMemberStops(t *testing.T) {
 		id, _, err := cluster.AllocID(1)
 		return err == nil && id > before
 	}, testutil.WithWaitFor(15*time.Second))
+	re.NoError(rc.HandleRegionHeartbeat(region.Clone(core.SetSource(core.Heartbeat))))
 	allowReset.Store(true)
 	testutil.Eventually(re, func() bool { return !rc.IsSchedulingCacheResetPending() })
+	re.NotNil(rc.GetRegion(region.GetID()), "successful retries must retain recollected metadata")
 	re.False(cluster.IsPrepared())
 	re.Nil(cluster.GetRegion(region.GetID()))
 	// Three seconds spans the notifier's two-second transfer-leader retry.

@@ -141,8 +141,8 @@ func TestDispatchSplitScatterKeepsPendingUntilSplitHeartbeat(t *testing.T) {
 	setSplitScatterNextDispatchAt(t, controller, time.Now().Add(-time.Second))
 	re.ElementsMatch([]uint64{100, 101}, pendingRegionIDs(controller.collectTopPendingSplitScatter(2)))
 
-	preparation := &operator.Preparation{}
-	oc.SetPrepareChecker(preparation)
+	preparation := &core.RegionCacheState{}
+	oc.SetRegionCacheState(preparation)
 	controller.dispatchSplitScatterRegions()
 	re.Empty(oc.GetOperators())
 	re.Equal(2, splitScatterPendingCount(controller))

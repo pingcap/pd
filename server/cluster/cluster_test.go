@@ -3233,7 +3233,7 @@ func newTestRaftCluster(
 			panic(err)
 		}
 	}
-	rc.schedulingController = newSchedulingController(rc.ctx, rc.BasicCluster, rc.opt, rc.ruleManager, rc.GetPrepareRegionCount)
+	rc.schedulingController = newSchedulingController(rc.ctx, rc.BasicCluster, rc.opt, rc.ruleManager)
 	return rc
 }
 
@@ -3619,7 +3619,7 @@ func TestCollectMetricsConcurrent(t *testing.T) {
 	}, func(co *schedule.Coordinator) { co.Run() }, re)
 	defer cleanup()
 	rc := co.GetCluster().(*RaftCluster)
-	rc.schedulingController = newSchedulingController(rc.serverCtx, rc.GetBasicCluster(), rc.GetOpts(), rc.GetRuleManager(), rc.GetPrepareRegionCount)
+	rc.schedulingController = newSchedulingController(rc.serverCtx, rc.GetBasicCluster(), rc.GetOpts(), rc.GetRuleManager())
 	rc.coordinator = co
 	controller := co.GetSchedulersController()
 	// Make sure there are no problem when concurrent write and read
@@ -3659,7 +3659,7 @@ func TestCollectMetrics(t *testing.T) {
 	defer cleanup()
 
 	rc := co.GetCluster().(*RaftCluster)
-	rc.schedulingController = newSchedulingController(rc.serverCtx, rc.GetBasicCluster(), rc.GetOpts(), rc.GetRuleManager(), rc.GetPrepareRegionCount)
+	rc.schedulingController = newSchedulingController(rc.serverCtx, rc.GetBasicCluster(), rc.GetOpts(), rc.GetRuleManager())
 	rc.coordinator = co
 	controller := co.GetSchedulersController()
 	count := 10

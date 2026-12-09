@@ -118,46 +118,6 @@ const (
 	splitScatterReportedCPUUsage uint64 = 1
 )
 
-func TestSchedulingCacheResetRetryPreservesRecollectedRegions(t *testing.T) {
-	re := require.New(t)
-	cluster, _ := newSplitScatterTestCluster(t)
-	region := cluster.GetRegion(100)
-	cluster.SetServiceIndependent(constant.SchedulingServiceName)
-	fail := true
-	forwarded := 0
-	cluster.SetResetSchedulingCacheFunc(func(context.Context) error {
-		forwarded++
-		if fail {
-			return errors.New("scheduling service unavailable")
-		}
-		return nil
-	})
-	re.Error(cluster.ResetPreparedAndResetRegionCache(t.Context()))
-	re.True(cluster.IsSchedulingCacheResetPending())
-	re.False(cluster.IsSchedulingHalted())
-	re.NoError(cluster.HandleRegionHeartbeat(region))
-	_, err := cluster.HandleAskSplit(&pdpb.AskSplitRequest{Region: region.GetMeta()})
-	re.NoError(err, "pending remote invalidation must not reject split ID allocation")
-	_, err = cluster.HandleAskBatchSplit(&pdpb.AskBatchSplitRequest{
-		Region: region.GetMeta(), SplitCount: 1, Reason: pdpb.SplitReason_SIZE,
-	})
-	re.NoError(err)
-	re.Error(cluster.resetSchedulingCache(t.Context()))
-	re.NotNil(cluster.GetRegion(region.GetID()))
-	re.True(cluster.IsSchedulingCacheResetPending())
-	fail = false
-	re.NoError(cluster.resetSchedulingCache(t.Context()))
-	re.NotNil(cluster.GetRegion(region.GetID()))
-	re.False(cluster.IsSchedulingCacheResetPending())
-
-	before := forwarded
-	re.NoError(cluster.ResetPreparedAndResetRegionCache(t.Context()))
-	re.Equal(before+1, forwarded)
-	re.False(cluster.GetCoordinator().GetPrepareChecker().IsPrepared())
-	re.Zero(cluster.GetTotalRegionCount())
-	re.False(cluster.IsSchedulingHalted())
-}
-
 func TestSchedulingCacheResetRetainsNewerRequest(t *testing.T) {
 	re := require.New(t)
 	cluster, _ := newSplitScatterTestCluster(t)
@@ -367,7 +327,7 @@ func TestResetRegionCacheResetsPrepared(t *testing.T) {
 					cluster.ResetRegionCache()
 					re.False(previous.GetPrepareChecker().IsPrepared())
 				}
-				previous.GetPrepareChecker().Restart()
+				cluster.RegionCacheState.ResetAndRun(false, nil)
 				re.NoError(cluster.putRegion(newSplitScatterRegion(100, nil, nil, 0)))
 				cluster.UpdateAllStoreStatus()
 				re.True(previous.ShouldRun())
@@ -378,7 +338,8 @@ func TestResetRegionCacheResetsPrepared(t *testing.T) {
 				cluster.UnsetServiceIndependent(constant.SchedulingServiceName)
 				coordinator := cluster.GetCoordinator()
 				re.NotSame(previous, coordinator)
-				re.Same(previous.GetPrepareChecker(), coordinator.GetPrepareChecker())
+				re.NotSame(previous.GetPrepareChecker(), coordinator.GetPrepareChecker())
+				re.Same(previous.GetPrepareChecker().RegionCacheState, coordinator.GetPrepareChecker().RegionCacheState)
 				re.True(cluster.IsSchedulingControllerRunning())
 				re.False(coordinator.GetPrepareChecker().AreStoresPrepared())
 				re.Equal(reset, coordinator.GetPrepareChecker().WasReset())

@@ -80,7 +80,7 @@ func TestPrepareCheckerRequiresAllRegions(t *testing.T) {
 					Peers:    []*metapb.Peer{peer},
 				}, peer, core.SetSource(source)))
 			}
-			checker := NewPrepareChecker(func() (int, error) { return tc.total, nil })
+			checker := newPrepareChecker(cluster, func() (int, error) { return tc.total, nil })
 			cluster.UpdateAllStoreStatus()
 			re.Equal(tc.prepared, checker.check(cluster))
 			re.Equal(tc.prepared, checker.IsPrepared())
@@ -127,7 +127,7 @@ func TestPrepareCheckerRequiresRegionLeaders(t *testing.T) {
 			re.Equal(100, cluster.GetNotFromStorageRegionsCnt())
 			re.Equal(50, cluster.GetStoreLeaderCount(1))
 			re.Equal(40, cluster.GetStoreLeaderCount(2))
-			checker := NewPrepareChecker(func() (int, error) { return tc.total, nil })
+			checker := newPrepareChecker(cluster, func() (int, error) { return tc.total, nil })
 			cluster.UpdateAllStoreStatus()
 			re.False(checker.check(cluster))
 			re.False(checker.IsPrepared())
@@ -164,7 +164,7 @@ func TestPrepareCheckerRequiresRegionLeadersDuringMerge(t *testing.T) {
 		cluster.PutRegion(region)
 		regions = append(regions, region)
 	}
-	checker := NewPrepareChecker(func() (int, error) { return cluster.GetTotalRegionCount(), nil })
+	checker := newPrepareChecker(cluster, func() (int, error) { return cluster.GetTotalRegionCount(), nil })
 	cluster.UpdateAllStoreStatus()
 	re.False(checker.check(cluster))
 	merged := regions[0].Clone(core.WithEndKey([]byte{2}), core.WithIncVersion(), core.SetSource(core.Heartbeat))
@@ -208,7 +208,7 @@ func TestPrepareCheckerWaitsForSchedulerStatistics(t *testing.T) {
 			cluster.UpdateAllStoreStatus()
 			re.Equal(50, cluster.GetStore(1).GetLeaderCount())
 			re.Equal(30, cluster.GetStore(2).GetLeaderCount())
-			checker := NewPrepareChecker(func() (int, error) { return 100, nil })
+			checker := newPrepareChecker(cluster.GetBasicCluster(), func() (int, error) { return 100, nil })
 			re.False(checker.check(cluster.GetBasicCluster()))
 			for id := uint64(81); id <= 100; id++ {
 				region := cluster.GetRegion(id)
@@ -240,7 +240,7 @@ func TestPrepareCheckerCollectionTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		re := require.New(t)
 		cluster := core.NewBasicCluster()
-		checker := NewPrepareChecker(func() (int, error) { return 100, nil })
+		checker := newPrepareChecker(cluster, func() (int, error) { return 100, nil })
 		re.False(checker.check(cluster))
 		time.Sleep(CollectTimeout)
 		re.False(checker.check(cluster))
@@ -248,7 +248,7 @@ func TestPrepareCheckerCollectionTimeout(t *testing.T) {
 		re.True(checker.check(cluster))
 		re.True(checker.IsPrepared())
 		re.True(checker.AreStoresPrepared())
-		checker.ResetPreparedAndRun(nil)
+		checker.ResetAndRun(true, nil)
 		re.False(checker.check(cluster))
 		time.Sleep(CollectTimeout + time.Nanosecond)
 		re.True(checker.check(cluster))
@@ -264,7 +264,7 @@ func TestPrepareCheckerLeaderCollectionTimeout(t *testing.T) {
 			Id:    1,
 			Peers: []*metapb.Peer{{Id: 1, StoreId: 1}},
 		}, nil, core.SetSource(core.Sync)))
-		checker := NewPrepareChecker(func() (int, error) { return 1, nil })
+		checker := newPrepareChecker(cluster, func() (int, error) { return 1, nil })
 		re.False(checker.check(cluster))
 		time.Sleep(CollectTimeout)
 		re.False(checker.check(cluster))
@@ -281,7 +281,7 @@ func TestPrepareCheckerStatisticsTimeout(t *testing.T) {
 		cluster := core.NewBasicCluster()
 		cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1, NodeState: metapb.NodeState_Serving}))
 		cluster.PutRegion(core.NewTestRegionInfo(1, 1, nil, nil, core.SetSource(core.Heartbeat)))
-		checker := NewPrepareChecker(func() (int, error) { return 1, nil })
+		checker := newPrepareChecker(cluster, func() (int, error) { return 1, nil })
 		re.False(checker.check(cluster))
 		time.Sleep(CollectTimeout)
 		re.False(checker.check(cluster))
@@ -300,7 +300,7 @@ func TestPrepareCheckerAllowsStatisticsLag(t *testing.T) {
 	cluster.PutRegion(region)
 	cluster.UpdateAllStoreStatus()
 	cluster.PutRegion(region.Clone(core.SetSource(core.Heartbeat), core.SetApproximateSize(20)))
-	checker := NewPrepareChecker(func() (int, error) { return 1, nil })
+	checker := newPrepareChecker(cluster, func() (int, error) { return 1, nil })
 	re.True(checker.check(cluster))
 	re.Equal(int64(10), cluster.GetStore(1).GetLeaderSize())
 	re.Equal(int64(20), cluster.GetStoreLeaderRegionSize(1))
@@ -308,8 +308,10 @@ func TestPrepareCheckerAllowsStatisticsLag(t *testing.T) {
 
 func TestResetPreparedAndRunFencesPreparation(t *testing.T) {
 	re := require.New(t)
+	cluster := core.NewBasicCluster()
+	cluster.PutRegion(core.NewTestRegionInfo(1, 1, nil, nil, core.SetSource(core.Heartbeat)))
 	var resetFinished, checkedBeforeResetFinished atomic.Bool
-	checker := NewPrepareChecker(func() (int, error) {
+	checker := newPrepareChecker(cluster, func() (int, error) {
 		if !resetFinished.Load() {
 			checkedBeforeResetFinished.Store(true)
 		}
@@ -320,7 +322,7 @@ func TestResetPreparedAndRunFencesPreparation(t *testing.T) {
 	release := sync.OnceFunc(func() { close(finishReset) })
 	workers := new(sync.WaitGroup)
 	workers.Go(func() {
-		checker.ResetPreparedAndRun(func() {
+		checker.ResetAndRun(true, func() {
 			close(resetStarted)
 			<-finishReset
 			resetFinished.Store(true)
@@ -344,8 +346,6 @@ func TestResetPreparedAndRunFencesPreparation(t *testing.T) {
 	checkStarted, checkDone := make(chan struct{}), make(chan bool, 1)
 	workers.Go(func() {
 		close(checkStarted)
-		cluster := core.NewBasicCluster()
-		cluster.PutRegion(core.NewTestRegionInfo(1, 1, nil, nil, core.SetSource(core.Heartbeat)))
 		checkDone <- checker.check(cluster)
 	})
 	<-checkStarted
@@ -373,11 +373,11 @@ func TestPrepareCheckerStoreReports(t *testing.T) {
 					}
 					cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1, NodeState: state},
 						core.SetStoreStats(&pdpb.StoreStats{RegionCount: 2}), core.SetLastHeartbeatTS(heartbeat)))
-					checker := NewPrepareChecker(func() (int, error) { return cluster.GetTotalRegionCount(), nil })
+					checker := newPrepareChecker(cluster, func() (int, error) { return cluster.GetTotalRegionCount(), nil })
 					if reset {
 						checker.storesPrepared = true
 						checker.SetPrepared()
-						checker.ResetPreparedAndRun(cluster.ResetRegionCache)
+						checker.ResetAndRun(true, cluster.ResetRegionCache)
 						re.False(checker.IsPrepared())
 						re.False(checker.AreStoresPrepared())
 						cluster.PutRegion(core.NewTestRegionInfo(1, 1, nil, []byte("m"), core.SetSource(core.Heartbeat)))
@@ -390,7 +390,7 @@ func TestPrepareCheckerStoreReports(t *testing.T) {
 					re.Equal(ignored, areStoreRegionsCollected(cluster, core.CollectFactor, false))
 					re.Equal(ignored || reset && disconnected, checker.check(cluster))
 					if reset {
-						checker.ResetPreparedAndRun(cluster.ResetRegionCache)
+						checker.ResetAndRun(true, cluster.ResetRegionCache)
 						re.False(checker.AreStoresPrepared())
 					}
 				})
@@ -414,10 +414,10 @@ func TestSchedulerHaltCheckDoesNotBlockPreparationReset(t *testing.T) {
 		tc := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
 		tc.AddLeaderStore(1, 1)
 		tc.AddLeaderRegion(1, 1)
-		preparation := &operator.Preparation{}
+		preparation := &core.RegionCacheState{}
 		preparation.SetPrepared()
 		oc := operator.NewController(t.Context(), tc.GetBasicCluster(), tc.GetSharedConfig(), nil)
-		oc.SetPrepareChecker(preparation)
+		oc.SetRegionCacheState(preparation)
 		haltEntered, resumeHalt := make(chan struct{}), make(chan struct{})
 		release := sync.OnceFunc(func() { close(resumeHalt) })
 		wait := sync.OnceFunc(func() { close(haltEntered); <-resumeHalt })
