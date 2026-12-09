@@ -169,7 +169,7 @@ func (c *Controller) PatrolRegions() {
 
 			// Check priority regions and pending processed regions first.
 			measure(c.metrics.patrolPhaseHistograms[phaseCheckPriority], func() {
-				c.checkPriorityRegions()
+				c.opController.RunIfPrepared(c.checkPriorityRegions)
 			})
 
 			measure(c.metrics.patrolPhaseHistograms[phaseCheckPending], func() {
@@ -280,29 +280,27 @@ func (c *Controller) checkPendingProcessedRegions() {
 
 // checkPriorityRegions checks priority regions
 func (c *Controller) checkPriorityRegions() {
-	c.opController.RunIfPrepared(func() {
-		items := c.GetPriorityRegions()
-		removes := make([]uint64, 0)
-		priorityListGauge.Set(float64(len(items)))
-		for _, id := range items {
-			region := c.cluster.GetRegion(id)
-			if region == nil {
-				removes = append(removes, id)
-				continue
-			}
-			ops := c.CheckRegion(region)
-			// it should skip if region needs to merge
-			if len(ops) == 0 || ops[0].HasRelatedMergeRegion() {
-				continue
-			}
-			if !c.opController.ExceedStoreLimit(ops...) {
-				c.opController.AddWaitingOperator(ops...)
-			}
+	items := c.GetPriorityRegions()
+	removes := make([]uint64, 0)
+	priorityListGauge.Set(float64(len(items)))
+	for _, id := range items {
+		region := c.cluster.GetRegion(id)
+		if region == nil {
+			removes = append(removes, id)
+			continue
 		}
-		for _, v := range removes {
-			c.RemovePriorityRegions(v)
+		ops := c.CheckRegion(region)
+		// it should skip if region needs to merge
+		if len(ops) == 0 || ops[0].HasRelatedMergeRegion() {
+			continue
 		}
-	})
+		if !c.opController.ExceedStoreLimit(ops...) {
+			c.opController.AddWaitingOperator(ops...)
+		}
+	}
+	for _, v := range removes {
+		c.RemovePriorityRegions(v)
+	}
 }
 
 // CheckRegion will check the region and add a new operator if needed.
