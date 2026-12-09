@@ -65,6 +65,9 @@ func TestDeleteRegionCacheInSchedulingServer(t *testing.T) {
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	re.ErrorIs(s.DeleteRegionCacheInSchedulingServer(canceledCtx), context.Canceled)
+	re.NoError(s.DeleteRegionCacheInSchedulingServer(canceledCtx, 42))
+	request = <-requests
+	re.Equal("/scheduling/api/v1/admin/cache/regions/42", request.URL.Path)
 }
 
 func TestResetFollowerRegionCacheRequiresRegionStorage(t *testing.T) {

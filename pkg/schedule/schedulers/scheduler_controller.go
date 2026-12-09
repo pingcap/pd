@@ -543,9 +543,9 @@ func (c *Controller) runScheduler(s *ScheduleController) {
 					added := c.opController.AddWaitingOperator(op...)
 					log.Debug("add operator", zap.Int("added", added), zap.Int("total", len(op)), zap.String("scheduler", s.GetName()))
 				}
-				// Reset the ticker to support updating configuration dynamically.
-				ticker.Reset(s.GetInterval())
 			})
+			// Note: we reset the ticker here to support updating configuration dynamically.
+			ticker.Reset(s.GetInterval())
 		case <-s.Ctx().Done():
 			log.Info("scheduler has been stopped",
 				zap.String("scheduler-name", s.GetName()),

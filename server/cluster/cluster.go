@@ -3118,10 +3118,10 @@ func (c *RaftCluster) SetResetSchedulingCacheFunc(fn func(context.Context) error
 // cache invalidation. A separate job retries only the remote operation,
 // outside the recovery lock, while scheduling responses remain halted.
 func (c *RaftCluster) ResetRegionCache() {
-	c.schedulingController.ResetRegionCache()
 	// Retain resets made during fallback so a resumed scheduling service cannot
-	// reuse its old cache. Remote invalidation waits until it is independent.
+	// reuse its old cache. Mark the request before clearing the local cache.
 	c.schedulingCacheResetVersion.Add(1)
+	c.schedulingController.ResetRegionCache()
 }
 
 // ResetPreparedAndResetRegionCache atomically pauses local scheduling and
@@ -3132,11 +3132,10 @@ func (c *RaftCluster) ResetPreparedAndResetRegionCache(ctx context.Context) erro
 	return c.resetSchedulingCache(ctx)
 }
 
-// IsSchedulingCacheResetPending reports whether responses from the independent
-// scheduling service must wait for its cache invalidation to be acknowledged.
+// IsSchedulingCacheResetPending reports whether independent cache invalidation
+// remains unacknowledged, including while scheduling has fallen back to PD.
 func (c *RaftCluster) IsSchedulingCacheResetPending() bool {
-	return c.schedulingCacheResetCompleted.Load() < c.schedulingCacheResetVersion.Load() &&
-		c.IsServiceIndependent(constant.SchedulingServiceName)
+	return c.schedulingCacheResetCompleted.Load() < c.schedulingCacheResetVersion.Load()
 }
 
 func (c *RaftCluster) runSchedulingCacheResetJob() {
@@ -3146,7 +3145,7 @@ func (c *RaftCluster) runSchedulingCacheResetJob() {
 	ticker := time.NewTicker(schedulingServiceCheckInterval)
 	defer ticker.Stop()
 	for {
-		if c.IsSchedulingCacheResetPending() && c.schedulingCacheResetMu.TryLock() {
+		if c.IsServiceIndependent(constant.SchedulingServiceName) && c.IsSchedulingCacheResetPending() && c.schedulingCacheResetMu.TryLock() {
 			ctx, cancel := context.WithTimeout(c.ctx, schedulingServiceCheckInterval)
 			if err := c.resetSchedulingCacheLocked(ctx); err != nil {
 				log.Warn("failed to reset scheduling service cache", zap.Error(err))

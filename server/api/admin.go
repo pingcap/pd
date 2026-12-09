@@ -81,7 +81,7 @@ func (h *adminHandler) DeleteRegionCache(w http.ResponseWriter, r *http.Request)
 	rc.RemoveRegionIfExist(regionID)
 	msg := "The region is removed from server cache."
 	if rc.IsServiceIndependent(constant.SchedulingServiceName) {
-		err = h.svr.DeleteRegionCacheInSchedulingServer(r.Context(), regionID)
+		err = h.svr.DeleteRegionCacheInSchedulingServer(h.svr.Context(), regionID)
 		if err != nil {
 			msg = buildMsg(err)
 		}
@@ -126,7 +126,7 @@ func (h *adminHandler) DeleteRegionStorage(w http.ResponseWriter, r *http.Reques
 	rc.RemoveRegionIfExist(regionID)
 	msg := "The region is removed from server cache and region meta storage."
 	if rc.IsServiceIndependent(constant.SchedulingServiceName) {
-		err = h.svr.DeleteRegionCacheInSchedulingServer(r.Context(), regionID)
+		err = h.svr.DeleteRegionCacheInSchedulingServer(h.svr.Context(), regionID)
 		if err != nil {
 			msg = buildMsg(err)
 		}

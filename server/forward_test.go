@@ -47,7 +47,6 @@ func TestForwardSchedulingHeartbeatChangeSplit(t *testing.T) {
 			re := require.New(t)
 			rc := cluster.NewRaftCluster(t.Context(), nil, core.NewBasicCluster(), storage.NewStorageWithMemoryBackend(), nil, nil, nil, nil)
 			re.NoError(rc.InitCluster(nil, config.NewPersistOptions(config.NewConfig()), nil, nil))
-			rc.SetServiceIndependent(constant.SchedulingServiceName)
 			response := &schedulingpb.RegionHeartbeatResponse{
 				Header:      &schedulingpb.ResponseHeader{ClusterId: 1},
 				RegionId:    2,
@@ -101,16 +100,17 @@ func TestForwardSchedulingHeartbeatWaitsForCacheReset(t *testing.T) {
 	re.Len(forward(), 1)
 
 	rc.UnsetServiceIndependent(constant.SchedulingServiceName)
+	re.Len(forward(), 1, "fallback without a pending reset retains master's forwarding behavior")
 	rc.ResetRegionCache()
-	re.False(rc.IsSchedulingCacheResetPending())
-	re.Empty(forward(), "fallback must suppress responses from the independent scheduling service")
+	re.True(rc.IsSchedulingCacheResetPending())
+	re.Empty(forward(), "pending cache invalidation must suppress responses during fallback")
 	rc.SetServiceIndependent(constant.SchedulingServiceName)
 	re.Empty(forward(), "a reset during fallback must pause remote responses on resumption")
 	re.NoError(rc.ResetPreparedAndResetRegionCache(t.Context()))
 	re.Len(forward(), 1)
 }
 
-func TestForwardSchedulingHeartbeatStopsDuringFallback(t *testing.T) {
+func TestForwardSchedulingHeartbeatStopsDuringCacheReset(t *testing.T) {
 	re := require.New(t)
 	rc := cluster.NewRaftCluster(t.Context(), nil, core.NewBasicCluster(), storage.NewStorageWithMemoryBackend(), nil, nil, nil, nil)
 	re.NoError(rc.InitCluster(nil, config.NewPersistOptions(config.NewConfig()), nil, nil))

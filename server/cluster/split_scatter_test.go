@@ -186,7 +186,7 @@ func TestSchedulingCacheResetRetainsNewerRequest(t *testing.T) {
 	cluster.ResetRegionCache()
 	cluster.UnsetServiceIndependent(constant.SchedulingServiceName)
 	re.NoError(cluster.resetSchedulingCache(t.Context()))
-	re.False(cluster.IsSchedulingCacheResetPending())
+	re.True(cluster.IsSchedulingCacheResetPending())
 	re.Equal(2, forwarded)
 	cluster.SetServiceIndependent(constant.SchedulingServiceName)
 	re.True(cluster.IsSchedulingCacheResetPending(), "switching back must retain the pending remote invalidation")
@@ -199,7 +199,7 @@ func TestSchedulingCacheResetRetainsNewerRequest(t *testing.T) {
 	cluster.UnsetServiceIndependent(constant.SchedulingServiceName)
 	cluster.ResetRegionCache()
 	cluster.ResetRegionCache()
-	re.False(cluster.IsSchedulingCacheResetPending())
+	re.True(cluster.IsSchedulingCacheResetPending())
 	re.NoError(cluster.resetSchedulingCache(t.Context()))
 	re.Equal(3, forwarded, "fallback must not request remote cache invalidation")
 	cluster.SetServiceIndependent(constant.SchedulingServiceName)
@@ -207,6 +207,13 @@ func TestSchedulingCacheResetRetainsNewerRequest(t *testing.T) {
 	re.NoError(cluster.resetSchedulingCache(t.Context()))
 	re.False(cluster.IsSchedulingCacheResetPending())
 	re.Equal(4, forwarded, "one remote reset can acknowledge both fallback resets")
+	re.NoError(failpoint.EnableCall("github.com/tikv/pd/pkg/core/afterResetRegionRoot", func() {
+		re.True(cluster.IsSchedulingCacheResetPending(), "responses must be fenced while the cache is being cleared")
+	}))
+	t.Cleanup(func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/core/afterResetRegionRoot"))
+	})
+	cluster.ResetRegionCache()
 }
 
 func TestRegionCacheRebuildDoesNotResetIndependentScheduling(t *testing.T) {

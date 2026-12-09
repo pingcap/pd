@@ -2509,6 +2509,8 @@ func (s *Server) DeleteRegionCacheInSchedulingServer(ctx context.Context, id ...
 	var idStr string
 	if len(id) > 0 {
 		idStr = strconv.FormatUint(id[0], 10)
+		// Single-Region deletion retains its original HTTP request lifetime.
+		ctx = context.Background()
 	}
 	url := fmt.Sprintf("%s/scheduling/api/v1/admin/cache/regions/%s", addr, idStr)
 	resp, err := apiutil.DoDeleteWithContext(ctx, s.GetHTTPClient(), url)
