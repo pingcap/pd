@@ -18,15 +18,226 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
+	"github.com/pingcap/kvproto/pkg/pdpb"
+
+	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/errs"
 	sche "github.com/tikv/pd/pkg/schedule/core"
+	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/utils/keyutil"
 )
+
+type evictionRegionSampler struct {
+	sche.SchedulerCluster
+	regions []*core.RegionInfo
+	calls   int
+}
+
+func (c *evictionRegionSampler) RandLeaderRegions(uint64, []keyutil.KeyRange) []*core.RegionInfo {
+	region := c.regions[min(c.calls, len(c.regions)-1)]
+	c.calls++
+	return []*core.RegionInfo{region}
+}
+
+func TestAutomaticEvictionRetriesEmptySample(t *testing.T) {
+	for _, typ := range []types.CheckerSchedulerType{
+		types.EvictSlowStoreScheduler, types.EvictStoppingStoreScheduler, types.EvictSlowTrendScheduler,
+	} {
+		t.Run(typ.String(), func(t *testing.T) {
+			re := require.New(t)
+			clean, _, cluster, oc := prepareSchedulersTest()
+			defer clean()
+			cluster.SetLeaderScheduleLimit(10)
+			for id := uint64(1); id <= 4; id++ {
+				cluster.AddLeaderStore(id, 0)
+			}
+			cluster.PutStore(cluster.GetStore(1).Clone(func(s *core.StoreInfo) {
+				s.GetStoreStats().SlowScore = 100
+				s.GetStoreStats().IsStopping = true
+			}))
+			re.NoError(cluster.PauseLeaderTransfer(2, constant.In))
+			re.NoError(cluster.PauseLeaderTransfer(3, constant.In))
+			blocked := cluster.AddLeaderRegion(1, 1, 2, 3)
+			movable := cluster.AddLeaderRegion(2, 1, 2, 4)
+			sampler := &evictionRegionSampler{SchedulerCluster: cluster, regions: []*core.RegionInfo{blocked, movable, blocked}}
+			s, err := CreateScheduler(typ, oc, storage.NewStorageWithMemoryBackend(), ConfigSliceDecoder(typ, nil))
+			re.NoError(err)
+			if trend, ok := s.(*evictSlowTrendScheduler); ok {
+				re.NoError(trend.prepareEvictLeader(cluster, 1))
+			}
+			controller := NewScheduleController(t.Context(), sampler, oc, s)
+			defer controller.Stop()
+			ops := controller.Schedule(false)
+			re.Len(ops, 1)
+			re.Equal(movable.GetID(), ops[0].RegionID())
+			re.Equal(3, sampler.calls)
+			re.Empty(controller.Schedule(false))
+			re.Equal(3+maxScheduleRetries, sampler.calls)
+		})
+	}
+}
+
+func TestAutomaticEvictionLeaderLimit(t *testing.T) {
+	for _, typ := range []types.CheckerSchedulerType{
+		types.EvictSlowStoreScheduler, types.EvictStoppingStoreScheduler, types.EvictSlowTrendScheduler,
+	} {
+		t.Run(typ.String(), func(t *testing.T) {
+			for _, tc := range []struct {
+				name  string
+				limit int
+			}{
+				{name: "zero", limit: 0},
+				{name: "saturated", limit: 1},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						checkAutomaticEvictionLeaderLimit(t, typ, tc.limit)
+					})
+				})
+			}
+		})
+	}
+}
+
+func checkAutomaticEvictionLeaderLimit(t *testing.T, typ types.CheckerSchedulerType, limit int) {
+	t.Helper()
+	re := require.New(t)
+	clean, _, cluster, oc := prepareSchedulersTest(true)
+	defer clean()
+	ctx, cancel := context.WithCancel(t.Context())
+	store := storage.NewStorageWithMemoryBackend()
+	c := NewController(ctx, cluster, store, oc)
+	defer func() {
+		cancel()
+		c.Wait()
+	}()
+	scheduler, err := CreateScheduler(typ, oc, store, ConfigSliceDecoder(typ, nil))
+	re.NoError(err)
+
+	var isEvicted func(*core.StoreInfo) bool
+	switch s := scheduler.(type) {
+	case *evictSlowStoreScheduler:
+		s.conf.RecoverySec = 1
+		isEvicted = (*core.StoreInfo).EvictedAsSlowStore
+	case *evictStoppingStoreScheduler:
+		isEvicted = (*core.StoreInfo).EvictedAsStoppingStore
+	case *evictSlowTrendScheduler:
+		s.conf.RecoverySec = 1
+		isEvicted = (*core.StoreInfo).IsEvictedAsSlowTrend
+	}
+
+	for id := uint64(1); id <= 3; id++ {
+		cluster.AddLeaderStore(id, 0)
+		cluster.PutStore(cluster.GetStore(id).Clone(func(s *core.StoreInfo) {
+			s.GetStoreStats().SlowTrend = &pdpb.SlowTrend{CauseValue: 5, ResultRate: -1}
+		}, core.SetLastHeartbeatTS(time.Now())))
+	}
+	cluster.AddLeaderRegion(1, 1, 2, 3)
+	cluster.SetLeaderScheduleLimit(limit)
+	setSlow := func(slow bool) {
+		cluster.PutStore(cluster.GetStore(1).Clone(func(s *core.StoreInfo) {
+			stats := s.GetStoreStats()
+			switch typ {
+			case types.EvictSlowStoreScheduler:
+				stats.SlowScore = 1
+				if slow {
+					stats.SlowScore = 100
+				}
+			case types.EvictStoppingStoreScheduler:
+				stats.IsStopping = slow
+			case types.EvictSlowTrendScheduler:
+				stats.SlowTrend = &pdpb.SlowTrend{CauseValue: 5}
+				if slow {
+					stats.SlowTrend = &pdpb.SlowTrend{CauseValue: 50, CauseRate: 1, ResultRate: -1}
+				}
+			}
+		}))
+	}
+
+	setSlow(true)
+	re.NoError(c.AddScheduler(scheduler))
+	synctest.Wait()
+	base := BaseScheduler{}
+	interval := MinScheduleInterval
+	if typ == types.EvictSlowTrendScheduler {
+		synctest.Sleep(interval)
+		re.False(isEvicted(cluster.GetStore(1)))
+		re.Nil(oc.GetOperator(1))
+		// Confirm the candidate only after fresh heartbeats from the other stores.
+		for _, id := range []uint64{2, 3} {
+			cluster.PutStore(cluster.GetStore(id).Clone(core.SetLastHeartbeatTS(time.Now())))
+		}
+		interval = base.GetNextInterval(interval)
+	}
+
+	before := autoEvictionLeaderLimitCount(t, typ)
+	synctest.Sleep(interval)
+	re.True(isEvicted(cluster.GetStore(1)))
+	if limit == 0 {
+		re.Nil(oc.GetOperator(1), "the first eviction must respect the leader limit")
+		re.Equal(before+1, autoEvictionLeaderLimitCount(t, typ))
+		interval = base.GetNextInterval(interval)
+	} else {
+		op := oc.GetOperator(1)
+		re.NotNil(op, "the controller should promote the eviction operator")
+		re.Equal(scheduler.GetName(), op.Desc())
+		re.Equal(constant.Urgent, op.GetPriorityLevel())
+		re.Equal(before, autoEvictionLeaderLimitCount(t, typ))
+		interval = MinScheduleInterval
+	}
+
+	re.Equal(uint64(limit), oc.OperatorCount(operator.OpLeader))
+	before = autoEvictionLeaderLimitCount(t, typ)
+	synctest.Sleep(interval)
+	re.Equal(before+1, autoEvictionLeaderLimitCount(t, typ), "count the quota once per tick")
+	if typ == types.EvictSlowTrendScheduler {
+		synctest.Sleep(MinScheduleInterval)
+		re.Equal(before+1, autoEvictionLeaderLimitCount(t, typ), "an active eviction should back off")
+		synctest.Sleep(base.GetNextInterval(interval) - MinScheduleInterval)
+		re.Equal(before+2, autoEvictionLeaderLimitCount(t, typ), "eviction should be retried at the next tick")
+	}
+
+	setSlow(false)
+	synctest.Sleep(time.Second + MaxScheduleInterval)
+	re.False(isEvicted(cluster.GetStore(1)), "recovery must finish while the leader quota is full")
+	re.Equal(uint64(limit), oc.OperatorCount(operator.OpLeader))
+	re.Empty(oc.GetWaitingOperators())
+}
+
+func autoEvictionLeaderLimitCount(t *testing.T, typ types.CheckerSchedulerType) float64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() != "pd_schedule_operator_limit" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			var kind, name string
+			for _, label := range metric.GetLabel() {
+				switch label.GetName() {
+				case "type":
+					name = label.GetValue()
+				case "name":
+					kind = label.GetValue()
+				}
+			}
+			if name == typ.String() && kind == operator.OpLeader.String() {
+				return metric.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
 
 type shutdownTestScheduler struct {
 	Scheduler

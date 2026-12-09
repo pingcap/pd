@@ -1134,6 +1134,84 @@ func TestRecoveryTime(t *testing.T) {
 	})
 }
 
+func TestEvictSlowStoreHotLeaderLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		clean, _, tc, oc := prepareSchedulersTest(true)
+		defer clean()
+		ctx, cancel := context.WithCancel(t.Context())
+		storage := storage.NewStorageWithMemoryBackend()
+		controller := NewController(ctx, tc, storage, oc)
+		defer func() {
+			cancel()
+			controller.Wait()
+		}()
+
+		tc.AddLabelsStore(1, 0, map[string]string{"zone": "z1"})
+		tc.AddLabelsStore(2, 0, map[string]string{"zone": "z1"})
+		tc.AddLabelsStore(3, 0, map[string]string{"zone": "z1"})
+		tc.AddLabelsStore(4, 0, map[string]string{"zone": "z2"})
+		tc.AddLabelsStore(5, 0, map[string]string{"zone": "z3"})
+		tc.AddLeaderRegion(1, 1, 4, 5)
+		for _, id := range []uint64{1, 2, 3} {
+			setStoreSlowScore(tc, id, 100)
+		}
+		tc.SetLeaderScheduleLimit(1)
+
+		typ := types.EvictSlowStoreScheduler
+		scheduler, err := CreateScheduler(typ, oc, storage, ConfigSliceDecoder(typ, nil))
+		re.NoError(err)
+		enableGroupEviction(re, tc, scheduler, "zone", "zone")
+		conf := scheduler.(*evictSlowStoreScheduler).conf
+		conf.RecoverySec = 1
+		conf.EnableNetworkSlowStore = true
+		// Restore a network eviction on the store that will also be marked for disk slowness.
+		conf.PausedNetworkSlowStores = []uint64{1}
+		conf.EvictedNetworkSlowStores = []uint64{1}
+
+		re.NoError(controller.AddScheduler(scheduler))
+		synctest.Wait()
+		synctest.Sleep(MinScheduleInterval)
+		re.ElementsMatch([]uint64{1, 2, 3}, conf.evictedStores())
+		re.Equal([]uint64{1}, conf.getEvictNetworkSlowStores())
+		re.False(tc.GetStore(1).AllowLeaderTransferIn())
+		op := oc.GetOperator(1)
+		re.NotNil(op)
+		re.Equal(scheduler.GetName(), op.Desc())
+
+		tc.SetLeaderScheduleLimit(0)
+		re.True(oc.RemoveOperator(op))
+		tc.DeleteStore(tc.GetStore(2))
+		tc.PutStore(tc.GetStore(3).Clone(core.SetStoreState(metapb.StoreState_Tombstone)))
+		synctest.Sleep(MinScheduleInterval)
+		re.Empty(oc.GetOperatorsOfKind(operator.OpLeader))
+		re.ElementsMatch([]uint64{1}, conf.evictedStores())
+		re.False(tc.GetStore(3).EvictedAsSlowStore())
+		re.True(tc.GetStore(1).EvictedAsSlowStore())
+
+		synctest.Sleep(time.Second + MaxScheduleInterval)
+		re.Empty(conf.getPausedNetworkSlowStores())
+		re.Empty(conf.getEvictNetworkSlowStores())
+		re.True(tc.GetStore(1).AllowLeaderTransferIn())
+		re.True(tc.GetStore(1).EvictedAsSlowStore(), "the disk mark must survive network recovery")
+
+		setStoreSlowScore(tc, 1, 1)
+		synctest.Sleep(500 * time.Millisecond)
+		re.True(tc.GetStore(1).EvictedAsSlowStore(), "the disk recovery window must elapse")
+		synctest.Sleep(time.Second + MaxScheduleInterval)
+		re.False(tc.GetStore(1).EvictedAsSlowStore())
+		re.Empty(conf.evictedStores())
+		re.Empty(oc.GetOperatorsOfKind(operator.OpLeader))
+		re.Empty(oc.GetWaitingOperators())
+
+		var persisted evictSlowStoreSchedulerConfig
+		re.NoError(conf.load(&persisted))
+		re.Empty(persisted.evictedStores())
+		re.Empty(persisted.getPausedNetworkSlowStores())
+		re.Empty(persisted.getEvictNetworkSlowStores())
+	})
+}
+
 // buryAfterGetStoresCluster wraps a sche.SchedulerCluster and buries the
 // target store as a side effect of the first GetStores() call, but still
 // returns the pre-bury snapshot from that call -- modeling

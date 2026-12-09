@@ -684,6 +684,11 @@ retry:
 			s.diagnosticRecorder.SetResultFromPlans(ops, plans)
 		}
 		if len(ops) == 0 {
+			switch s.GetType() {
+			case types.EvictSlowStoreScheduler, types.EvictStoppingStoreScheduler, types.EvictSlowTrendScheduler:
+				// These schedulers already processed their store state, even if the leader limit blocked operators.
+				break retry
+			}
 			continue
 		}
 

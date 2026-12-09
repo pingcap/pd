@@ -302,7 +302,7 @@ func (*hotScheduler) GetMinInterval() time.Duration {
 
 // GetNextInterval implements the Scheduler interface.
 func (*hotScheduler) GetNextInterval(interval time.Duration) time.Duration {
-	return intervalGrow(interval, maxHotScheduleInterval, exponentialGrowth)
+	return intervalGrow(interval, maxHotScheduleInterval)
 }
 
 // IsScheduleAllowed implements the Scheduler interface.

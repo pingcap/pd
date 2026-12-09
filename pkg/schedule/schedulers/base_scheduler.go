@@ -20,9 +20,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/pingcap/log"
-
-	"github.com/tikv/pd/pkg/errs"
 	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/types"
@@ -38,27 +35,9 @@ const (
 	ScheduleIntervalFactor = 1.3
 )
 
-type intervalGrowthType int
-
-const (
-	exponentialGrowth intervalGrowthType = iota
-	linearGrowth
-	zeroGrowth
-)
-
-// intervalGrow calculates the next interval of balance.
-func intervalGrow(x time.Duration, maxInterval time.Duration, typ intervalGrowthType) time.Duration {
-	switch typ {
-	case exponentialGrowth:
-		return typeutil.MinDuration(time.Duration(float64(x)*ScheduleIntervalFactor), maxInterval)
-	case linearGrowth:
-		return typeutil.MinDuration(x+MinSlowScheduleInterval, maxInterval)
-	case zeroGrowth:
-		return x
-	default:
-		log.Fatal("type error", errs.ZapError(errs.ErrInternalGrowth))
-	}
-	return 0
+// intervalGrow increases the interval up to the scheduler's maximum.
+func intervalGrow(interval, maxInterval time.Duration) time.Duration {
+	return typeutil.MinDuration(time.Duration(float64(interval)*ScheduleIntervalFactor), maxInterval)
 }
 
 // BaseScheduler is a basic scheduler for all other complex scheduler
@@ -100,7 +79,7 @@ func (*BaseScheduler) ReloadConfig() error { return nil }
 
 // GetNextInterval return the next interval for the scheduler
 func (*BaseScheduler) GetNextInterval(interval time.Duration) time.Duration {
-	return intervalGrow(interval, MaxScheduleInterval, exponentialGrowth)
+	return intervalGrow(interval, MaxScheduleInterval)
 }
 
 // PrepareConfig does some prepare work about config.
