@@ -18,6 +18,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,11 +28,16 @@ import (
 
 	"github.com/stretchr/testify/suite"
 
+	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/metapb"
 
+	"github.com/tikv/pd/pkg/codec"
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/tests"
 )
@@ -207,6 +214,117 @@ func (suite *operatorTestSuite) checkMergeRegionOperator(cluster *tests.TestClus
 	err = testutil.CheckPostJSON(tests.TestDialClient, fmt.Sprintf("%s/operators", urlPrefix), []byte(`{"name":"merge-region", "source_region_id": 30, "target_region_id": 10}`),
 		testutil.StatusNotOK(re), testutil.StringContain(re, "not adjacent"))
 	re.NoError(err)
+}
+
+func (suite *operatorTestSuite) TestAdminMergeKeyspaceBoundaries() {
+	suite.env.RunTest(func(cluster *tests.TestCluster) {
+		re := suite.Require()
+		ctx := suite.T().Context()
+		leader := cluster.GetLeaderServer()
+		client := leader.GetServer().GetClient()
+		var finder keyspace.BoundaryFinder = leader.GetRaftCluster()
+		if scheduling := cluster.GetSchedulingPrimaryServer(); scheduling != nil {
+			finder = scheduling.GetCluster()
+		}
+
+		const (
+			knownID   uint32 = 7001
+			unknownID uint32 = 7005
+			insideID  uint32 = 7010
+		)
+		putMeta := func(id uint32, boundType string) {
+			meta := &keyspacepb.KeyspaceMeta{
+				Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id},
+				Name:     fmt.Sprintf("merge-boundary-%d", id),
+				Config:   map[string]string{keyspace.RegionBoundType: boundType},
+			}
+			value, err := meta.Marshal()
+			re.NoError(err)
+			_, err = client.Put(ctx, keypath.KeyspaceMetaPath(id), string(value))
+			re.NoError(err)
+		}
+		// Use metadata only, so a compatibility label cannot mask a missing guard.
+		putMeta(knownID, "txn")
+		putMeta(insideID, "txn")
+		_, err := client.Put(ctx, keypath.KeyspaceMetaPath(unknownID), "\xff")
+		re.NoError(err)
+		defer func() {
+			for _, id := range []uint32{knownID, unknownID, insideID} {
+				_, err := client.Delete(ctx, keypath.KeyspaceMetaPath(id))
+				re.NoError(err)
+			}
+		}()
+		ids := &keyspace.IDRange{Start: knownID, End: insideID}
+		testutil.Eventually(re, func() bool {
+			_, txnIDs, ready := finder.GetKeyspaceBoundaryIDs(nil, ids, 3, true)
+			return ready && slices.Equal(txnIDs, []uint32{insideID, unknownID, knownID})
+		})
+
+		fence := func(id uint32) []byte { return keyspace.MakeRegionBound(id).TxnLeftBound }
+		addRegion := func(id uint64, start, end []byte) {
+			tests.MustPutRegion(re, cluster, id, 1, start, end,
+				core.SetPeers([]*metapb.Peer{
+					{Id: id, StoreId: 1}, {Id: id + 1000, StoreId: 2}, {Id: id + 2000, StoreId: 3},
+				}))
+		}
+		// Each side of the rejected merges contains a complete keyspace, so
+		// NextGen's structural rule alone would allow both of these merges.
+		addRegion(100, fence(knownID), fence(knownID+1))
+		addRegion(101, fence(knownID+1), fence(knownID+2))
+		addRegion(102, fence(unknownID-1), fence(unknownID))
+		addRegion(103, fence(unknownID), fence(unknownID+1))
+		inside := codec.EncodeBytes(append(codec.MakeKeyspacePrefix(codec.TxnKeyspaceModePrefix, insideID), 'm'))
+		addRegion(104, fence(insideID), inside)
+		addRegion(105, inside, fence(insideID+1))
+
+		url := fmt.Sprintf("%s/pd/api/v1/operators", leader.GetAddr())
+		mergeBody := func(source, target uint64) []byte {
+			return fmt.Appendf(nil, `{"name":"merge-region","source_region_id":%d,"target_region_id":%d}`, source, target)
+		}
+		checkMergeError := func(source, target uint64, message string) {
+			suite.T().Helper()
+			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, mergeBody(source, target),
+				testutil.Status(re, http.StatusInternalServerError),
+				testutil.StringContain(re, "[PD:schedule:ErrMergeOperator]"),
+				testutil.StringContain(re, message)))
+		}
+		for _, pair := range [][2]uint64{{100, 101}, {101, 100}, {102, 103}} {
+			checkMergeError(pair[0], pair[1], "keyspace boundaries do not permit the merge")
+		}
+
+		invalidKey := keypath.KeyspaceMetaPrefix() + "invalid-id"
+		defer func() {
+			_, err := client.Delete(ctx, invalidKey)
+			re.NoError(err)
+		}()
+		func() {
+			const failSnapshot = "github.com/tikv/pd/pkg/keyspace/failBoundarySnapshotLoad"
+			re.NoError(failpoint.Enable(failSnapshot, "return(true)"))
+			defer func() { re.NoError(failpoint.Disable(failSnapshot)) }()
+
+			// Trigger a reload and keep its snapshot unavailable. Leave the
+			// noncanonical key in etcd to check that it does not block recovery.
+			_, err := client.Put(ctx, invalidKey, "\xff")
+			re.NoError(err)
+			testutil.Eventually(re, func() bool {
+				_, _, ready := finder.GetKeyspaceBoundaryIDs(nil, ids, 3, true)
+				return !ready
+			})
+			checkMergeError(100, 101, "keyspace boundary metadata is unavailable, retry later")
+			re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, mergeBody(104, 105), testutil.StatusOK(re)))
+			re.NoError(testutil.CheckDelete(tests.TestDialClient, url+"/104", testutil.StatusOK(re)))
+		}()
+
+		// Repairing the metadata as raw keeps its guard in raw mode only.
+		putMeta(unknownID, "raw")
+		testutil.Eventually(re, func() bool {
+			rawIDs, txnIDs, ready := finder.GetKeyspaceBoundaryIDs(ids, ids, 3, true)
+			return ready && slices.Equal(rawIDs, []uint32{unknownID}) &&
+				slices.Equal(txnIDs, []uint32{insideID, knownID})
+		})
+		re.NoError(testutil.CheckPostJSON(tests.TestDialClient, url, mergeBody(102, 103), testutil.StatusOK(re)))
+		re.NoError(testutil.CheckDelete(tests.TestDialClient, url+"/102", testutil.StatusOK(re)))
+	})
 }
 
 func (suite *operatorTestSuite) TestTransferRegionWithPlacementRule() {

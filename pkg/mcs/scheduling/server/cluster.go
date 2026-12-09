@@ -42,7 +42,6 @@ import (
 	"github.com/tikv/pd/pkg/keyspace"
 	mcsaffinity "github.com/tikv/pd/pkg/mcs/scheduling/server/affinity"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/config"
-	"github.com/tikv/pd/pkg/mcs/scheduling/server/keyspace_meta"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/meta"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/rule"
 	"github.com/tikv/pd/pkg/ratelimit"
@@ -92,7 +91,7 @@ type Cluster struct {
 	configWatcher     *config.Watcher
 	ruleWatcher       *rule.Watcher
 	affinityWatcher   *mcsaffinity.Watcher
-	keyspaceWatcher   *keyspace_meta.Watcher
+	keyspaceWatcher   *keyspace.BoundaryWatcher
 	keyspaceCache     keyspace.BoundaryCache
 	coordinator       *schedule.Coordinator
 	checkMembershipCh chan struct{}
@@ -256,8 +255,8 @@ func (c *Cluster) GetKeyspaceBoundaryCache() *keyspace.BoundaryCache {
 }
 
 // GetKeyspaceBoundaryIDs looks up both boundary modes for standalone scheduling.
-func (c *Cluster) GetKeyspaceBoundaryIDs(raw, txn *keyspace.IDRange, limit int) (rawIDs, txnIDs []uint32, ready bool) {
-	return c.keyspaceCache.Lookup(raw, txn, limit, c.persistConfig.GetKeyspaceFallbackKeyType())
+func (c *Cluster) GetKeyspaceBoundaryIDs(raw, txn *keyspace.IDRange, limit int, includeUnknown bool) (rawIDs, txnIDs []uint32, ready bool) {
+	return c.keyspaceCache.Lookup(raw, txn, limit, c.persistConfig.GetKeyspaceFallbackKeyType(), includeUnknown)
 }
 
 // GetRegionSplitter returns the region splitter.
@@ -345,7 +344,7 @@ func (c *Cluster) SetRuntimeResources(
 	configWatcher *config.Watcher,
 	ruleWatcher *rule.Watcher,
 	affinityWatcher *mcsaffinity.Watcher,
-	keyspaceWatcher *keyspace_meta.Watcher,
+	keyspaceWatcher *keyspace.BoundaryWatcher,
 ) {
 	c.runtimeMu.Lock()
 	defer c.runtimeMu.Unlock()

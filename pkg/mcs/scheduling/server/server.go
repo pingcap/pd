@@ -46,10 +46,10 @@ import (
 	"github.com/tikv/pd/pkg/cgroup"
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/mcs/discovery"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/affinity"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/config"
-	"github.com/tikv/pd/pkg/mcs/scheduling/server/keyspace_meta"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/meta"
 	"github.com/tikv/pd/pkg/mcs/scheduling/server/rule"
 	"github.com/tikv/pd/pkg/mcs/server"
@@ -524,7 +524,7 @@ func (s *Server) startCluster(ctx context.Context) error {
 		metaWatcher     *meta.Watcher
 		ruleWatcher     *rule.Watcher
 		affinityWatcher *affinity.Watcher
-		keyspaceWatcher *keyspace_meta.Watcher
+		keyspaceWatcher *keyspace.BoundaryWatcher
 		cluster         *Cluster
 		err             error
 	)
@@ -590,9 +590,9 @@ func (s *Server) startCluster(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	keyspaceWatcher, err = keyspace_meta.NewWatcher(ctx, s.GetClient(),
-		cluster.GetCoordinator().GetCheckerController(), cluster.GetKeyspaceBoundaryCache())
-	if err != nil {
+	keyspaceWatcher = keyspace.StartBoundaryWatcher(ctx, s.GetClient(), "scheduling-keyspace-meta-watcher",
+		cluster.GetKeyspaceBoundaryCache(), cluster.GetCoordinator().GetCheckerController().AddSuspectKeyRange, false /* retryInitialLoad */)
+	if err = keyspaceWatcher.WaitLoad(); err != nil {
 		return err
 	}
 

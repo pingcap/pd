@@ -193,13 +193,13 @@ func (suite *metaTestSuite) TestMetadataBoundaryScheduling() {
 	defer tc.Destroy()
 	cluster := tc.WaitForPrimaryServing(re).GetCluster()
 	controller := cluster.GetCoordinator().GetCheckerController()
-	rawZero, _, ready := cluster.GetKeyspaceBoundaryIDs(&keyspace.IDRange{}, nil, 1)
+	rawZero, _, ready := cluster.GetKeyspaceBoundaryIDs(&keyspace.IDRange{}, nil, 1, false)
 	re.True(ready)
 	re.Equal([]uint32{0}, rawZero)
 	ids := &keyspace.IDRange{Start: rawID, End: legacyID}
 	checkModes := func(raw, txn []uint32) {
 		testutil.Eventually(re, func() bool {
-			gotRaw, gotTxn, ready := cluster.GetKeyspaceBoundaryIDs(ids, ids, 10)
+			gotRaw, gotTxn, ready := cluster.GetKeyspaceBoundaryIDs(ids, ids, 10, false)
 			return ready && slices.Equal(raw, gotRaw) && slices.Equal(txn, gotTxn)
 		})
 	}
@@ -290,22 +290,36 @@ func (suite *metaTestSuite) TestMetadataBoundaryScheduling() {
 	}))
 	checkModes(nil, []uint32{legacyID})
 
-	// A malformed live event keeps scheduling from consuming a partial
-	// snapshot. Repairing it allows the rate-limited reload to recover.
-	corrupt := keypath.KeyspaceMetaPath(legacyID + 1)
+	// A malformed live value blocks merges only across that ID's potential
+	// boundaries. The other change in the same etcd batch is still applied.
+	const corruptID = legacyID + 1
+	corrupt := keypath.KeyspaceMetaPath(corruptID)
+	unknown := &keyspace.IDRange{Start: corruptID, End: corruptID}
 	_, err = client.Txn(suite.ctx).Then(
 		clientv3.OpPut(corrupt, "\xff"),
 		clientv3.OpDelete(keypath.KeyspaceMetaPath(legacyID)),
 	).Commit()
 	re.NoError(err)
 	testutil.Eventually(re, func() bool {
-		_, _, ready := cluster.GetKeyspaceBoundaryIDs(ids, ids, 10)
-		return !ready
+		rawIDs, txnIDs, ready := cluster.GetKeyspaceBoundaryIDs(unknown, unknown, 1, true)
+		return ready && slices.Equal(rawIDs, []uint32{corruptID}) && slices.Equal(txnIDs, []uint32{corruptID})
 	})
+	rawIDs, txnIDs, ready := cluster.GetKeyspaceBoundaryIDs(unknown, unknown, 1, false)
+	re.True(ready)
+	re.Empty(rawIDs)
+	re.Empty(txnIDs)
+	checkModes(nil, nil)
 	checkMerges(0)
+	other := keyspace.MakeRegionBound(corruptID + 2)
+	next := keyspace.MakeRegionBound(corruptID + 3)
+	re.True(checker.AllowMerge(cluster,
+		region(3, other.RawLeftBound, other.RawRightBound), region(4, next.RawLeftBound, next.RawRightBound)))
 	_, err = client.Delete(suite.ctx, corrupt)
 	re.NoError(err)
-	checkModes(nil, nil)
+	testutil.Eventually(re, func() bool {
+		rawIDs, txnIDs, ready := cluster.GetKeyspaceBoundaryIDs(unknown, unknown, 1, true)
+		return ready && len(rawIDs) == 0 && len(txnIDs) == 0
+	})
 	checkMerges(2)
 
 	// Reuse the regions, now with each covering exactly one adjacent keyspace.

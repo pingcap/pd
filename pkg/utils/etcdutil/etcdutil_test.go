@@ -584,6 +584,47 @@ func (suite *loopWatcherTestSuite) TestLoadNoExistedKey() {
 	re.Empty(cache)
 }
 
+func (suite *loopWatcherTestSuite) TestWatcherRetriesFailedInitialSnapshot() {
+	re := suite.Require()
+	ctx, cancel := context.WithTimeout(suite.T().Context(), 10*time.Second)
+	defer cancel()
+	const key = "TestWatcherRetriesFailedInitialSnapshot"
+	suite.put(re, key, "invalid")
+
+	loadError := errors.New("invalid snapshot value")
+	var failures atomic.Int32
+	watcher := NewLoopWatcher(ctx, &suite.wg, suite.client, "test", key,
+		func([]*clientv3.Event) error { return nil },
+		func(kv *mvccpb.KeyValue) error {
+			if string(kv.Value) == "invalid" {
+				return loadError
+			}
+			return nil
+		},
+		func(*mvccpb.KeyValue) error { return nil },
+		func([]*clientv3.Event) error { return nil },
+		false, /* withPrefix */
+	)
+	watcher.SetLoadRetryTimes(1)
+	watcher.SetRetryInitialLoad()
+	watcher.SetSnapshotCallbacks(nil, func(complete bool) {
+		if !complete {
+			failures.Add(1)
+		}
+	})
+	watcher.watchChangeRetryInterval = time.Millisecond
+	watcher.StartWatchLoop()
+
+	testutil.Eventually(re, func() bool { return failures.Load() >= 2 })
+	suite.put(re, key, "valid")
+	select {
+	case err := <-watcher.isLoadedCh:
+		re.NoError(err)
+	case <-ctx.Done():
+		re.FailNow("initial snapshot did not recover")
+	}
+}
+
 func (suite *loopWatcherTestSuite) TestWatcherLoadInitializesEmptyReconciliationSnapshot() {
 	re := suite.Require()
 	watcher := NewLoopWatcher(

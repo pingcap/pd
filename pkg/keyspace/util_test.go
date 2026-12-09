@@ -284,7 +284,11 @@ func TestMetadataSplitBounds(t *testing.T) {
 		{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: constant.MaxValidKeyspaceID}, Config: map[string]string{RegionBoundType: "txn"}},
 	}
 	cache := &BoundaryCache{}
-	cache.Replace(metas)
+	records := make([]boundaryRecord, 0, len(metas))
+	for _, meta := range metas {
+		records = append(records, boundaryRecordFromMeta(meta))
+	}
+	require.True(t, cache.replace(t.Context(), records))
 	for _, tc := range []struct {
 		name       string
 		start, end []byte
@@ -301,17 +305,56 @@ func TestMetadataSplitBounds(t *testing.T) {
 		{"limit per mode", nil, nil, 1, [][]byte{raw(6), raw(7), txnMax.TxnLeftBound, txnMax.TxnRightBound}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			keys, ok := findMetadataSplitKeys(tc.start, tc.end, rawFallbackFinder{cache}, tc.limit)
+			keys, ok := findMetadataSplitKeys(tc.start, tc.end, rawFallbackFinder{cache}, tc.limit, false)
 			require.True(t, ok)
 			require.Equal(t, tc.want, keys)
 		})
 	}
 }
 
+func TestUnknownMetadataBoundaries(t *testing.T) {
+	cache := &BoundaryCache{}
+	require.True(t, cache.replace(t.Context(), []boundaryRecord{
+		{id: 4, mode: unknownRegionBound},
+		{id: 6, mode: txnRegionBound},
+	}))
+	finder := rawFallbackFinder{cache}
+	raw := func(id uint32) []byte { return MakeRegionBound(id).RawLeftBound }
+	txn := func(id uint32) []byte { return MakeRegionBound(id).TxnLeftBound }
+	checkMerge := func(start, end []byte, wantAllowed, wantReady bool) {
+		t.Helper()
+		allowed, ready := CanMergeAcrossMetadata(start, end, finder)
+		require.Equal(t, wantAllowed, allowed)
+		require.Equal(t, wantReady, ready)
+	}
+
+	keys, ready := MetadataSplitKeys(raw(3), txn(8), finder)
+	require.True(t, ready)
+	require.Equal(t, [][]byte{txn(6), txn(7)}, keys)
+	checkMerge(raw(3), raw(5), false, true)
+	checkMerge(txn(3), txn(5), false, true)
+	checkMerge(txn(4), txn(5), true, true)
+	checkMerge(raw(6), raw(8), true, true)
+
+	cache.apply([]boundaryRecord{{id: 4, mode: txnRegionBound}})
+	checkMerge(raw(3), raw(5), true, true)
+	checkMerge(txn(3), txn(5), false, true)
+	keys, ready = MetadataSplitKeys(txn(3), txn(5), finder)
+	require.True(t, ready)
+	require.Equal(t, [][]byte{txn(4)}, keys)
+
+	cache.apply([]boundaryRecord{{id: 4, mode: unknownRegionBound}, {id: 4, deleted: true}})
+	checkMerge(txn(3), txn(5), true, true)
+
+	cache.invalidate()
+	checkMerge(txn(3), txn(5), false, false)
+	checkMerge(txn(4), txn(5), true, true)
+}
+
 type rawFallbackFinder struct{ cache *BoundaryCache }
 
-func (f rawFallbackFinder) GetKeyspaceBoundaryIDs(raw, txn *IDRange, limit int) (rawIDs, txnIDs []uint32, ready bool) {
-	return f.cache.Lookup(raw, txn, limit, coreconstant.Raw)
+func (f rawFallbackFinder) GetKeyspaceBoundaryIDs(raw, txn *IDRange, limit int, includeUnknown bool) (rawIDs, txnIDs []uint32, ready bool) {
+	return f.cache.Lookup(raw, txn, limit, coreconstant.Raw, includeUnknown)
 }
 
 func TestParseKeyspaceIDFromLabelRule(t *testing.T) {

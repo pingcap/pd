@@ -450,6 +450,8 @@ type LoopWatcher struct {
 
 	// loadRetryTimes is used to set the retry times for loading data from etcd.
 	loadRetryTimes int
+	// retryInitialLoad keeps retrying the first snapshot for asynchronous consumers.
+	retryInitialLoad bool
 	// loadBatchSize is used to set the batch size for loading data from etcd.
 	loadBatchSize int64
 	// consistentLoad pins paginated full loads to one etcd revision.
@@ -553,6 +555,14 @@ func (lw *LoopWatcher) StartWatchLoop() {
 }
 
 func (lw *LoopWatcher) initFromEtcd(ctx context.Context) int64 {
+	if lw.retryInitialLoad {
+		revision, loaded := lw.reloadWithRetry(ctx, lw.load)
+		if loaded && lw.initialLoadSuccessFn != nil {
+			lw.initialLoadSuccessFn()
+		}
+		lw.isLoadedCh <- ctx.Err()
+		return revision
+	}
 	var (
 		watchStartRevision int64
 		err                error
@@ -1089,6 +1099,13 @@ func (lw *LoopWatcher) WaitLoad() error {
 // SetLoadRetryTimes sets the retry times when loading data from etcd.
 func (lw *LoopWatcher) SetLoadRetryTimes(times int) {
 	lw.loadRetryTimes = times
+}
+
+// SetRetryInitialLoad retries the normal full load with backoff until it
+// succeeds or the watcher stops. Call it before StartWatchLoop for consumers
+// that can run before the initial snapshot is available.
+func (lw *LoopWatcher) SetRetryInitialLoad() {
+	lw.retryInitialLoad = true
 }
 
 // SetLoadBatchSize sets the batch size when loading data from etcd.
