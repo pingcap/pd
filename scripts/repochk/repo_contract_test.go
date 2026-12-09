@@ -187,6 +187,9 @@ func checkFailpointResidue(t *testing.T, root *os.Root, paths []string) {
 			if active && !tracked {
 				if name == "binding"+binding+".go" {
 					entries, err := fs.ReadDir(root.FS(), filepath.Dir(path))
+					if errors.Is(err, fs.ErrNotExist) {
+						return
+					}
 					require.NoError(t, err)
 					for _, entry := range entries {
 						if strings.HasSuffix(entry.Name(), ".go"+stash) {
@@ -198,6 +201,13 @@ func checkFailpointResidue(t *testing.T, root *os.Root, paths []string) {
 						return
 					}
 				}
+			}
+			if !tracked {
+				_, err := root.Lstat(path)
+				if errors.Is(err, fs.ErrNotExist) {
+					return
+				}
+				require.NoError(t, err)
 			}
 			t.Errorf("%s is a failpoint-ctl artifact", path)
 			return
@@ -215,6 +225,9 @@ func checkFailpointResidue(t *testing.T, root *os.Root, paths []string) {
 			require.ErrorIs(t, err, fs.ErrNotExist)
 		}
 		data, err := root.ReadFile(path)
+		if !tracked && errors.Is(err, fs.ErrNotExist) {
+			return
+		}
 		require.NoError(t, err)
 		checkFailpointSource(t, path, data)
 	}
@@ -225,6 +238,9 @@ func checkFailpointResidue(t *testing.T, root *os.Root, paths []string) {
 		check(path, true)
 	}
 	err := fs.WalkDir(root.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}

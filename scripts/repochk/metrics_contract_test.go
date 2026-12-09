@@ -16,6 +16,7 @@ package repochk
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -45,6 +46,9 @@ func TestPrometheusMetricsContract(t *testing.T) {
 	fset := token.NewFileSet()
 	dirs := make(map[string]struct{})
 	err = fs.WalkDir(root.FS(), ".", func(filePath string, entry fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -62,6 +66,9 @@ func TestPrometheusMetricsContract(t *testing.T) {
 			return nil
 		}
 		source, err := root.ReadFile(filePath)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -75,6 +82,9 @@ func TestPrometheusMetricsContract(t *testing.T) {
 
 	for dir := range dirs {
 		entries, err := fs.ReadDir(root.FS(), dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
 		require.NoError(t, err)
 		var files []*ast.File
 		for _, entry := range entries {
@@ -83,6 +93,9 @@ func TestPrometheusMetricsContract(t *testing.T) {
 			}
 			filePath := path.Join(dir, entry.Name())
 			source, err := root.ReadFile(filePath)
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
 			require.NoError(t, err)
 			file, err := parser.ParseFile(fset, filepath.Join(rootPath, filePath), source, 0)
 			require.NoError(t, err)

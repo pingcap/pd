@@ -24,6 +24,10 @@ cd -P .
 tmp_file=$(mktemp ./errors.toml.XXXXXX)
 trap 'rm -f "$tmp_file"' EXIT
 
+if [[ -f errors.toml ]]; then
+    cp errors.toml "$tmp_file"
+fi
+
 errdoc-gen --source . --module github.com/tikv/pd --output "$tmp_file" --ignore ./client/errs,./tools
 # Publish the updated file for inspection while keeping a mismatch fatal to make check.
 diff_status=0
