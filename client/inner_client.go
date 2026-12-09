@@ -154,7 +154,7 @@ func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 	c.Lock()
 	if c.serviceMode != newMode {
 		c.serviceMode = newMode
-		if c.option.UseTSOServerProxy && c.tsoClient != nil {
+		if c.tsoSvcDiscovery == nil && c.hasMatchingTSOClientLocked(newMode) {
 			c.tsoClient.ResetStreams()
 		}
 		log.Info("[pd] service mode changed", zap.String("new-mode", newMode.String()))
@@ -316,13 +316,13 @@ func (c *innerClient) cancelTokenConnection() {
 	c.tokenConnectionMu.Unlock()
 }
 
-func (c *innerClient) getTSOClient() *tso.Cli {
+func (c *innerClient) getTSOClient() (*tso.Cli, bool) {
 	c.RLock()
 	defer c.RUnlock()
 	if !c.hasMatchingTSOClientLocked(c.serviceMode) {
-		return nil
+		return nil, c.tsoClient != nil
 	}
-	return c.tsoClient
+	return c.tsoClient, false
 }
 
 func (c *innerClient) close() {
@@ -454,8 +454,16 @@ func (c *innerClient) dispatchTSORequestWithRetry(ctx context.Context) tso.TSFut
 		if i > 0 {
 			time.Sleep(dispatchRetryDelay)
 		}
+		if closeErr := c.ctx.Err(); closeErr != nil {
+			err = closeErr
+			break
+		}
 		// Get the tsoClient each time, as it may be initialized or switched during the process.
-		tsoClient := c.getTSOClient()
+		tsoClient, modeMismatch := c.getTSOClient()
+		if modeMismatch {
+			err = errs.ErrClientGetTSO.Wrap(errTSOClientModeMismatch).FastGenByArgs(errTSOClientModeMismatch)
+			break
+		}
 		if tsoClient == nil {
 			err = errs.ErrClientGetTSO.FastGenByArgs("tso client is nil or does not match the service mode")
 			continue

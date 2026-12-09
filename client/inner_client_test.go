@@ -28,6 +28,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
@@ -193,6 +194,7 @@ type apiModeMembersServer struct {
 	serviceMode       atomic.Int32
 	minTSUnavailable  atomic.Bool
 	logical           atomic.Int64
+	tsoStreams        atomic.Int64
 	proxiedTSOStarted atomic.Pointer[chan struct{}]
 }
 
@@ -221,6 +223,7 @@ func (s *apiModeMembersServer) GetMinTS(context.Context, *pdpb.GetMinTSRequest) 
 }
 
 func (s *apiModeMembersServer) Tso(stream pdpb.PD_TsoServer) error {
+	s.tsoStreams.Add(1)
 	physical := int64(100)
 	if pdpb.ServiceMode(s.serviceMode.Load()) == pdpb.ServiceMode_API_SVC_MODE {
 		physical = 99
@@ -313,7 +316,7 @@ func TestInitialTSODiscoveryRetriesWhileAPIServiceModePersists(t *testing.T) {
 func TestTSOProxyKeepsClientAcrossServiceModes(t *testing.T) {
 	cli, pdServer, _ := newServiceModeTestClient(t, pdpb.ServiceMode_API_SVC_MODE, "skipUpdateServiceMode", opt.WithTSOServerProxyOption(true))
 	inner := cli.(*client).inner
-	proxy := inner.getTSOClient()
+	proxy, _ := inner.getTSOClient()
 	require.NotNil(t, proxy)
 	physical, _, err := cli.GetMinTS(t.Context())
 	require.NoError(t, err)
@@ -336,7 +339,8 @@ func TestTSOProxyKeepsClientAcrossServiceModes(t *testing.T) {
 	pdServer.serviceMode.Store(int32(pdpb.ServiceMode_PD_SVC_MODE))
 	inner.setServiceMode(pdpb.ServiceMode_PD_SVC_MODE)
 	require.Nil(t, inner.getResourceManagerDiscovery())
-	require.Same(t, proxy, inner.getTSOClient())
+	current, _ := inner.getTSOClient()
+	require.Same(t, proxy, current)
 	physical, _, err = cli.GetTS(ctx)
 	require.NoError(t, err)
 	require.EqualValues(t, 100, physical)
@@ -347,9 +351,20 @@ func TestTSOProxyKeepsClientAcrossServiceModes(t *testing.T) {
 	pdServer.serviceMode.Store(int32(pdpb.ServiceMode_API_SVC_MODE))
 	inner.setServiceMode(pdpb.ServiceMode_API_SVC_MODE)
 	require.NotNil(t, inner.getResourceManagerDiscovery())
-	require.Same(t, proxy, inner.getTSOClient())
+	current, _ = inner.getTSOClient()
+	require.Same(t, proxy, current)
 	require.NoError(t, cli.UpdateOption(opt.EnableTSOFollowerProxy, true))
 	require.NoError(t, cli.UpdateOption(opt.EnableTSOFollowerProxy, false))
+}
+
+type tsoRetryWaitContext struct {
+	context.Context
+	onWait func()
+}
+
+func (c tsoRetryWaitContext) Done() <-chan struct{} {
+	c.onWait()
+	return c.Context.Done()
 }
 
 func TestGetMinTSDuringPDToAPISwitch(t *testing.T) {
@@ -357,11 +372,16 @@ func TestGetMinTSDuringPDToAPISwitch(t *testing.T) {
 	// Plain go test still polls. Keep TSO discoverable while the test drives mode changes.
 	pdServer.serviceMode.Store(int32(pdpb.ServiceMode_UNKNOWN_SVC_MODE))
 	inner := cli.(*client).inner
-	classic := inner.getTSOClient()
+	classic, _ := inner.getTSOClient()
 	require.NotNil(t, classic)
 	physical, _, err := cli.GetMinTS(t.Context())
 	require.NoError(t, err)
 	require.EqualValues(t, 100, physical)
+	streams, requests := pdServer.tsoStreams.Load(), pdServer.logical.Load()
+	getTS := []func(context.Context) (int64, int64, error){
+		cli.GetTS,
+		func(ctx context.Context) (int64, int64, error) { return cli.GetTSAsync(ctx).Wait() },
+	}
 
 	startSwitch := func() (resume func(), done <-chan struct{}) {
 		t.Helper()
@@ -389,10 +409,13 @@ func TestGetMinTSDuringPDToAPISwitch(t *testing.T) {
 	physical, _, err = cli.GetMinTS(t.Context())
 	require.NoError(t, err)
 	require.EqualValues(t, 90, physical)
-	_, _, err = cli.GetTS(t.Context())
-	require.ErrorContains(t, err, "does not match the service mode")
-	_, _, err = cli.GetTSAsync(t.Context()).Wait()
-	require.ErrorContains(t, err, "does not match the service mode")
+	for _, get := range getTS {
+		ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+		_, _, err := get(ctx)
+		cancel()
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	}
+	require.Equal(t, requests, pdServer.logical.Load())
 	_, _, tryAgain, err := inner.redispatchTSORequest(t.Context(), func() { t.Error("redispatched to the classic TSO client") })
 	require.NoError(t, err)
 	require.True(t, tryAgain)
@@ -411,16 +434,54 @@ func TestGetMinTSDuringPDToAPISwitch(t *testing.T) {
 	_, _, err = cli.GetMinTS(t.Context())
 	require.ErrorContains(t, err, "TSO group unavailable")
 
+	inner.setServiceMode(pdpb.ServiceMode_PD_SVC_MODE)
+	current, _ := inner.getTSOClient()
+	require.Same(t, classic, current)
+	physical, _, err = cli.GetMinTS(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 100, physical)
+	require.Greater(t, pdServer.tsoStreams.Load(), streams)
+
 	tsoServer.ready.Store(true)
 	resume, done = startSwitch()
 	inner.setServiceMode(pdpb.ServiceMode_PD_SVC_MODE)
 	resume()
 	<-done
-	require.Same(t, classic, inner.getTSOClient())
+	current, _ = inner.getTSOClient()
+	require.Same(t, classic, current)
 	require.Nil(t, inner.getResourceManagerDiscovery())
 	physical, _, err = cli.GetMinTS(t.Context())
 	require.NoError(t, err)
 	require.EqualValues(t, 100, physical)
+	requests = pdServer.logical.Load()
+
+	resume, done = startSwitch()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	canceledCtx, cancelRequest := context.WithCancel(ctx)
+	pending := cli.GetTSAsync(canceledCtx)
+	cancelRequest()
+	_, _, err = pending.Wait()
+	require.ErrorIs(t, err, context.Canceled)
+
+	var calls sync.WaitGroup
+	for _, get := range getTS {
+		waiting := make(chan struct{})
+		onWait := sync.OnceFunc(func() { close(waiting) })
+		calls.Go(func() {
+			defer onWait()
+			physical, _, err := get(tsoRetryWaitContext{ctx, onWait})
+			if assert.NoError(t, err) {
+				assert.EqualValues(t, 100, physical)
+			}
+		})
+		<-waiting
+	}
+	resume()
+	<-done
+	calls.Wait()
+	require.EqualValues(t, len(getTS), tsoServer.logical.Load())
+	require.Equal(t, requests, pdServer.logical.Load())
 }
 
 func TestClientMetricsRegistration(t *testing.T) {

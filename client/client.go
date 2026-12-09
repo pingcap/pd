@@ -638,7 +638,7 @@ func getTSWithRetry(ctx context.Context, maxAttempts int, attempt func(error) (i
 func isRetryableGetTSError(err error) bool {
 	// A closed TSO stream, such as one evicted when the client switches to a new leader, does
 	// not mean that the TSO service fails, so retry on another stream.
-	return isTSOLeaderOrStreamError(err) || errs.IsCalleeMismatch(err)
+	return isRetryableAsyncTSOError(err) || errs.IsCalleeMismatch(err)
 }
 
 // GetLocalTS implements the TSOClient interface.
