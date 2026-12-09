@@ -53,7 +53,9 @@ const (
 	defaultMaxRouterRequestBatchSize = 10000
 	// defaultRouterUnsupportedCooldown is how long an unsupported PD URL is skipped
 	// before allowing real traffic to re-probe QueryRegion. Using half of
-	// MemberUpdateInterval ensures upgraded followers rejoin within one daemon tick.
+	// MemberUpdateInterval avoids 60s/60s phase alignment with connectionDaemon;
+	// follower recovery takes at most the remaining cooldown plus the next daemon
+	// tick (approaching 90s before transport and scheduling time).
 	defaultRouterUnsupportedCooldown = sd.MemberUpdateInterval / 2
 )
 
@@ -206,7 +208,9 @@ type Cli struct {
 
 	// unsupportedPDURLs records PD member URLs that returned codes.Unimplemented
 	// for QueryRegion along with their cooldown expiration time. A nil pointer
-	// uniquely represents the empty map; mutations use copy-on-write CAS.
+	// uniquely represents the empty map. Mutations are owned exclusively by the
+	// dispatcher goroutine, which publishes immutable copy-on-write snapshots via
+	// Store for lock-free concurrent readers.
 	unsupportedPDURLs atomic.Pointer[map[string]time.Time]
 }
 
@@ -466,6 +470,8 @@ func (c *Cli) canRoute(op opt.GetRegionOp) bool {
 	return c.available() || (op.AllowRouterServiceHandle && c.msConCtxMgr != nil && c.msConCtxMgr.Size() > 0)
 }
 
+// markUnsupported records url as unsupported for one cooldown window.
+// Only the dispatcher goroutine mutates unsupportedPDURLs.
 func (c *Cli) markUnsupported(url string) bool {
 	if len(url) == 0 {
 		return false
@@ -473,70 +479,66 @@ func (c *Cli) markUnsupported(url string) bool {
 	now := time.Now()
 	cooldown := unsupportedCooldown()
 	pruneBefore := now.Add(-2 * cooldown)
-	for {
-		old := c.unsupportedPDURLs.Load()
-		existed := false
-		var next map[string]time.Time
-		if old == nil {
-			next = make(map[string]time.Time, 1)
-		} else {
-			_, existed = (*old)[url]
-			next = make(map[string]time.Time, len(*old)+1)
-			for u, until := range *old {
-				if u == url || until.After(pruneBefore) {
-					next[u] = until
-				}
+	old := c.unsupportedPDURLs.Load()
+	existed := false
+	var next map[string]time.Time
+	if old == nil {
+		next = make(map[string]time.Time, 1)
+	} else {
+		_, existed = (*old)[url]
+		next = make(map[string]time.Time, len(*old)+1)
+		for u, until := range *old {
+			if u == url || until.After(pruneBefore) {
+				next[u] = until
 			}
 		}
-		next[url] = now.Add(cooldown)
-		if c.unsupportedPDURLs.CompareAndSwap(old, &next) {
-			return !existed
-		}
 	}
+	next[url] = now.Add(cooldown)
+	c.unsupportedPDURLs.Store(&next)
+	return !existed
 }
 
+// clearUnsupported removes url and prunes stale entries from unsupportedPDURLs.
+// Only the dispatcher goroutine mutates unsupportedPDURLs.
 func (c *Cli) clearUnsupported(url string) bool {
 	if len(url) == 0 {
 		return false
 	}
+	old := c.unsupportedPDURLs.Load()
+	if old == nil {
+		return false
+	}
 	now := time.Now()
 	pruneBefore := now.Add(-2 * unsupportedCooldown())
-	for {
-		old := c.unsupportedPDURLs.Load()
-		if old == nil {
-			return false
-		}
-		_, hadURL := (*old)[url]
-		changed := hadURL
-		if !changed {
-			for _, until := range *old {
-				if !until.After(pruneBefore) {
-					changed = true
-					break
-				}
+	_, hadURL := (*old)[url]
+	changed := hadURL
+	if !changed {
+		for _, until := range *old {
+			if !until.After(pruneBefore) {
+				changed = true
+				break
 			}
-		}
-		if !changed {
-			return false
-		}
-		var next map[string]time.Time
-		for u, until := range *old {
-			if u == url || !until.After(pruneBefore) {
-				continue
-			}
-			if next == nil {
-				next = make(map[string]time.Time, len(*old))
-			}
-			next[u] = until
-		}
-		var nextPtr *map[string]time.Time
-		if len(next) > 0 {
-			nextPtr = &next
-		}
-		if c.unsupportedPDURLs.CompareAndSwap(old, nextPtr) {
-			return hadURL
 		}
 	}
+	if !changed {
+		return false
+	}
+	var next map[string]time.Time
+	for u, until := range *old {
+		if u == url || !until.After(pruneBefore) {
+			continue
+		}
+		if next == nil {
+			next = make(map[string]time.Time, len(*old))
+		}
+		next[u] = until
+	}
+	var nextPtr *map[string]time.Time
+	if len(next) > 0 {
+		nextPtr = &next
+	}
+	c.unsupportedPDURLs.Store(nextPtr)
+	return hadURL
 }
 
 // scheduleUpdateConnection is used to schedule an update to the connection(s).
