@@ -4,11 +4,11 @@ default: build
 # Development validation.
 all: dev
 dev:
-	$(MAKE) build && $(MAKE) check && $(MAKE) tools && $(MAKE) test
+	$(MAKE) -j1 build check tools && $(MAKE) test
 
 # Lightweight development validation.
 dev-basic:
-	$(MAKE) build && $(MAKE) check && $(MAKE) basic-test
+	$(MAKE) -j1 build check && $(MAKE) basic-test
 
 .PHONY: default all dev dev-basic
 
