@@ -40,9 +40,9 @@ import (
 
 var errTestFollowerRegionStorage = stderrors.New("test follower region storage error")
 
-func TestDeleteRegionCacheInSchedulingServer(t *testing.T) {
+func TestResetSchedulingCache(t *testing.T) {
 	re := require.New(t)
-	requests := make(chan *http.Request, 2)
+	requests := make(chan *http.Request, 1)
 	schedulingServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests <- r.Clone(r.Context())
 		w.WriteHeader(http.StatusOK)
@@ -52,22 +52,14 @@ func TestDeleteRegionCacheInSchedulingServer(t *testing.T) {
 	s := &Server{ctx: context.Background(), httpClient: schedulingServer.Client()}
 	s.SetServicePrimaryAddr(constant.SchedulingServiceName, schedulingServer.URL)
 
-	re.NoError(s.DeleteRegionCacheInSchedulingServer(context.Background()))
+	re.NoError(s.resetSchedulingCache(context.Background()))
 	request := <-requests
 	re.Equal(http.MethodDelete, request.Method)
 	re.Equal("/scheduling/api/v1/admin/cache/regions/", request.URL.Path)
 
-	re.NoError(s.DeleteRegionCacheInSchedulingServer(context.Background(), 42))
-	request = <-requests
-	re.Equal(http.MethodDelete, request.Method)
-	re.Equal("/scheduling/api/v1/admin/cache/regions/42", request.URL.Path)
-
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	re.ErrorIs(s.DeleteRegionCacheInSchedulingServer(canceledCtx), context.Canceled)
-	re.NoError(s.DeleteRegionCacheInSchedulingServer(canceledCtx, 42))
-	request = <-requests
-	re.Equal("/scheduling/api/v1/admin/cache/regions/42", request.URL.Path)
+	re.ErrorIs(s.resetSchedulingCache(canceledCtx), context.Canceled)
 }
 
 func TestResetFollowerRegionCacheRequiresRegionStorage(t *testing.T) {
