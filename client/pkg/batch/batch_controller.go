@@ -35,6 +35,7 @@ type Controller[T any] struct {
 
 	collectedRequests     []T
 	collectedRequestCount int
+	requestFilter         func(T) bool
 
 	// The finisher function to cancel collected requests when an internal error occurs.
 	finisher FinisherFunc[T]
@@ -42,6 +43,25 @@ type Controller[T any] struct {
 	bestBatchObserver prometheus.Histogram
 	// The time after getting the first request and the token, and before performing extra batching.
 	extraBatchingStartTime time.Time
+}
+
+// SetRequestFilter sets a filter applied when collecting requests and by FilterCollectedRequests.
+// The filter must finish any request it rejects.
+func (bc *Controller[T]) SetRequestFilter(filter func(T) bool) {
+	bc.requestFilter = filter
+}
+
+// FilterCollectedRequests removes requests rejected by the filter while preserving their order.
+func (bc *Controller[T]) FilterCollectedRequests() {
+	if bc.requestFilter == nil {
+		return
+	}
+	count := bc.collectedRequestCount
+	bc.collectedRequestCount = 0
+	for _, req := range bc.collectedRequests[:count] {
+		bc.pushRequest(req)
+	}
+	clear(bc.collectedRequests[bc.collectedRequestCount:count])
 }
 
 // NewController creates a new batch controller.
@@ -96,7 +116,7 @@ func (bc *Controller[T]) FetchPendingRequests(ctx context.Context, requestCh <-c
 			}
 		}
 
-		if tokenCh != nil {
+		if tokenCh != nil && !tokenAcquired {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -119,6 +139,9 @@ func (bc *Controller[T]) FetchPendingRequests(ctx context.Context, requestCh <-c
 				return ctx.Err()
 			case firstRequest := <-requestCh:
 				bc.pushRequest(firstRequest)
+			}
+			if bc.collectedRequestCount == 0 {
+				continue
 			}
 		}
 
@@ -212,6 +235,9 @@ nonWaitingBatchLoop:
 }
 
 func (bc *Controller[T]) pushRequest(req T) {
+	if bc.requestFilter != nil && !bc.requestFilter(req) {
+		return
+	}
 	bc.collectedRequests[bc.collectedRequestCount] = req
 	bc.collectedRequestCount++
 }
