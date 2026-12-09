@@ -84,8 +84,8 @@ type Cli struct {
 	tsoStreamBuilderFactory
 	// leaderURL is the URL of the TSO leader.
 	leaderURL atomic.Value
-	// leaderSwitchedMu protects leaderSwitchedCh, which is closed and replaced after each
-	// update of leaderURL so that every goroutine waiting to reconnect wakes up at once.
+	// leaderSwitchedMu serializes leader updates with changes to the stream registry.
+	// leaderSwitchedCh identifies the current leader generation, including A-to-B-to-A changes.
 	leaderSwitchedMu sync.Mutex
 	leaderSwitchedCh chan struct{}
 	conCtxMgr        *cctx.Manager[*tsoStream]
@@ -230,8 +230,11 @@ func newConnectionCtxManager() *cctx.Manager[*tsoStream] {
 }
 
 func (c *Cli) updateTSOLeaderURL(url string) error {
+	c.leaderSwitchedMu.Lock()
 	c.leaderURL.Store(url)
-	c.notifyLeaderSwitched()
+	close(c.leaderSwitchedCh)
+	c.leaderSwitchedCh = make(chan struct{})
+	c.leaderSwitchedMu.Unlock()
 	log.Info("[tso] switch the tso leader serving url", zap.String("new-url", url))
 	// Try to create the TSO dispatcher if it is not created yet.
 	c.tryCreateTSODispatcher()
@@ -240,21 +243,25 @@ func (c *Cli) updateTSOLeaderURL(url string) error {
 	return nil
 }
 
-// notifyLeaderSwitched wakes up every goroutine waiting on the channel returned by
-// leaderSwitched. Call it after storing the new leader URL.
-func (c *Cli) notifyLeaderSwitched() {
-	c.leaderSwitchedMu.Lock()
-	defer c.leaderSwitchedMu.Unlock()
-	close(c.leaderSwitchedCh)
-	c.leaderSwitchedCh = make(chan struct{})
-}
-
 // leaderSwitched returns a channel that is closed when the leader URL is updated next time.
 // Get the channel before reading the leader URL so that an update in between is not missed.
 func (c *Cli) leaderSwitched() <-chan struct{} {
 	c.leaderSwitchedMu.Lock()
 	defer c.leaderSwitchedMu.Unlock()
 	return c.leaderSwitchedCh
+}
+
+// updateStreamsForLeader applies a registry change only while its captured leader
+// generation is current. Connection lookup, health checks and stream construction
+// must happen outside this critical section.
+func (c *Cli) updateStreamsForLeader(leaderSwitched <-chan struct{}, update func()) bool {
+	c.leaderSwitchedMu.Lock()
+	defer c.leaderSwitchedMu.Unlock()
+	if leaderSwitched != c.leaderSwitchedCh {
+		return false
+	}
+	update()
+	return true
 }
 
 // backupClientConn gets a grpc client connection of the current reachable and healthy
@@ -377,9 +384,17 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 		c.svcDiscovery.ScheduleCheckMemberChanged()
 		leaderSwitched := c.leaderSwitched()
 		cc, url = c.getTSOLeaderClientConn()
-		if c.conCtxMgr.Exist(url) {
-			// Just trigger the clean up of the stale connection contexts.
-			c.conCtxMgr.GC(func(curURL string) bool { return curURL != url })
+		reused := false
+		if !c.updateStreamsForLeader(leaderSwitched, func() {
+			if c.conCtxMgr.Exist(url) {
+				// Just trigger the clean up of the stale connection contexts.
+				c.conCtxMgr.GC(func(curURL string) bool { return curURL != url })
+				reused = true
+			}
+		}) {
+			continue
+		}
+		if reused {
 			return nil
 		}
 		if cc != nil {
@@ -391,10 +406,16 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 			})
 			if stream != nil && err == nil {
 				failpoint.InjectCall("pauseBeforeBackgroundStoreTSOLeaderStream")
-				stored := c.conCtxMgr.CleanAllAndStore(cctx, cancel, url, stream)
+				stored := false
+				current := c.updateStreamsForLeader(leaderSwitched, func() {
+					stored = c.conCtxMgr.CleanAllAndStore(cctx, cancel, url, stream)
+				})
 				failpoint.InjectCall("notifyAfterBackgroundStoreTSOLeaderStream")
 				if !stored {
 					cancel()
+				}
+				if !current {
+					continue
 				}
 				return nil
 			}
@@ -424,6 +445,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 
 	if networkErrNum == constants.MaxRetryTimes {
 		// encounter the network error
+		leaderSwitched := c.leaderSwitched()
 		backupClientConn, backupURL := c.backupClientConn()
 		if backupClientConn != nil {
 			log.Info("[tso] fall back to use follower to forward tso stream", zap.String("follower-url", backupURL))
@@ -439,13 +461,17 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 			if err == nil {
 				forwardedHostTrim := tlsutil.TrimHTTPPrefix(forwardedHost)
 				addr := tlsutil.TrimHTTPPrefix(backupURL)
-				if !c.conCtxMgr.CleanAllAndStore(cctx, cancel, backupURL, stream) {
+				stored := false
+				c.updateStreamsForLeader(leaderSwitched, func() {
+					stored = c.conCtxMgr.CleanAllAndStore(cctx, cancel, backupURL, stream)
+				})
+				if !stored {
 					cancel()
 					return nil
 				}
 				// the goroutine is used to check the network and change back to the original stream
 				c.wg.Add(1)
-				go c.checkLeader(ctx, cancel, forwardedHostTrim, addr, url)
+				go c.checkLeader(ctx, cancel, forwardedHostTrim, addr, forwardedHost)
 				metrics.RequestForwarded.WithLabelValues(forwardedHostTrim, addr).Set(1)
 				return nil
 			}
@@ -466,6 +492,7 @@ func (c *Cli) checkLeader(
 		forwardCancel()
 		metrics.RequestForwarded.WithLabelValues(forwardedHostTrim, addr).Set(0)
 	}()
+	leaderSwitched := c.leaderSwitched()
 	cc, u := c.getTSOLeaderClientConn()
 	var healthCli healthpb.HealthClient
 	ticker := time.NewTicker(time.Second)
@@ -492,7 +519,11 @@ func (c *Cli) checkLeader(
 				stream, err := c.tsoStreamBuilderFactory.makeBuilder(cc).build(cctx, cancel, c.option.Timeout)
 				if err == nil && stream != nil {
 					log.Info("[tso] recover the original tso stream since the network has become normal", zap.String("url", url))
-					if !c.conCtxMgr.CleanAllAndStore(cctx, cancel, url, stream) {
+					stored := false
+					c.updateStreamsForLeader(leaderSwitched, func() {
+						stored = c.conCtxMgr.CleanAllAndStore(cctx, cancel, url, stream)
+					})
+					if !stored {
 						cancel()
 					} else {
 						failpoint.InjectCall("afterTSOLeaderStreamRecovery")
@@ -504,6 +535,8 @@ func (c *Cli) checkLeader(
 		select {
 		case <-ctx.Done():
 			return
+		case <-leaderSwitched:
+			return
 		case <-ticker.C:
 			// To ensure we can get the latest tso leader and once it's changed, we can exit this function.
 			cc, u = c.getTSOLeaderClientConn()
@@ -514,21 +547,26 @@ func (c *Cli) checkLeader(
 // tryConnectToTSOWithProxy will create multiple streams to all the service endpoints to work as
 // a TSO proxy to reduce the pressure of the main serving service endpoint.
 func (c *Cli) tryConnectToTSOWithProxy(ctx context.Context) error {
+	leaderSwitched := c.leaderSwitched()
 	tsoStreamBuilders := c.getAllTSOStreamBuilders()
-	leaderAddr := c.svcDiscovery.GetServingURL()
 	forwardedHost := c.getLeaderURL()
+	leaderAddr := forwardedHost
 	if len(forwardedHost) == 0 {
 		return errors.Errorf("cannot find the tso leader")
 	}
 	// GC the stale one.
-	c.conCtxMgr.GC(func(addr string) bool {
-		_, ok := tsoStreamBuilders[addr]
-		if !ok {
-			log.Info("[tso] remove the stale tso stream",
-				zap.String("addr", addr))
-		}
-		return !ok
-	})
+	if !c.updateStreamsForLeader(leaderSwitched, func() {
+		c.conCtxMgr.GC(func(addr string) bool {
+			_, ok := tsoStreamBuilders[addr]
+			if !ok {
+				log.Info("[tso] remove the stale tso stream",
+					zap.String("addr", addr))
+			}
+			return !ok
+		})
+	}) {
+		return nil
+	}
 	// Update the missing one.
 	for addr, tsoStreamBuilder := range tsoStreamBuilders {
 		if c.conCtxMgr.Exist(addr) {
@@ -545,14 +583,22 @@ func (c *Cli) tryConnectToTSOWithProxy(ctx context.Context) error {
 		// Create the TSO stream.
 		stream, err := tsoStreamBuilder.build(cctx, cancel, c.option.Timeout)
 		if err == nil {
+			stored := false
+			current := c.updateStreamsForLeader(leaderSwitched, func() {
+				stored = c.conCtxMgr.Store(cctx, cancel, addr, stream)
+			})
+			if !stored {
+				cancel()
+				if !current {
+					return nil
+				}
+				log.Info("[tso] already exists tso stream", zap.String("addr", addr))
+				continue
+			}
 			if addr != leaderAddr {
 				forwardedHostTrim := tlsutil.TrimHTTPPrefix(forwardedHost)
 				addrTrim := tlsutil.TrimHTTPPrefix(addr)
 				metrics.RequestForwarded.WithLabelValues(forwardedHostTrim, addrTrim).Set(1)
-			}
-			if !c.conCtxMgr.Store(cctx, cancel, addr, stream) {
-				log.Info("[tso] already exists tso stream", zap.String("addr", addr))
-				cancel()
 			}
 			continue
 		}
