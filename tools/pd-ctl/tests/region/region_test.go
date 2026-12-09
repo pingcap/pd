@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/response"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server/api"
@@ -335,7 +336,8 @@ func (suite *regionTestSuite) TestPatrol() {
 func (suite *regionTestSuite) checkPatrol(cluster *pdTests.TestCluster) {
 	re := suite.Require()
 	cmd := ctl.GetRootCmd()
-	pdAddr := cluster.GetLeaderServer().GetAddr()
+	leader := cluster.GetLeaderServer()
+	pdAddr := leader.GetAddr()
 
 	stores := []*metapb.Store{
 		{
@@ -370,7 +372,7 @@ func (suite *regionTestSuite) checkPatrol(cluster *pdTests.TestCluster) {
 		{Id: 11, StoreId: 2},
 		{Id: 12, StoreId: 3},
 	}))
-	pdTests.MustPutRegion(re, cluster, 3, 2, []byte(specialKey), []byte(""), core.SetPeers([]*metapb.Peer{
+	right := pdTests.MustPutRegion(re, cluster, 3, 2, []byte(specialKey), nil, core.SetPeers([]*metapb.Peer{
 		{Id: 13, StoreId: 1},
 		{Id: 14, StoreId: 2},
 		{Id: 15, StoreId: 3},
@@ -393,9 +395,33 @@ func (suite *regionTestSuite) checkPatrol(cluster *pdTests.TestCluster) {
 	re.NoError(err)
 	re.Equal(specialKey, string(hexKey))
 
-	// Test Merge
-	args = []string{"-u", pdAddr, "region", "invalid-tiflash-key", "--auto-fix"}
-	output, err = tests.ExecuteCommand(cmd, args...)
+	// The unbounded sibling would make the merge cross the bootstrap keyspace.
+	bootstrapID := keyspace.GetBootstrapKeyspaceID()
+	bootstrapRange := &keyspace.IDRange{Start: bootstrapID, End: bootstrapID}
+	testutil.Eventually(re, func() bool {
+		rawIDs, txnIDs, ready := leader.GetRaftCluster().GetKeyspaceBoundaryIDs(bootstrapRange, bootstrapRange, 1, false)
+		return ready && len(rawIDs)+len(txnIDs) == 1
+	})
+	mergeArgs := append(args, "--auto-fix")
+	output, err = tests.ExecuteCommand(cmd, mergeArgs...)
+	re.NoError(err)
+	re.NoError(json.Unmarshal(output, &res))
+	results = res["results"].([]any)
+	re.Len(results, 1)
+	result = results[0].(map[string]any)
+	re.Equal(1, int(result["region_id"].(float64)))
+	re.Equal("merge_failed", result["status"].(string))
+	re.Contains(result["description"], "keyspace boundaries do not permit the merge")
+
+	output, err = tests.ExecuteCommand(cmd, "-u", pdAddr, "operator", "show", "admin")
+	re.NoError(err)
+	var operators []string
+	re.NoError(json.Unmarshal(output, &operators))
+	re.Empty(operators)
+
+	// Keep the legacy TiFlash merge below both API v2 keyspace ranges.
+	pdTests.MustPutRegionInfo(re, cluster, right.Clone(core.WithEndKey([]byte("8")), core.WithIncVersion()))
+	output, err = tests.ExecuteCommand(cmd, mergeArgs...)
 	re.NoError(err)
 	err = json.Unmarshal(output, &res)
 	re.NoError(err)
@@ -411,7 +437,6 @@ func (suite *regionTestSuite) checkPatrol(cluster *pdTests.TestCluster) {
 	args = []string{"-u", pdAddr, "operator", "show"}
 	output, err = tests.ExecuteCommand(cmd, args...)
 	re.NoError(err)
-	var operators []string
 	err = json.Unmarshal(output, &operators)
 	re.NoError(err)
 	re.Len(operators, 2)

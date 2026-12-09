@@ -179,6 +179,9 @@ type RaftCluster struct {
 	minResolvedTS            atomic.Value // Store as uint64
 	externalTS               atomic.Value // Store as uint64
 
+	// Boundary lookups must bypass both the cluster and scheduling controller locks during shutdown.
+	boundaryWatcher atomic.Pointer[embeddedBoundaryWatcher]
+
 	// Keep the previous store limit settings when removing a store.
 	prevStoreLimit sync.Map // map[uint64]map[storelimit.Type]float64
 
@@ -285,6 +288,15 @@ func (c *RaftCluster) GetSchedulerConfig() sc.SchedulerConfigProvider {
 // GetSharedConfig returns the shared config.
 func (c *RaftCluster) GetSharedConfig() sc.SharedConfigProvider {
 	return c.GetOpts()
+}
+
+// GetKeyspaceBoundaryIDs looks up watched keyspace boundaries for embedded scheduling.
+func (c *RaftCluster) GetKeyspaceBoundaryIDs(raw, txn *keyspace.IDRange, limit int, includeUnknown bool) (rawIDs, txnIDs []uint32, ready bool) {
+	if watch := c.boundaryWatcher.Load(); watch != nil {
+		return watch.watcher.Lookup(raw, txn, limit, watch.options.GetKeyType(), includeUnknown)
+	}
+	// A merge request can reach PD before its watcher starts or after it stops.
+	return nil, nil, false
 }
 
 // LoadClusterStatus loads the cluster status.

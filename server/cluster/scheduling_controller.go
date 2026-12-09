@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/schedule"
 	"github.com/tikv/pd/pkg/schedule/checker"
 	sc "github.com/tikv/pd/pkg/schedule/config"
@@ -42,7 +43,14 @@ import (
 	"github.com/tikv/pd/pkg/statistics/utils"
 	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/syncutil"
+	"github.com/tikv/pd/server/config"
 )
+
+// embeddedBoundaryWatcher keeps the watcher and its configuration reference from the same run.
+type embeddedBoundaryWatcher struct {
+	watcher *keyspace.BoundaryWatcher
+	options *config.PersistOptions
+}
 
 // schedulingController is used to manage all schedulers and checkers.
 type schedulingController struct {
@@ -77,27 +85,38 @@ func newSchedulingController(parentCtx context.Context, basicCluster *core.Basic
 	}
 }
 
-func (sc *schedulingController) stopSchedulingJobs() bool {
+func (c *RaftCluster) stopSchedulingJobs() bool {
+	sc := c.schedulingController
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 	if !sc.running {
 		return false
 	}
+	watch := c.boundaryWatcher.Swap(nil)
 	sc.coordinator.Stop()
 	sc.cancel()
 	sc.wg.Wait()
+	if watch != nil {
+		watch.watcher.Close()
+	}
 	sc.running = false
 	log.Info("scheduling service is stopped")
 	return true
 }
 
-func (sc *schedulingController) startSchedulingJobs(cluster sche.ClusterInformer, hbstreams *hbstream.HeartbeatStreams) {
+func (c *RaftCluster) startSchedulingJobs(cluster sche.ClusterInformer, hbstreams *hbstream.HeartbeatStreams) {
+	sc := c.schedulingController
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 	if sc.running {
 		return
 	}
 	sc.initCoordinatorLocked(sc.parentCtx, cluster, hbstreams)
+	if c.etcdClient != nil {
+		watcher := keyspace.StartBoundaryWatcher(sc.ctx, c.etcdClient, "pd-keyspace-meta-watcher",
+			&keyspace.BoundaryCache{}, sc.coordinator.GetCheckerController().AddSuspectKeyRange, true /* retryInitialLoad */)
+		c.boundaryWatcher.Store(&embeddedBoundaryWatcher{watcher: watcher, options: c.opt})
+	}
 	sc.wg.Add(3)
 	go sc.runCoordinator()
 	go sc.runStatsBackgroundJobs()

@@ -120,6 +120,218 @@ func (suite *metaTestSuite) TestStoreWatch() {
 	})
 }
 
+<<<<<<< HEAD
+=======
+func (suite *metaTestSuite) TestMetadataBoundaryScheduling() {
+	re := suite.Require()
+	const skip = "github.com/tikv/pd/pkg/schedule/checker/skipCheckSuspectRanges"
+	re.NoError(failpoint.Enable(skip, "return(true)"))
+	defer func() { re.NoError(failpoint.Disable(skip)) }()
+
+	pd := suite.pdLeaderServer
+	opts := pd.GetPersistOptions()
+	originalPD, originalReplication, originalSchedule := opts.GetPDServerConfig(), opts.GetReplicationConfig(), opts.GetScheduleConfig()
+	defer func() {
+		opts.SetPDServerConfig(originalPD)
+		opts.SetReplicationConfig(originalReplication)
+		opts.SetScheduleConfig(originalSchedule)
+		persistConfig(re, pd)
+	}()
+	setMode := func(mode constant.KeyType) {
+		cfg := originalPD.Clone()
+		cfg.KeyType = mode.String()
+		opts.SetPDServerConfig(cfg)
+		persistConfig(re, pd)
+	}
+	opts.SetPlacementRuleEnabled(false)
+	opts.SetMaxReplicas(1)
+	schedule := originalSchedule.Clone()
+	schedule.SplitMergeInterval.Duration = 0
+	schedule.EnableOneWayMerge = false
+	schedule.EnableCrossTableMerge = false
+	opts.SetScheduleConfig(schedule)
+	setMode(constant.Raw)
+
+	const rawID, txnID, legacyID = 7001, 7003, 7005
+	store, client := pd.GetServer().GetStorage(), pd.GetEtcdClient()
+	meta := func(id uint32, config map[string]string) *keyspacepb.KeyspaceMeta {
+		return &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: id}, Name: fmt.Sprintf("metadata-%d", id), Config: config}
+	}
+	rawMeta := meta(rawID, map[string]string{keyspace.RegionBoundType: "raw"})
+	txnMeta := meta(txnID, map[string]string{keyspace.RegionBoundType: "txn"})
+	// Older PD omitted the zero ID for Classic DEFAULT and NextGen tenants.
+	legacyZero := &keyspacepb.KeyspaceMeta{Name: keyspaceconstant.DefaultKeyspaceName}
+	if kerneltype.IsNextGen() {
+		legacyZero.Name = "metadata-zero"
+	}
+	// Out-of-range IDs must be ignored even when their metadata cannot be decoded.
+	outOfRange := keypath.KeyspaceMetaPath(keyspaceconstant.MaxValidKeyspaceID + 1)
+	re.NoError(store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
+		for _, m := range []*keyspacepb.KeyspaceMeta{legacyZero, rawMeta, txnMeta, meta(legacyID, nil)} {
+			if err := store.SaveKeyspaceMeta(txn, m); err != nil {
+				return err
+			}
+		}
+		return txn.Save(outOfRange, "\xff")
+	}))
+	tc, err := tests.NewTestSchedulingCluster(suite.ctx, 1, suite.cluster)
+	re.NoError(err)
+	defer tc.Destroy()
+	cluster := tc.WaitForPrimaryServing(re).GetCluster()
+	controller := cluster.GetCoordinator().GetCheckerController()
+	rawZero, _, ready := cluster.GetKeyspaceBoundaryIDs(&keyspace.IDRange{}, nil, 1, false)
+	re.True(ready)
+	re.Equal([]uint32{0}, rawZero)
+	ids := &keyspace.IDRange{Start: rawID, End: legacyID}
+	checkModes := func(raw, txn []uint32) {
+		testutil.Eventually(re, func() bool {
+			gotRaw, gotTxn, ready := cluster.GetKeyspaceBoundaryIDs(ids, ids, 10, false)
+			return ready && slices.Equal(raw, gotRaw) && slices.Equal(txn, gotTxn)
+		})
+	}
+	checkModes([]uint32{legacyID, rawID}, []uint32{txnID})
+	bounds := keyspace.MakeRegionBound(legacyID)
+	testutil.Eventually(re, func() bool {
+		kr, ok := controller.PopOneSuspectKeyRange()
+		return ok && bytes.Equal(kr[0], bounds.RawLeftBound) && bytes.Equal(kr[1], bounds.RawRightBound)
+	})
+
+	start, end := keyspace.MakeRegionBound(legacyID-1).RawLeftBound, keyspace.MakeRegionBound(legacyID+2).RawLeftBound
+	re.Empty(cluster.GetRegionLabeler().GetSplitKeys(start, end))
+	region := func(id uint64, lo, hi []byte) *core.RegionInfo {
+		peer := &metapb.Peer{Id: id, StoreId: 1}
+		return core.NewRegionInfo(&metapb.Region{Id: id, StartKey: lo, EndKey: hi, Peers: []*metapb.Peer{peer}}, peer, core.SetApproximateSize(1))
+	}
+	ops := controller.CheckRegion(region(1, start, end))
+	re.Len(ops, 1)
+	re.Equal("keyspace-split-region", ops[0].Desc())
+	step, ok := ops[0].Step(0).(operator.SplitRegion)
+	re.True(ok)
+	re.Equal([][]byte{bounds.RawLeftBound, bounds.RawRightBound}, step.SplitKeys)
+
+	left, right := region(1, start, bounds.RawLeftBound), region(2, bounds.RawLeftBound, end)
+	cluster.GetBasicCluster().PutStore(core.NewStoreInfo(&metapb.Store{Id: 1, NodeState: metapb.NodeState_Serving}, core.SetLastHeartbeatTS(time.Now())))
+	cluster.GetBasicCluster().PutRegion(left)
+	cluster.GetBasicCluster().PutRegion(right)
+	opController := cluster.GetCoordinator().GetOperatorController()
+	random, err := schedulers.CreateScheduler(types.RandomMergeScheduler, opController, storage.NewStorageWithMemoryBackend(), schedulers.ConfigSliceDecoder(types.RandomMergeScheduler, []string{"", ""}))
+	re.NoError(err)
+	randomController := schedulers.NewScheduleController(suite.ctx, cluster, opController, random)
+	defer randomController.Stop()
+	checkMerges := func(want int) {
+		re.Len(controller.GetMergeChecker().Check(left), want)
+		re.Len(randomController.Schedule(false), want)
+	}
+	checkMerges(0)
+	inside := codec.EncodeBytes(append(codec.MakeKeyspacePrefix(codec.RawKeyspaceModePrefix, legacyID), 'a'))
+	re.True(checker.AllowMerge(cluster, region(3, bounds.RawLeftBound, inside), region(4, inside, bounds.RawRightBound)))
+
+	setMode(constant.Txn)
+	checkModes([]uint32{rawID}, []uint32{legacyID, txnID})
+	checkMerges(2)
+	table := func(id int64) []byte { return codec.EncodeBytes(codec.GenerateTableKey(id)) }
+	re.False(checker.AllowMerge(cluster, region(3, table(1), table(2)), region(4, table(2), table(3))))
+
+	controller.ClearSuspectKeyRanges()
+	rawMeta.Config[keyspace.RegionBoundType] = "txn"
+	txnMeta.Config["owner"] = "team-b"
+	added := meta(rawID-1, map[string]string{keyspace.RegionBoundType: "raw"})
+	re.NoError(store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
+		if err := txn.Save(outOfRange, "\xfe"); err != nil {
+			return err
+		}
+		for _, m := range []*keyspacepb.KeyspaceMeta{txnMeta, rawMeta, added} {
+			if err := store.SaveKeyspaceMeta(txn, m); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	checkModes(nil, []uint32{legacyID, txnID, rawID})
+	// The new keyspace is the last event in the batch. Once its range is
+	// queued, any ranges from the owner-only update would already be queued.
+	addedBound := keyspace.MakeRegionBound(added.GetId())
+	var suspectStarts [][]byte
+	testutil.Eventually(re, func() bool {
+		for kr, ok := controller.PopOneSuspectKeyRange(); ok; kr, ok = controller.PopOneSuspectKeyRange() {
+			suspectStarts = append(suspectStarts, kr[0])
+		}
+		return slices.ContainsFunc(suspectStarts, func(start []byte) bool {
+			return bytes.Equal(start, addedBound.RawLeftBound)
+		})
+	})
+	changedBound, unchangedBound := keyspace.MakeRegionBound(rawID), keyspace.MakeRegionBound(txnID)
+	re.Contains(suspectStarts, changedBound.TxnLeftBound)
+	re.NotContains(suspectStarts, unchangedBound.RawLeftBound)
+	re.NotContains(suspectStarts, unchangedBound.TxnLeftBound)
+
+	txnMeta.State = keyspacepb.KeyspaceState_TOMBSTONE
+	re.NoError(store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
+		for _, path := range []string{keypath.KeyspaceMetaPath(rawID), keypath.KeyspaceMetaPath(added.GetId()), outOfRange} {
+			if err := txn.Remove(path); err != nil {
+				return err
+			}
+		}
+		return store.SaveKeyspaceMeta(txn, txnMeta)
+	}))
+	checkModes(nil, []uint32{legacyID})
+
+	// A malformed live value blocks merges only across that ID's potential
+	// boundaries. The other change in the same etcd batch is still applied.
+	const corruptID = legacyID + 1
+	corrupt := keypath.KeyspaceMetaPath(corruptID)
+	unknown := &keyspace.IDRange{Start: corruptID, End: corruptID}
+	_, err = client.Txn(suite.ctx).Then(
+		clientv3.OpPut(corrupt, "\xff"),
+		clientv3.OpDelete(keypath.KeyspaceMetaPath(legacyID)),
+	).Commit()
+	re.NoError(err)
+	testutil.Eventually(re, func() bool {
+		rawIDs, txnIDs, ready := cluster.GetKeyspaceBoundaryIDs(unknown, unknown, 1, true)
+		return ready && slices.Equal(rawIDs, []uint32{corruptID}) && slices.Equal(txnIDs, []uint32{corruptID})
+	})
+	rawIDs, txnIDs, ready := cluster.GetKeyspaceBoundaryIDs(unknown, unknown, 1, false)
+	re.True(ready)
+	re.Empty(rawIDs)
+	re.Empty(txnIDs)
+	checkModes(nil, nil)
+	checkMerges(0)
+	other := keyspace.MakeRegionBound(corruptID + 2)
+	next := keyspace.MakeRegionBound(corruptID + 3)
+	re.True(checker.AllowMerge(cluster,
+		region(3, other.RawLeftBound, other.RawRightBound), region(4, next.RawLeftBound, next.RawRightBound)))
+	_, err = client.Delete(suite.ctx, corrupt)
+	re.NoError(err)
+	testutil.Eventually(re, func() bool {
+		rawIDs, txnIDs, ready := cluster.GetKeyspaceBoundaryIDs(unknown, unknown, 1, true)
+		return ready && len(rawIDs) == 0 && len(txnIDs) == 0
+	})
+	checkMerges(2)
+
+	// Reuse the regions, now with each covering exactly one adjacent keyspace.
+	right = region(2, bounds.RawLeftBound, bounds.RawRightBound)
+	cluster.GetBasicCluster().PutRegion(right)
+	re.Empty(cluster.GetRegionLabeler().GetSplitKeys(left.GetStartKey(), right.GetEndKey()))
+	rawConfig := map[string]string{keyspace.RegionBoundType: "raw"}
+	a, b := meta(legacyID-1, rawConfig), meta(legacyID, rawConfig)
+	checkAdjacentMerge := func(live []uint32, wantOps int) {
+		re.NoError(store.RunInTxn(suite.ctx, func(txn kv.Txn) error {
+			if err := store.SaveKeyspaceMeta(txn, a); err != nil {
+				return err
+			}
+			return store.SaveKeyspaceMeta(txn, b)
+		}))
+		checkModes(live, nil)
+		checkMerges(wantOps)
+	}
+	checkAdjacentMerge([]uint32{b.GetId(), a.GetId()}, 0)
+	a.State = keyspacepb.KeyspaceState_TOMBSTONE
+	checkAdjacentMerge([]uint32{b.GetId()}, 0) // B's left boundary still protects it from A's residual data.
+	b.State = keyspacepb.KeyspaceState_TOMBSTONE
+	checkAdjacentMerge(nil, 2)
+}
+
+>>>>>>> 64f747922f (keyspace, server: watch boundaries in embedded scheduling (#11806))
 func (suite *metaTestSuite) getRaftCluster() *cluster.RaftCluster {
 	re := suite.Require()
 	leaderName := suite.cluster.WaitLeader()

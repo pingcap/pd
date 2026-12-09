@@ -32,7 +32,9 @@ import (
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/schedule/labeler"
+	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/server/config"
 	"github.com/tikv/pd/tests"
@@ -102,6 +104,99 @@ func (suite *keyspaceTestSuite) TestRegionLabeler() {
 	}
 }
 
+<<<<<<< HEAD
+=======
+func (suite *keyspaceTestSuite) TestMetadataModeOnCreate() {
+	opts := suite.server.GetPersistOptions()
+	original := opts.GetPDServerConfig()
+	defer opts.SetPDServerConfig(original)
+	for i, mode := range []string{"raw", "txn"} {
+		cfg := original.Clone()
+		cfg.KeyType = mode
+		opts.SetPDServerConfig(cfg)
+		for _, byID := range []bool{false, true} {
+			suite.Run(fmt.Sprintf("%s/by-id=%t", mode, byID), func() {
+				re := suite.Require()
+				name := fmt.Sprintf("mode-%s-%t", mode, byID)
+				var meta *keyspacepb.KeyspaceMeta
+				var err error
+				if byID {
+					id := uint32(7001 + i)
+					meta, err = suite.manager.CreateKeyspaceByID(&keyspace.CreateKeyspaceByIDRequest{ID: &id, Name: name})
+				} else {
+					meta, err = suite.manager.CreateKeyspace(&keyspace.CreateKeyspaceRequest{Name: name})
+				}
+				re.NoError(err)
+				loaded, err := suite.manager.LoadKeyspaceByID(meta.GetId())
+				re.NoError(err)
+				re.Equal(mode, loaded.GetConfig()[keyspace.RegionBoundType])
+				if byID && mode == "raw" {
+					suite.checkEmbeddedLabelBoundaries(loaded.GetId())
+				}
+			})
+		}
+	}
+}
+
+func (suite *keyspaceTestSuite) checkEmbeddedLabelBoundaries(id uint32) {
+	re := suite.Require()
+	cluster := suite.server.GetRaftCluster()
+	ctx := suite.T().Context()
+	client := suite.server.GetEtcdClient()
+	start := keyspace.MakeRegionBound(id - 1).RawLeftBound
+	bound := keyspace.MakeRegionBound(id)
+	at := bound.RawLeftBound
+	end := keyspace.MakeRegionBound(id + 3).RawLeftBound
+	region := func(id uint64, lo, hi []byte) *core.RegionInfo {
+		return core.NewRegionInfo(&metapb.Region{Id: id, StartKey: lo, EndKey: hi}, nil)
+	}
+	regionLabeler := cluster.GetRegionLabeler()
+	split := checker.NewSplitChecker(cluster, cluster.GetRuleManager(), regionLabeler)
+	re.NotNil(split.Check(region(1, start, end)))
+	re.False(checker.AllowMerge(cluster, region(1, start, at), region(2, at, end)))
+
+	labelID := "keyspaces/" + strconv.FormatUint(uint64(id), endpoint.SpaceIDBase)
+	re.NoError(regionLabeler.DeleteLabelRule(labelID))
+
+	// A decodable value with a mismatched ID must not index that value's mode
+	// or prevent a nearby healthy keyspace from splitting.
+	badID := id + 2
+	badPath := keypath.KeyspaceMetaPath(badID)
+	meta := &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: badID + 1},
+		Config:   map[string]string{keyspace.RegionBoundType: "txn"},
+	}
+	value, err := meta.Marshal()
+	re.NoError(err)
+	_, err = client.Put(ctx, badPath, string(value))
+	re.NoError(err)
+	unknown := &keyspace.IDRange{Start: badID, End: badID}
+	testutil.Eventually(re, func() bool {
+		rawIDs, txnIDs, ready := cluster.GetKeyspaceBoundaryIDs(unknown, unknown, 1, true)
+		return ready && len(rawIDs) == 1 && len(txnIDs) == 1
+	})
+	testutil.Eventually(re, func() bool {
+		op := split.Check(region(1, start, end))
+		return op != nil && op.Desc() == "keyspace-split-region" &&
+			!checker.AllowMerge(cluster, region(1, start, at), region(2, at, end))
+	})
+	step, ok := split.Check(region(1, start, end)).Step(0).(operator.SplitRegion)
+	re.True(ok)
+	re.Equal([][]byte{bound.RawLeftBound, bound.RawRightBound}, step.SplitKeys)
+
+	_, err = client.Delete(ctx, keypath.KeyspaceMetaPath(id))
+	re.NoError(err)
+	testutil.Eventually(re, func() bool { return split.Check(region(1, start, end)) == nil })
+	re.False(checker.AllowMerge(cluster, region(1, start, at), region(2, at, end)))
+	_, err = client.Delete(ctx, badPath)
+	re.NoError(err)
+	testutil.Eventually(re, func() bool {
+		return split.Check(region(1, start, end)) == nil &&
+			checker.AllowMerge(cluster, region(1, start, at), region(2, at, end))
+	})
+}
+
+>>>>>>> 64f747922f (keyspace, server: watch boundaries in embedded scheduling (#11806))
 func checkLabelRule(re *require.Assertions, id uint32, regionLabeler *labeler.RegionLabeler) {
 	labelID := "keyspaces/" + strconv.FormatUint(uint64(id), endpoint.SpaceIDBase)
 	loadedLabel := regionLabeler.GetLabelRule(labelID)
