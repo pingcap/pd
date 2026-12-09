@@ -28,6 +28,7 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
@@ -40,6 +41,7 @@ import (
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/metrics"
 	"github.com/tikv/pd/client/pkg/utils/grpcutil"
+	"github.com/tikv/pd/client/pkg/utils/tlsutil"
 )
 
 // TSO Stream Builder Factory
@@ -74,11 +76,7 @@ type pdStreamBuilder struct {
 }
 
 func (b *pdStreamBuilder) build(ctx context.Context, cancel context.CancelFunc, timeout time.Duration) (*tsoStream, error) {
-	done := make(chan struct{})
-	// TODO: we need to handle a corner case that this goroutine is timeout while the stream is successfully created.
-	go checkStreamTimeout(ctx, cancel, done, timeout)
-	stream, err := b.client.Tso(ctx)
-	done <- struct{}{}
+	stream, err := buildStreamWithTimeout(ctx, cancel, timeout, b.client.Tso)
 	if err == nil {
 		return newTSOStream(ctx, b.serverURL, pdTSOStreamAdapter{stream}), nil
 	}
@@ -93,11 +91,7 @@ type msStreamBuilder struct {
 func (b *msStreamBuilder) build(
 	ctx context.Context, cancel context.CancelFunc, timeout time.Duration,
 ) (*tsoStream, error) {
-	done := make(chan struct{})
-	// TODO: we need to handle a corner case that this goroutine is timeout while the stream is successfully created.
-	go checkStreamTimeout(ctx, cancel, done, timeout)
-	stream, err := b.client.Tso(ctx)
-	done <- struct{}{}
+	stream, err := buildStreamWithTimeout(ctx, cancel, timeout, b.client.Tso)
 	if err == nil {
 		return newTSOStream(ctx, b.serverURL, tsoTSOStreamAdapter{
 			stream:   stream,
@@ -107,17 +101,20 @@ func (b *msStreamBuilder) build(
 	return nil, err
 }
 
-func checkStreamTimeout(ctx context.Context, cancel context.CancelFunc, done chan struct{}, timeout time.Duration) {
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-done:
-		return
-	case <-timer.C:
+func buildStreamWithTimeout[T any](ctx context.Context, cancel context.CancelFunc, timeout time.Duration,
+	build func(context.Context, ...grpc.CallOption) (T, error),
+) (T, error) {
+	buildCtx, cancelBuild := context.WithTimeout(ctx, timeout)
+	defer cancelBuild()
+	// Only construction has a deadline. A published stream keeps the caller's context.
+	stopCancel := context.AfterFunc(buildCtx, cancel)
+	stream, err := build(ctx)
+	stopCancel()
+	if ctxErr := buildCtx.Err(); ctxErr != nil {
 		cancel()
-	case <-ctx.Done():
+		return stream, status.FromContextError(ctxErr).Err()
 	}
-	<-done
+	return stream, err
 }
 
 type tsoRequestResult struct {
@@ -211,6 +208,8 @@ type batchedRequests struct {
 // type.
 type tsoStream struct {
 	serverURL string
+	// leaderURL is the logical target, which differs from serverURL when forwarding.
+	leaderURL string
 	// The internal gRPC stream.
 	//   - `pdpb.PD_TsoClient` for a leader/follower in the PD cluster.
 	//   - `tsopb.TSO_TsoClient` for a primary/secondary in the TSO cluster.
@@ -251,11 +250,16 @@ const (
 
 func newTSOStream(ctx context.Context, serverURL string, stream grpcTSOStreamAdapter) *tsoStream {
 	streamID := fmt.Sprintf("%s-%d", serverURL, streamIDAlloc.Add(1))
+	leaderURL := grpcutil.GetForwardedHost(ctx, metadata.FromOutgoingContext)
+	if leaderURL == "" {
+		leaderURL = serverURL
+	}
 	// To make error handling in `tsoDispatcher` work, the internal `cancel` and external `cancel` is better to be
 	// distinguished.
 	ctx, cancel := context.WithCancel(ctx)
 	s := &tsoStream{
 		serverURL: serverURL,
+		leaderURL: leaderURL,
 		stream:    stream,
 		streamID:  streamID,
 
@@ -272,6 +276,11 @@ func newTSOStream(ctx context.Context, serverURL string, stream grpcTSOStreamAda
 
 func (s *tsoStream) getServerURL() string {
 	return s.serverURL
+}
+
+func (s *tsoStream) hasNewLeader(leaderURL string) bool {
+	// gRPC targets omit the scheme carried by discovery and forwarding metadata.
+	return leaderURL != "" && tlsutil.TrimHTTPPrefix(leaderURL) != tlsutil.TrimHTTPPrefix(s.leaderURL)
 }
 
 // processRequests starts an RPC to get a batch of timestamps without waiting for the result. When the result is ready,

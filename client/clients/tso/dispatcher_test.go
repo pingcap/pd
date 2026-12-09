@@ -223,18 +223,23 @@ func TestTSODispatcherTestSuite(t *testing.T) {
 type countingServiceDiscovery struct {
 	removeCount   atomic.Int32
 	scheduleCount atomic.Int32
+	checkCount    atomic.Int32
+	serving       atomic.Value
 }
 
-func (*countingServiceDiscovery) Init() error                                        { return nil }
-func (*countingServiceDiscovery) Close()                                             {}
-func (*countingServiceDiscovery) GetClusterID() uint64                               { return 0 }
-func (*countingServiceDiscovery) GetKeyspaceID() uint32                              { return 0 }
-func (*countingServiceDiscovery) SetKeyspaceID(uint32)                               {}
-func (*countingServiceDiscovery) GetKeyspaceGroupID() uint32                         { return 0 }
-func (*countingServiceDiscovery) GetServiceURLs() []string                           { return nil }
-func (*countingServiceDiscovery) GetServingEndpointClientConn() *grpc.ClientConn     { return nil }
-func (*countingServiceDiscovery) GetClientConns() *sync.Map                          { return &sync.Map{} }
-func (*countingServiceDiscovery) GetServingURL() string                              { return "" }
+func (*countingServiceDiscovery) Init() error                                    { return nil }
+func (*countingServiceDiscovery) Close()                                         {}
+func (*countingServiceDiscovery) GetClusterID() uint64                           { return 0 }
+func (*countingServiceDiscovery) GetKeyspaceID() uint32                          { return 0 }
+func (*countingServiceDiscovery) SetKeyspaceID(uint32)                           {}
+func (*countingServiceDiscovery) GetKeyspaceGroupID() uint32                     { return 0 }
+func (*countingServiceDiscovery) GetServiceURLs() []string                       { return nil }
+func (*countingServiceDiscovery) GetServingEndpointClientConn() *grpc.ClientConn { return nil }
+func (*countingServiceDiscovery) GetClientConns() *sync.Map                      { return &sync.Map{} }
+func (s *countingServiceDiscovery) GetServingURL() string {
+	value, _ := s.serving.Load().(string)
+	return value
+}
 func (*countingServiceDiscovery) GetBackupURLs() []string                            { return nil }
 func (*countingServiceDiscovery) GetServiceClient() sd.ServiceClient                 { return nil }
 func (*countingServiceDiscovery) GetServiceClientByKind(sd.APIKind) sd.ServiceClient { return nil }
@@ -246,7 +251,10 @@ func (s *countingServiceDiscovery) RemoveClientConn(string) { s.removeCount.Add(
 func (s *countingServiceDiscovery) ScheduleCheckMemberChanged() {
 	s.scheduleCount.Add(1)
 }
-func (*countingServiceDiscovery) CheckMemberChanged() error                                      { return nil }
+func (s *countingServiceDiscovery) CheckMemberChanged() error {
+	s.checkCount.Add(1)
+	return nil
+}
 func (*countingServiceDiscovery) ExecAndAddLeaderSwitchedCallback(sd.LeaderSwitchedCallbackFunc) {}
 func (*countingServiceDiscovery) AddLeaderSwitchedCallback(sd.LeaderSwitchedCallbackFunc)        {}
 func (*countingServiceDiscovery) AddMembersChangedCallback(func())                               {}
@@ -382,27 +390,27 @@ func TestPushCancellationWithFullQueue(t *testing.T) {
 	}
 }
 
-func (s *testTSODispatcherSuite) TestHandleProcessRequestErrorRemoveConnOnCalleeMismatch() {
-	svcDiscovery := &countingServiceDiscovery{}
-	td := newTSODispatcher(context.Background(), &mockTSOServiceProvider{
-		option:       s.option,
-		conCtxMgr:    cctx.NewManager[*tsoStream](),
-		svcDiscovery: svcDiscovery,
-	})
-	defer td.close()
-	bo := retry.InitialBackoffer(time.Millisecond, time.Millisecond, time.Millisecond)
-
-	ok := td.handleProcessRequestError(
-		context.Background(),
-		bo,
-		cctx.NewManager[*tsoStream](),
-		mockStreamURL,
-		fmt.Errorf("%s", errs.MismatchCalleeIDErr),
-	)
-
-	s.re.True(ok)
-	s.re.Equal(int32(1), svcDiscovery.removeCount.Load())
-	s.re.Zero(svcDiscovery.scheduleCount.Load())
+func (s *testTSODispatcherSuite) TestHandleProcessRequestErrorDiscovery() {
+	for _, tc := range []struct {
+		message, leader             string
+		removed, checked, scheduled int32
+	}{
+		{errs.MismatchCalleeIDErr, "old", 1, 0, 1},
+		{"connection unavailable", "old", 0, 0, 1},
+		{errs.NotLeaderErr, "http://old", 0, 1, 0},
+		{errs.NotLeaderErr, "https://old", 0, 1, 0},
+		{errs.NotLeaderErr, "http://new", 0, 0, 1},
+	} {
+		discovery := &countingServiceDiscovery{}
+		discovery.serving.Store(tc.leader)
+		td := newTSODispatcher(context.Background(), &mockTSOServiceProvider{option: s.option, conCtxMgr: cctx.NewManager[*tsoStream](), svcDiscovery: discovery})
+		bo := retry.InitialBackoffer(time.Millisecond, time.Millisecond, time.Millisecond)
+		s.re.True(td.handleProcessRequestError(context.Background(), bo, cctx.NewManager[*tsoStream](), "old", &tsoStream{leaderURL: "old"}, fmt.Errorf("%s", tc.message)))
+		s.re.Equal(tc.removed, discovery.removeCount.Load())
+		s.re.Equal(tc.checked, discovery.checkCount.Load())
+		s.re.Equal(tc.scheduled, discovery.scheduleCount.Load())
+		td.close()
+	}
 }
 
 func (s *testTSODispatcherSuite) checkIdleTokenCount(expectedTotal int) {
