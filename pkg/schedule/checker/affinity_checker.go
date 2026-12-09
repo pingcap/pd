@@ -404,8 +404,8 @@ func (c *AffinityChecker) checkAffinityMergeTarget(region, adjacent *core.Region
 
 // allowAffinityMerge enforces hard split boundaries without applying merge_option=deny.
 func (c *AffinityChecker) allowAffinityMerge(region, adjacent *core.RegionInfo) bool {
-	start, end, ok := mergeKeyRange(region, adjacent)
-	return ok && allowMergeAcrossBoundaries(c.cluster, c.cluster.GetRegionLabeler(), start, end)
+	start, middle, end, ok := mergeKeyRange(region, adjacent)
+	return ok && allowMergeAcrossBoundaries(c.cluster, c.cluster.GetRegionLabeler(), start, middle, end)
 }
 
 // Presence flags for tracking store locations
