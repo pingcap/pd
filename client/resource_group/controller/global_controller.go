@@ -496,26 +496,33 @@ func (c *ResourceGroupsController) updateResourceGroupMeta(group *rmpb.ResourceG
 }
 
 func (c *ResourceGroupsController) reloadResourceGroupMeta(ctx context.Context) (int64, error) {
+	// Exclude cache publication until the snapshot's deletion candidates are fixed.
+	c.groupMetaMu.Lock()
 	groups, revision, err := c.provider.LoadResourceGroups(ctx)
 	if err != nil {
+		c.groupMetaMu.Unlock()
 		return 0, err
 	}
 	// Invalidate cache-miss reads begun before this snapshot before scanning the cache.
-	c.groupMetaMu.Lock()
 	c.groupMetaGeneration++
-	c.groupMetaMu.Unlock()
 	present := make(map[string]struct{}, len(groups))
 	for _, group := range groups {
 		present[group.GetName()] = struct{}{}
 		c.updateResourceGroupMeta(group)
 	}
+	var deleted []string
 	c.groupsController.Range(func(key, value any) bool {
 		name := key.(string)
 		if _, ok := present[name]; !ok && !value.(*groupCostController).tombstone.Load() {
-			c.tombstoneGroupCostController(name)
+			deleted = append(deleted, name)
 		}
 		return true
 	})
+	c.groupMetaMu.Unlock()
+	// Tombstoning may load the default group, which also takes groupMetaMu.
+	for _, name := range deleted {
+		c.tombstoneGroupCostController(name)
+	}
 	return revision, nil
 }
 
