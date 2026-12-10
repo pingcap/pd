@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -94,8 +95,23 @@ func keyspaceGroupPrimaryElectionPurpose(groupID uint32) string {
 	return fmt.Sprintf("%s %05d", keyspaceGroupPrimaryElectionPurposePrefix, groupID)
 }
 
+// kgFastEntry is an immutable per-group snapshot published under state.Lock() so that
+// HandleTSORequest can serve steady-state requests completely lock-free without touching
+// the global state.RWMutex.
+type kgFastEntry struct {
+	allocator           *Allocator
+	keyspaceLookupTable map[uint32]struct{}
+	singleKeyspaceID    uint32
+	hasSingleKeyspace   bool
+	isSplitTarget       bool
+	isMerging           bool
+	requested           bool
+}
+
 type state struct {
 	syncutil.RWMutex
+	// fastEntries mirrors allocators/kgs/requestedGroups for lock-free TSO hot-path lookups.
+	fastEntries [mcs.MaxKeyspaceGroupCountInUse]atomic.Pointer[kgFastEntry]
 	// allocators stores the allocators of the keyspace groups. Each keyspace group is
 	// assigned with a TSO allocator.
 	// Use a fixed size array to maximize the efficiency of concurrent access to
@@ -130,6 +146,33 @@ func (s *state) initialize() {
 	s.requestedGroups = make(map[uint32]struct{})
 }
 
+func (s *state) refreshFastEntryLocked(groupID uint32) {
+	if groupID >= mcs.MaxKeyspaceGroupCountInUse {
+		return
+	}
+	allocator := s.allocators[groupID]
+	kg := s.kgs[groupID]
+	if allocator == nil || kg == nil {
+		s.fastEntries[groupID].Store(nil)
+		return
+	}
+	_, requested := s.requestedGroups[groupID]
+	entry := &kgFastEntry{
+		allocator:           allocator,
+		keyspaceLookupTable: kg.KeyspaceLookupTable,
+		isSplitTarget:       kg.IsSplitTarget(),
+		isMerging:           kg.IsMerging(),
+		requested:           requested,
+	}
+	if len(kg.KeyspaceLookupTable) == 1 {
+		for kid := range kg.KeyspaceLookupTable {
+			entry.singleKeyspaceID = kid
+			entry.hasSingleKeyspace = true
+		}
+	}
+	s.fastEntries[groupID].Store(entry)
+}
+
 func (s *state) deInitialize() {
 	log.Info("closing all keyspace groups")
 
@@ -137,7 +180,8 @@ func (s *state) deInitialize() {
 	defer s.Unlock()
 
 	wg := sync.WaitGroup{}
-	for _, allocator := range s.allocators {
+	for i, allocator := range s.allocators {
+		s.fastEntries[i].Store(nil)
 		if allocator == nil {
 			continue
 		}
@@ -213,6 +257,7 @@ func (s *state) cleanKeyspaceGroup(groupID uint32) {
 	defer s.Unlock()
 	delete(s.deletedGroups, groupID)
 	delete(s.requestedGroups, groupID)
+	s.refreshFastEntryLocked(groupID)
 }
 
 // markGroupRequested checks if the given keyspace group has been requested and should be marked.
@@ -238,6 +283,7 @@ func (s *state) markGroupRequested(groupID uint32, checker func() error) error {
 		return err
 	}
 	s.requestedGroups[groupID] = struct{}{}
+	s.refreshFastEntryLocked(groupID)
 	return nil
 }
 
@@ -880,6 +926,7 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroup(group *endpoint.KeyspaceGro
 		kgm.splittingGroups[group.ID] = time.Now()
 		kgm.metrics.splitTargetGauge.Inc()
 	}
+	kgm.refreshFastEntryLocked(group.ID)
 	kgm.Unlock()
 }
 
@@ -1011,6 +1058,7 @@ func (kgm *KeyspaceGroupManager) updateKeyspaceGroupMembership(
 		}
 	}
 	kgm.kgs[groupID] = newGroup
+	kgm.refreshFastEntryLocked(groupID)
 }
 
 func (kgm *KeyspaceGroupManager) checkReserveKeyspace(newGroup *endpoint.KeyspaceGroup, newKeyspaces []uint32, reserveKeyspace uint32) {
@@ -1069,6 +1117,7 @@ func (kgm *KeyspaceGroupManager) deleteKeyspaceGroup(groupID uint32) {
 		allocator.Close()
 		kgm.allocators[groupID] = nil
 	}
+	kgm.refreshFastEntryLocked(groupID)
 
 	kgm.deletedGroups[groupID] = struct{}{}
 }
@@ -1184,8 +1233,23 @@ func (kgm *KeyspaceGroupManager) HandleTSORequest(
 	keyspaceID, keyspaceGroupID uint32,
 	count uint32,
 ) (ts pdpb.Timestamp, curKeyspaceGroupID uint32, err error) {
-	if err := checkKeySpaceGroupID(keyspaceGroupID); err != nil {
-		return pdpb.Timestamp{}, keyspaceGroupID, err
+	if keyspaceGroupID >= mcs.MaxKeyspaceGroupCountInUse {
+		return pdpb.Timestamp{}, keyspaceGroupID, checkKeySpaceGroupID(keyspaceGroupID)
+	}
+	// Lock-free fast path for steady-state groups (already requested, not splitting/merging,
+	// and keyspace belongs to the requested group). Avoids 4 global RWMutex acquisitions
+	// and closure allocation on every TSO RPC.
+	if entry := kgm.fastEntries[keyspaceGroupID].Load(); entry != nil &&
+		entry.requested && !entry.isSplitTarget && !entry.isMerging {
+		if entry.hasSingleKeyspace {
+			if entry.singleKeyspaceID == keyspaceID {
+				ts, err = entry.allocator.GenerateTSO(ctx, count)
+				return ts, keyspaceGroupID, err
+			}
+		} else if _, ok := entry.keyspaceLookupTable[keyspaceID]; ok {
+			ts, err = entry.allocator.GenerateTSO(ctx, count)
+			return ts, keyspaceGroupID, err
+		}
 	}
 	allocator, _, curKeyspaceGroupID, _, err := kgm.getKeyspaceGroupMetaWithCheck(ctx, keyspaceID, keyspaceGroupID, true)
 	if err != nil {
@@ -1458,6 +1522,7 @@ func (kgm *KeyspaceGroupManager) finishSplitKeyspaceGroup(id uint32) error {
 		newSplitGroup := *currentGroup
 		newSplitGroup.SplitState = nil
 		kgm.kgs[id] = &newSplitGroup
+		kgm.refreshFastEntryLocked(id)
 	}
 	kgm.Unlock()
 	kgm.metrics.finishSplitDuration.Observe(time.Since(start).Seconds())
@@ -1497,6 +1562,7 @@ func (kgm *KeyspaceGroupManager) finishMergeKeyspaceGroup(id uint32) error {
 	newTargetGroup := *mergeTarget
 	newTargetGroup.MergeState = nil
 	kgm.kgs[id] = &newTargetGroup
+	kgm.refreshFastEntryLocked(id)
 	kgm.metrics.finishMergeDuration.Observe(time.Since(start).Seconds())
 	return nil
 }
