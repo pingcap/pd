@@ -90,7 +90,7 @@ BUILD_BIN_PATH := $(ROOT_PATH)/bin
 
 build: pd-server pd-ctl pd-recover
 
-tools: pd-tso-bench pd-heartbeat-bench pd-region-bench regions-dump stores-dump pd-api-bench pd-ut
+tools: pd-tso-bench pd-failover-bench pd-heartbeat-bench pd-region-bench regions-dump stores-dump pd-api-bench pd-ut
 
 PD_SERVER_DEP :=
 ifeq ($(SWAGGER), 1)
@@ -123,6 +123,16 @@ pd-ctl:
 	cd tools && GOEXPERIMENT=$(BUILD_GOEXPERIMENT) CGO_ENABLED=$(BUILD_TOOL_CGO_ENABLED) go build -gcflags '$(GCFLAGS)' -ldflags '$(LDFLAGS)' -tags "$(BUILD_TAGS)" -o $(BUILD_BIN_PATH)/pd-ctl pd-ctl/main.go
 pd-tso-bench:
 	cd tools && CGO_ENABLED=0 go build -o $(BUILD_BIN_PATH)/pd-tso-bench pd-tso-bench/main.go
+pd-failover-bench:
+	cd tools && CGO_ENABLED=0 go build -o $(BUILD_BIN_PATH)/pd-failover-bench ./pd-failover-bench
+
+# Real-process failover benchmark. Performance values are reported, not gated.
+bench-failover: pd-failover-bench
+	RUN_CI=1 $(MAKE) pd-server-basic
+	$(BUILD_BIN_PATH)/pd-failover-bench --pd-server $(BUILD_BIN_PATH)/pd-server $(FAILOVER_BENCH_ARGS)
+
+.PHONY: pd-failover-bench bench-failover
+
 pd-api-bench:
 	cd tools && CGO_ENABLED=0 go build -o $(BUILD_BIN_PATH)/pd-api-bench pd-api-bench/main.go
 pd-region-bench:
