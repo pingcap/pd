@@ -152,8 +152,9 @@ func (bc *Controller[T]) FetchPendingRequests(ctx context.Context, requestCh <-c
 	bc.extraBatchingStartTime = time.Now()
 
 	// This loop is for trying best to collect more requests, so we use `bc.maxBatchSize` here.
+	// Bound dequeues as well so rejected requests cannot delay an already collected request indefinitely.
 fetchPendingRequestsLoop:
-	for bc.collectedRequestCount < bc.maxBatchSize {
+	for drained := 0; bc.collectedRequestCount < bc.maxBatchSize && drained < bc.maxBatchSize; drained++ {
 		select {
 		case req := <-requestCh:
 			bc.pushRequest(req)
@@ -190,7 +191,7 @@ fetchPendingRequestsLoop:
 	// Do an additional non-block try. Here we test the length with `bc.maxBatchSize` instead
 	// of `bc.bestBatchSize` because trying best to fetch more requests is necessary so that
 	// we can adjust the `bc.bestBatchSize` dynamically later.
-	for bc.collectedRequestCount < bc.maxBatchSize {
+	for drained := 0; bc.collectedRequestCount < bc.maxBatchSize && drained < bc.maxBatchSize; drained++ {
 		select {
 		case req := <-requestCh:
 			bc.pushRequest(req)
@@ -220,7 +221,7 @@ batchingLoop:
 
 	// Try to collect more requests in non-blocking way.
 nonWaitingBatchLoop:
-	for bc.collectedRequestCount < bc.maxBatchSize {
+	for drained := 0; bc.collectedRequestCount < bc.maxBatchSize && drained < bc.maxBatchSize; drained++ {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

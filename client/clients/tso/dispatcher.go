@@ -352,6 +352,13 @@ tsoBatchLoop:
 			}
 		}
 
+		// Requests can be canceled while waiting for a token, a stream, or more requests.
+		tsoBatchController.FilterCollectedRequests()
+		if tsoBatchController.GetCollectedRequestCount() == 0 {
+			td.tokenCh <- struct{}{}
+			continue tsoBatchLoop
+		}
+
 		done := td.deadlineWatcher.Start(ctx, option.Timeout, cancel)
 		if done == nil {
 			// Finish the collected requests if the context is canceled.
@@ -362,9 +369,8 @@ tsoBatchLoop:
 		err = td.processRequests(stream, tsoBatchController, done)
 		// If error happens during tso stream handling, reset stream and run the next trial.
 		if err == nil {
-			// processRequests has taken ownership of the controller. It returns the controller to the pool
-			// immediately for an empty batch, or asynchronously when the RPC finishes. Get another controller
-			// for the next batch. On error, the controller can be reused because no asynchronous work was started.
+			// processRequests has taken ownership of the controller and returns it to the pool when the RPC
+			// finishes. Get another controller for the next batch. On error, no asynchronous work was started.
 			tsoBatchController = nil
 		} else {
 			exit := !td.handleProcessRequestError(ctx, bo, conCtxMgr, streamURL, err)
@@ -429,15 +435,6 @@ func (td *tsoDispatcher) handleProcessRequestError(
 func (td *tsoDispatcher) processRequests(
 	stream *tsoStream, tbc *batch.Controller[*Request], done chan struct{},
 ) error {
-	// Requests can be canceled while waiting for a token, a stream, or more requests.
-	tbc.FilterCollectedRequests()
-	if tbc.GetCollectedRequestCount() == 0 {
-		close(done)
-		td.tokenCh <- struct{}{}
-		td.batchBufferPool.Put(tbc)
-		return nil
-	}
-
 	// `done` must be guaranteed to be eventually called.
 	var (
 		requests = tbc.GetCollectedRequests()

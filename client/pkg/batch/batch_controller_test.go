@@ -17,6 +17,7 @@ package batch
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -190,19 +191,72 @@ func TestFetchPendingRequestsWithFilter(t *testing.T) {
 }
 
 func TestFetchPendingRequestsRejectsAllRequests(t *testing.T) {
-	re := require.New(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	bc := NewController[int](testMaxBatchSize, nil, nil)
-	bc.SetRequestFilter(func(int) bool { return false })
-	requestCh := make(chan int, 1)
-	requestCh <- 1
-	tokenCh := make(chan struct{}, 1)
-	tokenCh <- struct{}{}
-	re.ErrorIs(bc.FetchPendingRequests(ctx, requestCh, tokenCh, 0), context.DeadlineExceeded)
-	re.Zero(bc.GetCollectedRequestCount())
-	re.Empty(requestCh)
-	re.Len(tokenCh, 1)
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		bc := NewController[int](testMaxBatchSize, nil, nil)
+		bc.SetRequestFilter(func(int) bool {
+			cancel()
+			return false
+		})
+		requestCh := make(chan int, 1)
+		tokenCh := make(chan struct{}, 1)
+		tokenCh <- struct{}{}
+		resultCh := make(chan error, 1)
+		go func() { resultCh <- bc.FetchPendingRequests(ctx, requestCh, tokenCh, 0) }()
+		synctest.Wait()
+		re.Empty(tokenCh)
+		requestCh <- 1
+		synctest.Wait()
+		re.ErrorIs(<-resultCh, context.Canceled)
+		re.Zero(bc.GetCollectedRequestCount())
+		re.Empty(requestCh)
+		re.Len(tokenCh, 1)
+	})
+}
+
+func TestFetchPendingRequestsBoundsRejectedRequests(t *testing.T) {
+	for _, name := range []string{"initial drain", "post-wait drain"} {
+		t.Run(name, func(t *testing.T) {
+			re := require.New(t)
+			bc := NewController[int](testMaxBatchSize, nil, nil)
+			bc.bestBatchSize = 2
+			requestCh := make(chan int, 2)
+			requestCh <- 1
+			requestCh <- -1
+			rejected := 0
+			bc.SetRequestFilter(func(req int) bool {
+				if req >= 0 {
+					if req == 2 {
+						requestCh <- -1
+					}
+					return true
+				}
+				rejected++
+				if name == "post-wait drain" && rejected == testMaxBatchSize {
+					// The next active request ends the timed wait and starts the second drain.
+					requestCh <- 2
+				} else if rejected < 3*testMaxBatchSize {
+					// Keep canceled traffic available, with a cutoff so an unbounded drain fails promptly.
+					requestCh <- -1
+				}
+				return false
+			})
+			wait := time.Duration(0)
+			expected := []int{1}
+			expectedRejected := testMaxBatchSize
+			if name == "post-wait drain" {
+				wait = time.Hour
+				expected = append(expected, 2)
+				expectedRejected *= 2
+			}
+			re.NoError(bc.FetchPendingRequests(t.Context(), requestCh, nil, wait))
+			re.Equal(expected, bc.GetCollectedRequests())
+			re.Equal(expectedRejected, rejected)
+			re.Len(requestCh, 1)
+		})
+	}
 }
 
 func TestFetchRequestsWithTimerFiltersRequests(t *testing.T) {

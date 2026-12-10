@@ -271,38 +271,61 @@ func TestTSOBatchFiltersRequestsBeforeSend(t *testing.T) {
 	for _, allCanceled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("allCanceled=%t", allCanceled), func(t *testing.T) {
 			re := require.New(t)
-			ctx, cancel := context.WithCancel(context.Background())
-			td := newTSODispatcher(ctx, newMockTSOServiceProvider(opt.NewOption(), nil))
-			inner := newMockTSOStreamImpl(ctx, resultModeGenerated)
-			stream := newTSOStream(ctx, mockStreamURL, inner)
-			defer func() {
-				td.close()
-				cancel()
-				stream.WaitForClosed()
-			}()
-
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			requestCtx, cancelRequest := context.WithCancel(ctx)
 			defer cancelRequest()
-			bc := td.batchBufferPool.Get().(*batch.Controller[*Request])
-			requestCh := make(chan *Request, 3)
+			var stream *tsoStream
+			provider := newMockTSOServiceProvider(opt.NewOption(), func(ctx context.Context) *tsoStream {
+				// Cancel after collection, while the dispatcher is selecting its stream.
+				cancelRequest()
+				stream = newTSOStream(ctx, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
+				return stream
+			})
+			td := newTSODispatcher(ctx, provider)
+			active := &Request{requestCtx: ctx, clientCtx: ctx, done: make(chan error, 1)}
+			collected, release := make(chan struct{}, 1), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			newController := td.batchBufferPool.New
+			td.batchBufferPool.New = func() any {
+				bc := newController().(*batch.Controller[*Request])
+				bc.SetRequestFilter(func(req *Request) bool {
+					if req == active {
+						select {
+						case collected <- struct{}{}:
+						default:
+						}
+						<-release
+					}
+					return filterCanceledTSORequest(req)
+				})
+				return bc
+			}
+			var wg sync.WaitGroup
+			defer func() {
+				unblock()
+				td.close()
+				wg.Wait()
+				if stream != nil {
+					stream.WaitForClosed()
+				}
+				re.Len(td.tokenCh, 1)
+			}()
+
+			// Hold the watcher so any batch deadline stays observable in its queue.
+			watcherDone := td.deadlineWatcher.Start(ctx, time.Hour, func() {})
+			defer close(watcherDone)
+			re.Eventually(func() bool { return len(td.deadlineWatcher.Ch) == 0 }, time.Second, time.Millisecond)
 			requests := make([]*Request, 3)
 			for i := range requests {
 				requests[i] = &Request{requestCtx: ctx, clientCtx: ctx, done: make(chan error, 1)}
 				if allCanceled || i == 1 {
 					requests[i].requestCtx = requestCtx
 				}
-				requestCh <- requests[i]
+				td.push(requests[i])
 			}
-			re.NoError(bc.FetchPendingRequests(ctx, requestCh, nil, 0))
-			cancelRequest()
-
-			done := make(chan struct{})
-			if allCanceled {
-				// An empty batch must finish without accessing the stream.
-				re.NoError(td.processRequests(nil, bc, done))
-			} else {
-				re.NoError(td.processRequests(stream, bc, done))
-			}
+			wg.Add(1)
+			go td.handleDispatcher(&wg)
 			var logical int64
 			for i, req := range requests {
 				select {
@@ -318,17 +341,29 @@ func TestTSOBatchFiltersRequestsBeforeSend(t *testing.T) {
 					t.Fatal("request was not finished")
 				}
 			}
-			re.Eventually(func() bool { return len(td.tokenCh) == 1 }, time.Second, time.Millisecond)
+			// Stop the next batch after collection to observe the previous batch's deadline registration.
+			td.push(active)
 			select {
-			case <-done:
-			default:
-				t.Fatal("batch deadline was not released")
+			case <-collected:
+			case <-time.After(time.Second):
+				t.Fatal("next request was not collected")
 			}
 			if allCanceled {
+				re.Empty(td.deadlineWatcher.Ch)
 				re.Nil(td.latestTSOInfo.Load())
 			} else {
+				re.Len(td.deadlineWatcher.Ch, 1)
 				re.Equal(int64(2), td.latestTSOInfo.Load().logical)
 			}
+			unblock()
+			select {
+			case err := <-active.done:
+				re.NoError(err)
+			case <-time.After(time.Second):
+				t.Fatal("next request was not finished")
+			}
+			re.Equal(logical+1, active.logical)
+			re.NoError(stream.GetRecvError())
 		})
 	}
 }
