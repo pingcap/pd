@@ -27,7 +27,7 @@
 ## Workflows
 
 - `.agents/skills/` covers `create-issue`, `create-pr`, and `fix-cherry-pick-pr`.
-- Validate PRs with `./scripts/check-pr-template.sh`.
+- GitHub Actions validates PRs with `.github/workflows/check-pr-template.yaml`.
 
 ## Engineering constraints
 
