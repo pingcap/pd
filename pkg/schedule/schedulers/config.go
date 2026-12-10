@@ -60,6 +60,9 @@ func (b *baseSchedulerConfig) save() error {
 }
 
 func (b *baseSchedulerConfig) load(v any) error {
+	failpoint.Inject("loadSchedulerConfigTemporaryFail", func() {
+		failpoint.Return(errors.New("temporary scheduler config reload failure"))
+	})
 	data, err := b.storage.LoadSchedulerConfig(b.name)
 	if err != nil {
 		return err

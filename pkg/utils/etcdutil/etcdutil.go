@@ -439,6 +439,10 @@ type LoopWatcher struct {
 	preEventsFn func([]*clientv3.Event) error
 	// initialLoadSuccessFn is called after the initial load succeeds and before watching starts.
 	initialLoadSuccessFn func()
+	// initialLoadFn replaces the regular full load for every initial attempt,
+	// including the first. A consumer uses it when that attempt must reconcile
+	// an existing cache against the authoritative snapshot.
+	initialLoadFn func(context.Context) (int64, error)
 	// initialLoadRetryFn replaces the regular full load after the first initial
 	// load attempt fails. It lets consumers reconcile partially published state
 	// without changing the first-load fast path.
@@ -472,6 +476,10 @@ type LoopWatcher struct {
 	// past unapplied data. It uses compactionReloadFn when available; otherwise,
 	// it recreates the watch from the unchanged revision to replay the batch.
 	retryOnPostEventError bool
+	// publishInCallbacks records keys after put or delete returns nil, even when
+	// postEventsFn fails. Only consumers that have already published that change
+	// may enable it. Staged callbacks stay untracked until post succeeds.
+	publishInCallbacks bool
 	// updateClientCh is used to update the etcd client.
 	// It's only used for testing.
 	updateClientCh chan *clientv3.Client
@@ -577,6 +585,9 @@ func (lw *LoopWatcher) initFromEtcd(ctx context.Context) int64 {
 			}
 		})
 		loadFn := lw.load
+		if lw.initialLoadFn != nil {
+			loadFn = lw.initialLoadFn
+		}
 		if i > 0 && lw.initialLoadRetryFn != nil {
 			loadFn = lw.initialLoadRetryFn
 		}
@@ -763,6 +774,12 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 			if err := lw.postEventsFn(wresp.Events); err != nil {
 				log.Error("run post event failed in watch loop", zap.Error(err),
 					zap.Int64("revision", revision), zap.String("name", lw.name), zap.String("key", lw.key))
+				// Record a callback that already published before the watch advances
+				// or reloads, so a later snapshot can still reconcile it. Staged
+				// callbacks leave this unset and stay untracked until post succeeds.
+				if lw.publishInCallbacks {
+					lw.noteAppliedKeys(appliedEvents)
+				}
 				var reloadFn func(context.Context) (int64, error)
 				if lw.retryOnPostEventError {
 					if lw.compactionReloadFn == nil {
@@ -791,13 +808,7 @@ func (lw *LoopWatcher) watch(ctx context.Context, revision int64) (nextRevision 
 					continue
 				}
 			} else {
-				for _, event := range appliedEvents {
-					if event.Type == clientv3.EventTypeDelete {
-						delete(lw.loadedKeys, string(event.Kv.Key))
-					} else {
-						lw.loadedKeys[string(event.Kv.Key)] = struct{}{}
-					}
-				}
+				lw.noteAppliedKeys(appliedEvents)
 			}
 			// For batched history, the header can be ahead of the last event.
 			// Resume after the last event so a new watch still sees later batches.
@@ -888,6 +899,17 @@ func (lw *LoopWatcher) load(ctx context.Context) (nextRevision int64, err error)
 				zap.String("key", lw.key), zap.Error(postErr))
 			if consistentLoad && err == nil {
 				err = postErr
+			}
+			// Staged callbacks publish only when post succeeds, so a failed post
+			// leaves loadedKeys unchanged. Consumers that already wrote inside
+			// the callback keep those keys reconcilable, including deletions.
+			if lw.publishInCallbacks && lw.reconcileDeletedKeys {
+				for key := range snapshotKeys {
+					lw.loadedKeys[key] = struct{}{}
+				}
+				for _, key := range reconciledDeletedKeys {
+					delete(lw.loadedKeys, key)
+				}
 			}
 			return
 		}
@@ -1146,6 +1168,14 @@ func (lw *LoopWatcher) SetInitialLoadSuccessFn(fn func()) {
 	lw.initialLoadSuccessFn = fn
 }
 
+// SetInitialLoadFn replaces the regular full load for every initial attempt,
+// including the first. The callback must return the next revision to watch.
+// SetInitialLoadRetryFn still replaces it after the first attempt fails.
+// It must be called before StartWatchLoop.
+func (lw *LoopWatcher) SetInitialLoadFn(fn func(context.Context) (int64, error)) {
+	lw.initialLoadFn = fn
+}
+
 // SetInitialLoadRetryFn sets a consumer-specific reconciliation callback for
 // retries after the first initial load attempt fails. The callback must return
 // the next revision to watch after reconciliation. It must be called before
@@ -1182,6 +1212,28 @@ func (lw *LoopWatcher) SetCompactionReloadFn(fn func(context.Context) (int64, er
 // by SetAtomicLoadCallbacks.
 func (lw *LoopWatcher) SetRetryOnPostEventError() {
 	lw.retryOnPostEventError = true
+}
+
+// SetPublishInCallbacks records keys whose put or delete callbacks returned nil
+// even when postEventsFn fails, including a live batch that then advances the
+// watch. Enable it only when those callbacks have already published to the
+// consumer's store. Staged callbacks must leave it unset and wait until post
+// succeeds. It must be called before StartWatchLoop together with
+// SetReconcileDeletedKeys. It does not require SetRetryOnPostEventError.
+func (lw *LoopWatcher) SetPublishInCallbacks() {
+	lw.publishInCallbacks = true
+}
+
+// noteAppliedKeys records callbacks that already returned nil. appliedEvents is
+// empty unless deletion reconciliation is enabled, which also allocates loadedKeys.
+func (lw *LoopWatcher) noteAppliedKeys(events []*clientv3.Event) {
+	for _, event := range events {
+		if event.Type == clientv3.EventTypeDelete {
+			delete(lw.loadedKeys, string(event.Kv.Key))
+			continue
+		}
+		lw.loadedKeys[string(event.Kv.Key)] = struct{}{}
+	}
 }
 
 // SetReconcileDeletedKeys enables deletion reconciliation and full snapshot

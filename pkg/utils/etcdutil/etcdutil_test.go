@@ -1861,6 +1861,282 @@ func (suite *loopWatcherTestSuite) TestWatcherDoesNotAdvanceAfterLivePostCallbac
 	}
 }
 
+func (suite *loopWatcherTestSuite) TestFailedPostRecordsAppliedKeys() {
+	re := suite.Require()
+	ctx, cancel := context.WithTimeout(suite.ctx, 3*time.Second)
+	defer cancel()
+
+	const prefix = "TestFailedPostRecordsAppliedKeys/"
+	keep := prefix + "keep"
+	gone := prefix + "gone"
+	_, err := suite.client.Put(ctx, keep, "old")
+	re.NoError(err)
+	goneResp, err := suite.client.Put(ctx, gone, "old")
+	re.NoError(err)
+
+	postErr := errors.New("post callback failed")
+	watcher := NewLoopWatcher(
+		ctx,
+		&sync.WaitGroup{},
+		suite.client,
+		"test",
+		prefix,
+		func([]*clientv3.Event) error { return nil },
+		func(*mvccpb.KeyValue) error { return nil },
+		func(*mvccpb.KeyValue) error { return nil },
+		func([]*clientv3.Event) error { return postErr },
+		true, /* withPrefix */
+	)
+	watcher.SetReconcileDeletedKeys()
+	watcher.SetRetryOnPostEventError()
+	watcher.SetPublishInCallbacks()
+	watcher.loadedKeys[gone] = struct{}{}
+
+	watchDone := make(chan error, 1)
+	go func() {
+		_, watchErr := watcher.watch(ctx, goneResp.Header.Revision+1)
+		watchDone <- watchErr
+	}()
+	_, err = suite.client.Txn(suite.ctx).Then(
+		clientv3.OpPut(keep, "new"),
+		clientv3.OpDelete(gone),
+	).Commit()
+	re.NoError(err)
+
+	select {
+	case err := <-watchDone:
+		re.ErrorIs(err, postErr)
+	case <-time.After(3 * time.Second):
+		suite.T().Fatal("watcher advanced after the failed live event batch")
+	}
+	_, recorded := watcher.loadedKeys[keep]
+	re.True(recorded)
+	_, stillTracked := watcher.loadedKeys[gone]
+	re.False(stillTracked)
+}
+
+func (suite *loopWatcherTestSuite) TestFailedSnapshotKeepsWrittenKeys() {
+	re := suite.Require()
+	const prefix = "TestFailedSnapshotKeepsWrittenKeys/"
+	kept := prefix + "kept"
+	fresh := prefix + "fresh"
+	suite.put(re, kept, "old")
+
+	published := make(map[string]string)
+	postErr := errors.New("post callback failed")
+	failPost := false
+	watcher := NewLoopWatcher(
+		suite.ctx,
+		&suite.wg,
+		suite.client,
+		"test",
+		prefix,
+		func([]*clientv3.Event) error { return nil },
+		func(kv *mvccpb.KeyValue) error {
+			published[string(kv.Key)] = string(kv.Value)
+			return nil
+		},
+		func(kv *mvccpb.KeyValue) error {
+			delete(published, string(kv.Key))
+			return nil
+		},
+		func([]*clientv3.Event) error {
+			if failPost {
+				return postErr
+			}
+			return nil
+		},
+		true, /* withPrefix */
+	)
+	watcher.SetReconcileDeletedKeys()
+	watcher.SetPublishInCallbacks()
+
+	_, err := watcher.load(suite.ctx)
+	re.NoError(err)
+	re.Equal(map[string]string{kept: "old"}, published)
+
+	suite.put(re, fresh, "new")
+	failPost = true
+	_, err = watcher.load(suite.ctx)
+	re.ErrorIs(err, postErr)
+	re.Equal(map[string]string{kept: "old", fresh: "new"}, published)
+	_, recorded := watcher.loadedKeys[fresh]
+	re.True(recorded, "a key written before post failed must stay reconcilable")
+
+	_, err = suite.client.Delete(suite.ctx, fresh)
+	re.NoError(err)
+	failPost = false
+	_, err = watcher.load(suite.ctx)
+	re.NoError(err)
+	re.Equal(map[string]string{kept: "old"}, published)
+}
+
+func (suite *loopWatcherTestSuite) TestStagedCallbacksWaitForPost() {
+	for _, scenario := range []string{"live-delete", "snapshot-put"} {
+		suite.Run(scenario, func() {
+			re := suite.Require()
+			prefix := "TestStagedCallbacksWaitForPost/" + scenario + "/"
+			key := prefix + "key"
+			published := map[string]string{}
+			var staged map[string]string
+			postErr := errors.New("staged batch rejected")
+			failPost := false
+			var cancelAfterPost context.CancelFunc
+			var unneededDeletes int
+			watcher := NewLoopWatcher(
+				suite.ctx,
+				&suite.wg,
+				suite.client,
+				"test",
+				prefix,
+				func([]*clientv3.Event) error {
+					staged = maps.Clone(published)
+					return nil
+				},
+				func(kv *mvccpb.KeyValue) error {
+					staged[string(kv.Key)] = string(kv.Value)
+					return nil
+				},
+				func(kv *mvccpb.KeyValue) error {
+					if _, found := staged[string(kv.Key)]; !found {
+						unneededDeletes++
+						return fmt.Errorf("cannot delete unpublished key %q", kv.Key)
+					}
+					delete(staged, string(kv.Key))
+					return nil
+				},
+				func([]*clientv3.Event) error {
+					if failPost {
+						return postErr
+					}
+					published = staged
+					if cancelAfterPost != nil {
+						cancelAfterPost()
+					}
+					return nil
+				},
+				true, /* withPrefix */
+			)
+			watcher.SetReconcileDeletedKeys()
+			watcher.SetSnapshotCallbacks(nil, nil)
+			watcher.SetRetryOnPostEventError()
+
+			if scenario == "live-delete" {
+				_, err := suite.client.Put(suite.ctx, key, "old")
+				re.NoError(err)
+				revision, err := watcher.load(suite.ctx)
+				re.NoError(err)
+				re.Equal(map[string]string{key: "old"}, published)
+
+				_, err = suite.client.Delete(suite.ctx, key)
+				re.NoError(err)
+				failPost = true
+				resume, err := watcher.watch(suite.ctx, revision)
+				re.ErrorIs(err, postErr)
+				re.Equal(revision, resume)
+				re.Equal(map[string]string{key: "old"}, published)
+
+				marker, err := suite.client.Put(suite.ctx, "TestStagedCallbacksWaitForPost-marker-"+scenario, "new")
+				re.NoError(err)
+				_, err = suite.client.Compact(suite.ctx, marker.Header.Revision, clientv3.WithCompactPhysical())
+				re.NoError(err)
+
+				failPost = false
+				retryCtx, retryCancel := context.WithCancel(suite.ctx)
+				defer retryCancel()
+				cancelAfterPost = retryCancel
+				nextRev, err := watcher.watch(retryCtx, resume)
+				re.NoError(err)
+				re.Greater(nextRev, marker.Header.Revision)
+				re.Empty(published)
+				return
+			}
+
+			_, err := suite.client.Put(suite.ctx, key, "new")
+			re.NoError(err)
+			failPost = true
+			_, err = watcher.load(suite.ctx)
+			re.ErrorIs(err, postErr)
+			re.Empty(published)
+
+			_, err = suite.client.Delete(suite.ctx, key)
+			re.NoError(err)
+			failPost = false
+			_, err = watcher.load(suite.ctx)
+			re.NoError(err)
+			re.Zero(unneededDeletes)
+			re.Empty(published)
+		})
+	}
+}
+
+func (suite *loopWatcherTestSuite) TestEagerLivePutStaysReconciledWithoutReplay() {
+	re := suite.Require()
+	const prefix = "TestEagerLivePutStaysReconciledWithoutReplay/"
+	const key = prefix + "key"
+	local := map[string]string{}
+	failPost := false
+	var cancelAfterPost context.CancelFunc
+	watcher := NewLoopWatcher(
+		suite.ctx,
+		&sync.WaitGroup{},
+		suite.client,
+		"test",
+		prefix,
+		func([]*clientv3.Event) error { return nil },
+		func(kv *mvccpb.KeyValue) error {
+			local[string(kv.Key)] = string(kv.Value)
+			return nil
+		},
+		func(kv *mvccpb.KeyValue) error {
+			delete(local, string(kv.Key))
+			return nil
+		},
+		func([]*clientv3.Event) error {
+			if cancelAfterPost != nil {
+				cancelAfterPost()
+			}
+			if failPost {
+				return errors.New("post processing failed after eager publication")
+			}
+			return nil
+		},
+		true, /* withPrefix */
+	)
+	watcher.SetReconcileDeletedKeys()
+	watcher.SetPublishInCallbacks()
+
+	rev, err := watcher.load(suite.ctx)
+	re.NoError(err)
+
+	put, err := suite.client.Put(suite.ctx, key, "present")
+	re.NoError(err)
+	failPost = true
+	watchCtx, stopWatch := context.WithCancel(suite.ctx)
+	defer stopWatch()
+	cancelAfterPost = stopWatch
+	resume, err := watcher.watch(watchCtx, rev)
+	re.NoError(err)
+	re.Greater(resume, put.Header.Revision)
+	re.Equal("present", local[key])
+
+	_, err = suite.client.Delete(suite.ctx, key)
+	re.NoError(err)
+	marker, err := suite.client.Put(suite.ctx, "TestEagerLivePutStaysReconciledWithoutReplay-marker", "new")
+	re.NoError(err)
+	_, err = suite.client.Compact(suite.ctx, marker.Header.Revision, clientv3.WithCompactPhysical())
+	re.NoError(err)
+
+	failPost = false
+	retryCtx, stopRetry := context.WithCancel(suite.ctx)
+	defer stopRetry()
+	cancelAfterPost = stopRetry
+	nextRev, err := watcher.watch(retryCtx, resume)
+	re.NoError(err)
+	re.Greater(nextRev, marker.Header.Revision)
+	re.Empty(local)
+}
+
 func (suite *loopWatcherTestSuite) TestCustomCompactionReloadDoesNotEnableLivePostRetry() {
 	re := suite.Require()
 	ctx, cancel := context.WithCancel(suite.ctx)

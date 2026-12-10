@@ -25,9 +25,13 @@ import (
 
 	"github.com/coreos/go-semver/semver"
 	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/core"
@@ -209,16 +213,15 @@ func (cw *Watcher) refreshStoreRateLimits(cfg *sc.ScheduleConfig) {
 }
 
 func (cw *Watcher) initializeTTLConfigWatcher() error {
+	var batchErr error
 	putFn := func(kv *mvccpb.KeyValue) error {
-		key := strings.TrimPrefix(string(kv.Key), sc.TTLConfigPrefix+"/")
-		value := string(kv.Value)
-		leaseID := kv.Lease
-		resp, err := cw.etcdClient.TimeToLive(cw.ctx, clientv3.LeaseID(leaseID))
+		err := cw.applyTTLConfig(cw.ctx, kv)
 		if err != nil {
+			if batchErr == nil {
+				batchErr = err
+			}
 			return err
 		}
-		log.Info("update scheduling ttl config", zap.String("key", key), zap.String("value", value))
-		cw.ttl.PutWithTTL(key, value, time.Duration(resp.TTL)*time.Second)
 		return nil
 	}
 	deleteFn := func(kv *mvccpb.KeyValue) error {
@@ -230,20 +233,111 @@ func (cw *Watcher) initializeTTLConfigWatcher() error {
 		cw.ctx, &cw.wg,
 		cw.etcdClient,
 		"scheduling-ttl-config-watcher", cw.ttlConfigPrefix,
-		func([]*clientv3.Event) error { return nil },
+		func([]*clientv3.Event) error {
+			batchErr = nil
+			return nil
+		},
 		putFn, deleteFn,
-		func([]*clientv3.Event) error { return nil },
+		func([]*clientv3.Event) error { return batchErr },
 		true, /* withPrefix */
 	)
-	cw.ttlConfigWatcher.SetReconcileDeletedKeys()
+	// A lease lookup that keeps failing must not pin the watch to that
+	// revision: later deletes would never be read, and a snapshot would skip
+	// them while another key in it still fails. The same snapshot also covers
+	// the first load and its retries: callback errors have to propagate, and
+	// entries already cached but absent from etcd have to be dropped.
+	cw.ttlConfigWatcher.SetCompactionReloadFn(cw.reloadTTLSnapshot)
+	cw.ttlConfigWatcher.SetInitialLoadFn(cw.reloadTTLSnapshot)
+	cw.ttlConfigWatcher.SetRetryOnPostEventError()
 	cw.ttlConfigWatcher.StartWatchLoop()
 	return cw.ttlConfigWatcher.WaitLoad()
 }
 
+func (cw *Watcher) applyTTLConfig(ctx context.Context, kv *mvccpb.KeyValue) error {
+	key := strings.TrimPrefix(string(kv.Key), sc.TTLConfigPrefix+"/")
+	value := string(kv.Value)
+	resp, err := cw.etcdClient.TimeToLive(ctx, clientv3.LeaseID(kv.Lease))
+	failpoint.Inject("ttlConfigTimeToLiveTemporaryFail", func() {
+		err = status.Error(codes.Unavailable, "temporary ttl lookup failure")
+	})
+	if err != nil {
+		// A missing lease is deterministic. Retrying it would stall later
+		// keys under this prefix. A broken etcd connection is not.
+		if ctx.Err() != nil || !isTransientEtcdError(err) {
+			log.Warn("skip scheduling ttl config update",
+				zap.String("key", key), zap.Error(err))
+			return nil
+		}
+		return err
+	}
+	log.Info("update scheduling ttl config", zap.String("key", key), zap.String("value", value))
+	cw.ttl.PutWithTTL(key, value, time.Duration(resp.TTL)*time.Second)
+	return nil
+}
+
+// reloadTTLSnapshot applies the current TTL prefix and removes local entries
+// that are no longer in etcd. A key whose lease lookup fails stays untouched
+// and is retried; its failure does not keep a deleted sibling.
+func (cw *Watcher) reloadTTLSnapshot(ctx context.Context) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	seen := make(map[string]struct{})
+	var applyErr error
+	var revision int64
+	startKey := cw.ttlConfigPrefix
+	endKey := clientv3.GetPrefixRangeEnd(cw.ttlConfigPrefix)
+	for {
+		opts := []clientv3.OpOption{clientv3.WithRange(endKey)}
+		if revision > 0 {
+			opts = append(opts, clientv3.WithRev(revision))
+		}
+		resp, err := etcdutil.EtcdKVGetWithContext(ctx, cw.etcdClient, startKey, opts...)
+		if err != nil {
+			return 0, err
+		}
+		if revision == 0 {
+			revision = resp.Header.Revision
+		}
+		kvs := resp.Kvs
+		if resp.More && len(kvs) > 0 {
+			startKey = string(kvs[len(kvs)-1].Key)
+			kvs = kvs[:len(kvs)-1]
+		}
+		for _, kv := range kvs {
+			seen[string(kv.Key)] = struct{}{}
+			if err := cw.applyTTLConfig(ctx, kv); err != nil && applyErr == nil {
+				applyErr = err
+			}
+		}
+		if !resp.More {
+			break
+		}
+	}
+	for _, id := range cw.ttl.GetAllID() {
+		if _, ok := seen[cw.ttlConfigPrefix+"/"+id]; ok {
+			continue
+		}
+		cw.ttl.PutWithTTL(id, nil, 0)
+	}
+	if applyErr != nil {
+		return 0, applyErr
+	}
+	return revision + 1, nil
+}
+
 func (cw *Watcher) initializeSchedulerConfigWatcher() error {
+	var batchErr error
+	noteTransient := func(err error) error {
+		if batchErr == nil {
+			batchErr = err
+		}
+		return err
+	}
 	putFn := func(kv *mvccpb.KeyValue) error {
 		key := string(kv.Key)
 		name := strings.TrimPrefix(key, cw.schedulerConfigPathPrefix)
+		failpoint.InjectCall("countSchedulerConfigPut")
 		log.Info("update scheduler config", zap.String("name", name),
 			zap.String("value", string(kv.Value)))
 		err := cw.storage.SaveSchedulerConfig(name, kv.Value)
@@ -252,7 +346,7 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 				zap.String("event-kv-key", key),
 				zap.String("trimmed-key", name),
 				zap.Error(err))
-			return err
+			return noteTransient(err)
 		}
 		// Ensure the scheduler config could be updated as soon as possible.
 		if sc := cw.getSchedulersController(); sc != nil {
@@ -265,16 +359,32 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 					zap.Error(err1))
 				return nil
 			}
-			return err1
+			if err1 != nil && isPermanentSchedulerConfigError(err1) {
+				// Replaying one bad payload would stall later keys under this prefix.
+				log.Warn("skip malformed scheduler config",
+					zap.String("scheduler-name", name), zap.Error(err1))
+				return nil
+			}
+			if err1 != nil {
+				// MemoryKV already has this value. Keep the callback successful
+				// so the key stays reconcilable, and let the batch retry the reload.
+				if err := noteTransient(err1); err != nil {
+					return nil
+				}
+			}
 		}
 		return nil
 	}
 	deleteFn := func(kv *mvccpb.KeyValue) error {
 		key := string(kv.Key)
 		log.Info("remove scheduler config", zap.String("key", key))
-		return cw.storage.RemoveSchedulerConfig(
+		err := cw.storage.RemoveSchedulerConfig(
 			strings.TrimPrefix(key, cw.schedulerConfigPathPrefix),
 		)
+		if err != nil {
+			return noteTransient(err)
+		}
+		return nil
 	}
 	cw.schedulerConfigWatcher = etcdutil.NewLoopWatcher(
 		cw.ctx, &cw.wg,
@@ -282,14 +392,40 @@ func (cw *Watcher) initializeSchedulerConfigWatcher() error {
 		"scheduling-scheduler-config-watcher",
 		// To keep the consistency with the previous code, we should trim the suffix `/`.
 		strings.TrimSuffix(cw.schedulerConfigPathPrefix, "/"),
-		func([]*clientv3.Event) error { return nil },
+		func([]*clientv3.Event) error {
+			batchErr = nil
+			return nil
+		},
 		putFn, deleteFn,
-		func([]*clientv3.Event) error { return nil },
+		func([]*clientv3.Event) error { return batchErr },
 		true, /* withPrefix */
 	)
 	cw.schedulerConfigWatcher.SetReconcileDeletedKeys()
+	cw.schedulerConfigWatcher.SetRetryOnPostEventError()
+	// Save and remove have already changed MemoryKV when the callback returns nil.
+	cw.schedulerConfigWatcher.SetPublishInCallbacks()
 	cw.schedulerConfigWatcher.StartWatchLoop()
 	return cw.schedulerConfigWatcher.WaitLoad()
+}
+
+func isPermanentSchedulerConfigError(err error) bool {
+	return errors.Is(err, errs.ErrJSONUnmarshal) || errors.Is(err, errs.ErrSchedulerConfig)
+}
+
+func isTransientEtcdError(err error) bool {
+	// etcd's client returns rpctypes.EtcdError after its own retries. That
+	// type does not implement a gRPC status, so status.Code reports Unknown
+	// for a timeout whose Code() is Unavailable.
+	code := status.Code(err)
+	if serverError, ok := errors.AsType[rpctypes.EtcdError](err); ok {
+		code = serverError.Code()
+	}
+	switch code {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted, codes.Aborted:
+		return true
+	default:
+		return false
+	}
 }
 
 // Close closes the watcher.
