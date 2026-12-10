@@ -742,6 +742,55 @@ func TestCacheManager(t *testing.T) {
 	re.False(manager.IsRegionFitCached(stores, region))
 }
 
+func TestRegionFitCacheMissAfterRuleGroupReorder(t *testing.T) {
+	re := require.New(t)
+	_, manager := newTestManager(t, false)
+	manager.conf.SetPlacementRulesCacheEnabled(true)
+	re.NoError(manager.SetRule(&Rule{GroupID: "extra", ID: "voter", Role: Voter, Count: 1}))
+	re.NoError(manager.SetRuleGroup(&RuleGroup{ID: "extra", Index: 1}))
+
+	stores := core.NewStoresInfo()
+	for _, store := range mockStores(4) {
+		stores.PutStore(store)
+	}
+	region := mockRegion(4, 0)
+	fit := manager.FitRegion(stores, region)
+	re.True(fit.IsSatisfied())
+	re.Equal(DefaultGroupID, fit.RuleFits[0].Rule.GroupID)
+	re.Equal("extra", fit.RuleFits[1].Rule.GroupID)
+	manager.SetRegionFitCache(stores, region, fit)
+	for range minHitCountToCacheHit {
+		fit = manager.FitRegion(stores, region)
+	}
+	re.Same(fit, manager.FitRegion(stores, region))
+
+	fitA := manager.FitRegionWithoutCache(stores, region)
+	re.NoError(manager.SetRuleGroup(&RuleGroup{ID: "extra", Index: -1}))
+	re.False(manager.IsRegionFitCached(stores, region))
+	fitB := manager.FitRegion(stores, region)
+	re.True(fitB.IsSatisfied())
+	re.Equal("extra", fitB.RuleFits[0].Rule.GroupID)
+	re.Equal(DefaultGroupID, fitB.RuleFits[1].Rule.GroupID)
+	manager.InvalidCache(region.GetID())
+	manager.SetRegionFitCache(stores, region, fitB)
+	for range minHitCountToCacheHit - 1 {
+		manager.FitRegion(stores, region)
+	}
+
+	manager.SetRegionFitCache(stores, region, fitA)
+	rules := manager.GetRulesForApplyRegion(region)
+	hit, cached := manager.cache.CheckAndGetCache(region, rules, fitB.regionStores)
+	re.True(hit)
+	re.Nil(cached)
+
+	promoted := manager.FitRegion(stores, region)
+	re.Equal(fitB.RuleFits, promoted.RuleFits)
+	hit, cached = manager.cache.CheckAndGetCache(region, rules, fitB.regionStores)
+	re.True(hit)
+	re.Same(promoted, cached)
+	re.Same(promoted, manager.FitRegion(stores, region))
+}
+
 func dhex(hk string) []byte {
 	k, err := hex.DecodeString(hk)
 	if err != nil {

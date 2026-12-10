@@ -423,6 +423,12 @@ func TestIsolationFilter(t *testing.T) {
 		targetRes      []plan.StatusCode
 	}{
 		{
+			core.NewRegionInfo(&metapb.Region{}, nil),
+			"zone",
+			[]plan.StatusCode{plan.StatusOK, plan.StatusOK, plan.StatusOK, plan.StatusOK, plan.StatusOK, plan.StatusOK, plan.StatusOK},
+			[]plan.StatusCode{plan.StatusOK, plan.StatusOK, plan.StatusOK, plan.StatusOK, plan.StatusOK, plan.StatusOK, plan.StatusOK},
+		},
+		{
 			core.NewRegionInfo(&metapb.Region{Peers: []*metapb.Peer{
 				{Id: 1, StoreId: 1},
 				{Id: 2, StoreId: 6},
