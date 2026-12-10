@@ -273,8 +273,8 @@ func TestColumnarSyncReusesCollectorAcrossCampaigns(t *testing.T) {
 	ensureColumnarSyncCollector(writer, enabledNamer(7))
 	second := writer.GetCollectors()[columnarSyncCollectorCategory].(*columnarSyncCollector)
 	re.Same(first, second)
-	// A later campaign starts a new term. Stop publishes the previous term
-	// before that campaign; beginTerm does not carry the old pending bytes.
+	// A later campaign starts a new term. Stop drops the previous term's
+	// unpublished bytes; beginTerm does not carry them.
 	re.Zero(second.pendingBytes(7))
 	_, stillAccepted := second.acceptedUntil(1, reportID(1))
 	re.False(stillAccepted)
@@ -296,6 +296,7 @@ func TestColumnarSyncTermEndClearsPendingAndNextTermStartsEmpty(t *testing.T) {
 	HandleColumnarSyncReport(writer, 1, columnarReport(1, columnarStat(7, 40)))
 	re.Equal(uint64(40), collector.pendingBytes(7))
 
+	// Resign drops the 40 bytes. They were not published by the minute loop.
 	finishColumnarSyncTerm(writer)
 	re.Zero(collector.pendingBytes(7))
 	_, ok := collector.acceptedUntil(1, reportID(1))
@@ -309,15 +310,6 @@ func TestColumnarSyncTermEndClearsPendingAndNextTermStartsEmpty(t *testing.T) {
 	// The same report id is new in the next term.
 	HandleColumnarSyncReport(writer, 1, columnarReport(1, columnarStat(7, 40)))
 	re.Equal(uint64(40), recordBytes(t, collector.Aggregate(), "ks"))
-}
-
-func TestColumnarSyncFlushTimestampIsTheNextMinute(t *testing.T) {
-	re := require.New(t)
-	now := time.Unix(1_700_000_001, 0)
-	got := columnarSyncFlushTimestamp(now)
-	re.Zero(got % 60)
-	re.Equal(now.Truncate(time.Minute).Add(time.Minute).Unix(), got)
-	re.Equal(int64(1_700_000_100), columnarSyncFlushTimestamp(time.Unix(1_700_000_040, 0)))
 }
 
 func TestColumnarSyncPutBackDoesNotCrossPDLeaderTerm(t *testing.T) {

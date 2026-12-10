@@ -21,7 +21,6 @@ package metering
 
 import (
 	"context"
-	stderrors "errors"
 	"maps"
 	"math"
 	"slices"
@@ -36,7 +35,6 @@ import (
 	"github.com/pingcap/metering_sdk/common"
 	"github.com/pingcap/metering_sdk/config"
 	"github.com/pingcap/metering_sdk/storage"
-	sdkwriter "github.com/pingcap/metering_sdk/writer"
 	meteringwriter "github.com/pingcap/metering_sdk/writer/metering"
 
 	"github.com/tikv/pd/pkg/utils/logutil"
@@ -67,13 +65,6 @@ type Writer struct {
 	inner    *meteringwriter.MeteringWriter
 	// collectors holds category -> collector, allowing callers to customize record fields per category.
 	collectors map[string]Collector
-	// flushMu serializes category flushes. The minute loop and a leader-term
-	// flush can otherwise aggregate the same category at the same minute.
-	flushMu sync.Mutex
-	// flushedAt is the newest minute timestamp already published, or already
-	// present in storage, for a category. A flush at or before that timestamp
-	// leaves the collector's pending data in place.
-	flushedAt map[string]int64
 }
 
 // NewWriter creates a new metering writer to collect and report the metering data to the underlying storage.
@@ -218,35 +209,7 @@ func (mw *Writer) flushMeteringData(ctx context.Context, ts int64) {
 	}
 }
 
-// FlushCategory aggregates one category and writes it once.
-// Leadership loss uses this for columnar-sync so that term's pending snapshots
-// are published before its accepted report ids are cleared. A later periodic
-// flush of the same category at this timestamp does not aggregate again.
-func (mw *Writer) FlushCategory(ctx context.Context, category string, ts int64) {
-	if mw == nil {
-		return
-	}
-	collector := mw.GetCollectors()[category]
-	if collector == nil {
-		return
-	}
-	mw.flushCollector(ctx, ts, category, collector)
-}
-
 func (mw *Writer) flushCollector(ctx context.Context, ts int64, category string, collector Collector) {
-	if mw == nil {
-		return
-	}
-	mw.flushMu.Lock()
-	defer mw.flushMu.Unlock()
-	if prev, ok := mw.flushedAt[category]; ok && prev >= ts {
-		// This minute's object key is already taken. Leave pending data for a
-		// later minute instead of aggregating it into a write that cannot succeed.
-		log.Info("skip metering flush because this category minute was already published",
-			zap.String("category", category),
-			zap.Int64("timestamp", ts))
-		return
-	}
 	records := collector.Aggregate()
 	if len(records) == 0 {
 		return
@@ -334,26 +297,9 @@ retryLoop:
 	if err != nil {
 		log.Error("failed to write metering data to underlying storage",
 			append(logFields, zap.Error(err))...)
-		// The object key is already occupied. Remember it so a later flush does
-		// not take a new batch and lose it on ErrFileExists.
-		if stderrors.Is(err, sdkwriter.ErrFileExists) {
-			mw.rememberFlushed(category, ts)
-		}
-		return
-	}
-	mw.rememberFlushed(category, ts)
-	log.Info("successfully wrote metering data to underlying storage",
-		logFields...)
-}
-
-// rememberFlushed records a category minute that must not be written again.
-// The caller must hold flushMu.
-func (mw *Writer) rememberFlushed(category string, ts int64) {
-	if mw.flushedAt == nil {
-		mw.flushedAt = make(map[string]int64)
-	}
-	if prev, ok := mw.flushedAt[category]; !ok || ts > prev {
-		mw.flushedAt[category] = ts
+	} else {
+		log.Info("successfully wrote metering data to underlying storage",
+			logFields...)
 	}
 }
 

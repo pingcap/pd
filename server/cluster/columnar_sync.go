@@ -15,7 +15,6 @@
 package cluster
 
 import (
-	"context"
 	"sync"
 	"time"
 
@@ -74,8 +73,8 @@ type columnarSyncReportKey struct {
 }
 
 // columnarSyncCollector sums row-to-columnar bytes into the current minute.
-// Aggregate takes pending and leaves the accepted set. Leadership loss flushes
-// pending and then clears that PD leader term's state.
+// Aggregate takes pending and leaves the accepted set. Leadership loss drops
+// whatever the minute loop has not published yet.
 type columnarSyncCollector struct {
 	// mu guards accepting, pending, accepted, and term.
 	mu sync.Mutex
@@ -131,7 +130,7 @@ func (*columnarSyncCollector) Collect(any) {}
 // starts a new term from an empty pending map and accepted set.
 // RegisterCollector replaces the collector for a category, so constructing a
 // new one here would drop bytes that have not been flushed. Leadership loss
-// does not unregister it. Stop flushes and clears the term.
+// does not unregister it. Stop drops this term's unpublished bytes and clears it.
 func ensureColumnarSyncCollector(writer *metering.Writer, keyspaces keyspaceNamer) {
 	if writer == nil {
 		log.Info("no metering writer provided, the columnar sync collector will not be registered")
@@ -146,9 +145,13 @@ func ensureColumnarSyncCollector(writer *metering.Writer, keyspaces keyspaceName
 	writer.RegisterCollector(newColumnarSyncCollector(keyspaces))
 }
 
-// finishColumnarSyncTerm publishes this PD leader term's pending snapshots and
-// drops the accepted report ids. The collector object stays registered. A
-// follower's minute loop then aggregates an empty pending map.
+// finishColumnarSyncTerm stops this PD leader term and drops snapshots the
+// minute loop has not published. Publishing that tail on resign would write
+// the next minute, which is the same object key the periodic loop uses, so
+// the second batch is rejected. The lost bytes are only what arrived after
+// the last successful flush, at most about one minute. The collector object
+// stays registered. A follower's minute loop then aggregates an empty pending
+// map. The next term starts from an empty accepted set.
 func finishColumnarSyncTerm(writer *metering.Writer) {
 	if writer == nil {
 		return
@@ -158,15 +161,6 @@ func finishColumnarSyncTerm(writer *metering.Writer) {
 		return
 	}
 	collector.stopAccepting()
-	// The metering writer flushes once a minute. This PD leader term can end
-	// between flushes, and clearTerm drops pending. The next term starts from
-	// an empty accepted set, so it cannot tell which snapshots this term
-	// already counted. Write them now. The SDK accepts only a minute boundary.
-	// Use the next minute so this write does not replace the file for the
-	// current minute. The writer remembers that category minute. The periodic
-	// loop will not aggregate this category there again, so a new term's batch
-	// stays pending until the following minute.
-	writer.FlushCategory(context.Background(), columnarSyncCollectorCategory, columnarSyncFlushTimestamp(time.Now()))
 	collector.clearTerm()
 }
 
@@ -392,10 +386,4 @@ func (c *columnarSyncCollector) acceptedUntil(storeID uint64, reportID [columnar
 	defer c.mu.Unlock()
 	expireAt, ok := c.accepted[columnarSyncReportKey{storeID: storeID, reportID: reportID}]
 	return expireAt, ok
-}
-
-// columnarSyncFlushTimestamp is the next minute boundary. The metering SDK
-// rejects a timestamp that is not divisible by 60.
-func columnarSyncFlushTimestamp(now time.Time) int64 {
-	return now.Truncate(time.Minute).Add(time.Minute).Unix()
 }

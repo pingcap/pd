@@ -203,8 +203,8 @@ type RaftCluster struct {
 	changedRegions           chan *core.RegionInfo
 	keyspaceGroupManager     *keyspace.GroupManager
 	independentServices      sync.Map
-	// meteringWriter publishes columnar-sync snapshots when this process stops
-	// leading. Nil when metering is not configured.
+	// meteringWriter drops unpublished columnar-sync bytes when this process
+	// stops leading. Nil when metering is not configured.
 	meteringWriter *metering.Writer
 	hbstreams      *hbstream.HeartbeatStreams
 	tsoAllocator   *tso.Allocator
@@ -581,7 +581,7 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 	// Register at most once per process. A later campaign reuses the collector
 	// and starts a new term. RegisterCollector overwrites by category, and a
 	// new collector would drop pending bytes. Leadership loss does not
-	// unregister it. Stop flushes this term and clears it.
+	// unregister it. Stop drops this term's unpublished bytes and clears it.
 	c.meteringWriter = s.GetMeteringWriter()
 	ensureColumnarSyncCollector(c.meteringWriter, keyspaceNamerFrom(keyspaceManager))
 
@@ -1177,9 +1177,9 @@ func (c *RaftCluster) Stop() {
 	}
 
 	c.wg.Wait()
-	// Heartbeats already fail once this member resigns. Publish the snapshots
-	// accepted for this term, then drop that term's pending bytes and report
-	// ids so the next term starts empty.
+	// Heartbeats already fail once this member resigns. Drop snapshots the
+	// minute loop has not published. That tail is at most about one minute,
+	// and writing it here would reuse the next minute's object key.
 	finishColumnarSyncTerm(meteringWriter)
 	log.Info("raft cluster is stopped")
 }
