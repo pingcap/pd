@@ -271,3 +271,6 @@ require (
 // which will cause several different tests to fail. So this is a temporary workaround to use the old version of `testify`.
 // TODO: fix those flasky tests introduced by the behavior change of `Eventually` and `EventuallyWithT` assertions.
 replace github.com/stretchr/testify => github.com/stretchr/testify v1.10.0
+
+// Drop this replace after columnar_sync lands in pingcap/kvproto.
+replace github.com/pingcap/kvproto => github.com/JaySon-Huang/kvproto v0.0.0-20261130101615-c72f0af32edd

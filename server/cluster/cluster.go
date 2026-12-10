@@ -203,9 +203,12 @@ type RaftCluster struct {
 	changedRegions           chan *core.RegionInfo
 	keyspaceGroupManager     *keyspace.GroupManager
 	independentServices      sync.Map
-	hbstreams                *hbstream.HeartbeatStreams
-	tsoAllocator             *tso.Allocator
-	onTSOReady               func(*election.Lease)
+	// meteringWriter drops unpublished columnar-sync bytes when this process
+	// stops leading. Nil when metering is not configured.
+	meteringWriter *metering.Writer
+	hbstreams      *hbstream.HeartbeatStreams
+	tsoAllocator   *tso.Allocator
+	onTSOReady     func(*election.Lease)
 
 	// heartbeatRunner is used to process the subtree update task asynchronously.
 	heartbeatRunner ratelimit.Runner
@@ -575,6 +578,12 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 		c.wg.Add(1)
 		go c.runKeyspaceAssignmentPatrol(keyspaceManager)
 	}
+	// Register at most once per process. A later campaign reuses the collector
+	// and starts a new term. RegisterCollector overwrites by category, and a
+	// new collector would drop pending bytes. Leadership loss does not
+	// unregister it. Stop drops this term's unpublished bytes and clears it.
+	c.meteringWriter = s.GetMeteringWriter()
+	ensureColumnarSyncCollector(c.meteringWriter, keyspaceNamerFrom(keyspaceManager))
 
 	c.stopGCStateManager = s.GetGCStateManager().OnNodeBecomesLeader()
 
@@ -1120,6 +1129,7 @@ func (c *RaftCluster) Stop() {
 		miscRunner         ratelimit.Runner
 		logRunner          ratelimit.Runner
 		syncRegionRunner   ratelimit.Runner
+		meteringWriter     *metering.Writer
 	)
 
 	c.Lock()
@@ -1144,6 +1154,7 @@ func (c *RaftCluster) Stop() {
 	if c.stopGCStateManager != nil {
 		c.stopGCStateManager()
 	}
+	meteringWriter = c.meteringWriter
 	c.Unlock()
 
 	if cancel != nil {
@@ -1166,6 +1177,10 @@ func (c *RaftCluster) Stop() {
 	}
 
 	c.wg.Wait()
+	// Heartbeats already fail once this member resigns. Drop snapshots the
+	// minute loop has not published. That tail is at most about one minute,
+	// and writing it here would reuse the next minute's object key.
+	finishColumnarSyncTerm(meteringWriter)
 	log.Info("raft cluster is stopped")
 }
 
