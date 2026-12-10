@@ -471,7 +471,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 				}
 				// the goroutine is used to check the network and change back to the original stream
 				c.wg.Add(1)
-				go c.checkLeader(ctx, cancel, forwardedHostTrim, addr, forwardedHost)
+				go c.checkLeader(ctx, stream, cancel, leaderSwitched, forwardedHostTrim, addr, forwardedHost)
 				metrics.RequestForwarded.WithLabelValues(forwardedHostTrim, addr).Set(1)
 				return nil
 			}
@@ -483,21 +483,30 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 
 func (c *Cli) checkLeader(
 	ctx context.Context,
+	forwardStream *tsoStream,
 	forwardCancel context.CancelFunc,
+	leaderSwitched <-chan struct{},
 	forwardedHostTrim, addr, url string,
 ) {
 	defer c.wg.Done()
 	defer func() {
-		// cancel the forward stream
+		// Keep recovery-driven cancellation retryable while preserving caller cancellation.
+		if ctx.Err() == nil {
+			forwardStream.markEvicted()
+		}
 		forwardCancel()
 		metrics.RequestForwarded.WithLabelValues(forwardedHostTrim, addr).Set(0)
 	}()
-	leaderSwitched := c.leaderSwitched()
 	cc, u := c.getTSOLeaderClientConn()
 	var healthCli healthpb.HealthClient
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
+		select {
+		case <-leaderSwitched:
+			return
+		default:
+		}
 		// the tso leader change, we need to re-establish the stream
 		if u != url {
 			log.Info("[tso] the tso leader is changed", zap.String("origin", url), zap.String("new", u))
