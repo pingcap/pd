@@ -17,6 +17,7 @@ package placement
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -36,7 +37,7 @@ import (
 	"go.uber.org/zap"
 )
 
-func newTestManager(t *testing.T, enableWitness bool) (endpoint.RuleStorage, *RuleManager) {
+func newTestManager(t testing.TB, enableWitness bool) (endpoint.RuleStorage, *RuleManager) {
 	re := require.New(t)
 	store := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
 	var err error
@@ -328,6 +329,126 @@ func TestRangeGap(t *testing.T) {
 	// cannot change range since it will cause ("abaa", "abcd") has no rules inside.
 	err = manager.SetRule(&Rule{GroupID: DefaultGroupID, ID: "foo", StartKeyHex: "", EndKeyHex: "abaa", Role: Voter, Count: 1})
 	re.Error(err)
+}
+
+func TestGetIsolationPrefix(t *testing.T) {
+	re := require.New(t)
+
+	rule := func(group, id, isolationLevel string, locationLabels ...string) *Rule {
+		return &Rule{
+			GroupID:        group,
+			ID:             id,
+			Role:           Voter,
+			Count:          3,
+			LocationLabels: locationLabels,
+			IsolationLevel: isolationLevel,
+		}
+	}
+
+	// The default rule carries no isolation level, so nothing is isolated yet.
+	_, manager := newTestManager(t, false)
+	_, ok := manager.GetIsolationPrefix()
+	re.False(ok)
+
+	// A single rule yields the prefix up to its isolation level.
+	re.NoError(manager.SetRule(rule(DefaultGroupID, DefaultRuleID, "rack", "zone", "rack", "host")))
+	labels, ok := manager.GetIsolationPrefix()
+	re.True(ok)
+	re.Equal([]string{"zone", "rack"}, labels)
+
+	// A second rule that disagrees vetoes the result.
+	re.NoError(manager.SetRule(rule(DefaultGroupID, "conflict", "zone", "zone", "rack", "host")))
+	_, ok = manager.GetIsolationPrefix()
+	re.False(ok)
+
+	// The same conflicting rule stays persisted but is overridden by a higher-index group,
+	// so it no longer applies to any range and must not affect the prefix.
+	re.NoError(manager.SetRuleGroup(&RuleGroup{ID: "override", Index: 100, Override: true}))
+	re.NoError(manager.SetRule(rule("override", "1", "rack", "zone", "rack", "host")))
+	re.NotNil(manager.GetRule(DefaultGroupID, "conflict"))
+	labels, ok = manager.GetIsolationPrefix()
+	re.True(ok)
+	re.Equal([]string{"zone", "rack"}, labels)
+
+	// Mutating the returned slice must not corrupt the rule it was derived from.
+	labels[0] = "mutated"
+	labels, ok = manager.GetIsolationPrefix()
+	re.True(ok)
+	re.Equal([]string{"zone", "rack"}, labels)
+
+	// A Leader rule can take leaders, so it keeps the prefix.
+	leader := rule("override", "leader", "rack", "zone", "rack", "host")
+	leader.Role, leader.Count = Leader, 1
+	re.NoError(manager.SetRule(leader))
+	labels, ok = manager.GetIsolationPrefix()
+	re.True(ok)
+	re.Equal([]string{"zone", "rack"}, labels)
+
+	// A Follower rule cannot take leaders, so it vetoes the result even when it agrees.
+	follower := rule("override", "follower", "rack", "zone", "rack", "host")
+	follower.Role, follower.Count = Follower, 1
+	re.NoError(manager.SetRule(follower))
+	_, ok = manager.GetIsolationPrefix()
+	re.False(ok)
+}
+
+func TestGetLeaderRuleConstraints(t *testing.T) {
+	re := require.New(t)
+	_, manager := newTestManager(t, false)
+
+	// The default rule has no constraints, so every store can hold a leader.
+	re.Equal([][]LabelConstraint{nil}, manager.GetLeaderRuleConstraints())
+
+	// Voters limited to z1/z2; a follower rule for z3 adds no leader constraints.
+	voters := []LabelConstraint{{Key: "zone", Op: In, Values: []string{"z1", "z2"}}}
+	re.NoError(manager.SetRule(&Rule{
+		GroupID: DefaultGroupID, ID: DefaultRuleID, Role: Voter, Count: 2, LabelConstraints: voters,
+	}))
+	re.NoError(manager.SetRule(&Rule{
+		GroupID: DefaultGroupID, ID: "follower", Role: Follower, Count: 1,
+		LabelConstraints: []LabelConstraint{{Key: "zone", Op: In, Values: []string{"z3"}}},
+	}))
+	// With witness support disabled, fitting treats a witness rule as an ordinary voter rule,
+	// so its stores can hold leaders. Once enabled, its peers are witnesses and never lead.
+	witness := []LabelConstraint{{Key: "zone", Op: In, Values: []string{"z5"}}}
+	re.NoError(manager.SetRule(&Rule{
+		GroupID: DefaultGroupID, ID: "witness", Role: Voter, Count: 1, IsWitness: true,
+		LabelConstraints: witness,
+	}))
+	re.ElementsMatch([][]LabelConstraint{voters, witness}, manager.GetLeaderRuleConstraints())
+	manager.conf.SetEnableWitness(true)
+	re.Equal([][]LabelConstraint{voters}, manager.GetLeaderRuleConstraints())
+
+	// A ranged pool splits the key space, so the default rule applies to several ranges; it is
+	// still reported once.
+	pool := []LabelConstraint{{Key: "zone", Op: In, Values: []string{"z4"}}}
+	re.NoError(manager.SetRule(&Rule{
+		GroupID: "pool", ID: "pool", Role: Leader, Count: 1, StartKeyHex: "a1", EndKeyHex: "b1",
+		LabelConstraints: pool,
+	}))
+	re.ElementsMatch([][]LabelConstraint{voters, pool}, manager.GetLeaderRuleConstraints())
+}
+
+// BenchmarkGetLeaderRuleConstraints walks many distinct per-range Voter rules, as on clusters
+// with per-table placement rules; deduplicating them must stay linear in the rule count.
+func BenchmarkGetLeaderRuleConstraints(b *testing.B) {
+	re := require.New(b)
+	_, manager := newTestManager(b, false)
+	re.NoError(manager.SetRuleGroup(&RuleGroup{ID: "tables", Index: 100, Override: true}))
+	const count = 20000
+	rules := make([]*Rule, 0, count)
+	for i := range count {
+		rules = append(rules, &Rule{
+			GroupID: "tables", ID: fmt.Sprintf("table-%05d", i), Role: Voter, Count: 3,
+			StartKeyHex: fmt.Sprintf("%08x", i*2+1), EndKeyHex: fmt.Sprintf("%08x", i*2+2),
+			LabelConstraints: []LabelConstraint{{Key: "zone", Op: In, Values: []string{fmt.Sprintf("z%d", i)}}},
+		})
+	}
+	re.NoError(manager.SetRules(rules))
+	re.Len(manager.GetLeaderRuleConstraints(), count+1)
+	for b.Loop() {
+		manager.GetLeaderRuleConstraints()
+	}
 }
 
 func TestGroupConfig(t *testing.T) {
