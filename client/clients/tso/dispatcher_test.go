@@ -418,7 +418,7 @@ func (s *testTSODispatcherSuite) TestDispatchRequestCancellationAfterEnqueue() {
 			re := require.New(s.T())
 			// Hold the RPC token so cancellation happens before the next batch is sent.
 			blockingReq := s.sendReq(context.Background())
-			s.reqMustNotReady(blockingReq)
+			re.Eventually(func() bool { return len(s.stream.pendingRequests) == 1 }, time.Second, time.Millisecond)
 			requestCtx, cancelRequest := context.WithCancel(context.Background())
 			defer cancelRequest()
 			clientCtx, cancelClient := context.WithCancel(context.Background())
