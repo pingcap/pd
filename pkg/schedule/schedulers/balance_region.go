@@ -15,6 +15,8 @@
 package schedulers
 
 import (
+	"math"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -106,6 +108,10 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 	conf := cluster.GetSchedulerConfig()
 	snapshotFilter := filter.NewSnapshotSendFilter(stores, constant.Medium)
 	faultTargets := filter.SelectUnavailableTargetStores(stores, s.filters, conf, collector, s.filterCounter)
+	faultTargetIDs := make(map[uint64]struct{}, len(faultTargets))
+	for _, store := range faultTargets {
+		faultTargetIDs[store.GetID()] = struct{}{}
+	}
 	sourceStores := filter.SelectSourceStores(stores, s.filters, conf, collector, s.filterCounter)
 	opInfluence := s.OpController.GetOpInfluence(cluster.GetBasicCluster())
 	s.OpController.GetFastOpInfluence(cluster.GetBasicCluster(), opInfluence)
@@ -120,15 +126,18 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 	})
 
 	pendingFilter := filter.NewRegionPendingFilter()
+	labelFilter := filter.NewRegionLabelFilter(cluster.GetRegionLabeler())
 	downFilter := filter.NewRegionDownFilter()
 	replicaFilter := filter.NewRegionReplicatedFilter(cluster)
 	affinityFilter := filter.NewAffinityFilter(cluster)
-	baseRegionFilters := []filter.RegionFilter{downFilter, replicaFilter, snapshotFilter, affinityFilter}
+	baseRegionFilters := []filter.RegionFilter{labelFilter, downFilter, replicaFilter, snapshotFilter, affinityFilter}
+	var emptyFilter filter.RegionFilter
 	switch cluster.(type) {
 	case *rangeCluster:
 		// allow empty region to be scheduled in range cluster
 	default:
-		baseRegionFilters = append(baseRegionFilters, filter.NewRegionEmptyFilter(cluster))
+		emptyFilter = filter.NewRegionEmptyFilter(cluster)
+		baseRegionFilters = append(baseRegionFilters, emptyFilter)
 	}
 
 	if collector != nil && len(sourceStores) > 0 {
@@ -145,68 +154,122 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 			rs = km.GetNonOverlappingKeyRanges(&rs[0])
 		}
 	}
+	// Try each peer role in priority order.
+	const maxSampleBatchesPerRole = 2
+	regionSelectors := [...]func(uint64, []keyutil.KeyRange) []*core.RegionInfo{
+		cluster.RandPendingRegions,
+		cluster.RandFollowerRegions,
+		cluster.RandLeaderRegions,
+		cluster.RandLearnerRegions,
+	}
+	// Later sources have fewer targets, so a previous minimum remains a
+	// lower bound for the same delta throughout this scheduling call.
+	minTargetScores := make(map[int64]float64)
 	// sourcesStore is sorted by region score desc, so we pick the first store as source store.
 	for sourceIndex, solver.Source = range sourceStores {
 		retryLimit := s.getLimit(solver.Source)
 		if sourceIndex == len(sourceStores)-1 {
 			break
 		}
-		for range retryLimit {
-			// Priority pick the region that has a pending peer.
-			// Pending region may mean the disk is overload, remove the pending region firstly.
-			solver.Region = filter.SelectOneRegion(cluster.RandPendingRegions(solver.sourceStoreID(), rs), collector,
-				append(baseRegionFilters, filter.NewRegionWitnessFilter(solver.sourceStoreID()))...)
-			if solver.Region == nil {
-				// Then pick the region that has a follower in the source store.
-				solver.Region = filter.SelectOneRegion(cluster.RandFollowerRegions(solver.sourceStoreID(), rs), collector,
-					append(baseRegionFilters, filter.NewRegionWitnessFilter(solver.sourceStoreID()), pendingFilter)...)
+		foundRegion := false
+		// Score rejections share the source budget across peer roles.
+		scoreRejectedAttempts := 0
+		var balanceableDeltas map[int64]bool
+		var rejectedRegions []uint64
+		regionFilters := append(baseRegionFilters, filter.NewRegionWitnessFilter(solver.sourceStoreID()))
+		for i, selectRegions := range regionSelectors {
+			// Retain one fallback at quota one, including for region-specific
+			// failures, without checking the whole batch before trying another role.
+			const minRegionAttemptsPerRole = 2
+			regionAttempts := 0
+			if i == 1 {
+				regionFilters = append(regionFilters, pendingFilter)
 			}
-			if solver.Region == nil {
-				// Then pick the region has the leader in the source store.
-				solver.Region = filter.SelectOneRegion(cluster.RandLeaderRegions(solver.sourceStoreID(), rs), collector,
-					append(baseRegionFilters, filter.NewRegionWitnessFilter(solver.sourceStoreID()), pendingFilter)...)
-			}
-			if solver.Region == nil {
-				// Finally, pick learner.
-				solver.Region = filter.SelectOneRegion(cluster.RandLearnerRegions(solver.sourceStoreID(), rs), collector,
-					append(baseRegionFilters, filter.NewRegionWitnessFilter(solver.sourceStoreID()), pendingFilter)...)
-			}
-			if solver.Region == nil {
-				balanceRegionNoRegionCounter.Inc()
-				continue
-			}
-			log.Debug("select region", zap.String("scheduler", s.GetName()), zap.Uint64("region-id", solver.Region.GetID()))
-			// Skip hot regions.
-			if cluster.IsRegionHot(solver.Region) {
-				log.Debug("region is hot", zap.String("scheduler", s.GetName()), zap.Uint64("region-id", solver.Region.GetID()))
-				if collector != nil {
-					collector.Collect(plan.SetResource(solver.Region), plan.SetStatus(plan.NewStatus(plan.StatusRegionHot)))
+			// Allow one resample without letting repeated rejected regions
+			// exhaust the source quota before trying the next role.
+			for range min(maxSampleBatchesPerRole, retryLimit) {
+				regions := selectRegions(solver.sourceStoreID(), rs)
+				if len(regions) == 0 {
+					break
 				}
-				balanceRegionHotCounter.Inc()
-				continue
-			}
-			// Check region leader
-			if solver.Region.GetLeader() == nil {
-				log.Warn("region have no leader", zap.String("scheduler", s.GetName()), zap.Uint64("region-id", solver.Region.GetID()))
-				if collector != nil {
-					collector.Collect(plan.SetResource(solver.Region), plan.SetStatus(plan.NewStatus(plan.StatusRegionNoLeader)))
+				for j, region := range regions {
+					if regionAttempts >= max(minRegionAttemptsPerRole, retryLimit) {
+						break
+					}
+					if slices.Contains(rejectedRegions, region.GetID()) {
+						continue
+					}
+					if scoreRejectedAttempts >= retryLimit {
+						if emptyFilter != nil && !emptyFilter.Select(region).IsOK() {
+							continue
+						}
+						// After backoff, only candidates with a useful score need
+						// replica and placement checks. Score each actual delta:
+						// v2 usage clamps make a smaller delta an invalid bound.
+						solver.Region = region
+						delta := solver.getRegionScoreDelta()
+						balanceable, checked := balanceableDeltas[delta]
+						if !checked {
+							balanceable = s.hasScoreImprovingTarget(solver, sourceStores[sourceIndex+1:], faultTargetIDs, minTargetScores)
+							balanceableDeltas[delta] = balanceable
+						}
+						if !balanceable {
+							continue
+						}
+					}
+					solver.Region = filter.SelectOneRegion(regions[j:j+1], collector, regionFilters...)
+					if solver.Region == nil {
+						continue
+					}
+					regionAttempts++
+					foundRegion = true
+					log.Debug("select region", zap.String("scheduler", s.GetName()), zap.Uint64("region-id", solver.Region.GetID()))
+					// Skip hot regions.
+					if cluster.IsRegionHot(solver.Region) {
+						log.Debug("region is hot", zap.String("scheduler", s.GetName()), zap.Uint64("region-id", solver.Region.GetID()))
+						if collector != nil {
+							collector.Collect(plan.SetResource(solver.Region), plan.SetStatus(plan.NewStatus(plan.StatusRegionHot)))
+						}
+						balanceRegionHotCounter.Inc()
+						rejectedRegions = append(rejectedRegions, solver.Region.GetID())
+						continue
+					}
+					// Check region leader
+					if solver.Region.GetLeader() == nil {
+						log.Warn("region have no leader", zap.String("scheduler", s.GetName()), zap.Uint64("region-id", solver.Region.GetID()))
+						if collector != nil {
+							collector.Collect(plan.SetResource(solver.Region), plan.SetStatus(plan.NewStatus(plan.StatusRegionNoLeader)))
+						}
+						balanceRegionNoLeaderCounter.Inc()
+						rejectedRegions = append(rejectedRegions, solver.Region.GetID())
+						continue
+					}
+					solver.Step++
+					// Now that the candidate region is known, its size can be folded
+					// into the source score the same way targetStoreScore folds it in.
+					solver.sourceScore = solver.sourceStoreScore(s.GetName())
+					// the replica filter will cache the last region fit and the select one will only pict the first one region that
+					// satisfy all the filters, so the region fit must belong the scheduled region.
+					solver.fit = replicaFilter.(*filter.RegionReplicatedFilter).GetFit()
+					op, retryRegion := s.transferPeer(solver, collector, sourceStores[sourceIndex+1:], faultTargetIDs, minTargetScores)
+					if op != nil {
+						s.resetLimit(solver.Source)
+						op.Counters = append(op.Counters, balanceRegionNewOpCounter)
+						return []*operator.Operator{op}, collector.GetPlans()
+					}
+					solver.Step--
+					rejectedRegions = append(rejectedRegions, solver.Region.GetID())
+					if !retryRegion {
+						scoreRejectedAttempts++
+						if scoreRejectedAttempts == retryLimit {
+							balanceableDeltas = map[int64]bool{solver.getRegionScoreDelta(): false}
+						}
+					}
 				}
-				balanceRegionNoLeaderCounter.Inc()
-				continue
 			}
-			solver.Step++
-			// Now that the candidate region is known, its size can be folded
-			// into the source score the same way targetStoreScore folds it in.
-			solver.sourceScore = solver.sourceStoreScore(s.GetName())
-			// the replica filter will cache the last region fit and the select one will only pict the first one region that
-			// satisfy all the filters, so the region fit must belong the scheduled region.
-			solver.fit = replicaFilter.(*filter.RegionReplicatedFilter).GetFit()
-			if op := s.transferPeer(solver, collector, sourceStores[sourceIndex+1:], faultTargets); op != nil {
-				s.resetLimit(solver.Source)
-				op.Counters = append(op.Counters, balanceRegionNewOpCounter)
-				return []*operator.Operator{op}, collector.GetPlans()
-			}
-			solver.Step--
+		}
+		if !foundRegion {
+			balanceRegionNoRegionCounter.Inc()
 		}
 		s.attenuate(solver.Source)
 	}
@@ -215,10 +278,12 @@ func (s *balanceRegionScheduler) Schedule(cluster sche.SchedulerCluster, dryRun 
 }
 
 // transferPeer selects the best store to create a new peer to replace the old peer.
-func (s *balanceRegionScheduler) transferPeer(solver *solver, collector *plan.Collector, dstStores []*core.StoreInfo, faultStores []*core.StoreInfo) *operator.Operator {
+// On failure, the boolean reports whether a region-specific restriction blocked
+// a move whose score could improve on a globally available target.
+func (s *balanceRegionScheduler) transferPeer(solver *solver, collector *plan.Collector, dstStores []*core.StoreInfo, faultTargetIDs map[uint64]struct{}, minTargetScores map[int64]float64) (*operator.Operator, bool) {
 	excludeTargets := solver.Region.GetStoreIDs()
-	for _, store := range faultStores {
-		excludeTargets[store.GetID()] = struct{}{}
+	for storeID := range faultTargetIDs {
+		excludeTargets[storeID] = struct{}{}
 	}
 	// the order of the filters should be sorted by the cost of the cpu overhead.
 	// the more expensive the filter is, the later it should be placed.
@@ -229,8 +294,10 @@ func (s *balanceRegionScheduler) transferPeer(solver *solver, collector *plan.Co
 			solver.Region, solver.Source, solver.fit),
 	}
 	candidates := filter.NewCandidates(dstStores).FilterTarget(conf, collector, s.filterCounter, filters...)
-	if len(candidates.Stores) != 0 {
+	hasTarget := len(candidates.Stores) != 0
+	if hasTarget {
 		solver.Step++
+		defer func() { solver.Step-- }()
 	}
 
 	// candidates are sorted by region score desc, so we pick the last store as target store.
@@ -259,7 +326,8 @@ func (s *balanceRegionScheduler) transferPeer(solver *solver, collector *plan.Co
 			if collector != nil {
 				collector.Collect(plan.SetStatus(plan.NewStatus(plan.StatusCreateOperatorFailed)))
 			}
-			return nil
+			solver.Step--
+			return nil, true
 		}
 		if collector != nil {
 			collector.Collect()
@@ -271,12 +339,33 @@ func (s *balanceRegionScheduler) transferPeer(solver *solver, collector *plan.Co
 		)
 		op.SetAdditionalInfo("sourceScore", strconv.FormatFloat(solver.sourceScore, 'f', 2, 64))
 		op.SetAdditionalInfo("targetScore", strconv.FormatFloat(solver.targetScore, 'f', 2, 64))
-		return op
+		op.SetStoreHealthCheck(true)
+		return op, false
 	}
 
 	balanceRegionNoReplacementCounter.Inc()
-	if len(candidates.Stores) != 0 {
-		solver.Step--
+	return nil, s.hasScoreImprovingTarget(solver, dstStores, faultTargetIDs, minTargetScores)
+}
+
+// hasScoreImprovingTarget checks the current candidate's scores without region-specific exclusions.
+func (s *balanceRegionScheduler) hasScoreImprovingTarget(solver *solver, dstStores []*core.StoreInfo, faultTargetIDs map[uint64]struct{}, minTargetScores map[int64]float64) bool {
+	sourceScore := solver.sourceStoreScore(s.GetName())
+	delta := solver.getRegionScoreDelta()
+	if minScore, checked := minTargetScores[delta]; checked && sourceScore <= minScore {
+		return false
 	}
-	return nil
+	minScore := math.Inf(1)
+	for _, target := range dstStores {
+		if _, unavailable := faultTargetIDs[target.GetID()]; unavailable {
+			continue
+		}
+		solver.Target = target
+		targetScore := solver.targetStoreScore(s.GetName())
+		if sourceScore > targetScore {
+			return true
+		}
+		minScore = min(minScore, targetScore)
+	}
+	minTargetScores[delta] = minScore
+	return false
 }

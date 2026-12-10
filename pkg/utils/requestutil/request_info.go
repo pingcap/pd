@@ -15,14 +15,15 @@
 package requestutil
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/tikv/pd/pkg/utils/apiutil"
+	"github.com/tikv/pd/pkg/utils/logutil"
 )
 
 // RequestInfo holds service information from http.Request
@@ -36,17 +37,41 @@ type RequestInfo struct {
 	Port           string
 	URLParam       string
 	BodyParam      string
+	PathParam      string
 	StartTimeStamp int64
 }
 
+// String implements fmt.Stringer. URLParam, BodyParam, and PathParam may carry user data
+// (e.g. region keys in label rules), so they are redacted according to the
+// `security.redact-info-log` setting. Empty fields are preserved.
 func (info *RequestInfo) String() string {
-	s := fmt.Sprintf("{ServiceLabel:%s, Method:%s, CallerID:%s, IP:%s, Port:%s, StartTime:%s, URLParam:%s, BodyParam:%s}",
-		info.ServiceLabel, info.Method, info.CallerID, info.IP, info.Port, time.Unix(info.StartTimeStamp, 0), info.URLParam, info.BodyParam)
+	urlParam, bodyParam := info.URLParam, info.BodyParam
+	if urlParam != "" {
+		urlParam = logutil.RedactString(urlParam)
+	}
+	if bodyParam != "" {
+		bodyParam = logutil.RedactString(bodyParam)
+	}
+	pathParam := ""
+	if info.PathParam != "" {
+		pathParam = ", PathParam:" + logutil.RedactString(info.PathParam)
+	}
+	s := fmt.Sprintf("{ServiceLabel:%s, Method:%s, CallerID:%s, IP:%s, Port:%s, StartTime:%s, URLParam:%s, BodyParam:%s%s}",
+		info.ServiceLabel, info.Method, info.CallerID, info.IP, info.Port, time.Unix(info.StartTimeStamp, 0),
+		urlParam, bodyParam, pathParam)
 	return s
 }
 
 // GetRequestInfo returns request info needed from http.Request
 func GetRequestInfo(r *http.Request) RequestInfo {
+	info := GetRequestInfoWithoutBody(r)
+	info.CaptureBody(r)
+	return info
+}
+
+// GetRequestInfoWithoutBody returns request info without consuming or buffering
+// the request body.
+func GetRequestInfoWithoutBody(r *http.Request) RequestInfo {
 	ip, port := apiutil.GetIPPortFromHTTPRequest(r)
 	return RequestInfo{
 		ServiceLabel:   apiutil.GetRouteName(r),
@@ -55,9 +80,14 @@ func GetRequestInfo(r *http.Request) RequestInfo {
 		IP:             ip,
 		Port:           port,
 		URLParam:       getURLParam(r),
-		BodyParam:      getBodyParam(r),
 		StartTimeStamp: time.Now().Unix(),
 	}
+}
+
+// CaptureBody consumes the request body into BodyParam and restores an
+// equivalent body for the handler.
+func (info *RequestInfo) CaptureBody(r *http.Request) {
+	info.BodyParam = getBodyParam(r)
 }
 
 func getURLParam(r *http.Request) string {
@@ -72,10 +102,12 @@ func getBodyParam(r *http.Request) string {
 	if r.Body == nil {
 		return ""
 	}
-	// http request body is a io.Reader between bytes.Reader and strings.Reader, it only has EOF error
 	buf, _ := io.ReadAll(r.Body)
 	r.Body.Close()
+	// Restore the body from BodyParam so both views share one long-lived backing
+	// store. Restoring from buf would retain a second complete copy until the
+	// handler finishes.
 	bodyParam := string(buf)
-	r.Body = io.NopCloser(bytes.NewBuffer(buf))
+	r.Body = io.NopCloser(strings.NewReader(bodyParam))
 	return bodyParam
 }

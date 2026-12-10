@@ -53,7 +53,9 @@ const (
 type Client interface {
 	// GetTS gets a timestamp from PD or TSO microservice.
 	GetTS(ctx context.Context) (int64, int64, error)
-	// GetTSAsync gets a timestamp from PD or TSO microservice, without block the caller.
+	// GetTSAsync starts a timestamp request without waiting for the result.
+	// Wait on the returned future can retry leader changes and closed TSO streams
+	// while the request context is active, up to the retry limit.
 	GetTSAsync(ctx context.Context) TSFuture
 	// GetMinTS gets a timestamp from PD or the minimal timestamp across all keyspace groups from
 	// the TSO microservice.
@@ -81,9 +83,13 @@ type Cli struct {
 	svcDiscovery sd.ServiceDiscovery
 	tsoStreamBuilderFactory
 	// leaderURL is the URL of the TSO leader.
-	leaderURL       atomic.Value
-	conCtxMgr       *cctx.Manager[*tsoStream]
-	updateConCtxsCh chan struct{}
+	leaderURL atomic.Value
+	// leaderSwitchedMu protects leaderSwitchedCh, which is closed and replaced after each
+	// update of leaderURL so that every goroutine waiting to reconnect wakes up at once.
+	leaderSwitchedMu sync.Mutex
+	leaderSwitchedCh chan struct{}
+	conCtxMgr        *cctx.Manager[*tsoStream]
+	updateConCtxsCh  chan struct{}
 
 	// tsoReqPool is the pool to recycle `*tsoRequest`.
 	tsoReqPool *sync.Pool
@@ -103,7 +109,8 @@ func NewClient(
 		option:                  option,
 		svcDiscovery:            svcDiscovery,
 		tsoStreamBuilderFactory: factory,
-		conCtxMgr:               cctx.NewManager[*tsoStream](),
+		leaderSwitchedCh:        make(chan struct{}),
+		conCtxMgr:               newConnectionCtxManager(),
 		updateConCtxsCh:         make(chan struct{}, 1),
 		tsoReqPool: &sync.Pool{
 			New: func() any {
@@ -140,6 +147,7 @@ func (c *Cli) GetRequestPool() *sync.Pool {
 // Setup initializes the TSO client.
 func (c *Cli) Setup() {
 	// Daemon goroutine to update the connectionCtxs periodically and handle the `connectionCtxs` update event.
+	c.wg.Add(1)
 	go c.connectionCtxsUpdater()
 	if err := c.svcDiscovery.CheckMemberChanged(); err != nil {
 		log.Warn("[tso] failed to check member changed", errs.ZapError(err))
@@ -160,6 +168,11 @@ func (c *Cli) Close() {
 	log.Info("[tso] close tso client")
 	c.getDispatcher().close()
 	log.Info("[tso] tso client is closed")
+}
+
+// IsClosed reports whether the TSO client has been canceled.
+func (c *Cli) IsClosed() bool {
+	return c.ctx.Err() != nil
 }
 
 // scheduleUpdateTSOConnectionCtxs schedules the update of the TSO connection contexts.
@@ -209,14 +222,39 @@ func (c *Cli) getTSOLeaderClientConn() (*grpc.ClientConn, string) {
 	return cc, url
 }
 
+// newConnectionCtxManager creates the manager of TSO streams. An evicted stream fails its
+// pending requests with a retryable error, so that callers like GetTS retry them on another
+// stream at once.
+func newConnectionCtxManager() *cctx.Manager[*tsoStream] {
+	return cctx.NewManagerWithEvictHook((*tsoStream).markEvicted)
+}
+
 func (c *Cli) updateTSOLeaderURL(url string) error {
 	c.leaderURL.Store(url)
+	c.notifyLeaderSwitched()
 	log.Info("[tso] switch the tso leader serving url", zap.String("new-url", url))
 	// Try to create the TSO dispatcher if it is not created yet.
 	c.tryCreateTSODispatcher()
 	// Update the TSO connection contexts after the dispatcher is ready.
 	c.scheduleUpdateTSOConnectionCtxs()
 	return nil
+}
+
+// notifyLeaderSwitched wakes up every goroutine waiting on the channel returned by
+// leaderSwitched. Call it after storing the new leader URL.
+func (c *Cli) notifyLeaderSwitched() {
+	c.leaderSwitchedMu.Lock()
+	defer c.leaderSwitchedMu.Unlock()
+	close(c.leaderSwitchedCh)
+	c.leaderSwitchedCh = make(chan struct{})
+}
+
+// leaderSwitched returns a channel that is closed when the leader URL is updated next time.
+// Get the channel before reading the leader URL so that an update in between is not missed.
+func (c *Cli) leaderSwitched() <-chan struct{} {
+	c.leaderSwitchedMu.Lock()
+	defer c.leaderSwitchedMu.Unlock()
+	return c.leaderSwitchedCh
 }
 
 // backupClientConn gets a grpc client connection of the current reachable and healthy
@@ -248,6 +286,7 @@ func (c *Cli) backupClientConn() (*grpc.ClientConn, string) {
 
 // connectionCtxsUpdater updates the `connectionCtxs` regularly.
 func (c *Cli) connectionCtxsUpdater() {
+	defer c.wg.Done()
 	log.Info("[tso] start tso connection contexts updater")
 
 	var updateTicker = &time.Ticker{}
@@ -328,11 +367,15 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 		cc            *grpc.ClientConn
 	)
 
-	ticker := time.NewTicker(constants.RetryInterval)
-	defer ticker.Stop()
+	timer := time.NewTimer(constants.RetryInterval)
+	defer timer.Stop()
 	// Retry several times before falling back to the follower when the network problem happens
 	for range constants.MaxRetryTimes {
+		// The next attempt starts one interval after this one starts, or earlier if the leader
+		// switches, so a slow attempt does not add a full interval on top of itself.
+		timer.Reset(constants.RetryInterval)
 		c.svcDiscovery.ScheduleCheckMemberChanged()
+		leaderSwitched := c.leaderSwitched()
 		cc, url = c.getTSOLeaderClientConn()
 		if c.conCtxMgr.Exist(url) {
 			// Just trigger the clean up of the stale connection contexts.
@@ -373,7 +416,9 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return err
-		case <-ticker.C:
+		case <-timer.C:
+		case <-leaderSwitched:
+			// Retry with the new leader without waiting for the interval.
 		}
 	}
 
@@ -399,6 +444,7 @@ func (c *Cli) tryConnectToTSO(ctx context.Context) error {
 					return nil
 				}
 				// the goroutine is used to check the network and change back to the original stream
+				c.wg.Add(1)
 				go c.checkLeader(ctx, cancel, forwardedHostTrim, addr, url)
 				metrics.RequestForwarded.WithLabelValues(forwardedHostTrim, addr).Set(1)
 				return nil
@@ -414,6 +460,7 @@ func (c *Cli) checkLeader(
 	forwardCancel context.CancelFunc,
 	forwardedHostTrim, addr, url string,
 ) {
+	defer c.wg.Done()
 	defer func() {
 		// cancel the forward stream
 		forwardCancel()
@@ -447,6 +494,8 @@ func (c *Cli) checkLeader(
 					log.Info("[tso] recover the original tso stream since the network has become normal", zap.String("url", url))
 					if !c.conCtxMgr.CleanAllAndStore(cctx, cancel, url, stream) {
 						cancel()
+					} else {
+						failpoint.InjectCall("afterTSOLeaderStreamRecovery")
 					}
 					return
 				}
@@ -561,6 +610,8 @@ func (c *Cli) tryCreateTSODispatcher() {
 }
 
 // DispatchRequest will send the TSO request to the corresponding TSO dispatcher.
+// A non-nil error means the caller must complete the request. A nil error means
+// push or the dispatcher owns completion, including cancellation and shutdown.
 func (c *Cli) DispatchRequest(request *Request) (bool, error) {
 	if c.getDispatcher() == nil {
 		err := errs.ErrClientGetTSO.FastGenByArgs("tso dispatcher is not ready")
@@ -587,17 +638,6 @@ func (c *Cli) DispatchRequest(request *Request) (bool, error) {
 			time.Sleep(time.Second)
 		})
 		c.getDispatcher().push(request)
-	}
-	// Check the contexts again to make sure the request is not been sent to a closed dispatcher.
-	// Never retry on these conditions to prevent unexpected data race.
-	select {
-	case <-request.requestCtx.Done():
-		return false, request.requestCtx.Err()
-	case <-request.clientCtx.Done():
-		return false, request.clientCtx.Err()
-	case <-c.ctx.Done():
-		return false, c.ctx.Err()
-	default:
 	}
 	return false, nil
 }

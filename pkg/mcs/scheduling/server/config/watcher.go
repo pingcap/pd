@@ -30,8 +30,12 @@ import (
 
 	"github.com/pingcap/log"
 
+	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/core/constant"
+	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/errs"
 	sc "github.com/tikv/pd/pkg/schedule/config"
+	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/schedulers"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
@@ -56,6 +60,8 @@ type Watcher struct {
 	ttlConfigWatcher       *etcdutil.LoopWatcher
 	schedulerConfigWatcher *etcdutil.LoopWatcher
 
+	basicCluster *core.BasicCluster
+
 	// Some data, like the global schedule config, should be loaded into `PersistConfig`.
 	*PersistConfig
 	// Some data, like the scheduler configs, should be loaded into the storage
@@ -72,6 +78,9 @@ type persistedConfig struct {
 	Schedule       sc.ScheduleConfig    `json:"schedule"`
 	Replication    sc.ReplicationConfig `json:"replication"`
 	Store          sc.StoreConfig       `json:"store"`
+	PDServer       struct {
+		KeyType string `json:"key-type"`
+	} `json:"pd-server"`
 }
 
 // UnmarshalJSON consumes persisted schedule-field presence while decoding, so
@@ -98,6 +107,7 @@ func NewWatcher(
 	ctx context.Context,
 	etcdClient *clientv3.Client,
 	persistConfig *PersistConfig,
+	basicCluster *core.BasicCluster,
 	storage storage.Storage,
 ) (*Watcher, error) {
 	ctx, cancel := context.WithCancel(ctx)
@@ -108,6 +118,7 @@ func NewWatcher(
 		schedulerConfigPathPrefix: keypath.SchedulerConfigPathPrefix(),
 		etcdClient:                etcdClient,
 		PersistConfig:             persistConfig,
+		basicCluster:              basicCluster,
 		storage:                   storage,
 	}
 	err := cw.initializeConfigWatcher()
@@ -153,10 +164,12 @@ func (cw *Watcher) initializeConfigWatcher() error {
 		}
 		log.Info("update scheduling config", zap.Reflect("new", cfg))
 		AdjustScheduleCfg(&cfg.Schedule)
+		cw.pdRawKeyType.Store(strings.TrimSpace(cfg.PDServer.KeyType) == constant.Raw.String())
 		cw.SetClusterVersion(&cfg.ClusterVersion)
 		cw.SetScheduleConfig(&cfg.Schedule)
 		cw.SetReplicationConfig(&cfg.Replication)
 		cw.SetStoreConfig(&cfg.Store)
+		cw.refreshStoreRateLimits(&cfg.Schedule)
 		return nil
 	}
 	deleteFn := func(*mvccpb.KeyValue) error {
@@ -176,6 +189,23 @@ func (cw *Watcher) initializeConfigWatcher() error {
 	cw.configWatcher.SetReloadOnCompaction()
 	cw.configWatcher.StartWatchLoop()
 	return cw.configWatcher.WaitLoad()
+}
+
+func (cw *Watcher) refreshStoreRateLimits(cfg *sc.ScheduleConfig) {
+	for _, store := range cw.basicCluster.GetStores() {
+		limit, ok := store.GetStoreLimit().(*storelimit.StoreRateLimit)
+		if !ok {
+			continue
+		}
+		// Read without recreating missing entries, including tombstoned stores.
+		storeLimit, ok := cfg.StoreLimit[store.GetID()]
+		if !ok {
+			storeLimit = cfg.GetDefaultStoreLimit()
+		}
+		limit.Reset(storeLimit.AddPeer/operator.StoreBalanceBaseTime, storelimit.AddPeer)
+		limit.Reset(storeLimit.RemovePeer/operator.StoreBalanceBaseTime, storelimit.RemovePeer)
+		limit.Reset(storeLimit.TransferLeaderIn/operator.StoreBalanceBaseTime, storelimit.TransferLeaderIn)
+	}
 }
 
 func (cw *Watcher) initializeTTLConfigWatcher() error {

@@ -18,8 +18,11 @@ import (
 	"bytes"
 	"context"
 	goerrors "errors"
+	"maps"
+	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -34,13 +37,10 @@ import (
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/labeler"
-	"github.com/tikv/pd/pkg/slice"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
-	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/syncutil"
-	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 )
 
 const (
@@ -49,10 +49,9 @@ const (
 	AllocStep = uint64(100)
 	// UserKindKey is the key for user kind in keyspace config.
 	UserKindKey = "user_kind"
-	// TSOKeyspaceGroupIDKey is the key for tso keyspace group id in keyspace config.
-	// Note: Config[TSOKeyspaceGroupIDKey] is only used to judge whether there is keyspace group id.
-	// It will not update the keyspace group id when merging or splitting.
-	TSOKeyspaceGroupIDKey = "tso_keyspace_group_id"
+	// TSOKeyspaceGroupIDKey is the key for the TSO keyspace group ID in keyspace
+	// config. Group splits and merges do not update this value.
+	TSOKeyspaceGroupIDKey = constant.TSOKeyspaceGroupIDKey
 	// GCManagementType is the key for gc_management_type in keyspace config.
 	// If `gc_management_type` is `unified`, it means the current keyspace requires a tidb without 'keyspace-name'
 	// configured to run a unified GC worker to calculate a unified GC state.
@@ -104,11 +103,31 @@ type Manager struct {
 	kgm *GroupManager
 	// mgm is the meta-service group manager of the server.
 	mgm *MetaServiceGroupManager
-	// nextPatrolStartID is the next start id of keyspace assignment patrol.
+	// patrolMu guards the keyspace assignment patrol and its progress.
+	patrolMu          syncutil.Mutex
 	nextPatrolStartID uint32
+	patrolled         bool
+	// creatingKeyspaces tracks IDs from the initial save through enablement or rollback.
+	creatingKeyspaces sync.Map
 	// cached keyspace meta info for each keyspace ID.
-	keyspaceNameLookup  sync.Map // store as ID(uint32) -> name(string)
-	keyspaceStateLookup sync.Map // store as ID(uint32) -> state(keyspacepb.KeyspaceState)
+	// TODO: Remove this two maps after the cache fully takes effect and is verified to be stable.
+	keyspaceNameLookup   sync.Map // store as ID(uint32) -> name(string)
+	keyspaceStateLookup  sync.Map // store as ID(uint32) -> state(keyspacepb.KeyspaceState)
+	cache                *Cache
+	gcBarrierInvalidator atomic.Pointer[func(uint32)]
+}
+
+// SetGCBarrierInvalidator installs the GC observation lifecycle callback.
+// The callback runs after a metadata removal transaction commits, outside keyspace
+// locks. It must not perform storage IO or modify keyspace metadata.
+func (manager *Manager) SetGCBarrierInvalidator(invalidate func(uint32)) {
+	manager.gcBarrierInvalidator.Store(&invalidate)
+}
+
+func (manager *Manager) invalidateGCBarrierMetrics(id uint32) {
+	if invalidate := manager.gcBarrierInvalidator.Load(); invalidate != nil && *invalidate != nil {
+		(*invalidate)(id)
+	}
 }
 
 // CreateKeyspaceRequest represents necessary arguments to create a keyspace.
@@ -159,6 +178,7 @@ func NewKeyspaceManager(
 		kgm:               kgm,
 		mgm:               mgm,
 		nextPatrolStartID: constant.StartKeyspaceID,
+		cache:             NewCache(),
 	}
 	// Let the meta-service group manager validate group deletion against actual
 	// keyspace assignments instead of the drift-prone persisted counter.
@@ -180,25 +200,13 @@ func (manager *Manager) Bootstrap() error {
 	preAlloc := manager.config.GetPreAlloc()
 	for _, keyspaceName := range preAlloc {
 		go func() {
-			config, err := manager.kgm.GetKeyspaceConfigByKind(endpoint.Basic)
-			if err != nil {
-				log.Error("[keyspace] failed to get keyspace config for pre-alloc keyspace", zap.String("keyspaceName", keyspaceName), zap.Error(err))
-				return
-			}
 			req := &CreateKeyspaceRequest{
 				Name:       keyspaceName,
 				CreateTime: time.Now().Unix(),
-				Config:     config,
 			}
-			keyspace, err := manager.CreateKeyspace(req)
 			// Ignore the keyspaceExists error for the same reason as saving default keyspace.
-			if err != nil && err != errs.ErrKeyspaceExists {
+			if _, err := manager.CreateKeyspace(req); err != nil && err != errs.ErrKeyspaceExists {
 				log.Error("[keyspace] failed to create pre-alloc keyspace", zap.String("keyspaceName", keyspaceName), zap.Error(err))
-				return
-			}
-			if err := manager.kgm.UpdateKeyspaceForGroup(endpoint.Basic, config[TSOKeyspaceGroupIDKey], keyspace.GetId(), opAdd); err != nil {
-				log.Error("[keyspace] failed to update pre-alloc keyspace for group", zap.String("keyspaceName", keyspaceName), zap.Error(err))
-				return
 			}
 		}()
 	}
@@ -208,7 +216,7 @@ func (manager *Manager) Bootstrap() error {
 func (manager *Manager) initReserveKeyspace(id uint32, name string) error {
 	boundType := manager.getRegionBoundType()
 	// Split Keyspace Region for default/system keyspace.
-	if err := manager.splitKeyspaceRegion(id, false, boundType); err != nil {
+	if _, err := manager.splitKeyspaceRegion(id, false, boundType); err != nil {
 		return err
 	}
 	now := time.Now().Unix()
@@ -226,10 +234,7 @@ func (manager *Manager) initReserveKeyspace(id uint32, name string) error {
 	}
 
 	config[RegionBoundType] = boundType.String()
-	// It is needed to set for system keyspace in next-gen.
-	if id == constant.SystemKeyspaceID {
-		config[GCManagementType] = KeyspaceLevelGC
-	}
+	config[GCManagementType] = defaultGCManagementType()
 	meta.Config = config
 	err = manager.saveNewKeyspace(meta)
 	// It's possible that default/system keyspace already exists in the storage (e.g. PD restart/recover),
@@ -257,6 +262,9 @@ func (manager *Manager) CreateKeyspace(request *CreateKeyspaceRequest) (*keyspac
 	if err := validateName(request.Name); err != nil {
 		return nil, err
 	}
+	if err := validateNewGCConfig(request.Config); err != nil {
+		return nil, err
+	}
 	// Check if keyspace with that name already exists before allocating ID.
 	// This prevents unnecessary ID allocation when the name already exists.
 	err := manager.store.RunInTxn(manager.ctx, func(txn kv.Txn) error {
@@ -280,11 +288,10 @@ func (manager *Manager) CreateKeyspace(request *CreateKeyspaceRequest) (*keyspac
 	tracer.SetKeyspace(newID, request.Name)
 	tracer.OnAllocateIDFinished()
 
-	if request.Config != nil {
-		delete(request.Config, MetaServiceGroupAddressesKey)
-		delete(request.Config, MetaServiceGroupIDKey)
-		delete(request.Config, TSOKeyspaceGroupIDKey)
-	}
+	request.Config = setDefaultGCManagementType(request.Config)
+	delete(request.Config, MetaServiceGroupAddressesKey)
+	delete(request.Config, MetaServiceGroupIDKey)
+	delete(request.Config, TSOKeyspaceGroupIDKey)
 
 	// Get keyspace config.
 	userKind := endpoint.StringUserKind(request.Config[UserKindKey])
@@ -294,24 +301,11 @@ func (manager *Manager) CreateKeyspace(request *CreateKeyspaceRequest) (*keyspac
 		return nil, err
 	}
 	if len(config) != 0 {
-		if request.Config == nil {
-			request.Config = config
-		} else {
-			request.Config[TSOKeyspaceGroupIDKey] = config[TSOKeyspaceGroupIDKey]
-			request.Config[UserKindKey] = config[UserKindKey]
-		}
-		request.Config[RegionBoundType] = boundType.String()
+		request.Config[TSOKeyspaceGroupIDKey] = config[TSOKeyspaceGroupIDKey]
+		request.Config[UserKindKey] = config[UserKindKey]
 	}
+	request.Config[RegionBoundType] = boundType.String()
 
-	// Set default value of GCManagementType to KeyspaceLevelGC for NextGen
-	if kerneltype.IsNextGen() {
-		if request.Config == nil {
-			request.Config = make(map[string]string)
-		}
-		if v, ok := request.Config[GCManagementType]; !ok || len(v) == 0 {
-			request.Config[GCManagementType] = KeyspaceLevelGC
-		}
-	}
 	tracer.OnGetConfigFinished()
 
 	// Create a disabled keyspace meta for tikv-server to get the config on keyspace split.
@@ -326,7 +320,11 @@ func (manager *Manager) CreateKeyspace(request *CreateKeyspaceRequest) (*keyspac
 	// Assign a meta-service group (if any exist) and save the keyspace atomically
 	// with respect to group deletion. The assignment is reflected in request.Config.
 	assignToMetaServiceGroup := manager.mgm != nil && len(manager.mgm.GetGroups()) > 0
-	if err = manager.assignGroupAndSaveKeyspace(assignToMetaServiceGroup, &request.Config, keyspace); err != nil {
+	if _, creating := manager.creatingKeyspaces.LoadOrStore(newID, struct{}{}); creating {
+		return nil, errs.ErrKeyspaceExists
+	}
+	defer manager.creatingKeyspaces.Delete(newID)
+	if err = manager.assignGroupAndSaveKeyspace(assignToMetaServiceGroup, keyspace); err != nil {
 		log.Warn("[create-keyspace] failed to save keyspace before split",
 			zap.Uint32("keyspace-id", keyspace.GetId()),
 			zap.String("keyspace-name", keyspace.GetName()),
@@ -337,38 +335,18 @@ func (manager *Manager) CreateKeyspace(request *CreateKeyspaceRequest) (*keyspac
 	tracer.OnSaveKeyspaceMetaFinished()
 
 	// Split keyspace region.
-	err = manager.splitKeyspaceRegion(newID, manager.config.ToWaitRegionSplit(), boundType)
+	regionLabeler, err := manager.splitKeyspaceRegion(newID, manager.config.ToWaitRegionSplit(), boundType)
 	if err != nil {
-		err2 := manager.store.RunInTxn(manager.ctx, func(txn kv.Txn) error {
-			idPath := keypath.KeyspaceIDPath(request.Name)
-			metaPath := keypath.KeyspaceMetaPath(newID)
-			e := txn.Remove(idPath)
-			if e != nil {
-				return e
-			}
-			if e = txn.Remove(metaPath); e != nil {
-				return e
-			}
-			if assignToMetaServiceGroup {
-				return manager.mgm.updateAssignmentTxn(txn, request.Config[MetaServiceGroupIDKey], "")
-			}
-			return nil
-		})
-		if err2 != nil {
-			log.Warn("[create-keyspace] failed to remove pre-created keyspace after split failed",
-				zap.Uint32("keyspace-id", keyspace.GetId()),
-				zap.String("keyspace-name", keyspace.GetName()),
-				zap.Error(err2),
-			)
-		}
+		manager.rollbackKeyspaceCreation(keyspace, regionLabeler)
 		return nil, err
 	}
 	tracer.OnSplitRegionFinished()
 
-	// Enable the keyspace metadata after split.
-	keyspace.State = keyspacepb.KeyspaceState_ENABLED
-	_, err = manager.UpdateKeyspaceStateByID(newID, keyspacepb.KeyspaceState_ENABLED, request.CreateTime)
+	created, err := manager.enableKeyspaceAndAssignGroup(keyspace)
 	if err != nil {
+		if created == nil {
+			manager.rollbackKeyspaceCreation(keyspace, regionLabeler)
+		}
 		log.Warn("[create-keyspace] failed to create keyspace",
 			zap.Uint32("keyspace-id", keyspace.GetId()),
 			zap.String("keyspace-name", keyspace.GetName()),
@@ -378,14 +356,11 @@ func (manager *Manager) CreateKeyspace(request *CreateKeyspaceRequest) (*keyspac
 	}
 	tracer.OnEnableKeyspaceFinished()
 
-	// Update keyspace group.
-	if err := manager.kgm.UpdateKeyspaceForGroup(userKind, config[TSOKeyspaceGroupIDKey], keyspace.GetId(), opAdd); err != nil {
-		return nil, err
-	}
+	keyspace = created
 	if assignToMetaServiceGroup {
 		manager.mgm.AttachEndpoints(keyspace.GetConfig())
+		request.Config = keyspace.GetConfig()
 	}
-	tracer.OnUpdateKeyspaceGroupFinished()
 	tracer.OnCreateKeyspaceComplete()
 
 	log.Info("[create-keyspace] keyspace created",
@@ -410,6 +385,9 @@ func (manager *Manager) CreateKeyspaceByID(request *CreateKeyspaceByIDRequest) (
 	if err := validateName(name); err != nil {
 		return nil, err
 	}
+	if err := validateNewGCConfig(request.Config); err != nil {
+		return nil, err
+	}
 	// Check if keyspace with that name or ID already exists before processing.
 	// This provides early validation and better error handling.
 	err := manager.store.RunInTxn(manager.ctx, func(txn kv.Txn) error {
@@ -432,11 +410,13 @@ func (manager *Manager) CreateKeyspaceByID(request *CreateKeyspaceByIDRequest) (
 	if err != nil {
 		return nil, err
 	}
-	if request.Config != nil {
-		delete(request.Config, MetaServiceGroupAddressesKey)
-		delete(request.Config, MetaServiceGroupIDKey)
-		delete(request.Config, TSOKeyspaceGroupIDKey)
+	if isProtectedKeyspaceID(id) {
+		return nil, newModifyProtectedKeyspaceError()
 	}
+	request.Config = setDefaultGCManagementType(request.Config)
+	delete(request.Config, MetaServiceGroupAddressesKey)
+	delete(request.Config, MetaServiceGroupIDKey)
+	delete(request.Config, TSOKeyspaceGroupIDKey)
 	userKind := endpoint.StringUserKind(request.Config[UserKindKey])
 	config, err := manager.kgm.GetKeyspaceConfigByKind(userKind)
 	if err != nil {
@@ -444,23 +424,10 @@ func (manager *Manager) CreateKeyspaceByID(request *CreateKeyspaceByIDRequest) (
 	}
 	boundType := manager.getRegionBoundType()
 	if len(config) != 0 {
-		if request.Config == nil {
-			request.Config = config
-		} else {
-			request.Config[TSOKeyspaceGroupIDKey] = config[TSOKeyspaceGroupIDKey]
-			request.Config[UserKindKey] = config[UserKindKey]
-		}
-		request.Config[RegionBoundType] = boundType.String()
+		request.Config[TSOKeyspaceGroupIDKey] = config[TSOKeyspaceGroupIDKey]
+		request.Config[UserKindKey] = config[UserKindKey]
 	}
-	// Set default value of GCManagementType to KeyspaceLevelGC for NextGen
-	if kerneltype.IsNextGen() {
-		if request.Config == nil {
-			request.Config = make(map[string]string)
-		}
-		if v, ok := request.Config[GCManagementType]; !ok || len(v) == 0 {
-			request.Config[GCManagementType] = KeyspaceLevelGC
-		}
-	}
+	request.Config[RegionBoundType] = boundType.String()
 	// Create a disabled keyspace meta for tikv-server to get the config on keyspace split.
 	keyspace := &keyspacepb.KeyspaceMeta{
 		Keyspace:       &keyspacepb.KeyspaceMeta_Id{Id: id},
@@ -473,7 +440,11 @@ func (manager *Manager) CreateKeyspaceByID(request *CreateKeyspaceByIDRequest) (
 	// Assign a meta-service group (if any exist) and save the keyspace atomically
 	// with respect to group deletion. The assignment is reflected in request.Config.
 	assignToMetaServiceGroup := manager.mgm != nil && len(manager.mgm.GetGroups()) > 0
-	if err = manager.assignGroupAndSaveKeyspace(assignToMetaServiceGroup, &request.Config, keyspace); err != nil {
+	if _, creating := manager.creatingKeyspaces.LoadOrStore(id, struct{}{}); creating {
+		return nil, errs.ErrKeyspaceExists
+	}
+	defer manager.creatingKeyspaces.Delete(id)
+	if err = manager.assignGroupAndSaveKeyspace(assignToMetaServiceGroup, keyspace); err != nil {
 		log.Warn("[keyspace] failed to save keyspace before split",
 			zap.Uint32("keyspace-id", keyspace.GetId()),
 			zap.String("keyspace-name", keyspace.GetName()),
@@ -482,35 +453,16 @@ func (manager *Manager) CreateKeyspaceByID(request *CreateKeyspaceByIDRequest) (
 		return nil, err
 	}
 	// Split keyspace region.
-	err = manager.splitKeyspaceRegion(id, manager.config.ToWaitRegionSplit(), boundType)
+	regionLabeler, err := manager.splitKeyspaceRegion(id, manager.config.ToWaitRegionSplit(), boundType)
 	if err != nil {
-		idPath := keypath.KeyspaceIDPath(name)
-		metaPath := keypath.KeyspaceMetaPath(id)
-		err2 := manager.store.RunInTxn(manager.ctx, func(txn kv.Txn) error {
-			if err := txn.Remove(idPath); err != nil {
-				return err
-			}
-			if err := txn.Remove(metaPath); err != nil {
-				return err
-			}
-			if assignToMetaServiceGroup {
-				return manager.mgm.updateAssignmentTxn(txn, request.Config[MetaServiceGroupIDKey], "")
-			}
-			return nil
-		})
-		if err2 != nil {
-			log.Warn("[keyspace] failed to remove pre-created keyspace after split failed",
-				zap.Uint32("keyspace-id", keyspace.GetId()),
-				zap.String("keyspace-name", keyspace.GetName()),
-				zap.Error(err2),
-			)
-		}
+		manager.rollbackKeyspaceCreation(keyspace, regionLabeler)
 		return nil, err
 	}
-	// enable the keyspace metadata after split.
-	keyspace.State = keyspacepb.KeyspaceState_ENABLED
-	_, err = manager.UpdateKeyspaceStateByID(id, keyspacepb.KeyspaceState_ENABLED, request.CreateTime)
+	created, err := manager.enableKeyspaceAndAssignGroup(keyspace)
 	if err != nil {
+		if created == nil {
+			manager.rollbackKeyspaceCreation(keyspace, regionLabeler)
+		}
 		log.Warn("[keyspace] failed to create keyspace",
 			zap.Uint32("keyspace-id", keyspace.GetId()),
 			zap.String("keyspace-name", keyspace.GetName()),
@@ -518,11 +470,10 @@ func (manager *Manager) CreateKeyspaceByID(request *CreateKeyspaceByIDRequest) (
 		)
 		return nil, err
 	}
-	if err := manager.kgm.UpdateKeyspaceForGroup(userKind, config[TSOKeyspaceGroupIDKey], keyspace.GetId(), opAdd); err != nil {
-		return nil, err
-	}
+	keyspace = created
 	if assignToMetaServiceGroup {
 		manager.mgm.AttachEndpoints(keyspace.GetConfig())
+		request.Config = keyspace.GetConfig()
 	}
 	log.Info("[keyspace] keyspace created",
 		zap.Uint32("keyspace-id", keyspace.GetId()),
@@ -530,6 +481,163 @@ func (manager *Manager) CreateKeyspaceByID(request *CreateKeyspaceByIDRequest) (
 		zap.Any("keyspace", keyspace),
 	)
 	return keyspace, nil
+}
+
+// enableKeyspaceAndAssignGroup returns metadata when enablement is confirmed,
+// including when the commit response failed.
+func (manager *Manager) enableKeyspaceAndAssignGroup(keyspace *keyspacepb.KeyspaceMeta) (*keyspacepb.KeyspaceMeta, error) {
+	id := keyspace.GetId()
+	if manager.kgm != nil {
+		manager.kgm.injectExternalAllocNode()
+		// Match bulk removal's lock order and serialize with config updates
+		// that relocate keyspaces and take the metadata lock before the group lock.
+		manager.kgm.membershipMutationLock.RLock()
+		defer manager.kgm.membershipMutationLock.RUnlock()
+		manager.kgm.Lock()
+		defer manager.kgm.Unlock()
+	}
+	manager.metaLock.Lock(id)
+	defer manager.metaLock.Unlock(id)
+
+	var meta *keyspacepb.KeyspaceMeta
+	var group *endpoint.KeyspaceGroup
+	readyToCommit := false
+	err := manager.store.RunInTxn(manager.ctx, func(txn kv.Txn) (err error) {
+		meta, err = manager.store.LoadKeyspaceMeta(txn, id)
+		if err != nil {
+			return err
+		}
+		if meta == nil || meta.GetName() != keyspace.GetName() || meta.GetCreatedAt() != keyspace.GetCreatedAt() {
+			return errs.ErrKeyspaceNotFound
+		}
+		if err = manager.saveKeyspaceState(txn, meta, keyspacepb.KeyspaceState_ENABLED, keyspace.GetCreatedAt()); err != nil {
+			return err
+		}
+		config := meta.GetConfig()
+		groupID := config[TSOKeyspaceGroupIDKey]
+		if manager.kgm != nil && groupID != "" {
+			parsedGroupID, err := strconv.ParseUint(groupID, 10, 32)
+			if err != nil {
+				return errs.ErrKeyspaceGroupIDInvalid.FastGenByArgs(groupID)
+			}
+			userKind := endpoint.StringUserKind(config[UserKindKey])
+			group, err = manager.kgm.updateKeyspaceForGroupTxn(txn, userKind, uint32(parsedGroupID), id, opAdd)
+			if err != nil {
+				return err
+			}
+		}
+		readyToCommit = true
+		return nil
+	})
+	if err != nil {
+		if !readyToCommit || goerrors.Is(err, errs.ErrEtcdTxnConflict) {
+			return nil, err
+		}
+		// The metadata and membership share the same commit. Confirm enablement
+		// before publishing either cache entry while the group and metadata locks are held.
+		stored, _, readErr := manager.store.LoadKeyspaceMetaWithRevision(manager.ctx, id)
+		if readErr != nil {
+			return nil, goerrors.Join(err, readErr)
+		}
+		if stored == nil || stored.GetState() != keyspacepb.KeyspaceState_ENABLED ||
+			stored.GetName() != keyspace.GetName() || stored.GetCreatedAt() != keyspace.GetCreatedAt() {
+			return nil, err
+		}
+		meta = stored
+	}
+	if group != nil {
+		manager.kgm.putKeyspaceGroupToCacheLocked(group)
+	}
+	manager.cacheKeyspaceState(meta)
+	return meta, err
+}
+
+func (manager *Manager) rollbackKeyspaceCreation(keyspace *keyspacepb.KeyspaceMeta, regionLabeler *labeler.RegionLabeler) {
+	id := keyspace.GetId()
+	removed, confirmedEnabled, err := manager.rollbackKeyspaceCreationMetadata(keyspace)
+	if err != nil && !removed && confirmedEnabled == nil {
+		log.Warn("[keyspace] failed to roll back keyspace creation",
+			zap.Uint32("keyspace-id", id),
+			zap.String("keyspace-name", keyspace.GetName()),
+			zap.Error(err),
+		)
+	}
+	if confirmedEnabled != nil && manager.kgm != nil {
+		groupID := constant.DefaultKeyspaceGroupID
+		if rawGroupID := confirmedEnabled.GetConfig()[TSOKeyspaceGroupIDKey]; rawGroupID != "" {
+			parsedGroupID, err := strconv.ParseUint(rawGroupID, 10, 32)
+			if err != nil {
+				return
+			}
+			groupID = uint32(parsedGroupID)
+		}
+		manager.refreshKeyspaceAssignmentCache(groupID)
+	}
+	if !removed {
+		return
+	}
+	// Storage size collection can read keyspace metadata while holding the labeler lock.
+	// The creation caller reserves this ID until label cleanup finishes.
+	if regionLabeler != nil {
+		if err := regionLabeler.DeleteLabelRule(getRegionLabelID(id)); err != nil {
+			log.Warn("[keyspace] failed to delete region label for keyspace",
+				zap.Uint32("keyspace-id", id),
+				zap.Error(err),
+			)
+		}
+	}
+}
+
+// rollbackKeyspaceCreationMetadata holds the metadata lock only during metadata cleanup.
+func (manager *Manager) rollbackKeyspaceCreationMetadata(keyspace *keyspacepb.KeyspaceMeta) (removed bool, confirmedEnabled *keyspacepb.KeyspaceMeta, err error) {
+	id := keyspace.GetId()
+	manager.metaLock.Lock(id)
+	defer manager.metaLock.Unlock(id)
+
+	var meta *keyspacepb.KeyspaceMeta
+	remove := func(txn kv.Txn) (err error) {
+		meta, err = manager.store.LoadKeyspaceMeta(txn, id)
+		if err != nil || meta == nil || meta.GetState() != keyspacepb.KeyspaceState_DISABLED ||
+			meta.GetName() != keyspace.GetName() || meta.GetCreatedAt() != keyspace.GetCreatedAt() {
+			return err
+		}
+		if err = manager.store.RemoveKeyspace(txn, id, meta.GetName()); err != nil {
+			return err
+		}
+		if err = manager.unassignKeyspaceFromMetaServiceGroup(txn, meta); err == nil {
+			removed = true
+		}
+		return err
+	}
+	for range 3 {
+		removed = false
+		err = manager.store.RunInTxn(manager.ctx, remove)
+		if !goerrors.Is(err, errs.ErrEtcdTxnConflict) {
+			break
+		}
+	}
+	if err != nil {
+		if !removed || goerrors.Is(err, errs.ErrEtcdTxnConflict) {
+			return false, nil, err
+		}
+		// The deletion may have committed even though its response failed.
+		stored, _, readErr := manager.store.LoadKeyspaceMetaWithRevision(manager.ctx, id)
+		if readErr != nil {
+			manager.evictKeyspacesFromCache([]uint32{id})
+			return false, nil, goerrors.Join(err, readErr)
+		}
+		meta = stored
+		removed = meta == nil
+	}
+	if removed {
+		manager.evictKeyspacesFromCache([]uint32{id})
+	} else if meta != nil && meta.GetState() == keyspacepb.KeyspaceState_ENABLED &&
+		meta.GetName() == keyspace.GetName() && meta.GetCreatedAt() == keyspace.GetCreatedAt() {
+		// Enablement may have committed before the creation caller saw an error.
+		manager.cacheKeyspaceState(meta)
+		confirmedEnabled = meta
+	}
+	return removed, confirmedEnabled, err
 }
 
 func (manager *Manager) saveNewKeyspace(keyspace *keyspacepb.KeyspaceMeta) error {
@@ -564,6 +672,7 @@ func (manager *Manager) saveNewKeyspace(keyspace *keyspacepb.KeyspaceMeta) error
 	if err == nil {
 		// Update the keyspace name cache only after the transaction commits.
 		manager.keyspaceNameLookup.Store(keyspace.GetId(), keyspace.Name)
+		manager.cache.Save(keyspace.GetId(), keyspace.Name, keyspace.State)
 	}
 	return err
 }
@@ -590,9 +699,8 @@ func (manager *Manager) rollbackMetaServiceGroupAssignment(groupID string) {
 // selection and the persisted assignment atomic with respect to group deletion:
 // UpdateGroupsSafely takes the write lock, so a group cannot be removed in the
 // window between assignment and the keyspace being saved, which would otherwise
-// leave the keyspace referencing a non-existent group. config must point to
-// request.Config so the assigned group ID is visible to later create steps.
-func (manager *Manager) assignGroupAndSaveKeyspace(assign bool, config *map[string]string, keyspace *keyspacepb.KeyspaceMeta) error {
+// leave the keyspace referencing a non-existent group.
+func (manager *Manager) assignGroupAndSaveKeyspace(assign bool, keyspace *keyspacepb.KeyspaceMeta) error {
 	if !assign {
 		return manager.saveNewKeyspace(keyspace)
 	}
@@ -614,11 +722,7 @@ func (manager *Manager) assignGroupAndSaveKeyspace(assign bool, config *map[stri
 		}
 		return err
 	}
-	if *config == nil {
-		*config = make(map[string]string)
-	}
-	(*config)[MetaServiceGroupIDKey] = groupID
-	keyspace.Config = *config
+	keyspace.Config[MetaServiceGroupIDKey] = groupID
 	if err := manager.saveNewKeyspace(keyspace); err != nil {
 		// Roll back the reservation made by pickGroupLocked. This only performs
 		// store operations and does not take the mgm lock, so it is safe to call
@@ -629,56 +733,42 @@ func (manager *Manager) assignGroupAndSaveKeyspace(assign bool, config *map[stri
 	return nil
 }
 
-// splitKeyspaceRegion add keyspace's boundaries to region label. The corresponding
-// region will then be split by Coordinator's patrolRegion.
-func (manager *Manager) splitKeyspaceRegion(id uint32, waitRegionSplit bool, boundType regionBoundType) (err error) {
+// splitKeyspaceRegion installs the boundary rule used by Coordinator's patrolRegion.
+// It returns the labeler if the rule was installed, even if waiting for the split fails.
+func (manager *Manager) splitKeyspaceRegion(id uint32, waitRegionSplit bool, boundType regionBoundType) (*labeler.RegionLabeler, error) {
 	failpoint.Inject("skipSplitRegion", func() {
-		failpoint.Return(nil)
+		failpoint.Return(nil, nil)
 	})
 
 	start := time.Now()
 	keyspaceRule := buildLabelRule(id, boundType)
-	cl, ok := manager.cluster.(interface{ GetRegionLabeler() *labeler.RegionLabeler })
-	if !ok {
-		return errors.New("cluster does not support region label")
+	if manager.cluster == nil {
+		return nil, errors.New("cluster does not support region label")
 	}
-	err = cl.GetRegionLabeler().SetLabelRule(keyspaceRule)
-	if err != nil {
+	regionLabeler := manager.cluster.GetRegionLabeler()
+	if err := regionLabeler.SetLabelRule(keyspaceRule); err != nil {
 		log.Warn("[keyspace] failed to add region label for keyspace",
 			zap.Uint32("keyspace-id", id),
 			zap.Error(err),
 		)
-		return err
+		return nil, err
 	}
-	defer func() {
-		if err != nil {
-			if err := cl.GetRegionLabeler().DeleteLabelRule(keyspaceRule.ID); err != nil {
-				log.Warn("[keyspace] failed to delete region label for keyspace",
-					zap.Uint32("keyspace-id", id),
-					zap.Error(err),
-				)
-			}
-			return
-		}
-		log.Info("added region label for keyspace",
-			zap.Uint32("keyspace-id", id),
-			zap.Any("label-rule", keyspaceRule),
-			zap.Duration("takes", time.Since(start)),
-			zap.Stringer("key-type", boundType),
-		)
-	}()
-
 	if waitRegionSplit {
-		err = manager.waitKeyspaceRegionSplit(id, boundType)
-		if err != nil {
+		if err := manager.waitKeyspaceRegionSplit(id, boundType); err != nil {
 			log.Warn("[keyspace] wait region split meets error",
 				zap.Uint32("keyspace-id", id),
 				zap.Error(err),
 			)
+			return regionLabeler, err
 		}
-		return err
 	}
-	return nil
+	log.Info("added region label for keyspace",
+		zap.Uint32("keyspace-id", id),
+		zap.Any("label-rule", keyspaceRule),
+		zap.Duration("takes", time.Since(start)),
+		zap.Stringer("key-type", boundType),
+	)
+	return regionLabeler, nil
 }
 
 func (manager *Manager) waitKeyspaceRegionSplit(id uint32, boundType regionBoundType) error {
@@ -796,6 +886,29 @@ func (manager *Manager) LoadKeyspaceByID(spaceID uint32) (*keyspacepb.KeyspaceMe
 	return meta, err
 }
 
+// LoadKeyspaceByIDWithRevision returns the keyspace and the modification revision of its persisted metadata.
+func (manager *Manager) LoadKeyspaceByIDWithRevision(ctx context.Context, spaceID uint32) (*keyspacepb.KeyspaceMeta, int64, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(manager.ctx, cancel)
+	defer func() { stop(); cancel() }()
+	// AfterFunc dispatches asynchronously for an already-canceled manager.
+	// Reflect that cancellation before passing the context to storage.
+	if manager.ctx.Err() != nil {
+		cancel()
+	}
+	meta, revision, err := manager.store.LoadKeyspaceMetaWithRevision(ctx, spaceID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if meta == nil {
+		return nil, 0, errs.ErrKeyspaceNotFound
+	}
+	if manager.mgm != nil {
+		manager.mgm.AttachEndpoints(meta.GetConfig())
+	}
+	return meta, revision, nil
+}
+
 // Mutation represents a single operation to be applied on keyspace config.
 type Mutation struct {
 	Op    OpType
@@ -820,9 +933,7 @@ const (
 // UpdateKeyspaceConfig changes target keyspace's config in the order specified in mutations.
 // It returns error if saving failed, operation not allowed, or if keyspace not exists.
 func (manager *Manager) UpdateKeyspaceConfig(name string, mutations []*Mutation) (*keyspacepb.KeyspaceMeta, error) {
-	return manager.updateKeyspaceConfigTxn(name, func(meta *keyspacepb.KeyspaceMeta) error {
-		return applyKeyspaceConfigMutations(meta.Config, mutations)
-	})
+	return manager.UpdateKeyspaceConfigWithPreconditions(name, mutations, nil)
 }
 
 // UpdateKeyspaceConfigWithPreconditions changes target keyspace's config in the order specified in mutations if the
@@ -831,15 +942,21 @@ func (manager *Manager) UpdateKeyspaceConfig(name string, mutations []*Mutation)
 // - key -> null means the key must be absent.
 // - key -> "value" means the key must exist and equal "value".
 func (manager *Manager) UpdateKeyspaceConfigWithPreconditions(name string, mutations []*Mutation, preconditions map[string]*string) (*keyspacepb.KeyspaceMeta, error) {
-	if len(preconditions) == 0 {
-		return manager.UpdateKeyspaceConfig(name, mutations)
-	}
-	return manager.updateKeyspaceConfigTxn(name, func(meta *keyspacepb.KeyspaceMeta) error {
+	return manager.updateKeyspaceConfigTxn(name, mutationsAffectKeyspaceGroupMembership(mutations), func(meta *keyspacepb.KeyspaceMeta) error {
 		if err := checkKeyspaceConfigPreconditions(meta.GetConfig(), preconditions); err != nil {
 			return err
 		}
-		return applyKeyspaceConfigMutations(meta.Config, mutations)
+		return applyKeyspaceConfigMutationsWithGCPolicy(meta.Config, mutations)
 	})
+}
+
+func mutationsAffectKeyspaceGroupMembership(mutations []*Mutation) bool {
+	for _, mutation := range mutations {
+		if mutation.Key == UserKindKey || mutation.Key == TSOKeyspaceGroupIDKey {
+			return true
+		}
+	}
+	return false
 }
 
 func checkKeyspaceConfigPreconditions(config map[string]string, preconditions map[string]*string) error {
@@ -865,7 +982,15 @@ func applyKeyspaceConfigMutations(config map[string]string, mutations []*Mutatio
 	for _, mutation := range mutations {
 		switch mutation.Op {
 		case OpPut:
-			config[mutation.Key] = mutation.Value
+			value := mutation.Value
+			if mutation.Key == TSOKeyspaceGroupIDKey {
+				parsedID, err := strconv.ParseUint(value, 10, 32)
+				if err != nil {
+					return errs.ErrKeyspaceGroupIDInvalid.FastGenByArgs(value)
+				}
+				value = strconv.FormatUint(parsedID, 10)
+			}
+			config[mutation.Key] = value
 		case OpDel:
 			delete(config, mutation.Key)
 		default:
@@ -888,7 +1013,19 @@ func (manager *Manager) runTxnWithMetaGroupLock(f func(txn kv.Txn) error) error 
 	return manager.store.RunInTxn(manager.ctx, f)
 }
 
-func (manager *Manager) updateKeyspaceConfigTxn(name string, update func(meta *keyspacepb.KeyspaceMeta) error) (*keyspacepb.KeyspaceMeta, error) {
+func (manager *Manager) updateKeyspaceConfigTxn(
+	name string,
+	mayUpdateKeyspaceGroup bool,
+	update func(meta *keyspacepb.KeyspaceMeta) error,
+) (*keyspacepb.KeyspaceMeta, error) {
+	// Keep the lock order consistent with bulk keyspace removal, which holds the
+	// membership read lock before inspecting keyspace metadata. Only updates that
+	// can relocate a keyspace need to serialize with removal.
+	if mayUpdateKeyspaceGroup && manager.kgm != nil {
+		manager.kgm.membershipMutationLock.Lock()
+		defer manager.kgm.membershipMutationLock.Unlock()
+	}
+
 	var meta *keyspacepb.KeyspaceMeta
 	oldConfig := make(map[string]string)
 	txnFunc := func(txn kv.Txn) error {
@@ -902,6 +1039,9 @@ func (manager *Manager) updateKeyspaceConfigTxn(name string, update func(meta *k
 		}
 		manager.metaLock.Lock(id)
 		defer manager.metaLock.Unlock(id)
+		if _, creating := manager.creatingKeyspaces.Load(id); creating {
+			return errors.Annotate(errs.ErrIllegalOperation, "keyspace creation is in progress")
+		}
 		// Load keyspace by id.
 		meta, err = manager.store.LoadKeyspaceMeta(txn, id)
 		if err != nil {
@@ -911,16 +1051,14 @@ func (manager *Manager) updateKeyspaceConfigTxn(name string, update func(meta *k
 			return errs.ErrKeyspaceNotFound
 		}
 		// Only keyspace with state listed in allowChangeConfig are allowed to change their config.
-		if !slice.Contains(allowChangeConfig, meta.GetState()) {
+		if !slices.Contains(allowChangeConfig, meta.GetState()) {
 			return errors.Errorf("cannot change config for keyspace with state %s", meta.GetState().String())
 		}
 		// Initialize meta's config map if it's nil.
 		if meta.GetConfig() == nil {
 			meta.Config = map[string]string{}
 		}
-		for k, v := range meta.GetConfig() {
-			oldConfig[k] = v
-		}
+		maps.Copy(oldConfig, meta.GetConfig())
 		// Update keyspace config.
 		if err := update(meta); err != nil {
 			return err
@@ -946,15 +1084,15 @@ func (manager *Manager) updateKeyspaceConfigTxn(name string, update func(meta *k
 		oldID := oldConfig[TSOKeyspaceGroupIDKey]
 		newID := newConfig[TSOKeyspaceGroupIDKey]
 		needUpdate := oldUserKind != newUserKind || oldID != newID
-		if needUpdate {
-			if err := manager.kgm.UpdateKeyspaceGroup(oldID, newID, oldUserKind, newUserKind, meta.GetId()); err != nil {
+		if needUpdate && manager.kgm != nil {
+			if err := manager.kgm.updateKeyspaceGroupWithMembershipLockHeld(oldID, newID, oldUserKind, newUserKind, meta.GetId()); err != nil {
 				return err
 			}
 		}
 		// Save the updated keyspace meta.
 		if err := manager.store.SaveKeyspaceMeta(txn, meta); err != nil {
-			if needUpdate {
-				if err := manager.kgm.UpdateKeyspaceGroup(newID, oldID, newUserKind, oldUserKind, meta.GetId()); err != nil {
+			if needUpdate && manager.kgm != nil {
+				if err := manager.kgm.updateKeyspaceGroupWithMembershipLockHeld(newID, oldID, newUserKind, oldUserKind, meta.GetId()); err != nil {
 					log.Error("failed to revert keyspace group", zap.Error(err))
 				}
 			}
@@ -987,39 +1125,28 @@ func (manager *Manager) updateKeyspaceConfigTxn(name string, update func(meta *k
 func (manager *Manager) UpdateKeyspaceState(name string, newState keyspacepb.KeyspaceState, now int64) (*keyspacepb.KeyspaceMeta, error) {
 	if isProtectedKeyspaceName(name) {
 		err := newModifyProtectedKeyspaceError()
-		log.Warn("[keyspace] failed to update keyspace config", errs.ZapError(err))
+		log.Warn("[keyspace] failed to update keyspace state", errs.ZapError(err))
 		return nil, err
 	}
-	var meta *keyspacepb.KeyspaceMeta
+	var id uint32
 	err := manager.store.RunInTxn(manager.ctx, func(txn kv.Txn) error {
-		// First get KeyspaceID from Name.
-		loaded, id, err := manager.store.LoadKeyspaceID(txn, name)
+		loaded, keyspaceID, err := manager.store.LoadKeyspaceID(txn, name)
 		if err != nil {
 			return err
 		}
 		if !loaded {
 			return errs.ErrKeyspaceNotFound
 		}
-		manager.metaLock.Lock(id)
-		defer manager.metaLock.Unlock(id)
-		// Load keyspace by id.
-		meta, err = manager.store.LoadKeyspaceMeta(txn, id)
-		if err != nil {
-			return err
-		}
-		if meta == nil {
-			return errs.ErrKeyspaceNotFound
-		}
-		// Update keyspace meta.
-		if err = manager.transformKeyspaceState(txn, meta, newState, now); err != nil {
-			return err
-		}
-		return manager.store.SaveKeyspaceMeta(txn, meta)
+		id = keyspaceID
+		return nil
 	})
+	var meta *keyspacepb.KeyspaceMeta
+	if err == nil {
+		meta, err = manager.persistKeyspaceState(id, name, newState, now)
+	}
 	if err != nil {
-		log.Warn("[keyspace] failed to update keyspace config",
-			zap.Uint32("keyspace-id", meta.GetId()),
-			zap.String("name", meta.GetName()),
+		log.Warn("[keyspace] failed to update keyspace state",
+			zap.String("name", name),
 			zap.Error(err),
 		)
 		return nil, err
@@ -1028,8 +1155,8 @@ func (manager *Manager) UpdateKeyspaceState(name string, newState keyspacepb.Key
 		manager.mgm.AttachEndpoints(meta.GetConfig())
 	}
 	log.Info("[keyspace] keyspace state updated",
-		zap.Uint32("id", meta.GetId()),
-		zap.String("keyspace-id", meta.GetName()),
+		zap.Uint32("keyspace-id", meta.GetId()),
+		zap.String("name", meta.GetName()),
 		zap.String("new-state", newState.String()),
 	)
 	return meta, nil
@@ -1037,31 +1164,99 @@ func (manager *Manager) UpdateKeyspaceState(name string, newState keyspacepb.Key
 
 // RemoveKeyspace removes the keyspace specified by id if it's in proper state and not protected.
 func (manager *Manager) RemoveKeyspace(txn kv.Txn, id uint32) error {
+	groupID, err := manager.removeKeyspaceMetadata(txn, id)
+	if err != nil {
+		return err
+	}
+	if manager.mgm != nil && groupID != "" {
+		if err := manager.mgm.decrementAssignmentTxn(txn, groupID, 1); err != nil {
+			return err
+		}
+	}
+	manager.evictKeyspacesFromCache([]uint32{id})
+	manager.invalidateGCBarrierMetrics(id)
+	return nil
+}
+
+func (manager *Manager) decrementMetaServiceGroupAssignmentsTxn(txn kv.Txn, assignmentCounts map[string]int) error {
+	if manager.mgm == nil {
+		return nil
+	}
+	for groupID, count := range assignmentCounts {
+		if err := manager.mgm.decrementAssignmentTxn(txn, groupID, count); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (manager *Manager) removeKeyspaceMetadata(txn kv.Txn, id uint32) (string, error) {
+	groupID, _, _, err := manager.removeKeyspaceMetadataIfEligible(txn, id, false, nil)
+	return groupID, err
+}
+
+// tryRemoveKeyspaceMetadata removes id only when it is currently archived or
+// tombstoned and canRemove accepts its meta-service group. Missing, protected,
+// and non-removable keyspaces are skipped to preserve the bulk-removal API
+// semantics. deferred reports that an eligible keyspace should be retried in
+// the next transaction.
+func (manager *Manager) tryRemoveKeyspaceMetadata(
+	txn kv.Txn,
+	id uint32,
+	canRemove func(metaServiceGroupID string) bool,
+) (metaServiceGroupID string, removed, deferred bool, err error) {
+	return manager.removeKeyspaceMetadataIfEligible(txn, id, true, canRemove)
+}
+
+func (manager *Manager) removeKeyspaceMetadataIfEligible(
+	txn kv.Txn,
+	id uint32,
+	skipNonRemovable bool,
+	canRemove func(metaServiceGroupID string) bool,
+) (metaServiceGroupID string, removed, deferred bool, err error) {
 	manager.metaLock.Lock(id)
 	defer manager.metaLock.Unlock(id)
 	if isProtectedKeyspaceID(id) {
-		return newModifyProtectedKeyspaceError()
+		if skipNonRemovable {
+			return "", false, false, nil
+		}
+		return "", false, false, newModifyProtectedKeyspaceError()
 	}
 	meta, err := manager.store.LoadKeyspaceMeta(txn, id)
 	if err != nil {
-		return err
+		return "", false, false, err
 	}
 	if meta == nil {
-		return errs.ErrKeyspaceNotFound
+		if skipNonRemovable {
+			return "", false, false, nil
+		}
+		return "", false, false, errs.ErrKeyspaceNotFound
 	}
-	if meta.GetState() == keyspacepb.KeyspaceState_ENABLED || meta.GetState() == keyspacepb.KeyspaceState_DISABLED {
-		return errors.Errorf("cannot remove keyspace in state %s", meta.GetState().String())
+	state := meta.GetState()
+	if skipNonRemovable {
+		if state != keyspacepb.KeyspaceState_ARCHIVED && state != keyspacepb.KeyspaceState_TOMBSTONE {
+			return "", false, false, nil
+		}
+	} else if state == keyspacepb.KeyspaceState_ENABLED || state == keyspacepb.KeyspaceState_DISABLED {
+		return "", false, false, errors.Errorf("cannot remove keyspace in state %s", state.String())
+	}
+	metaServiceGroupID = meta.GetConfig()[MetaServiceGroupIDKey]
+	if canRemove != nil && !canRemove(metaServiceGroupID) {
+		return metaServiceGroupID, false, true, nil
 	}
 	err = manager.store.RemoveKeyspace(txn, id, meta.GetName())
 	if err != nil {
-		return err
+		return "", false, false, err
 	}
-	manager.keyspaceNameLookup.Delete(id)
-	manager.keyspaceStateLookup.Delete(id)
-	// Keep the meta-service group assignment accounting in sync within the same
-	// txn. Without this, removed keyspaces leak count and could permanently block
-	// deleting an otherwise-empty group.
-	return manager.unassignKeyspaceFromMetaServiceGroup(txn, meta)
+	return metaServiceGroupID, true, false, nil
+}
+
+func (manager *Manager) evictKeyspacesFromCache(ids []uint32) {
+	for _, id := range ids {
+		manager.keyspaceNameLookup.Delete(id)
+		manager.keyspaceStateLookup.Delete(id)
+		manager.cache.DeleteKeyspace(id)
+	}
 }
 
 // UpdateKeyspaceStateByID updates target keyspace to the given state if it's not already in that state.
@@ -1069,32 +1264,13 @@ func (manager *Manager) RemoveKeyspace(txn kv.Txn, id uint32) error {
 func (manager *Manager) UpdateKeyspaceStateByID(id uint32, newState keyspacepb.KeyspaceState, now int64) (*keyspacepb.KeyspaceMeta, error) {
 	if isProtectedKeyspaceID(id) {
 		err := newModifyProtectedKeyspaceError()
-		log.Warn("[keyspace] failed to update keyspace config", errs.ZapError(err))
+		log.Warn("[keyspace] failed to update keyspace state", errs.ZapError(err))
 		return nil, err
 	}
-	var meta *keyspacepb.KeyspaceMeta
-	var err error
-	err = manager.store.RunInTxn(manager.ctx, func(txn kv.Txn) error {
-		manager.metaLock.Lock(id)
-		defer manager.metaLock.Unlock(id)
-		// Load keyspace by id.
-		meta, err = manager.store.LoadKeyspaceMeta(txn, id)
-		if err != nil {
-			return err
-		}
-		if meta == nil {
-			return errs.ErrKeyspaceNotFound
-		}
-		// Update keyspace meta.
-		if err = manager.transformKeyspaceState(txn, meta, newState, now); err != nil {
-			return err
-		}
-		return manager.store.SaveKeyspaceMeta(txn, meta)
-	})
+	meta, err := manager.persistKeyspaceState(id, "", newState, now)
 	if err != nil {
-		log.Warn("[keyspace] failed to update keyspace config",
-			zap.Uint32("keyspace-id", meta.GetId()),
-			zap.String("name", meta.GetName()),
+		log.Warn("[keyspace] failed to update keyspace state",
+			zap.Uint32("keyspace-id", id),
 			zap.Error(err),
 		)
 		return nil, err
@@ -1107,6 +1283,48 @@ func (manager *Manager) UpdateKeyspaceStateByID(id uint32, newState keyspacepb.K
 	if manager.mgm != nil {
 		manager.mgm.AttachEndpoints(meta.GetConfig())
 	}
+	return meta, nil
+}
+
+func (manager *Manager) persistKeyspaceState(
+	id uint32, expectedName string, newState keyspacepb.KeyspaceState, now int64,
+) (*keyspacepb.KeyspaceMeta, error) {
+	manager.metaLock.Lock(id)
+	defer manager.metaLock.Unlock(id)
+
+	if _, creating := manager.creatingKeyspaces.Load(id); creating {
+		return nil, errors.Annotate(errs.ErrIllegalOperation, "keyspace creation is in progress")
+	}
+	var meta *keyspacepb.KeyspaceMeta
+	readyToCommit := false
+	err := manager.store.RunInTxn(manager.ctx, func(txn kv.Txn) (err error) {
+		meta, err = manager.store.LoadKeyspaceMeta(txn, id)
+		if err != nil {
+			return err
+		}
+		if meta == nil {
+			return errs.ErrKeyspaceNotFound
+		}
+		if expectedName != "" {
+			loaded, currentID, err := manager.store.LoadKeyspaceID(txn, expectedName)
+			if err != nil {
+				return err
+			}
+			if !loaded || currentID != id || meta.GetName() != expectedName {
+				return errs.ErrKeyspaceNotFound
+			}
+		}
+		err = manager.saveKeyspaceState(txn, meta, newState, now)
+		readyToCommit = err == nil
+		return err
+	})
+	if err != nil {
+		if readyToCommit && !goerrors.Is(err, errs.ErrEtcdTxnConflict) {
+			manager.evictKeyspacesFromCache([]uint32{id})
+		}
+		return nil, err
+	}
+	manager.cacheKeyspaceState(meta)
 	return meta, nil
 }
 
@@ -1136,33 +1354,27 @@ func (manager *Manager) unassignKeyspaceFromMetaServiceGroup(txn kv.Txn, meta *k
 	return manager.mgm.updateAssignmentTxn(txn, groupID, "")
 }
 
-// transformKeyspaceState transforms the keyspace state to the target state and record the update time.
-func (manager *Manager) transformKeyspaceState(txn kv.Txn, meta *keyspacepb.KeyspaceMeta, newState keyspacepb.KeyspaceState, now int64) error {
-	// If already in the target state, do nothing and return. A TOMBSTONE keyspace
-	// still carrying a meta-service group binding (e.g. one tombstoned before this
-	// cleanup existed) is repaired here by re-applying the TOMBSTONE update; the
-	// unassignment is idempotent, so it is a no-op once the binding is cleared.
-	if meta.GetState() == newState {
-		if newState == keyspacepb.KeyspaceState_TOMBSTONE {
-			return manager.unassignKeyspaceFromMetaServiceGroup(txn, meta)
-		}
-		return nil
+func (manager *Manager) saveKeyspaceState(txn kv.Txn, meta *keyspacepb.KeyspaceMeta, newState keyspacepb.KeyspaceState, now int64) error {
+	state := meta.GetState()
+	if state != newState && !slices.Contains(stateTransitionTable[state], newState) {
+		return errors.Errorf("cannot change keyspace state from %s to %s", state.String(), newState.String())
 	}
-	// Consult state transition table to check if the operation is legal.
-	if !slice.Contains(stateTransitionTable[meta.GetState()], newState) {
-		return errors.Errorf("cannot change keyspace state from %s to %s", meta.GetState().String(), newState.String())
-	}
+	// Reapplying TOMBSTONE also clears any legacy meta-service group assignment.
 	if newState == keyspacepb.KeyspaceState_TOMBSTONE {
 		if err := manager.unassignKeyspaceFromMetaServiceGroup(txn, meta); err != nil {
 			return err
 		}
 	}
-	// If the operation is legal, update keyspace state and change time.
-	meta.State = newState
-	meta.StateChangedAt = now
-	// Update the keyspace state to the cache.
-	manager.keyspaceStateLookup.Store(meta.GetId(), newState)
-	return nil
+	if state != newState {
+		meta.State = newState
+		meta.StateChangedAt = now
+	}
+	return manager.store.SaveKeyspaceMeta(txn, meta)
+}
+
+func (manager *Manager) cacheKeyspaceState(meta *keyspacepb.KeyspaceMeta) {
+	manager.keyspaceStateLookup.Store(meta.GetId(), meta.GetState())
+	manager.cache.Save(meta.GetId(), meta.GetName(), meta.GetState())
 }
 
 // LoadRangeKeyspace load up to limit keyspaces starting from keyspace with startID.
@@ -1191,6 +1403,33 @@ func (manager *Manager) LoadRangeKeyspace(startID uint32, limit int) ([]*keyspac
 		}
 	}
 	return keyspaces, nil
+}
+
+// GetKeyspaceIDInRange returns one existing keyspace ID in [start, end].
+func (manager *Manager) GetKeyspaceIDInRange(start, end uint32, limit int) ([]uint32, bool) {
+	if manager == nil {
+		return []uint32{start}, true
+	}
+	return manager.cache.GetKeyspaceIDInRange(start, end, limit)
+}
+
+// KeyspaceExist checks if a keyspace exists by ID.
+func (manager *Manager) KeyspaceExist(id uint32) bool {
+	if id == constant.NullKeyspaceID {
+		return true
+	}
+	if id == constant.MaxValidKeyspaceID {
+		return true
+	}
+	if manager == nil {
+		return true
+	}
+	state, err := manager.GetKeyspaceStateByID(id)
+	if err != nil {
+		return false
+	}
+
+	return state != keyspacepb.KeyspaceState_TOMBSTONE
 }
 
 // CountKeyspacesByMetaServiceGroup scans all keyspaces and counts how many are
@@ -1259,6 +1498,7 @@ func (manager *Manager) GetKeyspaceNameByID(id uint32) (string, error) {
 	}
 	// Load or store the keyspace name to the cache.
 	actual, _ := manager.keyspaceNameLookup.LoadOrStore(id, loadedName)
+	manager.cache.Save(id, loadedName, meta.GetState())
 	return actual.(string), nil
 }
 
@@ -1268,21 +1508,31 @@ func (manager *Manager) GetKeyspaceStateByID(id uint32) (keyspacepb.KeyspaceStat
 	if id == constant.NullKeyspaceID {
 		return keyspacepb.KeyspaceState_DISABLED, nil
 	}
-	state, ok := manager.keyspaceStateLookup.Load(id)
-	if ok {
+	if state, ok := manager.keyspaceStateLookup.Load(id); ok {
 		return state.(keyspacepb.KeyspaceState), nil
 	}
-	var loadedState keyspacepb.KeyspaceState
-	// If the keyspace state is not in the cache, try to get it from the storage.
-	meta, err := manager.LoadKeyspaceByID(id)
-	// Only check wether the keyspace meta is nil, ensure the returned state is as latest as possible.
+	// Serialize cache fills with state changes and creation rollback.
+	manager.metaLock.Lock(id)
+	defer manager.metaLock.Unlock(id)
+	if state, ok := manager.keyspaceStateLookup.Load(id); ok {
+		return state.(keyspacepb.KeyspaceState), nil
+	}
+	var meta *keyspacepb.KeyspaceMeta
+	err := manager.store.RunInTxn(manager.ctx, func(txn kv.Txn) (err error) {
+		meta, err = manager.store.LoadKeyspaceMeta(txn, id)
+		if err != nil {
+			return err
+		}
+		if meta == nil {
+			return errs.ErrKeyspaceNotFound
+		}
+		return nil
+	})
 	if meta == nil {
 		return keyspacepb.KeyspaceState_DISABLED, err
 	}
-	loadedState = meta.GetState()
-	// Load or store the keyspace state to the cache.
-	actual, _ := manager.keyspaceStateLookup.LoadOrStore(id, loadedState)
-	return actual.(keyspacepb.KeyspaceState), nil
+	manager.cacheKeyspaceState(meta)
+	return meta.GetState(), nil
 }
 
 // GetEnabledKeyspaceNameByID gets the enabled keyspace name by ID. If the state is not enabled, it will return an error.
@@ -1320,10 +1570,40 @@ func (manager *Manager) allocID() (uint32, error) {
 
 // PatrolKeyspaceAssignment is used to patrol all keyspaces and assign them to the keyspace groups.
 func (manager *Manager) PatrolKeyspaceAssignment(startKeyspaceID, endKeyspaceID uint32) error {
-	if startKeyspaceID > manager.nextPatrolStartID {
-		manager.nextPatrolStartID = startKeyspaceID
+	return manager.patrolKeyspaceAssignmentRange(manager.ctx, startKeyspaceID, endKeyspaceID)
+}
+
+// ResetKeyspaceAssignmentPatrol restarts the assignment patrol for a new leader term.
+func (manager *Manager) ResetKeyspaceAssignmentPatrol() {
+	manager.patrolMu.Lock()
+	defer manager.patrolMu.Unlock()
+	manager.nextPatrolStartID = constant.StartKeyspaceID
+	manager.patrolled = false
+}
+
+// EnsureKeyspaceAssignmentPatrolled completes the full assignment patrol once per leader term.
+func (manager *Manager) EnsureKeyspaceAssignmentPatrolled(ctx context.Context) error {
+	manager.patrolMu.Lock()
+	defer manager.patrolMu.Unlock()
+	if manager.patrolled || manager.kgm == nil {
+		return nil
 	}
-	if endKeyspaceID != 0 && endKeyspaceID < manager.nextPatrolStartID {
+	err := manager.patrolKeyspaceAssignmentLocked(ctx, 0, 0)
+	if err == nil {
+		manager.patrolled = true
+	}
+	return err
+}
+
+func (manager *Manager) patrolKeyspaceAssignmentRange(ctx context.Context, startKeyspaceID, endKeyspaceID uint32) error {
+	manager.patrolMu.Lock()
+	defer manager.patrolMu.Unlock()
+	return manager.patrolKeyspaceAssignmentLocked(ctx, startKeyspaceID, endKeyspaceID)
+}
+
+func (manager *Manager) patrolKeyspaceAssignmentLocked(ctx context.Context, startKeyspaceID, endKeyspaceID uint32) error {
+	scanStartID := max(startKeyspaceID, manager.nextPatrolStartID)
+	if endKeyspaceID != 0 && endKeyspaceID < scanStartID {
 		log.Info("[keyspace] end keyspace id is smaller than the next patrol start id, skip patrol",
 			zap.Uint32("end-keyspace-id", endKeyspaceID),
 			zap.Uint32("next-patrol-start-id", manager.nextPatrolStartID))
@@ -1335,7 +1615,7 @@ func (manager *Manager) PatrolKeyspaceAssignment(startKeyspaceID, endKeyspaceID 
 		patrolledKeyspaceCount uint64
 		assignedKeyspaceCount  uint64
 		// The current start ID of the patrol, used for logging.
-		currentStartID = manager.nextPatrolStartID
+		currentStartID = scanStartID
 		// The next start ID of the patrol, used for the next patrol.
 		nextStartID  = currentStartID
 		moreToPatrol = true
@@ -1353,9 +1633,20 @@ func (manager *Manager) PatrolKeyspaceAssignment(startKeyspaceID, endKeyspaceID 
 			zap.Uint32("next-start-id", nextStartID),
 		)
 	}()
+	kgm := manager.kgm
+	var members map[uint32]struct{}
 	for moreToPatrol {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var orphans []*keyspacepb.KeyspaceMeta
 		var defaultKeyspaceGroup *endpoint.KeyspaceGroup
-		err = manager.store.RunInTxn(manager.ctx, func(txn kv.Txn) error {
+		assigned := false
+		// Match creation's lock order and publish the group cache before a
+		// concurrent membership change can supersede the committed group.
+		kgm.membershipMutationLock.RLock()
+		kgm.Lock()
+		err = manager.store.RunInTxn(ctx, func(txn kv.Txn) error {
 			var err error
 			defaultKeyspaceGroup, err = manager.kgm.store.LoadKeyspaceGroup(txn, constant.DefaultKeyspaceGroupID)
 			if err != nil {
@@ -1370,7 +1661,7 @@ func (manager *Manager) PatrolKeyspaceAssignment(startKeyspaceID, endKeyspaceID 
 			if defaultKeyspaceGroup.IsMerging() {
 				return errs.ErrKeyspaceGroupInMerging.FastGenByArgs(constant.DefaultKeyspaceGroupID)
 			}
-			keyspaces, err := manager.store.LoadRangeKeyspace(txn, manager.nextPatrolStartID, etcdutil.MaxEtcdTxnOps)
+			keyspaces, err := manager.store.LoadRangeKeyspace(txn, scanStartID, etcdutil.MaxEtcdTxnOps)
 			if err != nil {
 				return err
 			}
@@ -1383,10 +1674,7 @@ func (manager *Manager) PatrolKeyspaceAssignment(startKeyspaceID, endKeyspaceID 
 			// If there are less than ` etcdutil.MaxEtcdTxnOps` keyspaces or the next start ID reaches the end,
 			// there is no need to patrol again.
 			moreToPatrol = keyspaceNum == etcdutil.MaxEtcdTxnOps
-			var (
-				assigned            = false
-				keyspaceIDsToUnlock = make([]uint32, 0, keyspaceNum)
-			)
+			keyspaceIDsToUnlock := make([]uint32, 0, keyspaceNum)
 			defer func() {
 				for _, id := range keyspaceIDsToUnlock {
 					manager.metaLock.Unlock(id)
@@ -1398,21 +1686,40 @@ func (manager *Manager) PatrolKeyspaceAssignment(startKeyspaceID, endKeyspaceID 
 				}
 				if endKeyspaceID != 0 && ks.GetId() > endKeyspaceID {
 					moreToPatrol = false
+					nextStartID = endKeyspaceID + 1
 					break
 				}
 				patrolledKeyspaceCount++
+				if rawGroupID, configured := ks.Config[TSOKeyspaceGroupIDKey]; configured {
+					if members == nil {
+						members = make(map[uint32]struct{})
+						for _, groups := range kgm.groups {
+							for _, group := range groups.GetAll() {
+								for _, id := range group.Keyspaces {
+									members[id] = struct{}{}
+								}
+							}
+						}
+					}
+					_, member := members[ks.GetId()]
+					_, creating := manager.creatingKeyspaces.Load(ks.GetId())
+					if !member && !creating && rawGroupID != "" && ks.GetState() == keyspacepb.KeyspaceState_ENABLED {
+						orphans = append(orphans, ks)
+					}
+					continue
+				}
 				manager.metaLock.Lock(ks.GetId())
-				if ks.Config == nil {
-					ks.Config = make(map[string]string, 1)
-				} else if _, ok := ks.Config[TSOKeyspaceGroupIDKey]; ok {
-					// If the keyspace already has a group ID, skip it.
+				if _, creating := manager.creatingKeyspaces.Load(ks.GetId()); creating {
 					manager.metaLock.Unlock(ks.GetId())
 					continue
+				}
+				if ks.Config == nil {
+					ks.Config = make(map[string]string, 1)
 				}
 				// Unlock the keyspace meta lock after the whole txn.
 				keyspaceIDsToUnlock = append(keyspaceIDsToUnlock, ks.GetId())
 				// If the keyspace doesn't have a group ID, assign it to the default keyspace group.
-				if !slice.Contains(defaultKeyspaceGroup.Keyspaces, ks.GetId()) {
+				if !slices.Contains(defaultKeyspaceGroup.Keyspaces, ks.GetId()) {
 					defaultKeyspaceGroup.Keyspaces = append(defaultKeyspaceGroup.Keyspaces, ks.GetId())
 					// Only save the keyspace group meta if any keyspace is assigned to it.
 					assigned = true
@@ -1445,16 +1752,102 @@ func (manager *Manager) PatrolKeyspaceAssignment(startKeyspaceID, endKeyspaceID 
 			}
 			return nil
 		})
+		if err == nil && assigned {
+			kgm.putKeyspaceGroupToCacheLocked(defaultKeyspaceGroup)
+		}
+		kgm.Unlock()
+		kgm.membershipMutationLock.RUnlock()
 		if err != nil {
 			return err
 		}
-		manager.kgm.Lock()
-		manager.kgm.putKeyspaceGroupToCacheLocked(defaultKeyspaceGroup)
-		manager.kgm.Unlock()
-		// If all keyspaces in the current batch are assigned, update the next start ID.
-		manager.nextPatrolStartID = nextStartID
+		if len(orphans) > 0 {
+			repaired, err := manager.repairOrphanKeyspaces(ctx, orphans)
+			if err != nil {
+				return err
+			}
+			assignedKeyspaceCount += repaired
+		}
+		scanStartID = nextStartID
+		// A bounded scan can only advance the shared cursor if it covers the next unscanned ID.
+		if startKeyspaceID <= manager.nextPatrolStartID {
+			manager.nextPatrolStartID = nextStartID
+		}
 	}
 	return nil
+}
+
+func (manager *Manager) refreshKeyspaceAssignmentCache(groupID uint32) {
+	kgm := manager.kgm
+	kgm.membershipMutationLock.RLock()
+	defer kgm.membershipMutationLock.RUnlock()
+	kgm.Lock()
+	defer kgm.Unlock()
+	kgm.refreshKeyspaceGroupCacheAfterRemovalErrorLocked(groupID)
+}
+
+func (manager *Manager) repairOrphanKeyspaces(ctx context.Context, orphans []*keyspacepb.KeyspaceMeta) (uint64, error) {
+	kgm := manager.kgm
+	groups, err := kgm.GetKeyspaceGroups(0, 0)
+	if err != nil {
+		return 0, err
+	}
+	// After a split or merge, a keyspace's configured ID can still refer to its
+	// original group. Check all persisted memberships before repairing it.
+	owner := make(map[uint32]uint32)
+	for _, group := range groups {
+		for _, id := range group.Keyspaces {
+			owner[id] = group.ID
+		}
+	}
+	var repaired uint64
+	for _, ks := range orphans {
+		if err := ctx.Err(); err != nil {
+			return repaired, err
+		}
+		id, rawGroupID := ks.GetId(), ks.Config[TSOKeyspaceGroupIDKey]
+		if ownerGroupID, ok := owner[id]; ok {
+			if _, err := kgm.GetGroupByKeyspaceID(id); err != nil {
+				manager.refreshKeyspaceAssignmentCache(ownerGroupID)
+			}
+			continue
+		}
+		groupID, parseErr := strconv.ParseUint(rawGroupID, 10, 32)
+		if parseErr != nil {
+			continue
+		}
+		var group *endpoint.KeyspaceGroup
+		kgm.membershipMutationLock.RLock()
+		kgm.Lock()
+		manager.metaLock.Lock(id)
+		// A separate small transaction keeps the range scan's comparisons and
+		// the additional point reads within the etcd operation limit.
+		err := manager.store.RunInTxn(ctx, func(txn kv.Txn) error {
+			if _, creating := manager.creatingKeyspaces.Load(id); creating {
+				return nil
+			}
+			meta, err := manager.store.LoadKeyspaceMeta(txn, id)
+			if err != nil || meta == nil || meta.GetState() != keyspacepb.KeyspaceState_ENABLED ||
+				meta.GetConfig()[TSOKeyspaceGroupIDKey] != rawGroupID {
+				return err
+			}
+			group, err = kgm.updateKeyspaceForGroupTxn(txn, endpoint.StringUserKind(meta.Config[UserKindKey]), uint32(groupID), id, opAdd)
+			if goerrors.Is(err, errs.ErrKeyspaceGroupNotExists) {
+				return nil
+			}
+			return err
+		})
+		manager.metaLock.Unlock(id)
+		if err == nil && group != nil {
+			kgm.putKeyspaceGroupToCacheLocked(group)
+			repaired++
+		}
+		kgm.Unlock()
+		kgm.membershipMutationLock.RUnlock()
+		if err != nil {
+			return repaired, err
+		}
+	}
+	return repaired, nil
 }
 
 // IteratorLoadingBatchSize is the batch size that the keyspace.Iterator internally loads keyspaces.

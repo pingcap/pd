@@ -15,7 +15,6 @@
 package keyspace
 
 import (
-	"context"
 	"encoding/hex"
 	"math"
 	"strconv"
@@ -25,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 
 	"github.com/tikv/pd/pkg/codec"
 	coreconstant "github.com/tikv/pd/pkg/core/constant"
@@ -92,8 +92,7 @@ func TestMakeRegionBound(t *testing.T) {
 
 func TestMaxKeyspaceLabelRuleSplitKeys(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	regionLabeler, err := labeler.NewRegionLabeler(ctx, endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil), time.Hour)
 	re.NoError(err)
 
@@ -272,6 +271,92 @@ func TestKeyTypeToRegionBoundType(t *testing.T) {
 	re.Equal(txnRegionBound, keyTypeToRegionBoundType(coreconstant.Txn))
 }
 
+func TestMetadataSplitBounds(t *testing.T) {
+	raw := func(id uint32) []byte { return MakeRegionBound(id).RawLeftBound }
+	txn := func(id uint32) []byte { return MakeRegionBound(id).TxnLeftBound }
+	txnMax := MakeRegionBound(constant.MaxValidKeyspaceID)
+	metas := []*keyspacepb.KeyspaceMeta{
+		{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 0}, Config: map[string]string{RegionBoundType: "raw"}},
+		{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 3}, Config: map[string]string{RegionBoundType: "raw"}},
+		{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 4}, Config: map[string]string{RegionBoundType: "raw"}},
+		{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 6}},
+		{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 7}, Config: map[string]string{RegionBoundType: "invalid"}},
+		{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: constant.MaxValidKeyspaceID}, Config: map[string]string{RegionBoundType: "txn"}},
+	}
+	cache := &BoundaryCache{}
+	records := make([]boundaryRecord, 0, len(metas))
+	for _, meta := range metas {
+		records = append(records, boundaryRecordFromMeta(meta))
+	}
+	require.True(t, cache.replace(t.Context(), records))
+	for _, tc := range []struct {
+		name       string
+		start, end []byte
+		limit      int
+		want       [][]byte
+	}{
+		{"whole range", nil, nil, 10, [][]byte{raw(0), raw(1), raw(3), raw(4), raw(5), raw(6), raw(7), txn(7), txn(8), txnMax.TxnLeftBound, txnMax.TxnRightBound}},
+		{"one keyspace", raw(3), raw(4), 10, nil},
+		{"strict clipping and sparse IDs", raw(1), raw(5), 10, [][]byte{raw(3), raw(4)}},
+		{"partial prefix across modes", raw(4)[:4], txn(8), 10, [][]byte{raw(4), raw(5), raw(6), raw(7), txn(7)}},
+		{"exclude the end fence before limiting", raw(1), raw(4), 1, [][]byte{raw(3)}},
+		{"largest ID with infinite end", txnMax.TxnLeftBound, nil, 10, [][]byte{txnMax.TxnRightBound}},
+		{"no overlap with a mode block", []byte("t"), []byte("w"), 10, nil},
+		{"limit per mode", nil, nil, 1, [][]byte{raw(6), raw(7), txnMax.TxnLeftBound, txnMax.TxnRightBound}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keys, ok := findMetadataSplitKeys(tc.start, tc.end, rawFallbackFinder{cache}, tc.limit, false)
+			require.True(t, ok)
+			require.Equal(t, tc.want, keys)
+		})
+	}
+}
+
+func TestUnknownMetadataBoundaries(t *testing.T) {
+	cache := &BoundaryCache{}
+	require.True(t, cache.replace(t.Context(), []boundaryRecord{
+		{id: 4, mode: unknownRegionBound},
+		{id: 6, mode: txnRegionBound},
+	}))
+	finder := rawFallbackFinder{cache}
+	raw := func(id uint32) []byte { return MakeRegionBound(id).RawLeftBound }
+	txn := func(id uint32) []byte { return MakeRegionBound(id).TxnLeftBound }
+	checkMerge := func(start, end []byte, wantAllowed, wantReady bool) {
+		t.Helper()
+		allowed, ready := CanMergeAcrossMetadata(start, end, finder)
+		require.Equal(t, wantAllowed, allowed)
+		require.Equal(t, wantReady, ready)
+	}
+
+	keys, ready := MetadataSplitKeys(raw(3), txn(8), finder)
+	require.True(t, ready)
+	require.Equal(t, [][]byte{txn(6), txn(7)}, keys)
+	checkMerge(raw(3), raw(5), false, true)
+	checkMerge(txn(3), txn(5), false, true)
+	checkMerge(txn(4), txn(5), true, true)
+	checkMerge(raw(6), raw(8), true, true)
+
+	cache.apply([]boundaryRecord{{id: 4, mode: txnRegionBound}})
+	checkMerge(raw(3), raw(5), true, true)
+	checkMerge(txn(3), txn(5), false, true)
+	keys, ready = MetadataSplitKeys(txn(3), txn(5), finder)
+	require.True(t, ready)
+	require.Equal(t, [][]byte{txn(4)}, keys)
+
+	cache.apply([]boundaryRecord{{id: 4, mode: unknownRegionBound}, {id: 4, deleted: true}})
+	checkMerge(txn(3), txn(5), true, true)
+
+	cache.invalidate()
+	checkMerge(txn(3), txn(5), false, false)
+	checkMerge(txn(4), txn(5), true, true)
+}
+
+type rawFallbackFinder struct{ cache *BoundaryCache }
+
+func (f rawFallbackFinder) GetKeyspaceBoundaryIDs(raw, txn *IDRange, limit int, includeUnknown bool) (rawIDs, txnIDs []uint32, ready bool) {
+	return f.cache.Lookup(raw, txn, limit, coreconstant.Raw, includeUnknown)
+}
+
 func TestParseKeyspaceIDFromLabelRule(t *testing.T) {
 	re := require.New(t)
 	testCases := []struct {
@@ -402,4 +487,470 @@ func TestParseKeyspaceIDFromLabelRule(t *testing.T) {
 		re.Equal(testCase.expectedID, id)
 		re.Equal(testCase.expectedOK, ok)
 	}
+}
+
+func TestExtractKeyspaceID(t *testing.T) {
+	re := require.New(t)
+	testCases := []struct {
+		name            string
+		key             []byte
+		expectedID      uint32
+		expectedKeyType regionBoundType
+		expectedOK      bool
+	}{
+		{
+			name:            "empty key",
+			key:             []byte{},
+			expectedID:      constant.MaxValidKeyspaceID,
+			expectedKeyType: txnRegionBound,
+			expectedOK:      true,
+		},
+		{
+			name:            "keyspace 0 txn mode",
+			key:             MakeRegionBound(0).TxnLeftBound,
+			expectedID:      0,
+			expectedKeyType: txnRegionBound,
+			expectedOK:      true,
+		},
+		{
+			name:            "keyspace 4242 txn mode",
+			key:             MakeRegionBound(4242).TxnLeftBound,
+			expectedID:      4242,
+			expectedKeyType: txnRegionBound,
+			expectedOK:      true,
+		},
+		{
+			name:            "keyspace 0 raw mode ",
+			key:             MakeRegionBound(0).RawLeftBound,
+			expectedID:      0,
+			expectedKeyType: rawRegionBound,
+			expectedOK:      true,
+		},
+		{
+			name:            "keyspace 100 raw mode (not supported)",
+			key:             MakeRegionBound(100).RawLeftBound,
+			expectedID:      100,
+			expectedKeyType: rawRegionBound,
+			expectedOK:      true,
+		},
+		{
+			name:       "non-keyspace key (table key)",
+			key:        codec.EncodeBytes([]byte{'t', 1, 2, 3}),
+			expectedOK: false,
+		},
+		{
+			name:       "short key",
+			key:        codec.EncodeBytes([]byte{'x'}),
+			expectedOK: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(_ *testing.T) {
+			id, kt, ok := ExtractKeyspaceID(tc.key)
+			re.Equal(tc.expectedOK, ok, "test case: %s", tc.name)
+			if tc.expectedOK {
+				re.Equal(tc.expectedKeyType, kt, "test case: %s", tc.name)
+				re.Equal(tc.expectedID, id, "test case: %s", tc.name)
+			}
+		})
+	}
+}
+
+// mockKeyspaceChecker is a mock implementation of Checker for testing.
+type mockKeyspaceChecker struct {
+	existingKeyspaces map[uint32]bool
+	allExist          bool
+}
+
+func (m *mockKeyspaceChecker) KeyspaceExist(id uint32) bool {
+	if m.allExist {
+		return true
+	}
+	if m.existingKeyspaces == nil {
+		return true // Default: all keyspaces exist
+	}
+	return m.existingKeyspaces[id]
+}
+
+func (m *mockKeyspaceChecker) GetKeyspaceIDInRange(start, end uint32, limit int) ([]uint32, bool) {
+	if start >= end {
+		return nil, false
+	}
+	if m.allExist {
+		return []uint32{start}, true
+	}
+	found := false
+	ret := make([]uint32, 0)
+	for id, exists := range m.existingKeyspaces {
+		if exists && id >= start && id <= end {
+			ret = append(ret, id)
+			found = true
+			if limit > 0 && len(ret) >= limit {
+				break
+			}
+		}
+	}
+	return ret, found
+}
+
+func TestRegionSpansMultipleKeyspaces(t *testing.T) {
+	re := require.New(t)
+
+	// Mock checker where all keyspaces exist
+	allExistChecker := &mockKeyspaceChecker{allExist: true}
+
+	// Mock checker where only specific keyspaces exist
+	specificChecker := &mockKeyspaceChecker{
+		existingKeyspaces: map[uint32]bool{
+			100: true,
+			101: true,
+			105: true,
+		},
+	}
+
+	testCases := []struct {
+		name           string
+		startKey       []byte
+		endKey         []byte
+		checker        *mockKeyspaceChecker
+		expectedResult bool
+	}{
+		{
+			name:           "empty start and end key",
+			startKey:       []byte{},
+			endKey:         []byte{},
+			checker:        allExistChecker,
+			expectedResult: true,
+		},
+		{
+			name:           "empty end key",
+			startKey:       MakeRegionBound(1).TxnLeftBound,
+			endKey:         []byte{},
+			checker:        allExistChecker,
+			expectedResult: true,
+		},
+		{
+			name:           "same keyspace txn mode",
+			startKey:       MakeRegionBound(100).TxnLeftBound,
+			endKey:         MakeRegionBound(100).TxnRightBound,
+			checker:        allExistChecker,
+			expectedResult: false,
+		},
+		{
+			name:           "adjacent keyspace boundary txn mode",
+			startKey:       MakeRegionBound(100).TxnLeftBound,
+			endKey:         MakeRegionBound(101).TxnLeftBound, // same as rightBound(100)
+			checker:        allExistChecker,
+			expectedResult: false, // [left100, right100) is within keyspace 100
+		},
+		{
+			name:           "span two keyspaces txn mode",
+			startKey:       MakeRegionBound(100).TxnLeftBound,
+			endKey:         MakeRegionBound(101).TxnRightBound,
+			checker:        allExistChecker,
+			expectedResult: true,
+		},
+		{
+			name:           "span multiple keyspaces txn mode",
+			startKey:       MakeRegionBound(100).TxnLeftBound,
+			endKey:         MakeRegionBound(105).TxnRightBound,
+			checker:        allExistChecker,
+			expectedResult: true,
+		},
+		{
+			name:           "empty start key",
+			startKey:       []byte{},
+			endKey:         MakeRegionBound(100).TxnLeftBound,
+			checker:        allExistChecker,
+			expectedResult: true,
+		},
+		{
+			name:           "non-keyspace keys",
+			startKey:       codec.EncodeBytes([]byte{'t', 1, 2, 3}),
+			endKey:         codec.EncodeBytes([]byte{'t', 1, 2, 4}),
+			checker:        allExistChecker,
+			expectedResult: false,
+		},
+		{
+			name:           "start key is classical, end key has a valid keyspace id - ambiguous, should span",
+			startKey:       codec.EncodeBytes([]byte{'t', 1, 2, 3}),
+			endKey:         MakeRegionBound(100).TxnLeftBound,
+			checker:        allExistChecker,
+			expectedResult: true,
+		},
+		{
+			name:           "start key has a valid keyspace id, end key is classical - ambiguous, should span",
+			startKey:       MakeRegionBound(100).TxnLeftBound,
+			endKey:         codec.EncodeBytes([]byte{'t', 1, 2, 3}),
+			checker:        allExistChecker,
+			expectedResult: true,
+		},
+		{
+			name:           "span deleted keyspace but still cross two existing keyspaces - should span",
+			startKey:       MakeRegionBound(100).TxnLeftBound,
+			endKey:         MakeRegionBound(102).TxnRightBound,
+			checker:        specificChecker, // keyspace 102 doesn't exist
+			expectedResult: true,
+		},
+		{
+			name:           "span existing keyspaces - should span",
+			startKey:       MakeRegionBound(100).TxnLeftBound,
+			endKey:         MakeRegionBound(101).TxnRightBound,
+			checker:        specificChecker, // both 100 and 101 exist
+			expectedResult: true,
+		},
+		{
+			// endKey absent: spans iff the start keyspace still exists. Not
+			// routed through KeyspaceExist(MaxValidKeyspaceID), so the result is
+			// the same for every checker implementation.
+			name:           "empty end key, start keyspace exists",
+			startKey:       MakeRegionBound(100).TxnLeftBound,
+			endKey:         []byte{},
+			checker:        specificChecker,
+			expectedResult: true,
+		},
+		{
+			name:           "empty end key, start keyspace deleted",
+			startKey:       MakeRegionBound(200).TxnLeftBound,
+			endKey:         []byte{},
+			checker:        specificChecker, // keyspace 200 does not exist
+			expectedResult: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(_ *testing.T) {
+			result := RegionSpansMultipleKeyspaces(tc.startKey, tc.endKey, tc.checker)
+			re.Equal(tc.expectedResult, result, "test case: %s", tc.name)
+		})
+	}
+}
+
+func TestGetKeyspaceSplitKeys(t *testing.T) {
+	re := require.New(t)
+
+	allExistChecker := &mockKeyspaceChecker{allExist: true}
+	oneExistChecker := &mockKeyspaceChecker{
+		existingKeyspaces: map[uint32]bool{
+			101: true,
+		},
+	}
+	specificChecker := &mockKeyspaceChecker{
+		existingKeyspaces: map[uint32]bool{
+			100: true,
+			101: true,
+			102: true,
+			// 103, 104, 105 don't exist
+		},
+	}
+
+	testCases := []struct {
+		name              string
+		startKey          []byte
+		endKey            []byte
+		keyType           coreconstant.KeyType
+		checker           *mockKeyspaceChecker
+		expectedSplitKeys [][]byte
+	}{
+		{
+			name:              "classical start before first keyspace",
+			startKey:          []byte{'t', 1, 2, 4},
+			endKey:            MakeRegionBound(99).TxnLeftBound,
+			keyType:           coreconstant.Txn,
+			checker:           specificChecker,
+			expectedSplitKeys: nil,
+		},
+		{
+			name:     "raw range into classical tail",
+			startKey: MakeRegionBound(102).RawLeftBound,
+			endKey:   []byte{'t', 1, 2, 4},
+			keyType:  coreconstant.Raw,
+			checker:  specificChecker,
+			expectedSplitKeys: [][]byte{
+				MakeRegionBound(103).RawLeftBound,
+			},
+		},
+		{
+			name:     "classical start into txn keyspace",
+			startKey: []byte{'t', 1, 2, 4},
+			endKey:   MakeRegionBound(102).TxnLeftBound,
+			keyType:  coreconstant.Txn,
+			checker:  specificChecker,
+			expectedSplitKeys: [][]byte{
+				MakeRegionBound(100).TxnLeftBound,
+				MakeRegionBound(101).TxnLeftBound,
+			},
+		},
+		{
+			name:     "split keys with sparse existing keyspaces",
+			startKey: MakeRegionBound(99).RawLeftBound,
+			endKey:   []byte{'t', 1, 2, 4},
+			keyType:  coreconstant.Raw,
+			checker:  specificChecker,
+			expectedSplitKeys: [][]byte{
+				MakeRegionBound(100).RawLeftBound,
+				MakeRegionBound(101).RawLeftBound,
+				MakeRegionBound(102).RawLeftBound,
+				MakeRegionBound(103).RawLeftBound,
+			},
+		},
+		{
+			name:     "span two keyspaces txn mode",
+			startKey: MakeRegionBound(100).TxnLeftBound,
+			endKey:   MakeRegionBound(101).TxnRightBound,
+			keyType:  coreconstant.Txn,
+			checker:  allExistChecker,
+			expectedSplitKeys: [][]byte{
+				MakeRegionBound(100).TxnRightBound,
+			},
+		},
+		{
+			name:     "span two keyspaces raw mode",
+			startKey: MakeRegionBound(100).RawLeftBound,
+			endKey:   MakeRegionBound(101).RawRightBound,
+			keyType:  coreconstant.Raw,
+			checker:  allExistChecker,
+			expectedSplitKeys: [][]byte{
+				MakeRegionBound(100).RawRightBound,
+			},
+		},
+		{
+			name:              "same keyspace txn mode",
+			startKey:          MakeRegionBound(100).TxnLeftBound,
+			endKey:            MakeRegionBound(100).TxnRightBound,
+			keyType:           coreconstant.Txn,
+			checker:           allExistChecker,
+			expectedSplitKeys: nil,
+		},
+		{
+			name:              "same keyspace raw mode",
+			startKey:          MakeRegionBound(100).RawLeftBound,
+			endKey:            MakeRegionBound(100).RawRightBound,
+			keyType:           coreconstant.Raw,
+			checker:           allExistChecker,
+			expectedSplitKeys: nil,
+		},
+		{
+			name:     "adjacent range with one keyspace",
+			startKey: MakeRegionBound(101).TxnLeftBound,
+			endKey:   MakeRegionBound(102).TxnRightBound,
+			keyType:  coreconstant.Txn,
+			checker:  oneExistChecker,
+			expectedSplitKeys: [][]byte{
+				MakeRegionBound(101).TxnRightBound,
+			},
+		},
+		{
+			name:     "empty start and end key, raw mode, three exist",
+			startKey: []byte{},
+			endKey:   []byte{},
+			keyType:  coreconstant.Raw,
+			checker:  specificChecker,
+			expectedSplitKeys: [][]byte{
+				MakeRegionBound(100).RawLeftBound,
+				MakeRegionBound(101).RawLeftBound,
+				MakeRegionBound(102).RawLeftBound,
+				MakeRegionBound(103).RawLeftBound,
+			},
+		},
+		{
+			name:     "empty start and end key, txn mode, three exist",
+			startKey: []byte{},
+			endKey:   []byte{},
+			keyType:  coreconstant.Txn,
+			checker:  specificChecker,
+			expectedSplitKeys: [][]byte{
+				MakeRegionBound(100).TxnLeftBound,
+				MakeRegionBound(101).TxnLeftBound,
+				MakeRegionBound(102).TxnLeftBound,
+				MakeRegionBound(103).TxnLeftBound,
+			},
+		},
+		{
+			name:              "no keyspace key on either side",
+			startKey:          []byte{'t', 1, 2, 3},
+			endKey:            []byte{'t', 1, 2, 4},
+			keyType:           coreconstant.Txn,
+			checker:           specificChecker,
+			expectedSplitKeys: nil,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(_ *testing.T) {
+			splitKeys := GetKeyspaceSplitKeys(tc.startKey, tc.endKey, tc.keyType, tc.checker)
+			re.Equal(tc.expectedSplitKeys, splitKeys, "test case: %s", tc.name)
+		})
+	}
+}
+
+func TestKeyspaceExists(t *testing.T) {
+	re := require.New(t)
+	cache := NewCache()
+
+	cache.Save(100, "ks-100", keyspacepb.KeyspaceState_ENABLED)
+	cache.Save(101, "ks-101", keyspacepb.KeyspaceState_ARCHIVED)
+	cache.Save(102, "ks-102", keyspacepb.KeyspaceState_DISABLED)
+	cache.Save(103, "ks-103", keyspacepb.KeyspaceState_TOMBSTONE)
+
+	re.True(cache.KeyspaceExist(100))
+	re.True(cache.KeyspaceExist(101))
+	re.True(cache.KeyspaceExist(102))
+	re.False(cache.KeyspaceExist(103))
+}
+
+func TestGetKeyspaceIDInRange(t *testing.T) {
+	re := require.New(t)
+	cache := NewCache()
+
+	cache.Save(100, "ks-100", keyspacepb.KeyspaceState_ENABLED)
+	cache.Save(101, "ks-101", keyspacepb.KeyspaceState_ARCHIVED)
+	cache.Save(102, "ks-102", keyspacepb.KeyspaceState_DISABLED)
+	cache.Save(103, "ks-103", keyspacepb.KeyspaceState_TOMBSTONE)
+
+	item, ok := cache.getKeyspaceByID(101)
+	re.True(ok)
+	re.Equal(uint32(101), item.keyspaceID)
+	re.Equal("ks-101", item.name)
+	re.Equal(keyspacepb.KeyspaceState_ARCHIVED, item.state)
+
+	ok = cache.KeyspaceExist(103)
+	re.False(ok)
+
+	all := func() []uint32 {
+		var ret []uint32
+		cache.scanAllKeyspaces(func(keyspaceID uint32, _ string) bool {
+			ret = append(ret, keyspaceID)
+			return true
+		})
+		return ret
+	}
+	re.Equal([]uint32{100, 101, 102, 103}, all())
+
+	// 103 is tombstone, so it should not be returned.
+	ids, ok := cache.GetKeyspaceIDInRange(100, 103, 1)
+	re.True(ok)
+	re.Equal([]uint32{102}, ids)
+
+	ids, ok = cache.GetKeyspaceIDInRange(101, 102, 1)
+	re.True(ok)
+	re.Equal([]uint32{102}, ids)
+
+	// 102 is tombstone, so it returns nothings.
+	ids, ok = cache.GetKeyspaceIDInRange(103, 104, 1)
+	re.False(ok)
+	re.Empty(ids)
+
+	// Delete 101 and check the cache again.
+	cache.DeleteKeyspace(101)
+	_, ok = cache.getKeyspaceByID(101)
+	re.False(ok)
+	re.Equal([]uint32{100, 102, 103}, all())
+
+	// the order of returned keyspace IDs should be descending.
+	ids, ok = cache.GetKeyspaceIDInRange(100, 103, 5)
+	re.True(ok)
+	re.Len(ids, 2)
+	re.Equal([]uint32{102, 100}, ids)
 }

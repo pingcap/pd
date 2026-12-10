@@ -17,6 +17,7 @@ package pd
 import (
 	"context"
 	"crypto/tls"
+	goerrors "errors"
 	"sync"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/log"
@@ -55,6 +57,8 @@ type innerClient struct {
 
 	// For internal usage.
 	updateTokenConnectionCh chan struct{}
+	tokenConnectionMu       sync.Mutex
+	tokenConnectionCancel   context.CancelFunc
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -210,14 +214,15 @@ func (c *innerClient) resetTSOClientLocked(mode pdpb.ServiceMode) {
 func (c *innerClient) resetResourceManagerDiscoveryLocked(mode pdpb.ServiceMode) {
 	switch mode {
 	case pdpb.ServiceMode_PD_SVC_MODE:
-		if c.resourceManagerDiscovery != nil {
-			c.resourceManagerDiscovery.Close()
-			c.resourceManagerDiscovery = nil
+		if rmDiscovery := c.resourceManagerDiscovery.Load(); rmDiscovery != nil {
+			rmDiscovery.Close()
 		}
+		c.resourceManagerDiscovery.Store(nil)
 	case pdpb.ServiceMode_API_SVC_MODE:
-		c.resourceManagerDiscovery = sd.NewResourceManagerDiscovery(
+		rmDiscovery := sd.NewResourceManagerDiscovery(
 			c.ctx, c.serviceDiscovery.GetClusterID(), c, c.tlsCfg, c.option, c.scheduleUpdateTokenConnection)
-		c.resourceManagerDiscovery.Init()
+		c.resourceManagerDiscovery.Store(rmDiscovery)
+		rmDiscovery.Init()
 	case pdpb.ServiceMode_UNKNOWN_SVC_MODE:
 		log.Warn("[pd] intend to switch to unknown service mode, just return")
 		return
@@ -227,15 +232,52 @@ func (c *innerClient) resetResourceManagerDiscoveryLocked(mode pdpb.ServiceMode)
 func (c *innerClient) getResourceManagerDiscovery() *sd.ResourceManagerDiscovery {
 	c.RLock()
 	defer c.RUnlock()
-	return c.resourceManagerDiscovery
+	return c.resourceManagerDiscovery.Load()
 }
 
+// scheduleUpdateTokenConnection asks the token dispatcher to reconnect to
+// the current endpoint. It is used by the RM discovery reset path, which
+// has already repointed (or cleared) the RM connection, so the active
+// stream must be interrupted; the dispatcher then re-resolves the endpoint.
 func (c *innerClient) scheduleUpdateTokenConnection(string) error {
+	c.cancelTokenConnection()
 	select {
 	case c.updateTokenConnectionCh <- struct{}{}:
 	default:
 	}
 	return nil
+}
+
+// onPDLeaderChanged is the PD service-discovery leader callback. It decides
+// whether a token-connection update is needed after a PD leader switch:
+// while the client serves token streams from the PD-provided resource
+// manager the target has moved, so the in-flight stream is canceled and a
+// reconnect is scheduled. When a standalone resource-manager connection is
+// in use the token target is unchanged, so neither is done. It reads the
+// lock-free RM discovery pointer so it is safe to run while the caller
+// holds the service-mode write lock (setServiceMode -> TSO Setup ->
+// CheckMemberChanged -> switchLeader).
+func (c *innerClient) onPDLeaderChanged(string) error {
+	rmDiscovery := c.resourceManagerDiscovery.Load()
+	if rmDiscovery != nil && rmDiscovery.GetConn() != nil {
+		return nil
+	}
+	c.cancelTokenConnection()
+	select {
+	case c.updateTokenConnectionCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (c *innerClient) cancelTokenConnection() {
+	// Interrupt an in-flight request so the dispatcher can reconnect to the
+	// current endpoint instead of waiting on the stale stream.
+	c.tokenConnectionMu.Lock()
+	if c.tokenConnectionCancel != nil {
+		c.tokenConnectionCancel()
+	}
+	c.tokenConnectionMu.Unlock()
 }
 
 type tsoProvider int
@@ -287,7 +329,7 @@ func (c *innerClient) setup() error {
 	}
 
 	// Register callbacks
-	c.serviceDiscovery.AddLeaderSwitchedCallback(c.scheduleUpdateTokenConnection)
+	c.serviceDiscovery.AddLeaderSwitchedCallback(c.onPDLeaderChanged)
 
 	// Create dispatchers
 	c.createTokenDispatcher()
@@ -365,8 +407,8 @@ func (c *innerClient) resourceManagerErrorHandler(err error) {
 	c.RLock()
 	defer c.RUnlock()
 	log.Warn("[resource-manager] resource manager error", zap.Error(err))
-	if c.resourceManagerDiscovery != nil {
-		c.resourceManagerDiscovery.ScheduleUpdateServiceURL()
+	if rmDiscovery := c.resourceManagerDiscovery.Load(); rmDiscovery != nil {
+		rmDiscovery.ScheduleUpdateServiceURL()
 	}
 }
 
@@ -395,11 +437,7 @@ func (c *innerClient) dispatchTSORequestWithRetry(ctx context.Context) tso.TSFut
 			err = errs.ErrClientGetTSO.FastGenByArgs("tso client is nil")
 			continue
 		}
-		// Get a new request from the pool if it's not from the current pool.
-		if !req.IsFrom(tsoClient.GetRequestPool()) {
-			req = tsoClient.GetTSORequest(ctx)
-		}
-		retryable, err = tsoClient.DispatchRequest(req)
+		req, retryable, err = dispatchTSOAttempt(ctx, tsoClient, req)
 		if !retryable {
 			break
 		}
@@ -411,4 +449,49 @@ func (c *innerClient) dispatchTSORequestWithRetry(ctx context.Context) tso.TSFut
 		req.TryDone(err)
 	}
 	return req
+}
+
+func dispatchTSOAttempt(ctx context.Context, cli *tso.Cli, req *tso.Request) (*tso.Request, bool, error) {
+	if !req.IsFrom(cli.GetRequestPool()) {
+		req = cli.GetTSORequest(ctx)
+	}
+	retryable, err := cli.DispatchRequest(req)
+	failpoint.InjectCall("afterDispatchTSORequest", ctx)
+	return req, retryable, err
+}
+
+// redispatchTSORequest dispatches and waits for one fresh request. It asks the
+// future to try again if the current TSO client is unavailable or replaced.
+// onDispatch is called only when a dispatch is about to be attempted.
+func (c *innerClient) redispatchTSORequest(ctx context.Context, onDispatch func()) (physical, logical int64, tryAgain bool, err error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, 0, false, errors.WithStack(err)
+	}
+	// Mode switching holds the write lock during discovery and setup. Do not wait for it here.
+	if !c.TryRLock() {
+		return 0, 0, true, nil
+	}
+	cli := c.tsoClient
+	c.RUnlock()
+	if cli == nil {
+		return 0, 0, true, nil
+	}
+	failpoint.InjectCall("beforeRedispatchTSORequest", ctx)
+	onDispatch()
+	req, dispatchRetryable, dispatchErr := dispatchTSOAttempt(ctx, cli, nil)
+	if dispatchErr != nil {
+		// Dispatch did not transfer completion ownership to the dispatcher.
+		req.TryDone(dispatchErr)
+	}
+	physical, logical, err = req.Wait()
+	if err == nil {
+		return physical, logical, false, nil
+	}
+	// The attempt can be canceled by replacing this TSO client, before or after
+	// enqueueing. A cancellation from a still-active client is a terminal error.
+	replaced := cli.IsClosed() && (goerrors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled)
+	if closeErr := c.ctx.Err(); closeErr != nil {
+		return 0, 0, false, errors.WithStack(closeErr)
+	}
+	return 0, 0, dispatchRetryable || replaced, err
 }

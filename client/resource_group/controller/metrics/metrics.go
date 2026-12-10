@@ -14,7 +14,12 @@
 
 package metrics
 
-import "github.com/prometheus/client_golang/prometheus"
+import (
+	"maps"
+	"sync"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
 
 const (
 	namespace             = "resource_manager_client"
@@ -24,11 +29,11 @@ const (
 	// TODO: remove old label in 8.x
 	resourceGroupNameLabel    = "name"
 	newResourceGroupNameLabel = "resource_group"
-	requestSourceLabel        = "request_source"
-	directionLabel            = "direction"
 
-	typeLabel = "type"
+	errType = "type"
 )
+
+var registerOnce sync.Once
 
 var (
 	// ResourceGroupStatusGauge comments placeholder
@@ -51,8 +56,6 @@ var (
 	LowTokenRequestNotifyCounter *prometheus.CounterVec
 	// TokenConsumedHistogram comments placeholder
 	TokenConsumedHistogram *prometheus.HistogramVec
-	// RequestSourceRUCounter comments placeholder
-	RequestSourceRUCounter *prometheus.CounterVec
 	// FailedTokenRequestDuration comments placeholder, WithLabelValues is a heavy operation, define variable to avoid call it every time.
 	FailedTokenRequestDuration prometheus.Observer
 	// SuccessfulTokenRequestDuration comments placeholder, WithLabelValues is a heavy operation, define variable to avoid call it every time.
@@ -116,7 +119,7 @@ func initMetrics(constLabels prometheus.Labels) {
 			Name:        "fail",
 			Help:        "Counter of failed request.",
 			ConstLabels: constLabels,
-		}, []string{resourceGroupNameLabel, newResourceGroupNameLabel, typeLabel})
+		}, []string{resourceGroupNameLabel, newResourceGroupNameLabel, errType})
 
 	GroupRunningKVRequestCounter = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
@@ -173,15 +176,6 @@ func initMetrics(constLabels prometheus.Labels) {
 			ConstLabels: constLabels,
 		}, []string{newResourceGroupNameLabel})
 
-	RequestSourceRUCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace:   namespace,
-			Subsystem:   requestSubsystem,
-			Name:        "ru_total",
-			Help:        "Counter of request RU accounting deltas grouped by resource group and request source. Refund deltas are stored as positive values under direction=refund.",
-			ConstLabels: constLabels,
-		}, []string{newResourceGroupNameLabel, requestSourceLabel, typeLabel, directionLabel})
-
 	// WithLabelValues is a heavy operation, define variable to avoid call it every time.
 	FailedTokenRequestDuration = TokenRequestDuration.WithLabelValues("fail")
 	SuccessfulTokenRequestDuration = TokenRequestDuration.WithLabelValues("success")
@@ -237,23 +231,33 @@ func initMetrics(constLabels prometheus.Labels) {
 		}, []string{newResourceGroupNameLabel})
 }
 
-// InitAndRegisterMetrics initializes and register metrics.
+// InitAndRegisterMetrics registers the process-wide resource group metrics once
+// using the constant labels from the first call.
 func InitAndRegisterMetrics(constLabels prometheus.Labels) {
-	initMetrics(constLabels)
-	prometheus.MustRegister(ResourceGroupStatusGauge)
-	prometheus.MustRegister(SuccessfulRequestDuration)
-	prometheus.MustRegister(FailedRequestCounter)
-	prometheus.MustRegister(FailedLimitReserveDuration)
-	prometheus.MustRegister(GroupRunningKVRequestCounter)
-	prometheus.MustRegister(RequestRetryCounter)
-	prometheus.MustRegister(TokenRequestDuration)
-	prometheus.MustRegister(ResourceGroupTokenRequestCounter)
-	prometheus.MustRegister(LowTokenRequestNotifyCounter)
-	prometheus.MustRegister(TokenConsumedHistogram)
-	prometheus.MustRegister(RequestSourceRUCounter)
-	prometheus.MustRegister(CopReadPrechargeCounter)
-	prometheus.MustRegister(CopReadNoPrechargeCounter)
-	prometheus.MustRegister(PagingPrechargeBytesCounter)
-	prometheus.MustRegister(PagingActualBytesCounter)
-	prometheus.MustRegister(PagingPredictionResidualBytes)
+	registerOnce.Do(func() {
+		if _, ok := constLabels["le"]; ok {
+			panic(`"le" is not allowed as label name in histograms`)
+		}
+		reg := prometheus.DefaultRegisterer
+		if len(constLabels) > 0 {
+			reg = prometheus.WrapRegistererWith(maps.Clone(constLabels), reg)
+		}
+		reg.MustRegister(
+			ResourceGroupStatusGauge,
+			SuccessfulRequestDuration,
+			FailedRequestCounter,
+			FailedLimitReserveDuration,
+			GroupRunningKVRequestCounter,
+			RequestRetryCounter,
+			TokenRequestDuration,
+			ResourceGroupTokenRequestCounter,
+			LowTokenRequestNotifyCounter,
+			TokenConsumedHistogram,
+			CopReadPrechargeCounter,
+			CopReadNoPrechargeCounter,
+			PagingPrechargeBytesCounter,
+			PagingActualBytesCounter,
+			PagingPredictionResidualBytes,
+		)
+	})
 }

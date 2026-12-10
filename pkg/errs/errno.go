@@ -76,6 +76,9 @@ var (
 		return status.Errorf(codes.FailedPrecondition, "mismatch cluster id, need %d but got %d", clusterID, requestClusterID)
 	}
 
+	// ErrGCStateInitialLoadDisabled indicates that only incremental GC state subscriptions are available.
+	ErrGCStateInitialLoadDisabled = status.Error(codes.Unimplemented, "initial gc state loading requires positive gc-state-cache-warmup-concurrency (set skip_loading_initial to true for an incremental subscription)")
+
 	// Unavailable indicates the service is currently unavailable.
 	// This is a most likely a transient condition and may be corrected
 	// by retrying with a backoff. Note that it is not always safe to retry
@@ -249,6 +252,14 @@ var (
 	ErrUnsupportedOperationInKeyspace = errors.Normalize("it's a unsupported operation", errors.RFCCodeText("PD:keyspace:ErrUnsupportedOperationInKeyspace"))
 	// ErrKeyspaceConfigPreconditionFailed is used to indicate the precondition for updating keyspace config is not met.
 	ErrKeyspaceConfigPreconditionFailed = errors.Normalize("keyspace config precondition failed, %s", errors.RFCCodeText("PD:keyspace:ErrKeyspaceConfigPreconditionFailed"))
+	// ErrKeyspaceGCConfigInvalid indicates an invalid GC mode in a write request.
+	ErrKeyspaceGCConfigInvalid = errors.Normalize("invalid gc_management_type %q: expected unified or keyspace_level", errors.RFCCodeText("PD:keyspace:ErrKeyspaceGCConfigInvalid"))
+	// ErrKeyspaceGCModeMismatch indicates that a new keyspace's GC mode does not match its kernel.
+	ErrKeyspaceGCModeMismatch = errors.Normalize("gc management type %q is incompatible with kernel %s", errors.RFCCodeText("PD:keyspace:ErrKeyspaceGCModeMismatch"))
+	// ErrKeyspaceGCModeImmutable indicates a prohibited effective GC mode change.
+	ErrKeyspaceGCModeImmutable = errors.Normalize("cannot change effective gc mode from %s to %s", errors.RFCCodeText("PD:keyspace:ErrKeyspaceGCModeImmutable"))
+	// ErrKeyspaceLegacyGCConfigUnsupported indicates a write targeting the legacy GC field.
+	ErrKeyspaceLegacyGCConfigUnsupported = errors.Normalize("safe_point_version is no longer supported in write requests", errors.RFCCodeText("PD:keyspace:ErrKeyspaceLegacyGCConfigUnsupported"))
 	// ErrKeyspaceGroupPrimaryNotFound is used to indicate primary of target keyspace group does not exist.
 	ErrKeyspaceGroupPrimaryNotFound = errors.Normalize("primary of keyspace group does not exist", errors.RFCCodeText("PD:keyspace:ErrKeyspaceGroupPrimaryNotFound"))
 	// ErrKeyspaceGroupNotExists is used to indicate target keyspace group does not exist.
@@ -264,6 +275,16 @@ var (
 	// errKeyspaceGroupNotInMerging is used to indicate target keyspace group is not in merging state.
 	ErrKeyspaceGroupModRevisionStale = errors.Normalize("keyspace group mod revision is stale", errors.RFCCodeText("PD:keyspace:ErrKeyspaceGroupModRevisionStale"))
 	// ErrKeyspaceGroupModRevisionStale is used to indicate target keyspace group mod revision is stale.
+	// ErrUnknownMetaServiceGroup indicates that the specified meta-service group does not exist.
+	ErrUnknownMetaServiceGroup = errors.Normalize("unknown meta-service group", errors.RFCCodeText("PD:keyspace:ErrUnknownMetaServiceGroup"))
+	// ErrInvalidAssignmentCount indicates that an assignment count is negative.
+	ErrInvalidAssignmentCount = errors.Normalize("assignment count must be non-negative", errors.RFCCodeText("PD:keyspace:ErrInvalidAssignmentCount"))
+	// ErrMetaServiceGroupDisabled indicates that a meta-service group is disabled.
+	ErrMetaServiceGroupDisabled = errors.Normalize("meta-service group is disabled", errors.RFCCodeText("PD:keyspace:ErrMetaServiceGroupDisabled"))
+	// ErrGroupHasAssignedKeyspaces indicates that a group with assigned keyspaces cannot be deleted.
+	ErrGroupHasAssignedKeyspaces = errors.Normalize("cannot delete meta-service group with assigned keyspaces", errors.RFCCodeText("PD:keyspace:ErrGroupHasAssignedKeyspaces"))
+	// ErrMetaServiceGroupUnhealthy indicates that a group's etcd server failed the health check.
+	ErrMetaServiceGroupUnhealthy = errors.Normalize("meta-service group etcd server is unhealthy", errors.RFCCodeText("PD:keyspace:ErrMetaServiceGroupUnhealthy"))
 )
 
 // diagnostic errors
@@ -548,13 +569,16 @@ var (
 
 // GC errors
 var (
-	ErrGCOnInvalidKeyspace                 = errors.Normalize("trying to manage GC in keyspace %v (id: %v) where keyspace level GC is not enabled", errors.RFCCodeText("PD:gc:ErrGCOnInvalidKeyspace"))
-	ErrDecreasingGCSafePoint               = errors.Normalize("trying to update GC safe point to a smaller value, current value: %v, given: %v", errors.RFCCodeText("PD:gc:ErrDecreasingGCSafePoint"))
-	ErrGCSafePointExceedsTxnSafePoint      = errors.Normalize("trying to update GC safe point to a too large value that exceeds the txn safe point, current value: %v, given: %v, current txn safe point: %v", errors.RFCCodeText("PD:gc:ErrGCSafePointExceedsTxnSafePoint"))
-	ErrDecreasingTxnSafePoint              = errors.Normalize("trying to update txn safe point to a smaller value, current value: %v, given: %v", errors.RFCCodeText("PD:gc:ErrDecreasingTxnSafePoint"))
+	ErrGCOnInvalidKeyspace            = errors.Normalize("trying to manage GC in keyspace %v (id: %v) where keyspace level GC is not enabled", errors.RFCCodeText("PD:gc:ErrGCOnInvalidKeyspace"))
+	ErrDecreasingGCSafePoint          = errors.Normalize("trying to update GC safe point to a smaller value, current value: %v, given: %v", errors.RFCCodeText("PD:gc:ErrDecreasingGCSafePoint"))
+	ErrGCSafePointExceedsTxnSafePoint = errors.Normalize("trying to update GC safe point to a too large value that exceeds the txn safe point, current value: %v, given: %v, current txn safe point: %v", errors.RFCCodeText("PD:gc:ErrGCSafePointExceedsTxnSafePoint"))
+	ErrDecreasingTxnSafePoint         = errors.Normalize("trying to update txn safe point to a smaller value, current value: %v, given: %v", errors.RFCCodeText("PD:gc:ErrDecreasingTxnSafePoint"))
+	// ErrGCStateWatcherSlowConsumer indicates that a watcher cannot keep up with live GC state changes.
+	ErrGCStateWatcherSlowConsumer          = errors.Normalize("gc state watcher is too slow", errors.RFCCodeText("PD:gc:ErrGCStateWatcherSlowConsumer"))
 	ErrGCBarrierTSBehindTxnSafePoint       = errors.Normalize("trying to set a GC barrier on ts %d which is already behind the txn safe point %d", errors.RFCCodeText("PD:gc:ErrGCBarrierTSBehindTxnSafePoint"))
 	ErrReservedGCBarrierID                 = errors.Normalize("trying to set a GC barrier with a barrier ID that is reserved: %v", errors.RFCCodeText("PD:gc:ErrReservedGCBarrierID"))
 	ErrGlobalGCBarrierTSBehindTxnSafePoint = errors.Normalize("trying to set a global GC barrier on ts %d which is already behind the txn safe point %d of keyspace %s", errors.RFCCodeText("PD:gc:ErrGlobalGCBarrierTSBehindTxnSafePoint"))
+	ErrGlobalGCBarrierTSUnsafe             = errors.Normalize("cannot guarantee global GC protection at timestamp %d (minimum accepted timestamp %d)", errors.RFCCodeText("PD:gc:ErrGlobalGCBarrierTSUnsafe"))
 )
 
 // id alloc errors
@@ -573,4 +597,5 @@ var (
 	ErrEmptyRequest           = errors.Normalize("%s", errors.RFCCodeText("PD:affinity:ErrEmptyRequest"))
 	ErrInvalidGroupID         = errors.Normalize("invalid group id %s: should contain only letters (a-z, A-Z), numbers (0-9), hyphens (-) and underscores (_), and be 1-64 characters long", errors.RFCCodeText("PD:affinity:ErrInvalidGroupID"))
 	ErrInvalidKeyFormat       = errors.Normalize("invalid hex %s key '%s' for group '%s'", errors.RFCCodeText("PD:affinity:ErrInvalidKeyFormat"))
+	ErrAffinityLabelProtected = errors.Normalize("affinity label rules must be changed through the affinity API", errors.RFCCodeText("PD:affinity:ErrAffinityLabelProtected"))
 )

@@ -27,6 +27,7 @@ import (
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
+	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/syncutil"
 )
@@ -98,7 +99,7 @@ func (l *RegionLabeler) checkAndClearExpiredLabels() {
 			continue
 		}
 		if len(rule.Labels) == 0 {
-			err = l.DeleteLabelRuleLocked(key)
+			_, err = l.DeleteLabelRuleLocked(key)
 		} else {
 			err = l.storage.RunInTxn(l.ctx, func(txn kv.Txn) error {
 				return l.storage.SaveRegionRule(txn, rule.ID, rule)
@@ -117,9 +118,9 @@ func (l *RegionLabeler) loadRules() error {
 		r, err := NewLabelRuleFromJSON([]byte(v))
 		if err != nil {
 			if errs.ErrRegionRuleContent.Equal(err) {
-				log.Warn("failed to adjust label rule", zap.String("rule-key", k), zap.String("rule-value", v), zap.Error(err))
+				log.Warn("failed to adjust label rule", zap.String("rule-key", k), logutil.ZapRedactString("rule-value", v), zap.Error(err))
 			} else {
-				log.Warn("failed to unmarshal label rule value", zap.String("rule-key", k), zap.String("rule-value", v), errs.ZapError(errs.ErrLoadRule))
+				log.Warn("failed to unmarshal label rule value", zap.String("rule-key", k), logutil.ZapRedactString("rule-value", v), errs.ZapError(errs.ErrLoadRule))
 			}
 			toDelete = append(toDelete, k)
 			return
@@ -271,19 +272,21 @@ func (l *RegionLabeler) SetLabelRule(rule *LabelRule) error {
 }
 
 // SetLabelRuleLocked inserts or updates a LabelRule. The enclosing Unlock
-// publishes derived index updates.
+// publishes derived index updates. On success it returns the previous indexed
+// rule, if any, without filtering expired labels.
 // It updates the in-memory states and storage at the same time.
 // Callers must have already validated/adjusted the rule (checkAndAdjust or
 // NewLabelRuleFromJSON), because this method does not re-validate.
 // It should be used in watcher.
-func (l *RegionLabeler) SetLabelRuleLocked(rule *LabelRule) error {
+func (l *RegionLabeler) SetLabelRuleLocked(rule *LabelRule) (*LabelRule, error) {
 	if err := l.storage.RunInTxn(l.ctx, func(txn kv.Txn) error {
 		return l.storage.SaveRegionRule(txn, rule.ID, rule)
 	}); err != nil {
-		return err
+		return nil, err
 	}
+	previous := l.ruleIndex.rules[rule.ID]
 	l.ruleIndex.set(rule)
-	return nil
+	return previous, nil
 }
 
 // DeleteLabelRule removes a LabelRule.
@@ -305,17 +308,19 @@ func (l *RegionLabeler) DeleteLabelRule(id string) error {
 }
 
 // DeleteLabelRuleLocked removes a LabelRule. The enclosing Unlock publishes
-// derived index updates.
+// derived index updates. On success it returns the previous indexed rule, if
+// any, without filtering expired labels.
 // It updates the in-memory states and storage at the same time.
 // It should be used in watcher.
-func (l *RegionLabeler) DeleteLabelRuleLocked(id string) error {
+func (l *RegionLabeler) DeleteLabelRuleLocked(id string) (*LabelRule, error) {
 	if err := l.storage.RunInTxn(l.ctx, func(txn kv.Txn) error {
 		return l.storage.DeleteRegionRule(txn, id)
 	}); err != nil {
-		return err
+		return nil, err
 	}
+	previous := l.ruleIndex.rules[id]
 	l.ruleIndex.delete(id)
-	return nil
+	return previous, nil
 }
 
 // Patch updates multiple region rules in a batch.
@@ -449,11 +454,7 @@ func (l *RegionLabeler) GetRegionLabels(region *core.RegionInfo) []*RegionLabel 
 
 // MakeKeyRanges is a helper function to make key ranges.
 func MakeKeyRanges(keys ...string) []any {
-	var res []any
-	for i := 0; i < len(keys); i += 2 {
-		res = append(res, map[string]any{"start_key": keys[i], "end_key": keys[i+1]})
-	}
-	return res
+	return keyutil.BuildKeyRangeMaps(keys...)
 }
 
 // IterateLabelRules iterates the label rules. It will return once the iterator returns false.

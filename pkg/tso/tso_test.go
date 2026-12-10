@@ -16,6 +16,8 @@ package tso
 
 import (
 	"context"
+	"math"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -48,6 +50,46 @@ func TestLogicalOverflow(t *testing.T) {
 	re := require.New(t)
 	re.True(overflowedLogical(maxLogical))
 	re.False(overflowedLogical(maxLogical - 1))
+}
+
+func TestGetTSRejectsInvalidCountWithoutChangingClock(t *testing.T) {
+	for _, count := range []uint32{0, uint32(maxLogical), uint32(maxLogical + 1), math.MaxUint32} {
+		t.Run(strconv.FormatUint(uint64(count), 10), func(t *testing.T) {
+			current := time.Now()
+			ts := &timestampOracle{
+				tsoMux:        &tsoObject{physical: current, logical: 42},
+				saveInterval:  time.Hour,
+				maxResetTSGap: func() time.Duration { return time.Hour },
+				metrics:       newTSOMetrics("test"),
+				member:        &mockElection{},
+			}
+			saved := current.Add(time.Hour)
+			ts.lastSavedTime.Store(saved)
+			_, err := ts.getTS(t.Context(), count)
+			require.Error(t, err)
+			physical, logical := ts.getTSO()
+			require.Equal(t, current, physical)
+			require.Equal(t, int64(42), logical)
+			require.Equal(t, saved, ts.lastSavedTime.Load())
+			valid, err := ts.getTS(t.Context(), 1)
+			require.NoError(t, err)
+			require.Equal(t, current.UnixMilli(), valid.GetPhysical())
+			require.Equal(t, int64(43), valid.GetLogical())
+		})
+	}
+}
+
+func TestGetTSLargestValidCount(t *testing.T) {
+	current := time.Now()
+	ts := &timestampOracle{
+		tsoMux:  &tsoObject{physical: current},
+		metrics: newTSOMetrics("test"),
+		member:  &mockElection{},
+	}
+	result, err := ts.getTS(t.Context(), uint32(maxLogical-1))
+	require.NoError(t, err)
+	require.Equal(t, current.UnixMilli(), result.GetPhysical())
+	require.Equal(t, maxLogical-1, result.GetLogical())
 }
 
 func TestSetTSO(t *testing.T) {
@@ -86,8 +128,7 @@ func TestSetTSO(t *testing.T) {
 
 func TestGenerateTSO(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	current := time.Now()
 	timestampOracle := &timestampOracle{
 		tsoMux: &tsoObject{
@@ -109,16 +150,18 @@ func TestGenerateTSO(t *testing.T) {
 
 	// simulate the save to storage operation is done.
 	timestampOracle.lastSavedTime.Store(time.Now().Add(5 * time.Second))
-	_, err = timestampOracle.getTS(ctx, 2)
+	timestamp, err := timestampOracle.getTS(ctx, 2)
 	re.NoError(err)
-	physical, _ = timestampOracle.getTSO()
-	re.NotEqual(current, physical)
+	re.Greater(timestamp.GetPhysical(), current.UnixMilli())
+	re.Equal(int64(2), timestamp.GetLogical())
+	physical, logical := timestampOracle.getTSO()
+	re.Equal(timestamp.GetPhysical(), physical.UnixMilli())
+	re.Equal(timestamp.GetLogical(), logical)
 }
 
 func TestCurrentGetTSO(t *testing.T) {
 	re := require.New(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	current := time.Now()
 	timestampOracle := &timestampOracle{
 		tsoMux: &tsoObject{

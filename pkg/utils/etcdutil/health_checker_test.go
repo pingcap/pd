@@ -15,11 +15,129 @@
 package etcdutil
 
 import (
+	"context"
+	"fmt"
+	"slices"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	clientv3 "go.etcd.io/etcd/client/v3"
+
+	"github.com/pingcap/failpoint"
 )
+
+func TestHealthCheckerInspectorWaitsForSyncerOnClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		syncerDone := make(chan struct{})
+		inspectorDone := make(chan struct{})
+		checker := &healthChecker{tickerInterval: time.Hour}
+		go func() {
+			checker.inspector(ctx, syncerDone)
+			close(inspectorDone)
+		}()
+
+		cancel()
+		synctest.Wait()
+		select {
+		case <-inspectorDone:
+			t.Fatal("health checker inspector exited before the syncer")
+		default:
+		}
+
+		close(syncerDone)
+		synctest.Wait()
+		select {
+		case <-inspectorDone:
+		default:
+			t.Fatal("health checker inspector did not exit after the syncer")
+		}
+	})
+}
+
+type healthyKV struct {
+	clientv3.KV
+}
+
+func (healthyKV) Get(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+	return &clientv3.GetResponse{}, nil
+}
+
+func TestHealthCheckerPatrolConcurrentAdditions(t *testing.T) {
+	newEps := make([]string, 16)
+	for i := range newEps {
+		newEps[i] = fmt.Sprintf("added-%d", i)
+	}
+	for _, test := range []struct {
+		name       string
+		initialEps []string
+	}{
+		{name: "empty"},
+		{name: "existing", initialEps: []string{"existing"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				checker := &healthChecker{
+					source: "test-health-patrol",
+					client: clientv3.NewCtxClient(ctx),
+				}
+				storeHealthyClient := func(ep string) {
+					client := clientv3.NewCtxClient(ctx)
+					client.KV = healthyKV{}
+					checker.storeClient(ep, client, time.Now())
+				}
+				for _, ep := range test.initialEps {
+					storeHealthyClient(ep)
+				}
+
+				const beforeLaunch = "github.com/tikv/pd/pkg/utils/etcdutil/patrolBeforeLaunchProbes"
+				channelSized := make(chan struct{})
+				clientsAdded := make(chan struct{})
+				require.NoError(t, failpoint.EnableCall(beforeLaunch, sync.OnceFunc(func() {
+					close(channelSized)
+					<-clientsAdded
+				})))
+				defer func() { require.NoError(t, failpoint.Disable(beforeLaunch)) }()
+
+				var pickedEps []string
+				done := make(chan struct{})
+				go func() {
+					_, pickedEps, _ = checker.patrol(ctx)
+					close(done)
+				}()
+				select {
+				case <-channelSized:
+				case <-done:
+					t.Fatal("patrol completed before reaching the probe launch failpoint")
+				}
+				for _, ep := range newEps {
+					storeHealthyClient(ep)
+				}
+				close(clientsAdded)
+				synctest.Wait()
+				select {
+				case <-done:
+				default:
+					t.Fatal("patrol did not finish after adding endpoints")
+				}
+				require.ElementsMatch(t, test.initialEps, pickedEps)
+
+				allEps := slices.Concat(test.initialEps, newEps)
+				_, pickedEps, _ = checker.patrol(ctx)
+				require.ElementsMatch(t, allEps, pickedEps)
+
+				checker.close()
+				for _, ep := range allEps {
+					require.ErrorIs(t, checker.loadClient(ep).Ctx().Err(), context.Canceled)
+				}
+			})
+		})
+	}
+}
 
 type testCase struct {
 	healthProbes       []healthProbe

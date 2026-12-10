@@ -46,7 +46,7 @@ type ListServiceGCSafepoint struct {
 // ClusterState saves some cluster state information.
 // NOTE: This type sync with https://github.com/tikv/pd/blob/5eae459c01a797cbd0c416054c6f0cad16b8740a/server/cluster/cluster.go#L173
 type ClusterState struct {
-	RaftBootstrapTime time.Time `json:"raft_bootstrap_time,omitempty"`
+	RaftBootstrapTime time.Time `json:"raft_bootstrap_time"`
 	IsInitialized     bool      `json:"is_initialized"`
 	ReplicationStatus string    `json:"replication_status"`
 }
@@ -194,7 +194,7 @@ type HotPeerStatShow struct {
 	QueryRate      float64   `json:"flow_query"`
 	CPURate        float64   `json:"flow_cpu"`
 	AntiCount      int       `json:"anti_count"`
-	LastUpdateTime time.Time `json:"last_update_time,omitempty"`
+	LastUpdateTime time.Time `json:"last_update_time"`
 }
 
 // HistoryHotRegionsRequest wrap the request conditions.
@@ -664,9 +664,10 @@ type MicroserviceMember struct {
 }
 
 // KeyspaceGCManagementType represents parameters needed to modify the gc management type.
-// If `gc_management_type` is `global_gc`, it means the current keyspace requires a tidb without 'keyspace-name'
+// If `gc_management_type` is `unified`, it means the current keyspace requires a tidb without 'keyspace-name'
 // configured to run a global gc worker to calculate a global gc safe point.
-// If `gc_management_type` is `keyspace_level_gc` it means the current keyspace can calculate gc safe point by its own.
+// If `gc_management_type` is `keyspace_level` it means the current keyspace can calculate gc safe point by its own.
+// The effective mode is immutable; updates may repeat the current canonical value.
 type KeyspaceGCManagementType struct {
 	GCManagementType string `json:"gc_management_type,omitempty"`
 }
@@ -746,6 +747,8 @@ type AffinityGroupKeyRange struct {
 // CreateAffinityGroupInput defines the input for a single group in the creation request.
 type CreateAffinityGroupInput struct {
 	Ranges []AffinityGroupKeyRange `json:"ranges"`
+	// InheritPolicyFrom names a group whose balance policy the new group takes.
+	InheritPolicyFrom string `json:"inherit_policy_from,omitempty"`
 }
 
 // CreateAffinityGroupsRequest defines the body for the POST request to create affinity groups.
@@ -759,6 +762,7 @@ type AffinityGroup struct {
 	CreateTimestamp uint64   `json:"create_timestamp"`
 	LeaderStoreID   uint64   `json:"leader_store_id,omitempty"`
 	VoterStoreIDs   []uint64 `json:"voter_store_ids,omitempty"`
+	BalancePolicy   string   `json:"balance_policy,omitempty"`
 }
 
 // AffinityGroupState defines the runtime state of an affinity group.
@@ -813,4 +817,15 @@ type BatchModifyAffinityGroupsRequest struct {
 type UpdateAffinityGroupPeersRequest struct {
 	LeaderStoreID uint64   `json:"leader_store_id"`
 	VoterStoreIDs []uint64 `json:"voter_store_ids"`
+}
+
+// UpdateAffinityGroupPolicyRequest defines the body for updating an affinity group's balance policy.
+type UpdateAffinityGroupPolicyRequest struct {
+	BalancePolicy string `json:"balance_policy"`
+}
+
+// UpdateAffinityGroupPoliciesRequest defines the body for updating the balance policy of several affinity groups.
+type UpdateAffinityGroupPoliciesRequest struct {
+	IDs           []string `json:"ids"`
+	BalancePolicy string   `json:"balance_policy"`
 }

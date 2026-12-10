@@ -40,6 +40,7 @@ import (
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/balancer"
+	"github.com/tikv/pd/pkg/election"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/mcs/discovery"
@@ -59,6 +60,15 @@ const (
 	allocNodesToKeyspaceGroupsInterval = 1 * time.Second
 	allocNodesTimeout                  = 1 * time.Second
 	allocNodesInterval                 = 10 * time.Millisecond
+	// A removal uses two delete operations, and saving the keyspace group uses
+	// one. Derive the batch bounds from the conservative transaction limit used
+	// throughout PD. The batch builder also counts distinct meta-service group
+	// status updates and stops earlier when needed.
+	maxKeyspaceRemovalTxnOps    = etcdutil.MaxEtcdTxnOps
+	maxKeyspaceRemovalBatchSize = (maxKeyspaceRemovalTxnOps - 1) / 2
+	// Even if every keyspace updates a distinct assignment, this many removals
+	// stay within the transaction limit and need no dynamic batch bookkeeping.
+	maxKeyspaceRemovalGuaranteedSingleTxnSize = (maxKeyspaceRemovalTxnOps - 1) / 3
 	// defaultKeyspaceCountSplitThreshold is the keyspace count threshold for auto-splitting
 	// a keyspace group. When a group's keyspace count exceeds this value, a new group will be split automatically.
 	defaultKeyspaceCountSplitThreshold = 40000
@@ -79,6 +89,10 @@ type GroupManager struct {
 	client *clientv3.Client
 
 	syncutil.RWMutex
+	// membershipMutationLock lets enableKeyspaceAndAssignGroup and batched keyspace
+	// removals coexist under RLock. Group relocations in UpdateKeyspaceConfig,
+	// group splits, and group merges take Lock.
+	membershipMutationLock syncutil.RWMutex
 	// groups is the cache of keyspace group related information.
 	// user kind -> keyspace group
 	groups map[endpoint.UserKind]*indexedHeap
@@ -187,6 +201,16 @@ func NewKeyspaceGroupManager(
 
 // Bootstrap saves default keyspace group info and init group mapping in the memory.
 func (m *GroupManager) Bootstrap(ctx context.Context) error {
+	return m.bootstrapWithConditions(ctx, nil)
+}
+
+// BootstrapWithLeadership fences bootstrap and its background mutations to the
+// campaign that is initializing the cluster.
+func (m *GroupManager) BootstrapWithLeadership(ctx context.Context, term election.LeadershipTerm) error {
+	return m.bootstrapWithConditions(ctx, term.Comparisons())
+}
+
+func (m *GroupManager) bootstrapWithConditions(ctx context.Context, conditions []clientv3.Cmp) error {
 	// Force the membership restriction that the default keyspace must belong to default keyspace group.
 	// Have no information to specify the distribution of the default keyspace group replicas, so just
 	// leave the replica/member list empty. The TSO service will assign the default keyspace group replica
@@ -199,7 +223,7 @@ func (m *GroupManager) Bootstrap(ctx context.Context) error {
 
 	// Ignore the error if default keyspace group already exists in the storage (e.g. PD restart/recover).
 	m.Lock()
-	err := m.saveKeyspaceGroups([]*endpoint.KeyspaceGroup{defaultKeyspaceGroup})
+	err := m.saveKeyspaceGroupsWithConditions(ctx, []*endpoint.KeyspaceGroup{defaultKeyspaceGroup}, conditions)
 	m.Unlock()
 	if err != nil && err != errs.ErrKeyspaceGroupExists {
 		return err
@@ -216,9 +240,9 @@ func (m *GroupManager) Bootstrap(ctx context.Context) error {
 		return err
 	}
 	m.wg.Add(1)
-	go m.allocNodesToAllKeyspaceGroups(termCtx, state)
+	go m.allocNodesToAllKeyspaceGroups(termCtx, state, conditions...)
 	m.wg.Add(1)
-	go m.patrolKeyspaceGroupSizeForAutoSplit(termCtx)
+	go m.patrolKeyspaceGroupSizeForAutoSplit(termCtx, conditions...)
 	return nil
 }
 
@@ -277,7 +301,7 @@ func (m *GroupManager) Close() {
 	m.wg.Wait()
 }
 
-func (m *GroupManager) allocNodesToAllKeyspaceGroups(ctx context.Context, state *keyspaceGroupReconcileState) {
+func (m *GroupManager) allocNodesToAllKeyspaceGroups(ctx context.Context, state *keyspaceGroupReconcileState, conditions ...clientv3.Cmp) {
 	defer logutil.LogPanic()
 	defer m.wg.Done()
 	ticker := time.NewTicker(allocNodesToKeyspaceGroupsInterval)
@@ -304,7 +328,7 @@ func (m *GroupManager) allocNodesToAllKeyspaceGroups(ctx context.Context, state 
 			if len(tsoNodes) == 0 {
 				continue
 			}
-			m.reconcileKeyspaceGroupIDs(ctx, state.groupsNeedingAllocation(tsoNodes))
+			m.reconcileKeyspaceGroupIDs(ctx, state.groupsNeedingAllocation(tsoNodes), conditions...)
 		}
 	}
 }
@@ -324,7 +348,7 @@ func keyspaceGroupReconcileEntries(groups []*endpoint.KeyspaceGroup) []keyspaceG
 	return entries
 }
 
-func (m *GroupManager) reconcileKeyspaceGroups(ctx context.Context, groups []keyspaceGroupReconcileEntry) {
+func (m *GroupManager) reconcileKeyspaceGroups(ctx context.Context, groups []keyspaceGroupReconcileEntry, conditions ...clientv3.Cmp) {
 	tsoNodes := uniqueTSONodes(m.nodesBalancer.GetAll())
 	if ctx.Err() != nil || len(tsoNodes) == 0 {
 		return
@@ -337,15 +361,15 @@ func (m *GroupManager) reconcileKeyspaceGroups(ctx context.Context, groups []key
 		}
 	}
 
-	m.reconcileKeyspaceGroupIDs(ctx, groupIDs)
+	m.reconcileKeyspaceGroupIDs(ctx, groupIDs, conditions...)
 }
 
-func (m *GroupManager) reconcileKeyspaceGroupIDs(ctx context.Context, groupIDs []uint32) {
+func (m *GroupManager) reconcileKeyspaceGroupIDs(ctx context.Context, groupIDs []uint32, conditions ...clientv3.Cmp) {
 	for _, groupID := range groupIDs {
 		if ctx.Err() != nil {
 			return
 		}
-		if _, err := m.allocNodesForKeyspaceGroupWithContext(ctx, groupID, nil, mcs.DefaultKeyspaceGroupReplicaCount); err != nil {
+		if _, err := m.allocNodesForKeyspaceGroupWithContext(ctx, groupID, nil, mcs.DefaultKeyspaceGroupReplicaCount, conditions...); err != nil {
 			log.Warn("failed to alloc nodes for keyspace group", zap.Uint32("keyspace-group-id", groupID), zap.Error(err))
 			if shouldAbortKeyspaceGroupReconcile(err) {
 				return
@@ -361,8 +385,7 @@ func shouldAbortKeyspaceGroupReconcile(err error) bool {
 		goerrors.Is(err, errs.ErrNoAvailableNode) {
 		return true
 	}
-	var etcdErr rpctypes.EtcdError
-	if goerrors.As(err, &etcdErr) {
+	if etcdErr, ok := goerrors.AsType[rpctypes.EtcdError](err); ok {
 		if goerrors.Is(err, rpctypes.ErrNotLeader) {
 			return true
 		}
@@ -412,7 +435,7 @@ func needsNodeAllocation(members []endpoint.KeyspaceGroupMember, tsoNodes map[st
 // patrolKeyspaceGroupSizeForAutoSplit periodically checks all tso keyspace groups.
 // If a group's keyspace count exceeds defaultKeyspaceCountSplitThreshold,
 // it automatically splits a new group and moves about half of the keyspaces to the new group.
-func (m *GroupManager) patrolKeyspaceGroupSizeForAutoSplit(ctx context.Context) {
+func (m *GroupManager) patrolKeyspaceGroupSizeForAutoSplit(ctx context.Context, conditions ...clientv3.Cmp) {
 	defer logutil.LogPanic()
 	defer m.wg.Done()
 	ticker := time.NewTicker(autoSplitKeyspaceGroupPatrolInterval)
@@ -427,13 +450,13 @@ func (m *GroupManager) patrolKeyspaceGroupSizeForAutoSplit(ctx context.Context) 
 			log.Info("the raftcluster is closed, stop patrolling keyspace group size for auto-split")
 			return
 		case <-ticker.C:
-			m.doPatrolKeyspaceGroupSizeForAutoSplit(ctx)
+			m.doPatrolKeyspaceGroupSizeForAutoSplit(ctx, conditions...)
 		}
 	}
 }
 
 // doPatrolKeyspaceGroupSizeForAutoSplit checks once and performs at most one auto-split.
-func (m *GroupManager) doPatrolKeyspaceGroupSizeForAutoSplit(ctx context.Context) {
+func (m *GroupManager) doPatrolKeyspaceGroupSizeForAutoSplit(ctx context.Context, conditions ...clientv3.Cmp) {
 	select {
 	case <-m.ctx.Done():
 		return
@@ -447,7 +470,7 @@ func (m *GroupManager) doPatrolKeyspaceGroupSizeForAutoSplit(ctx context.Context
 			zap.Error(err))
 		return
 	}
-	defer m.reconcileKeyspaceGroups(ctx, keyspaceGroupReconcileEntries(groups))
+	defer m.reconcileKeyspaceGroups(ctx, keyspaceGroupReconcileEntries(groups), conditions...)
 	if len(groups) == 0 {
 		return
 	}
@@ -498,7 +521,7 @@ func (m *GroupManager) doPatrolKeyspaceGroupSizeForAutoSplit(ctx context.Context
 				zap.Int("keyspace-count", count))
 			continue
 		}
-		err := m.SplitKeyspaceGroupByID(group.ID, nextID, keyspacesToMove)
+		err := m.splitKeyspaceGroupWithConditions(ctx, conditions, group.ID, nextID, keyspacesToMove)
 		if err != nil {
 			log.Error("failed to auto-split keyspace group by keyspace count",
 				zap.Uint32("source-id", group.ID),
@@ -763,6 +786,8 @@ func (m *GroupManager) removeKeyspaceGroupFromCacheLocked(groupID uint32) {
 
 // CreateKeyspaceGroups creates keyspace groups.
 func (m *GroupManager) CreateKeyspaceGroups(keyspaceGroups []*endpoint.KeyspaceGroup) error {
+	m.membershipMutationLock.Lock()
+	defer m.membershipMutationLock.Unlock()
 	m.Lock()
 	defer m.Unlock()
 	if err := m.saveKeyspaceGroups(keyspaceGroups); err != nil {
@@ -819,6 +844,8 @@ func (m *GroupManager) DeleteKeyspaceGroupByID(id uint32) (*endpoint.KeyspaceGro
 		err error
 	)
 
+	m.membershipMutationLock.Lock()
+	defer m.membershipMutationLock.Unlock()
 	m.Lock()
 	defer m.Unlock()
 	if err := m.store.RunInTxn(m.ctx, func(txn kv.Txn) error {
@@ -850,7 +877,11 @@ func (m *GroupManager) DeleteKeyspaceGroupByID(id uint32) (*endpoint.KeyspaceGro
 // saveKeyspaceGroups will try to save the given keyspace groups into the storage.
 // If any keyspace group already exists, it will return ErrKeyspaceGroupExists.
 func (m *GroupManager) saveKeyspaceGroups(keyspaceGroups []*endpoint.KeyspaceGroup) error {
-	return m.store.RunInTxn(m.ctx, func(txn kv.Txn) error {
+	return m.saveKeyspaceGroupsWithConditions(m.ctx, keyspaceGroups, nil)
+}
+
+func (m *GroupManager) saveKeyspaceGroupsWithConditions(ctx context.Context, keyspaceGroups []*endpoint.KeyspaceGroup, conditions []clientv3.Cmp) error {
+	return m.runKeyspaceGroupTxn(ctx, conditions, func(txn kv.Txn) error {
 		for _, keyspaceGroup := range keyspaceGroups {
 			// Check if keyspace group has already existed.
 			oldKG, err := m.store.LoadKeyspaceGroup(txn, keyspaceGroup.ID)
@@ -904,6 +935,21 @@ func (m *GroupManager) getKeyspaceConfigByKindLocked(userKind endpoint.UserKind)
 	if kg == nil {
 		return map[string]string{}, errors.Errorf("no keyspace group for user kind %s", userKind)
 	}
+	if kg.IsSplitting() || kg.IsMerging() {
+		var best *endpoint.KeyspaceGroup
+		for _, group := range groups.GetAll() {
+			if group.IsSplitting() || group.IsMerging() {
+				continue
+			}
+			if best == nil || len(group.Keyspaces) < len(best.Keyspaces) ||
+				(len(group.Keyspaces) == len(best.Keyspaces) && group.ID < best.ID) {
+				best = group
+			}
+		}
+		if best != nil {
+			kg = best
+		}
+	}
 	id := strconv.FormatUint(uint64(kg.ID), 10)
 	config := map[string]string{
 		UserKindKey:           userKind.String(),
@@ -918,7 +964,7 @@ func (m *GroupManager) GetGroupByKeyspaceID(id uint32) (uint32, error) {
 	defer m.RUnlock()
 	for _, groups := range m.groups {
 		for _, group := range groups.GetAll() {
-			if slice.Contains(group.Keyspaces, id) {
+			if slices.Contains(group.Keyspaces, id) {
 				return group.ID, nil
 			}
 		}
@@ -927,78 +973,475 @@ func (m *GroupManager) GetGroupByKeyspaceID(id uint32) (uint32, error) {
 }
 
 // RemoveKeyspacesFromGroup removes the specified keyspaces from the given keyspace group.
-// If a keyspace is not in the group, it will be skipped (no error).
-// It returns the updated keyspace group and any error encountered.
-func (m *GroupManager) RemoveKeyspacesFromGroup(groupID uint32, km *Manager, keyspaceIDs []uint32) (*endpoint.KeyspaceGroup, error) {
+// If a keyspace is not in the group, it will be skipped (no error). Large removals
+// are split into bounded transactions. Each batch is atomic. Operations that
+// relocate existing keyspaces are blocked across all batches, while newly created
+// keyspaces can still be added to the group between batches.
+func (m *GroupManager) RemoveKeyspacesFromGroup(
+	ctx context.Context,
+	groupID uint32,
+	km *Manager,
+	leadership *election.Leadership,
+	keyspaceIDs []uint32,
+) (*endpoint.KeyspaceGroup, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if leadership == nil {
+		return m.removeKeyspacesFromGroupWithConditions(ctx, groupID, km, keyspaceIDs, nil)
+	}
+	term, ok := leadership.CaptureTerm()
+	if !ok {
+		return nil, errors.Errorf("%s because leadership term is unavailable", errs.NotLeaderErr)
+	}
+	return m.removeKeyspacesFromGroupWithConditions(ctx, groupID, km, keyspaceIDs, term.Comparisons())
+}
+
+func (m *GroupManager) removeKeyspacesFromGroupWithConditions(
+	ctx context.Context,
+	groupID uint32,
+	km *Manager,
+	keyspaceIDs []uint32,
+	leadershipConditions []clientv3.Cmp,
+) (*endpoint.KeyspaceGroup, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(keyspaceIDs) <= maxKeyspaceRemovalGuaranteedSingleTxnSize {
+		m.membershipMutationLock.RLock()
+		defer m.membershipMutationLock.RUnlock()
+		return m.removeKeyspacesFromGroupSingleTxn(
+			ctx, groupID, km, keyspaceIDs, leadershipConditions)
+	}
+
+	remainingIDs := make(map[uint32]struct{}, len(keyspaceIDs))
+	for _, keyspaceID := range keyspaceIDs {
+		if isProtectedKeyspaceID(keyspaceID) {
+			continue
+		}
+		remainingIDs[keyspaceID] = struct{}{}
+	}
+
+	// Keep existing keyspaces in the group stable across all batches. New
+	// keyspaces may still be added between batches and are preserved because each
+	// batch reloads the latest group and only removes requested IDs.
+	m.membershipMutationLock.RLock()
+	defer m.membershipMutationLock.RUnlock()
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var (
+			kg           *endpoint.KeyspaceGroup
+			processedIDs []uint32
+			hasMore      bool
+			err          error
+		)
+		if len(remainingIDs) <= maxKeyspaceRemovalBatchSize {
+			kg, processedIDs, hasMore, err = m.removeKeyspacesFromGroupSmallBatch(
+				ctx, groupID, km, remainingIDs, leadershipConditions)
+		} else {
+			kg, processedIDs, hasMore, err = m.removeKeyspacesFromGroupBatch(
+				ctx, groupID, km, remainingIDs, leadershipConditions)
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, keyspaceID := range processedIDs {
+			delete(remainingIDs, keyspaceID)
+		}
+		if !hasMore {
+			return kg, nil
+		}
+		failpoint.InjectCall("afterRemoveKeyspacesFromGroupBatch")
+	}
+}
+
+func (m *GroupManager) loadKeyspaceGroupForRemoval(
+	txn kv.Txn,
+	groupID uint32,
+) (*endpoint.KeyspaceGroup, error) {
+	kg, err := m.store.LoadKeyspaceGroup(txn, groupID)
+	if err != nil {
+		return nil, err
+	}
+	if kg == nil {
+		return nil, errs.ErrKeyspaceGroupNotExists.FastGenByArgs(groupID)
+	}
+	if kg.IsSplitting() {
+		return nil, errs.ErrKeyspaceGroupInSplit.FastGenByArgs(groupID)
+	}
+	if kg.IsMerging() {
+		return nil, errs.ErrKeyspaceGroupInMerging.FastGenByArgs(groupID)
+	}
+	return kg, nil
+}
+
+func (m *GroupManager) runKeyspaceGroupTxn(
+	ctx context.Context,
+	leadershipConditions []clientv3.Cmp,
+	runTxn func(kv.Txn) error,
+) error {
+	if len(leadershipConditions) == 0 {
+		return m.store.RunInTxn(ctx, runTxn)
+	}
+	conditionalStore, ok := m.store.(kv.ConditionalTxnRunner)
+	if !ok {
+		return errors.New("keyspace group storage does not support conditional transactions")
+	}
+	return conditionalStore.RunInTxnWithConditions(ctx, leadershipConditions, runTxn)
+}
+
+// refreshKeyspaceGroupCacheAfterRemovalErrorLocked reloads the authoritative
+// group after a transaction result that may be ambiguous. The caller holds m's
+// write lock. If storage is unavailable, retain the previous cache so routing
+// remains usable until a later removal retry can reconcile it.
+func (m *GroupManager) refreshKeyspaceGroupCacheAfterRemovalErrorLocked(groupID uint32) {
+	var kg *endpoint.KeyspaceGroup
+	err := m.store.RunInTxn(m.ctx, func(txn kv.Txn) error {
+		var err error
+		kg, err = m.store.LoadKeyspaceGroup(txn, groupID)
+		return err
+	})
+	if err != nil {
+		log.Warn("failed to refresh keyspace group cache after removal error",
+			zap.Uint32("keyspace-group-id", groupID),
+			zap.Error(err))
+		return
+	}
+	if kg == nil {
+		m.removeKeyspaceGroupFromCacheLocked(groupID)
+		return
+	}
+	m.putKeyspaceGroupToCacheLocked(kg)
+}
+
+// keyspaceRemovalTxnCapacityCheck returns nil while the worst-case next removal
+// fits; otherwise it checks the candidate's actual assignment-update cost.
+func keyspaceRemovalTxnCapacityCheck(
+	removedCount int,
+	assignmentCounts map[string]int,
+) func(metaServiceGroupID string) bool {
+	if keyspaceRemovalTxnFits(removedCount+1, len(assignmentCounts)+1) {
+		return nil
+	}
+	return func(metaServiceGroupID string) bool {
+		assignmentUpdateCount := len(assignmentCounts)
+		if metaServiceGroupID != "" {
+			if _, exists := assignmentCounts[metaServiceGroupID]; !exists {
+				assignmentUpdateCount++
+			}
+		}
+		return keyspaceRemovalTxnFits(removedCount+1, assignmentUpdateCount)
+	}
+}
+
+func keyspaceRemovalTxnFits(removalCount, assignmentUpdateCount int) bool {
+	// One group save, two metadata deletes per keyspace, and one status save per
+	// distinct meta-service group.
+	operationCount := 1 + 2*removalCount + assignmentUpdateCount
+	return operationCount <= maxKeyspaceRemovalTxnOps
+}
+
+// removeKeyspacesFromGroupSingleTxn handles requests that are guaranteed to
+// fit in one transaction. Its filtering loop intentionally mirrors the legacy
+// implementation's small-request path while keeping metadata and membership
+// removal atomic.
+func (m *GroupManager) removeKeyspacesFromGroupSingleTxn(
+	ctx context.Context,
+	groupID uint32,
+	km *Manager,
+	requestedIDs []uint32,
+	leadershipConditions []clientv3.Cmp,
+) (*endpoint.KeyspaceGroup, error) {
 	m.Lock()
 	defer m.Unlock()
 
 	var (
-		kg  *endpoint.KeyspaceGroup
-		err error
+		kg               *endpoint.KeyspaceGroup
+		removedIDs       = make([]uint32, 0, len(requestedIDs))
+		assignmentCounts map[string]int
+		err              error
 	)
-
-	if err := m.store.RunInTxn(m.ctx, func(txn kv.Txn) error {
-		// Load the keyspace group
-		kg, err = m.store.LoadKeyspaceGroup(txn, groupID)
+	runTxn := func(txn kv.Txn) error {
+		kg, err = m.loadKeyspaceGroupForRemoval(txn, groupID)
 		if err != nil {
 			return err
 		}
-		if kg == nil {
-			return errs.ErrKeyspaceGroupNotExists.FastGenByArgs(groupID)
-		}
-		if kg.IsSplitting() {
-			return errs.ErrKeyspaceGroupInSplit.FastGenByArgs(groupID)
-		}
-		if kg.IsMerging() {
-			return errs.ErrKeyspaceGroupInMerging.FastGenByArgs(groupID)
-		}
 
-		// Build a set of keyspaces to remove (excluding protected bootstrap/system keyspace)
-		toRemove := make(map[uint32]struct{})
-		for _, ksID := range keyspaceIDs {
-			// Keep the protected bootstrap/system keyspace in the default group.
-			if isProtectedKeyspaceID(ksID) {
+		toRemove := make(map[uint32]struct{}, len(requestedIDs))
+		for _, keyspaceID := range requestedIDs {
+			if isProtectedKeyspaceID(keyspaceID) {
 				continue
 			}
-			// Only add if it exists in the group (skip if not present)
-			if slice.Contains(kg.Keyspaces, ksID) {
-				toRemove[ksID] = struct{}{}
+			if _, alreadyRemoved := toRemove[keyspaceID]; alreadyRemoved {
+				continue
+			}
+			if !slices.Contains(kg.Keyspaces, keyspaceID) {
+				continue
+			}
+			metaServiceGroupID, removed, _, err := km.tryRemoveKeyspaceMetadata(txn, keyspaceID, nil)
+			if err != nil {
+				return err
+			}
+			if !removed {
+				continue
+			}
+			toRemove[keyspaceID] = struct{}{}
+			removedIDs = append(removedIDs, keyspaceID)
+			if metaServiceGroupID != "" {
+				if assignmentCounts == nil {
+					assignmentCounts = make(map[string]int)
+				}
+				assignmentCounts[metaServiceGroupID]++
 			}
 		}
-
-		// If nothing to remove, return nil to skip update
 		if len(toRemove) == 0 {
 			return nil
 		}
 
-		// Filter out keyspaces to remove
 		newKeyspaces := make([]uint32, 0, len(kg.Keyspaces)-len(toRemove))
-		for _, ks := range kg.Keyspaces {
-			if _, shouldRemove := toRemove[ks]; !shouldRemove {
-				newKeyspaces = append(newKeyspaces, ks)
-			} else {
-				err = km.RemoveKeyspace(txn, ks)
-				if err != nil {
-					return err
-				}
+		for _, keyspaceID := range kg.Keyspaces {
+			if _, removed := toRemove[keyspaceID]; !removed {
+				newKeyspaces = append(newKeyspaces, keyspaceID)
 			}
+		}
+		if err = km.decrementMetaServiceGroupAssignmentsTxn(txn, assignmentCounts); err != nil {
+			return err
+		}
+		kg.Keyspaces = newKeyspaces
+		return m.store.SaveKeyspaceGroup(txn, kg)
+	}
+
+	err = m.runKeyspaceGroupTxn(ctx, leadershipConditions, runTxn)
+	// The commit result can be ambiguous (for example, a client-side timeout
+	// after etcd has committed), so conservatively invalidate every cache entry
+	// whose deletion was staged. If the transaction did not commit, the next
+	// lookup simply reloads the still-existing metadata from storage.
+	km.evictKeyspacesFromCache(removedIDs)
+	if err != nil {
+		if len(removedIDs) > 0 {
+			m.refreshKeyspaceGroupCacheAfterRemovalErrorLocked(groupID)
+		}
+		return nil, err
+	}
+
+	// Notify the GC barrier metrics after a confirmed commit, outside the group
+	// lock, matching the legacy RemoveKeyspacesFromGroup ordering.
+	for _, id := range removedIDs {
+		km.invalidateGCBarrierMetrics(id)
+	}
+
+	m.putKeyspaceGroupToCacheLocked(kg)
+	return kg, nil
+}
+
+// removeKeyspacesFromGroupSmallBatch keeps the legacy-shaped filtering loop
+// for requests that may fit in one transaction. It still counts the exact
+// staged operations and defers the remainder when assignment updates would
+// exceed etcd's transaction limit.
+func (m *GroupManager) removeKeyspacesFromGroupSmallBatch(
+	ctx context.Context,
+	groupID uint32,
+	km *Manager,
+	requestedIDs map[uint32]struct{},
+	leadershipConditions []clientv3.Cmp,
+) (*endpoint.KeyspaceGroup, []uint32, bool, error) {
+	m.Lock()
+	defer m.Unlock()
+
+	var (
+		kg               *endpoint.KeyspaceGroup
+		processedIDs     = make([]uint32, 0, len(requestedIDs))
+		removedIDs       = make([]uint32, 0, len(requestedIDs))
+		assignmentCounts map[string]int
+		hasMore          bool
+		err              error
+	)
+	runTxn := func(txn kv.Txn) error {
+		kg, err = m.loadKeyspaceGroupForRemoval(txn, groupID)
+		if err != nil {
+			return err
+		}
+
+		toRemove := make(map[uint32]struct{}, len(requestedIDs))
+		batchFull := false
+		for keyspaceID := range requestedIDs {
+			if batchFull {
+				hasMore = true
+				continue
+			}
+			if !slices.Contains(kg.Keyspaces, keyspaceID) {
+				processedIDs = append(processedIDs, keyspaceID)
+				continue
+			}
+
+			canRemove := keyspaceRemovalTxnCapacityCheck(len(removedIDs), assignmentCounts)
+			metaServiceGroupID, removed, deferred, err := km.tryRemoveKeyspaceMetadata(txn, keyspaceID, canRemove)
+			if err != nil {
+				return err
+			}
+			if deferred {
+				batchFull = true
+				hasMore = true
+				continue
+			}
+			processedIDs = append(processedIDs, keyspaceID)
+			if !removed {
+				continue
+			}
+			toRemove[keyspaceID] = struct{}{}
+			removedIDs = append(removedIDs, keyspaceID)
+			if metaServiceGroupID != "" {
+				if assignmentCounts == nil {
+					assignmentCounts = make(map[string]int)
+				}
+				assignmentCounts[metaServiceGroupID]++
+			}
+		}
+		if len(toRemove) == 0 {
+			return nil
+		}
+
+		newKeyspaces := make([]uint32, 0, len(kg.Keyspaces)-len(toRemove))
+		for _, keyspaceID := range kg.Keyspaces {
+			if _, removed := toRemove[keyspaceID]; !removed {
+				newKeyspaces = append(newKeyspaces, keyspaceID)
+			}
+		}
+		if err = km.decrementMetaServiceGroupAssignmentsTxn(txn, assignmentCounts); err != nil {
+			return err
+		}
+		kg.Keyspaces = newKeyspaces
+		return m.store.SaveKeyspaceGroup(txn, kg)
+	}
+
+	err = m.runKeyspaceGroupTxn(ctx, leadershipConditions, runTxn)
+	// Invalidate staged removals even when the commit result is ambiguous.
+	km.evictKeyspacesFromCache(removedIDs)
+	if err != nil {
+		if len(removedIDs) > 0 {
+			m.refreshKeyspaceGroupCacheAfterRemovalErrorLocked(groupID)
+		}
+		return nil, nil, false, err
+	}
+
+	for _, id := range removedIDs {
+		km.invalidateGCBarrierMetrics(id)
+	}
+
+	m.putKeyspaceGroupToCacheLocked(kg)
+	return kg, processedIDs, hasMore, nil
+}
+
+func (m *GroupManager) removeKeyspacesFromGroupBatch(
+	ctx context.Context,
+	groupID uint32,
+	km *Manager,
+	requestedIDs map[uint32]struct{},
+	leadershipConditions []clientv3.Cmp,
+) (*endpoint.KeyspaceGroup, []uint32, bool, error) {
+	m.Lock()
+	defer m.Unlock()
+
+	var (
+		kg               *endpoint.KeyspaceGroup
+		batchCapacity    = min(len(requestedIDs), maxKeyspaceRemovalBatchSize)
+		processedIDs     = make([]uint32, 0, batchCapacity)
+		processedIDSet   = make(map[uint32]struct{}, batchCapacity)
+		removedIDs       = make([]uint32, 0, batchCapacity)
+		removedIDSet     = make(map[uint32]struct{}, batchCapacity)
+		assignmentCounts map[string]int
+		hasMore          bool
+		err              error
+	)
+
+	runBatch := func(txn kv.Txn) error {
+		kg, err = m.loadKeyspaceGroupForRemoval(txn, groupID)
+		if err != nil {
+			return err
+		}
+
+		newKeyspaces := make([]uint32, 0, len(kg.Keyspaces))
+		batchFull := false
+		for _, ks := range kg.Keyspaces {
+			if _, requested := requestedIDs[ks]; !requested {
+				newKeyspaces = append(newKeyspaces, ks)
+				continue
+			}
+			if _, removed := removedIDSet[ks]; removed {
+				// Remove every occurrence from group membership, but delete the
+				// metadata and update assignment accounting only once.
+				continue
+			}
+			if _, processed := processedIDSet[ks]; processed {
+				newKeyspaces = append(newKeyspaces, ks)
+				continue
+			}
+			if batchFull || len(processedIDs) == maxKeyspaceRemovalBatchSize {
+				hasMore = true
+				newKeyspaces = append(newKeyspaces, ks)
+				continue
+			}
+
+			canRemove := keyspaceRemovalTxnCapacityCheck(len(removedIDs), assignmentCounts)
+			metaServiceGroupID, removed, deferred, err := km.tryRemoveKeyspaceMetadata(txn, ks, canRemove)
+			if err != nil {
+				return err
+			}
+			if deferred {
+				batchFull = true
+				hasMore = true
+				newKeyspaces = append(newKeyspaces, ks)
+				continue
+			}
+			processedIDs = append(processedIDs, ks)
+			processedIDSet[ks] = struct{}{}
+			if !removed {
+				newKeyspaces = append(newKeyspaces, ks)
+				continue
+			}
+			removedIDs = append(removedIDs, ks)
+			removedIDSet[ks] = struct{}{}
+			if metaServiceGroupID != "" {
+				if assignmentCounts == nil {
+					assignmentCounts = make(map[string]int)
+				}
+				assignmentCounts[metaServiceGroupID]++
+			}
+		}
+		if len(removedIDs) == 0 {
+			return nil
+		}
+		if err = km.decrementMetaServiceGroupAssignmentsTxn(txn, assignmentCounts); err != nil {
+			return err
 		}
 		kg.Keyspaces = newKeyspaces
 
-		// Save the updated keyspace group
 		return m.store.SaveKeyspaceGroup(txn, kg)
-	}); err != nil {
-		return nil, err
+	}
+	err = m.runKeyspaceGroupTxn(ctx, leadershipConditions, runBatch)
+	// Invalidate staged removals even when the commit result is ambiguous.
+	km.evictKeyspacesFromCache(removedIDs)
+	if err != nil {
+		if len(removedIDs) > 0 {
+			m.refreshKeyspaceGroupCacheAfterRemovalErrorLocked(groupID)
+		}
+		return nil, nil, false, err
+	}
+
+	// Notify the GC barrier metrics outside the group lock; the caller's defer
+	// releases m before this callback runs for the error path.
+	for _, id := range removedIDs {
+		km.invalidateGCBarrierMetrics(id)
 	}
 
 	// Update the cache
 	m.putKeyspaceGroupToCacheLocked(kg)
 
-	return kg, nil
+	return kg, processedIDs, hasMore, nil
 }
-
-var failpointOnce sync.Once
 
 // UpdateKeyspaceForGroup updates the keyspace field for the keyspace group.
 func (m *GroupManager) UpdateKeyspaceForGroup(userKind endpoint.UserKind, groupID string, keyspaceID uint32, mutation int) error {
@@ -1009,52 +1452,18 @@ func (m *GroupManager) UpdateKeyspaceForGroup(userKind endpoint.UserKind, groupI
 	if err != nil {
 		return err
 	}
+	if mutation == opDelete {
+		m.membershipMutationLock.Lock()
+		defer m.membershipMutationLock.Unlock()
+	}
 
-	failpoint.Inject("externalAllocNode", func(val failpoint.Value) {
-		failpointOnce.Do(func() {
-			addrs := val.(string)
-			_ = m.SetNodesForKeyspaceGroup(constant.DefaultKeyspaceGroupID, strings.Split(addrs, ","))
-		})
-	})
+	m.injectExternalAllocNode()
 	m.Lock()
 	defer m.Unlock()
-	return m.updateKeyspaceForGroupLocked(userKind, id, keyspaceID, mutation)
-}
-
-func (m *GroupManager) updateKeyspaceForGroupLocked(userKind endpoint.UserKind, groupID uint64, keyspaceID uint32, mutation int) error {
 	var kg *endpoint.KeyspaceGroup
-	if err := m.store.RunInTxn(m.ctx, func(txn kv.Txn) error {
-		var err error
-		kg, err = m.store.LoadKeyspaceGroup(txn, uint32(groupID))
-		if err != nil {
-			return err
-		}
-		if kg == nil || endpoint.StringUserKind(kg.UserKind) != userKind {
-			return errs.ErrKeyspaceGroupNotExists.FastGenByArgs(uint32(groupID))
-		}
-		if kg.IsSplitting() {
-			return errs.ErrKeyspaceGroupInSplit.FastGenByArgs(uint32(groupID))
-		}
-		if kg.IsMerging() {
-			return errs.ErrKeyspaceGroupInMerging.FastGenByArgs(uint32(groupID))
-		}
-
-		changed := false
-		switch mutation {
-		case opAdd:
-			if !slice.Contains(kg.Keyspaces, keyspaceID) {
-				kg.Keyspaces = append(kg.Keyspaces, keyspaceID)
-				changed = true
-			}
-		case opDelete:
-			lenOfKeyspaces := len(kg.Keyspaces)
-			kg.Keyspaces = slice.Remove(kg.Keyspaces, keyspaceID)
-			changed = lenOfKeyspaces != len(kg.Keyspaces)
-		}
-		if !changed {
-			return nil
-		}
-		return m.store.SaveKeyspaceGroup(txn, kg)
+	if err := m.store.RunInTxn(m.ctx, func(txn kv.Txn) (err error) {
+		kg, err = m.updateKeyspaceForGroupTxn(txn, userKind, uint32(id), keyspaceID, mutation)
+		return err
 	}); err != nil {
 		return err
 	}
@@ -1062,11 +1471,60 @@ func (m *GroupManager) updateKeyspaceForGroupLocked(userKind endpoint.UserKind, 
 	return nil
 }
 
+func (m *GroupManager) injectExternalAllocNode() {
+	failpoint.Inject("externalAllocNode", func(val failpoint.Value) {
+		addrs := val.(string)
+		_ = m.SetNodesForKeyspaceGroup(constant.DefaultKeyspaceGroupID, strings.Split(addrs, ","))
+	})
+}
+
+func (m *GroupManager) updateKeyspaceForGroupTxn(txn kv.Txn, userKind endpoint.UserKind, groupID, keyspaceID uint32, mutation int) (*endpoint.KeyspaceGroup, error) {
+	kg, err := m.store.LoadKeyspaceGroup(txn, groupID)
+	if err != nil {
+		return nil, err
+	}
+	if kg == nil || endpoint.StringUserKind(kg.UserKind) != userKind {
+		return nil, errs.ErrKeyspaceGroupNotExists.FastGenByArgs(groupID)
+	}
+	if kg.IsSplitting() {
+		return nil, errs.ErrKeyspaceGroupInSplit.FastGenByArgs(groupID)
+	}
+	if kg.IsMerging() {
+		return nil, errs.ErrKeyspaceGroupInMerging.FastGenByArgs(groupID)
+	}
+
+	previousSize := len(kg.Keyspaces)
+	switch mutation {
+	case opAdd:
+		if !slices.Contains(kg.Keyspaces, keyspaceID) {
+			kg.Keyspaces = append(kg.Keyspaces, keyspaceID)
+		}
+	case opDelete:
+		kg.Keyspaces = slice.Remove(kg.Keyspaces, keyspaceID)
+	}
+	if len(kg.Keyspaces) == previousSize {
+		return kg, nil
+	}
+	return kg, m.store.SaveKeyspaceGroup(txn, kg)
+}
+
 // UpdateKeyspaceGroup updates the keyspace group.
 func (m *GroupManager) UpdateKeyspaceGroup(oldGroupID, newGroupID string, oldUserKind, newUserKind endpoint.UserKind, keyspaceID uint32) error {
 	if m == nil {
 		return nil
 	}
+	m.membershipMutationLock.Lock()
+	defer m.membershipMutationLock.Unlock()
+	return m.updateKeyspaceGroupWithMembershipLockHeld(oldGroupID, newGroupID, oldUserKind, newUserKind, keyspaceID)
+}
+
+// updateKeyspaceGroupWithMembershipLockHeld updates the keyspace group while
+// the caller holds membershipMutationLock for writing.
+func (m *GroupManager) updateKeyspaceGroupWithMembershipLockHeld(
+	oldGroupID, newGroupID string,
+	oldUserKind, newUserKind endpoint.UserKind,
+	keyspaceID uint32,
+) error {
 	oldID, err := strconv.ParseUint(oldGroupID, 10, 64)
 	if err != nil {
 		return err
@@ -1074,6 +1532,10 @@ func (m *GroupManager) UpdateKeyspaceGroup(oldGroupID, newGroupID string, oldUse
 	newID, err := strconv.ParseUint(newGroupID, 10, 64)
 	if err != nil {
 		return err
+	}
+	if uint32(oldID) == uint32(newID) && oldUserKind == newUserKind {
+		// Canonicalizing the ID must not restore membership removed by a split.
+		return nil
 	}
 
 	m.Lock()
@@ -1091,13 +1553,12 @@ func (m *GroupManager) UpdateKeyspaceGroup(oldGroupID, newGroupID string, oldUse
 		if oldKG == nil || endpoint.StringUserKind(oldKG.UserKind) != oldUserKind {
 			return errors.Errorf("keyspace group %s not found in %s group", oldGroupID, oldUserKind)
 		}
-		if oldID == newID {
-			newKG = oldKG
-		} else {
-			newKG, err = m.store.LoadKeyspaceGroup(txn, uint32(newID))
-			if err != nil {
-				return err
-			}
+		if uint32(oldID) == uint32(newID) {
+			return errors.Errorf("keyspace group %s not found in %s group", newGroupID, newUserKind)
+		}
+		newKG, err = m.store.LoadKeyspaceGroup(txn, uint32(newID))
+		if err != nil {
+			return err
 		}
 		if newKG == nil || endpoint.StringUserKind(newKG.UserKind) != newUserKind {
 			return errors.Errorf("keyspace group %s not found in %s group", newGroupID, newUserKind)
@@ -1112,14 +1573,11 @@ func (m *GroupManager) UpdateKeyspaceGroup(oldGroupID, newGroupID string, oldUse
 			return errs.ErrKeyspaceGroupInMerging.FastGenByArgs(uint32(newID))
 		}
 
-		if !slice.Contains(newKG.Keyspaces, keyspaceID) {
+		if !slices.Contains(newKG.Keyspaces, keyspaceID) {
 			newKG.Keyspaces = append(newKG.Keyspaces, keyspaceID)
 			slices.Sort(newKG.Keyspaces)
 		}
 		oldKG.Keyspaces = slice.Remove(oldKG.Keyspaces, keyspaceID)
-		if oldID == newID {
-			return m.store.SaveKeyspaceGroup(txn, oldKG)
-		}
 		if err = m.store.SaveKeyspaceGroup(txn, oldKG); err != nil {
 			return err
 		}
@@ -1129,9 +1587,7 @@ func (m *GroupManager) UpdateKeyspaceGroup(oldGroupID, newGroupID string, oldUse
 	}
 
 	m.putKeyspaceGroupToCacheLocked(oldKG)
-	if oldID != newID {
-		m.putKeyspaceGroupToCacheLocked(newKG)
-	}
+	m.putKeyspaceGroupToCacheLocked(newKG)
 
 	return nil
 }
@@ -1142,13 +1598,24 @@ func (m *GroupManager) SplitKeyspaceGroupByID(
 	splitSourceID, splitTargetID uint32,
 	keyspaces []uint32, keyspaceIDRange ...uint32,
 ) error {
+	return m.splitKeyspaceGroupWithConditions(m.ctx, nil, splitSourceID, splitTargetID, keyspaces, keyspaceIDRange...)
+}
+
+func (m *GroupManager) splitKeyspaceGroupWithConditions(
+	ctx context.Context,
+	conditions []clientv3.Cmp,
+	splitSourceID, splitTargetID uint32,
+	keyspaces []uint32, keyspaceIDRange ...uint32,
+) error {
 	var (
 		splitSourceKg *endpoint.KeyspaceGroup
 		splitTargetKg *endpoint.KeyspaceGroup
 	)
+	m.membershipMutationLock.Lock()
+	defer m.membershipMutationLock.Unlock()
 	m.Lock()
 	defer m.Unlock()
-	if err := m.store.RunInTxn(m.ctx, func(txn kv.Txn) (err error) {
+	if err := m.runKeyspaceGroupTxn(ctx, conditions, func(txn kv.Txn) (err error) {
 		// Load the old keyspace group first.
 		splitSourceKg, err = m.store.LoadKeyspaceGroup(txn, splitSourceID)
 		if err != nil {
@@ -1372,6 +1839,7 @@ func (m *GroupManager) allocNodesForKeyspaceGroupWithContext(
 	id uint32,
 	existMembers map[string]struct{},
 	desiredReplicaCount int,
+	conditions ...clientv3.Cmp,
 ) ([]endpoint.KeyspaceGroupMember, error) {
 	m.Lock()
 	defer m.Unlock()
@@ -1384,7 +1852,7 @@ func (m *GroupManager) allocNodesForKeyspaceGroupWithContext(
 		kg    *endpoint.KeyspaceGroup
 		nodes []endpoint.KeyspaceGroupMember
 	)
-	err := m.store.RunInTxn(ctx, func(txn kv.Txn) error {
+	err := m.runKeyspaceGroupTxn(ctx, conditions, func(txn kv.Txn) error {
 		var err error
 		kg, err = m.store.LoadKeyspaceGroup(txn, id)
 		if err != nil {
@@ -1580,13 +2048,15 @@ func (m *GroupManager) MergeKeyspaceGroups(mergeTargetID uint32, mergeList []uin
 	if (mergeListNum+1)*2 > etcdutil.MaxEtcdTxnOps {
 		return errs.ErrExceedMaxEtcdTxnOps
 	}
-	if slice.Contains(mergeList, constant.DefaultKeyspaceGroupID) {
+	if slices.Contains(mergeList, constant.DefaultKeyspaceGroupID) {
 		return errs.ErrModifyDefaultKeyspaceGroup
 	}
 	var (
 		groups        = make(map[uint32]*endpoint.KeyspaceGroup, mergeListNum+1)
 		mergeTargetKg *endpoint.KeyspaceGroup
 	)
+	m.membershipMutationLock.Lock()
+	defer m.membershipMutationLock.Unlock()
 	m.Lock()
 	defer m.Unlock()
 	if err := m.store.RunInTxn(m.ctx, func(txn kv.Txn) (err error) {
@@ -1625,9 +2095,7 @@ func (m *GroupManager) MergeKeyspaceGroups(mergeTargetID uint32, mergeList []uin
 		for keyspace := range keyspaces {
 			mergedKeyspaces = append(mergedKeyspaces, keyspace)
 		}
-		sort.Slice(mergedKeyspaces, func(i, j int) bool {
-			return mergedKeyspaces[i] < mergedKeyspaces[j]
-		})
+		slices.Sort(mergedKeyspaces)
 		mergeTargetKg.Keyspaces = mergedKeyspaces
 		// Update the merge state of the target keyspace group.
 		mergeTargetKg.MergeState = &endpoint.MergeState{
@@ -1842,9 +2310,9 @@ func (m *GroupManager) GetKeyspaceGroupPrimaryByID(id uint32) (string, error) {
 }
 
 func parsePrimaryName(name string) string {
-	idx := strings.LastIndex(name, "-")
-	if idx != -1 {
-		return name[:idx]
+	before, _, ok := strings.CutLast(name, "-")
+	if ok {
+		return before
 	}
 	return name
 }

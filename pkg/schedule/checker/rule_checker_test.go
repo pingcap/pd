@@ -20,8 +20,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/pingcap/failpoint"
@@ -122,16 +124,12 @@ func (suite *ruleCheckerTestSuite) TestAddRulePeerWithIsolationLevel() {
 	re.Equal(uint64(4), op.Step(0).(operator.AddLearner).ToStore)
 }
 
-func (suite *ruleCheckerTestSuite) TestReplaceDownPeerWithIsolationLevel() {
+func (suite *ruleCheckerTestSuite) TestAddRulePeerWithIsolationLevelCaseInsensitive() {
 	re := suite.Require()
-	suite.cluster.SetMaxStoreDownTime(100 * time.Millisecond)
-	suite.cluster.AddLabelsStore(1, 1, map[string]string{"zone": "z1", "host": "h1"})
-	suite.cluster.AddLabelsStore(2, 1, map[string]string{"zone": "z1", "host": "h2"})
-	suite.cluster.AddLabelsStore(3, 1, map[string]string{"zone": "z2", "host": "h3"})
-	suite.cluster.AddLabelsStore(4, 1, map[string]string{"zone": "z2", "host": "h4"})
-	suite.cluster.AddLabelsStore(5, 1, map[string]string{"zone": "z3", "host": "h5"})
-	suite.cluster.AddLabelsStore(6, 1, map[string]string{"zone": "z3", "host": "h6"})
-	suite.cluster.AddLeaderRegionWithRange(1, "", "", 1, 3, 5)
+	suite.cluster.AddLabelsStore(1, 1, map[string]string{"zone": "Z1", "host": "h1"})
+	suite.cluster.AddLabelsStore(2, 1, map[string]string{"zone": "z2", "host": "h2"})
+	suite.cluster.AddLabelsStore(3, 1, map[string]string{"zone": "z1", "host": "h3"})
+	suite.cluster.AddLeaderRegionWithRange(1, "", "", 1, 2)
 	err := suite.ruleManager.SetRule(&placement.Rule{
 		GroupID:        placement.DefaultGroupID,
 		ID:             "test",
@@ -143,21 +141,59 @@ func (suite *ruleCheckerTestSuite) TestReplaceDownPeerWithIsolationLevel() {
 		IsolationLevel: "zone",
 	})
 	re.NoError(err)
-	err = suite.ruleManager.DeleteRule(placement.DefaultGroupID, placement.DefaultRuleID)
-	re.NoError(err)
+	// Store 3 is in the same zone as store 1, so no store satisfies zone isolation.
 	op := suite.rc.Check(suite.cluster.GetRegion(1))
 	re.Nil(op)
-	region := suite.cluster.GetRegion(1)
-	downPeer := []*pdpb.PeerStats{
-		{Peer: region.GetStorePeer(5), DownSeconds: 6000},
-	}
-	region = region.Clone(core.WithDownPeers(downPeer))
-	suite.cluster.PutRegion(region)
-	suite.cluster.SetStoreDown(5)
-	suite.cluster.SetStoreDown(6)
-	time.Sleep(200 * time.Millisecond)
+	suite.cluster.AddLabelsStore(4, 1, map[string]string{"zone": "z3", "host": "h4"})
 	op = suite.rc.Check(suite.cluster.GetRegion(1))
-	re.Nil(op)
+	re.NotNil(op)
+	re.Equal("add-rule-peer", op.Desc())
+	re.Equal(uint64(4), op.Step(0).(operator.AddLearner).ToStore)
+}
+
+func TestReplaceDownPeerWithIsolationLevel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		suite := new(ruleCheckerTestSuite)
+		suite.SetT(t)
+		suite.SetupTest()
+		defer suite.TearDownTest()
+
+		re := suite.Require()
+		suite.cluster.SetMaxStoreDownTime(100 * time.Millisecond)
+		suite.cluster.AddLabelsStore(1, 1, map[string]string{"zone": "z1", "host": "h1"})
+		suite.cluster.AddLabelsStore(2, 1, map[string]string{"zone": "z1", "host": "h2"})
+		suite.cluster.AddLabelsStore(3, 1, map[string]string{"zone": "z2", "host": "h3"})
+		suite.cluster.AddLabelsStore(4, 1, map[string]string{"zone": "z2", "host": "h4"})
+		suite.cluster.AddLabelsStore(5, 1, map[string]string{"zone": "z3", "host": "h5"})
+		suite.cluster.AddLabelsStore(6, 1, map[string]string{"zone": "z3", "host": "h6"})
+		suite.cluster.AddLeaderRegionWithRange(1, "", "", 1, 3, 5)
+		err := suite.ruleManager.SetRule(&placement.Rule{
+			GroupID:        placement.DefaultGroupID,
+			ID:             "test",
+			Index:          100,
+			Override:       true,
+			Role:           placement.Voter,
+			Count:          3,
+			LocationLabels: []string{"zone", "host"},
+			IsolationLevel: "zone",
+		})
+		re.NoError(err)
+		err = suite.ruleManager.DeleteRule(placement.DefaultGroupID, placement.DefaultRuleID)
+		re.NoError(err)
+		op := suite.rc.Check(suite.cluster.GetRegion(1))
+		re.Nil(op)
+		region := suite.cluster.GetRegion(1)
+		downPeer := []*pdpb.PeerStats{
+			{Peer: region.GetStorePeer(5), DownSeconds: 6000},
+		}
+		region = region.Clone(core.WithDownPeers(downPeer))
+		suite.cluster.PutRegion(region)
+		suite.cluster.SetStoreDown(5)
+		suite.cluster.SetStoreDown(6)
+		synctest.Sleep(200 * time.Millisecond)
+		op = suite.rc.Check(suite.cluster.GetRegion(1))
+		re.Nil(op)
+	})
 }
 
 func (suite *ruleCheckerTestSuite) TestFixPeer() {
@@ -216,6 +252,71 @@ func (suite *ruleCheckerTestSuite) TestFixOrphanPeers() {
 	re.NotNil(op)
 	re.Equal("remove-orphan-peer", op.Desc())
 	re.Equal(uint64(4), op.Step(0).(operator.RemovePeer).FromStore)
+}
+
+func (suite *ruleCheckerTestSuite) TestFixManyMisplacedLearners() {
+	re := suite.Require()
+	const peerCount = 36
+	var learners []uint64
+	for id := uint64(1); id <= peerCount; id++ {
+		labels := map[string]string{
+			"zone": fmt.Sprintf("z%d", (id-1)%3),
+			"host": strconv.FormatUint(id, 10),
+		}
+		if id >= 4 && id <= 6 {
+			labels["engine"] = "tiflash"
+		}
+		suite.cluster.AddLabelsStore(id, 1, labels)
+		if id > 3 {
+			learners = append(learners, id)
+		}
+	}
+	re.NoError(suite.ruleManager.SetRule(&placement.Rule{
+		GroupID:        placement.DefaultGroupID,
+		ID:             placement.DefaultRuleID,
+		Role:           placement.Voter,
+		Count:          3,
+		LocationLabels: []string{"zone", "host"},
+	}))
+	re.NoError(suite.ruleManager.SetRule(&placement.Rule{
+		GroupID: "tiflash",
+		ID:      "learner",
+		Role:    placement.Learner,
+		Count:   3,
+		LabelConstraints: []placement.LabelConstraint{
+			{Key: "engine", Op: placement.In, Values: []string{"tiflash"}},
+		},
+		LocationLabels: []string{"zone", "host"},
+	}))
+	// Model the redundant TiKV learners left by #6662. Distinct hosts keep the
+	// candidates from being pruned as equivalent during placement fitting.
+	region := suite.cluster.AddRegionWithLearner(1, 1, []uint64{2, 3}, learners)
+	re.Len(region.GetPeers(), peerCount)
+	retainedPeers := make([]*metapb.Peer, 0, 6)
+	for id := uint64(1); id <= 6; id++ {
+		retainedPeers = append(retainedPeers, region.GetStorePeer(id))
+	}
+	leader := region.GetLeader()
+	for remaining := peerCount; remaining > len(retainedPeers); remaining-- {
+		op := suite.rc.Check(region)
+		re.NotNil(op)
+		re.Equal("remove-orphan-peer", op.Desc())
+		re.Equal(1, op.Len())
+		var remove operator.RemovePeer
+		re.IsType(remove, op.Step(0))
+		remove = op.Step(0).(operator.RemovePeer)
+		re.Greater(remove.FromStore, uint64(6))
+		re.NotNil(region.GetStorePeer(remove.FromStore))
+		region = region.Clone(core.WithRemoveStorePeer(remove.FromStore), core.WithIncConfVer())
+		suite.cluster.PutRegion(region)
+		re.Len(region.GetPeers(), remaining-1)
+		for _, peer := range retainedPeers {
+			re.Equal(peer, region.GetStorePeer(peer.GetStoreId()))
+		}
+		re.Equal(leader, region.GetLeader())
+	}
+	re.ElementsMatch(retainedPeers, region.GetPeers())
+	re.Nil(suite.rc.Check(region))
 }
 
 func (suite *ruleCheckerTestSuite) TestFixToManyOrphanPeers() {
@@ -751,12 +852,15 @@ func (suite *ruleCheckerTestSuite) TestBetterReplacement2() {
 	suite.cluster.AddLabelsStore(4, 1, map[string]string{"zone": "z2", "host": "host1"})
 	suite.cluster.AddLeaderRegionWithRange(1, "", "", 1, 2, 3)
 	err := suite.ruleManager.SetRule(&placement.Rule{
-		GroupID:        placement.DefaultGroupID,
-		ID:             "test",
-		Index:          100,
-		Override:       true,
-		Role:           placement.Voter,
-		Count:          3,
+		GroupID:  placement.DefaultGroupID,
+		ID:       "test",
+		Index:    100,
+		Override: true,
+		Role:     placement.Voter,
+		Count:    3,
+		LabelConstraints: []placement.LabelConstraint{
+			{Key: core.EngineKey, Op: placement.NotIn, Values: []string{core.EngineTiFlash}},
+		},
 		LocationLabels: []string{"zone", "host"},
 	})
 	re.NoError(err)
@@ -764,6 +868,15 @@ func (suite *ruleCheckerTestSuite) TestBetterReplacement2() {
 	re.NotNil(op)
 	re.Equal("move-to-better-location", op.Desc())
 	re.Equal(uint64(4), op.Step(0).(operator.AddLearner).ToStore)
+
+	// The higher region score makes the explicitly labeled TiKV store the source.
+	suite.cluster.AddLabelsStore(2, 2, map[string]string{"zone": "z1", "host": "host2", core.EngineKey: core.EngineTiKV})
+	op = suite.rc.Check(suite.cluster.GetRegion(1))
+	re.NotNil(op)
+	re.Equal("move-to-better-location", op.Desc())
+	re.Equal(uint64(4), op.Step(0).(operator.AddLearner).ToStore)
+	re.Equal(uint64(2), op.Step(2).(operator.RemovePeer).FromStore)
+
 	suite.cluster.AddLeaderRegionWithRange(1, "", "", 1, 3, 4)
 	op = suite.rc.Check(suite.cluster.GetRegion(1))
 	re.Nil(op)
@@ -1825,6 +1938,53 @@ func (suite *ruleCheckerTestSuite) TestPreferAddTiFlashLearnerOverOfflinePeer() 
 	re.Equal("replace-rule-offline-peer", op.Desc())
 }
 
+func (suite *ruleCheckerTestSuite) TestPreferAvailableTiFlashLearnerRuleOverOfflinePeer() {
+	re := suite.Require()
+	suite.cluster.AddLabelsStore(1, 1, map[string]string{"host": "host1"})
+	suite.cluster.AddLabelsStore(2, 1, map[string]string{"host": "host2"})
+	suite.cluster.AddLabelsStore(3, 1, map[string]string{"host": "host3"})
+	suite.cluster.AddLabelsStore(4, 1, map[string]string{"host": "host4", core.EngineKey: core.EngineTiFlash, "zone": "z1"})
+	suite.cluster.AddLabelsStore(5, 1, map[string]string{"host": "host5", core.EngineKey: core.EngineTiFlash, "zone": "z2"})
+	suite.cluster.AddLabelsStore(6, 1, map[string]string{"host": "host6"})
+	suite.cluster.AddLeaderRegion(1, 1, 2, 3)
+	err := suite.ruleManager.SetRule(&placement.Rule{
+		GroupID: placement.DefaultGroupID,
+		ID:      placement.DefaultRuleID,
+		Role:    placement.Voter,
+		Count:   3,
+	})
+	re.NoError(err)
+	err = suite.ruleManager.DeleteRule(placement.DefaultGroupID, "witness")
+	re.NoError(err)
+	for _, rule := range []struct {
+		group string
+		zone  string
+	}{
+		{group: "tiflash-a", zone: "z1"},
+		{group: "tiflash-b", zone: "z2"},
+	} {
+		err = suite.ruleManager.SetRule(&placement.Rule{
+			GroupID: rule.group,
+			ID:      "learner",
+			Role:    placement.Learner,
+			Count:   1,
+			LabelConstraints: []placement.LabelConstraint{
+				{Key: core.EngineKey, Op: placement.In, Values: []string{core.EngineTiFlash}},
+				{Key: "zone", Op: placement.In, Values: []string{rule.zone}},
+			},
+		})
+		re.NoError(err)
+	}
+
+	suite.cluster.SetStoreOffline(2)
+	suite.cluster.SetStoreOffline(4)
+	op := suite.rc.Check(suite.cluster.GetRegion(1))
+	re.NotNil(op)
+	re.Equal("add-rule-peer", op.Desc())
+	addLearner := op.Step(0).(operator.AddLearner)
+	re.Equal(uint64(5), addLearner.ToStore)
+}
+
 func (suite *ruleCheckerTestSuite) TestDoNotPreferTiFlashSwapFitOverOfflinePeer() {
 	re := suite.Require()
 	suite.cluster.AddLabelsStore(1, 1, map[string]string{"host": "host1"})
@@ -2028,6 +2188,37 @@ func (suite *ruleCheckerTestSuite) TestFixOfflinePeerWithAvailableWitness() {
 	op := suite.rc.Check(r)
 	re.NotNil(op)
 	re.Equal("replace-rule-offline-peer", op.Desc())
+}
+
+func TestRuleCacheIgnoresDeletedPatrolRegions(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cache-enabled-%t", enabled), func(t *testing.T) {
+			re := require.New(t)
+			s := new(ruleCheckerTestSuite)
+			s.SetT(t)
+			s.SetupTest()
+			defer s.TearDownTest()
+			s.cluster.SetPlacementRulesCacheEnabled(enabled)
+			for id := uint64(1); id <= 3; id++ {
+				s.cluster.AddLeaderStore(id, 1)
+			}
+			const id = uint64(1)
+			s.cluster.AddLeaderRegionWithRange(id, "", "", 1, 2, 3)
+			region := s.cluster.GetRegion(id).Clone(core.WithIncConfVer(), core.WithIncVersion())
+			s.cluster.PutRegion(region)
+			re.Nil(s.rc.Check(region))
+			re.Equal(enabled, s.ruleManager.CheckIsCachedDirectly(id))
+
+			// A merge removes the region and its cache while a patrol worker
+			// still holds the snapshot dispatched before the merge.
+			s.cluster.RemoveRegion(region)
+			s.ruleManager.InvalidCache(id)
+			re.Nil(s.cluster.GetRegion(id))
+			re.Nil(s.rc.Check(region))
+			re.False(s.ruleManager.CheckIsCachedDirectly(id), "old patrol snapshots must not reinsert deleted regions")
+			re.Zero(s.cluster.GetTotalRegionCount())
+		})
+	}
 }
 
 func (suite *ruleCheckerTestSuite) TestRuleCache() {
@@ -2428,7 +2619,7 @@ func makeStores() placement.StoreSet {
 func makeRegion(def string) (*core.RegionInfo, error) {
 	var regionMeta metapb.Region
 	var leader *metapb.Peer
-	for _, peerDef := range strings.Split(def, ",") {
+	for peerDef := range strings.SplitSeq(def, ",") {
 		role, idStr := placement.Follower, peerDef
 		if strings.Contains(peerDef, "_") {
 			splits := strings.Split(peerDef, "_")
@@ -2462,7 +2653,7 @@ func makeRule(def string) (*placement.Rule, error) {
 	}
 	rule.Role = placement.PeerRoleType(splits[1])
 	// only support k=v type constraint
-	for _, c := range strings.Split(splits[2], ",") {
+	for c := range strings.SplitSeq(splits[2], ",") {
 		if c == "" {
 			break
 		}
@@ -2676,4 +2867,24 @@ func (suite *ruleCheckerTestSuite) TestFixBetterLocationEngineConstraint() {
 	region2 := suite.cluster.GetRegion(2)
 	op = suite.rc.Check(region2)
 	re.Empty(op)
+}
+
+func TestRecorderRefreshLooksUpStoreIDNotCount(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	cluster := mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())
+	// Store 5 exists and is live -- it's the counter *value* below, not a
+	// store ID. Store 999, the counter's real key, is never registered.
+	cluster.AddRegionStore(5, 0)
+
+	rec := newRecord()
+	rec.offlineLeaderCounter[999] = 5
+	rec.lastUpdateTime = time.Now().Add(-offlineCounterTTL - time.Minute)
+
+	// If refresh's loop bound its range variable to the map value instead of
+	// the key, it would look up store 5 (found, live) instead of store 999
+	// (not found) and wrongly conclude nothing needs cleaning.
+	rec.refresh(cluster)
+
+	re.Empty(rec.offlineLeaderCounter)
 }

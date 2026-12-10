@@ -70,7 +70,7 @@ type Server struct {
 	*server.BaseServer
 	diagnosticspb.DiagnosticsServer
 	// Server state. 0 is not running, 1 is running.
-	isRunning int64
+	isRunning atomic.Int64
 
 	serverLoopCtx    context.Context
 	serverLoopCancel func()
@@ -299,7 +299,7 @@ func (s *Server) campaignLeader(expectedPrimary string) bool {
 
 // Close closes the server.
 func (s *Server) Close() {
-	if !atomic.CompareAndSwapInt64(&s.isRunning, 1, 0) {
+	if !s.isRunning.CompareAndSwap(1, 0) {
 		// server is already closed
 		return
 	}
@@ -330,6 +330,17 @@ func (s *Server) Close() {
 	}
 
 	log.Info("resource manager server is closed")
+}
+
+// RedactedConfig returns a shallow copy of cfg with Volcengine TOS metering
+// credentials masked for logging and external inspection.
+func RedactedConfig(cfg *Config) *Config {
+	if cfg == nil {
+		return nil
+	}
+	cloned := *cfg
+	cloned.Metering = metering.RedactedConfig(cloned.Metering)
+	return &cloned
 }
 
 // GetConfig returns the config.
@@ -371,7 +382,7 @@ func (s *Server) IsServing() bool {
 
 // IsClosed checks if the server loop is closed
 func (s *Server) IsClosed() bool {
-	return s != nil && atomic.LoadInt64(&s.isRunning) == 0
+	return s != nil && s.isRunning.Load() == 0
 }
 
 // AddServiceReadyCallback adds callbacks when the server becomes the leader, if there is embedded etcd, or the primary otherwise.
@@ -467,7 +478,7 @@ func (s *Server) startServer() (err error) {
 	// We should make sure the calling sequence is right.
 	s.startServerLoop()
 
-	atomic.StoreInt64(&s.isRunning, 1)
+	s.isRunning.Store(1)
 	return nil
 }
 
@@ -516,7 +527,7 @@ func CreateServerWrapper(cmd *cobra.Command, args []string) {
 	// Flushing any buffered log entries
 	log.Sync()
 	versioninfo.Log(serviceName)
-	log.Info("resource manager config", zap.Reflect("config", cfg))
+	log.Info("resource manager config", zap.Reflect("config", RedactedConfig(cfg)))
 
 	grpcprometheus.EnableHandlingTimeHistogram()
 	ctx, cancel := context.WithCancel(context.Background())

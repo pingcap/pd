@@ -16,6 +16,7 @@ package tso
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
 	"io"
 	"math"
@@ -26,6 +27,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -223,11 +226,13 @@ type tsoStream struct {
 	// For syncing between sender and receiver to guarantee all requests are finished when closing.
 	state          atomic.Int32
 	stoppedWithErr atomic.Pointer[error]
+	// evicted is set before the connection manager cancels the stream for evicting it, so
+	// that its pending requests fail with a retryable error instead of context.Canceled.
+	evicted atomic.Bool
 
 	estimatedLatencyMicros atomic.Uint64
 
 	ongoingRequestCountGauge prometheus.Gauge
-	ongoingRequests          atomic.Int32
 }
 
 const (
@@ -307,6 +312,7 @@ func (s *tsoStream) processRequests(
 		reqKeyspaceGroupID: keyspaceGroupID,
 		callback:           callback,
 	}:
+		s.ongoingRequestCountGauge.Inc()
 	default:
 		s.state.Store(prevState)
 		return errors.New("unexpected channel full")
@@ -325,7 +331,6 @@ func (s *tsoStream) processRequests(
 		return nil
 	}
 	metrics.TSOBatchSendLatency.Observe(time.Since(batchStartTime).Seconds())
-	s.ongoingRequestCountGauge.Set(float64(s.ongoingRequests.Add(1)))
 	return nil
 }
 
@@ -374,9 +379,10 @@ func (s *tsoStream) recvLoop(ctx context.Context) {
 			req.callback(tsoRequestResult{}, req.reqKeyspaceGroupID, errors.WithStack(finishWithErr))
 		}
 
-		s.wg.Done()
-		s.ongoingRequests.Store(0)
 		s.ongoingRequestCountGauge.Set(0)
+		metrics.OngoingRequestCountGauge.DeleteLabelValues(s.streamID)
+		metrics.EstimateTSOLatencyGauge.DeleteLabelValues(s.streamID)
+		s.wg.Done()
 	}()
 
 	// For calculating the estimated RPC latency.
@@ -404,7 +410,7 @@ recvLoop:
 	for {
 		select {
 		case <-ctx.Done():
-			finishWithErr = context.Canceled
+			finishWithErr = s.canceledErr()
 			break recvLoop
 		default:
 		}
@@ -430,7 +436,9 @@ recvLoop:
 			if hasReq {
 				metrics.RequestFailedDurationTSO.Observe(latencySeconds)
 			}
-			if err == io.EOF {
+			// `evicted` is set before the stream is canceled, but the transport may report the cancellation
+			// before `ctx` is canceled, so a cancellation error of an evicted stream also counts as closed.
+			if err == io.EOF || (s.evicted.Load() && (ctx.Err() != nil || isCanceledErr(err))) {
 				finishWithErr = errors.WithStack(errs.ErrClientTSOStreamClosed)
 			} else {
 				finishWithErr = errors.WithStack(err)
@@ -450,13 +458,30 @@ recvLoop:
 			break recvLoop
 		}
 
+		s.ongoingRequestCountGauge.Dec()
 		currentReq.callback(res, currentReq.reqKeyspaceGroupID, nil)
 		// After finishing the requests, unset these variables which will be checked in the defer block.
 		currentReq = batchedRequests{}
 		hasReq = false
-
-		s.ongoingRequestCountGauge.Set(float64(s.ongoingRequests.Add(-1)))
 	}
+}
+
+func isCanceledErr(err error) bool {
+	return goerrors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled
+}
+
+// markEvicted marks the stream as evicted by the connection manager. Call it before canceling the stream.
+func (s *tsoStream) markEvicted() {
+	s.evicted.Store(true)
+}
+
+// canceledErr returns the error to finish the pending requests with after the stream is canceled.
+// An evicted stream fails them with ErrClientTSOStreamClosed, which callers retry as a leader change.
+func (s *tsoStream) canceledErr() error {
+	if s.evicted.Load() {
+		return errors.WithStack(errs.ErrClientTSOStreamClosed)
+	}
+	return context.Canceled
 }
 
 // EstimatedRPCLatency returns an estimation of the duration of each TSO RPC. If the stream has never handled any RPC,
@@ -473,11 +498,7 @@ func (s *tsoStream) EstimatedRPCLatency() time.Duration {
 			panic("invalid failpoint value for `tsoStreamSimulateEstimatedRPCLatency`: expected string")
 		}
 	})
-	latencyUs := s.estimatedLatencyMicros.Load()
-	// Limit it at least 100us
-	if latencyUs < 100 {
-		latencyUs = 100
-	}
+	latencyUs := max(s.estimatedLatencyMicros.Load(), 100)
 	return time.Microsecond * time.Duration(latencyUs)
 }
 

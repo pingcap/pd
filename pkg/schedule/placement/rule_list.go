@@ -54,6 +54,9 @@ type rangeRules struct {
 	rules []*Rule
 	// applyRules indicates the selected rules(filtered by prepareRulesForApply) from the given rules
 	applyRules []*Rule
+	// Counts are immutable after publication, even when rule metadata changes.
+	replicaCount int
+	voterCount   int
 }
 
 type ruleList struct {
@@ -110,11 +113,18 @@ func buildRuleList(rules ruleContainer) (ruleList, error) {
 				strings.ToUpper(hex.EncodeToString(end))))
 		}
 
-		rl.ranges = append(rl.ranges, rangeRules{
+		rr := rangeRules{
 			startKey:   start,
 			rules:      rules,
 			applyRules: applyRules,
-		})
+		}
+		for _, rule := range applyRules {
+			rr.replicaCount += rule.Count
+			if rule.Role != Learner {
+				rr.voterCount += rule.Count
+			}
+		}
+		rl.ranges = append(rl.ranges, rr)
 	}
 	return rl, nil
 }

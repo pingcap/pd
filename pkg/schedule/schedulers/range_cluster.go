@@ -112,6 +112,11 @@ func (r *rangeCluster) RandLeaderRegions(storeID uint64, ranges []keyutil.KeyRan
 	return r.subCluster.RandLeaderRegions(storeID, ranges)
 }
 
+// RandLearnerRegions returns regions with a learner on the store within the range.
+func (r *rangeCluster) RandLearnerRegions(storeID uint64, ranges []keyutil.KeyRange) []*core.RegionInfo {
+	return r.subCluster.RandLearnerRegions(storeID, ranges)
+}
+
 // GetAverageRegionSize returns the average region approximate size.
 func (r *rangeCluster) GetAverageRegionSize() int64 {
 	return r.subCluster.GetAverageRegionSize()

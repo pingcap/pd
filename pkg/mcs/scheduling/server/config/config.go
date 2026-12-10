@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -136,7 +137,7 @@ func (c *Config) adjust(meta *toml.MetaData) error {
 	configutil.AdjustString(&c.AdvertiseListenAddr, c.ListenAddr)
 
 	c.adjustLog(configMetaData.Child("log"))
-	if err := c.Security.Encryption.Adjust(); err != nil {
+	if err := c.Security.Adjust(configMetaData.Child("security")); err != nil {
 		return err
 	}
 
@@ -199,6 +200,8 @@ type PersistConfig struct {
 	schedule       atomic.Value
 	replication    atomic.Value
 	storeConfig    atomic.Value
+	// pdRawKeyType is the legacy metadata fallback, independent of merge policy.
+	pdRawKeyType atomic.Bool
 	// schedulersUpdatingNotifier is used to notify that the schedulers have been updated.
 	// Store as `chan struct{}`.
 	schedulersUpdatingNotifier atomic.Value
@@ -294,7 +297,10 @@ func (o *PersistConfig) SetSchedulers(schedulers sc.SchedulerConfigs) {
 	defer o.scheduleMu.Unlock()
 
 	next := o.GetScheduleConfig().Clone()
-	next.Schedulers = append(sc.SchedulerConfigs(nil), schedulers...)
+	next.Schedulers = slices.Clone(schedulers)
+	if len(next.Schedulers) == 0 {
+		next.Schedulers = nil
+	}
 	o.installScheduleConfig(next)
 }
 
@@ -392,6 +398,14 @@ func (o *PersistConfig) IsUseJointConsensus() bool {
 // GetKeyType returns the key type.
 func (*PersistConfig) GetKeyType() constant.KeyType {
 	return constant.StringToKeyType("table")
+}
+
+// GetKeyspaceFallbackKeyType returns the watched PD key type for legacy keyspaces.
+func (o *PersistConfig) GetKeyspaceFallbackKeyType() constant.KeyType {
+	if o.pdRawKeyType.Load() {
+		return constant.Raw
+	}
+	return constant.Txn
 }
 
 // IsCrossTableMergeEnabled returns if the cross table merge is enabled.
@@ -546,6 +560,21 @@ func (o *PersistConfig) GetStoreLimit(storeID uint64) (returnSC sc.StoreLimitCon
 // GetStoreLimitByType returns the limit of a store with a given type.
 func (o *PersistConfig) GetStoreLimitByType(storeID uint64, typ storelimit.Type) (returned float64) {
 	limit := o.GetStoreLimit(storeID)
+	return storeLimitByType(limit, typ)
+}
+
+// PeekStoreLimitByType reads a store limit from the latest schedule snapshot,
+// falling back to its defaults without creating a store entry.
+func (o *PersistConfig) PeekStoreLimitByType(storeID uint64, typ storelimit.Type) float64 {
+	cfg := o.GetScheduleConfig()
+	limit, ok := cfg.StoreLimit[storeID]
+	if !ok {
+		limit = cfg.GetDefaultStoreLimit()
+	}
+	return storeLimitByType(limit, typ)
+}
+
+func storeLimitByType(limit sc.StoreLimitConfig, typ storelimit.Type) float64 {
 	switch typ {
 	case storelimit.AddPeer:
 		return limit.AddPeer
@@ -721,6 +750,11 @@ func (o *PersistConfig) IsRaftKV2() bool {
 	return o.GetStoreConfig().IsRaftKV2()
 }
 
+// GetUnifiedReadPoolMaxThreadCount returns TiKV unified read pool max thread count.
+func (o *PersistConfig) GetUnifiedReadPoolMaxThreadCount() uint64 {
+	return o.GetStoreConfig().GetUnifiedReadPoolMaxThreadCount()
+}
+
 // TODO: implement the following methods
 
 // AddSchedulerCfg adds the scheduler configurations.
@@ -731,7 +765,9 @@ func (*PersistConfig) AddSchedulerCfg(types.CheckerSchedulerType, []string) {}
 // This method is a no-op since we only use configurations derived from one-way synchronization from PD now.
 func (*PersistConfig) RemoveSchedulerCfg(types.CheckerSchedulerType) {}
 
-// CheckLabelProperty checks if the label property is satisfied.
+// CheckLabelProperty always returns false. The scheduling service does not
+// support label-property, which has been deprecated since v5.2. Use placement
+// rules or evict-leader-scheduler to keep leaders off a store.
 func (*PersistConfig) CheckLabelProperty(string, []*metapb.StoreLabel) bool {
 	return false
 }

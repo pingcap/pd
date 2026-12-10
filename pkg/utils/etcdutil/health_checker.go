@@ -25,6 +25,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/errs"
@@ -85,10 +86,14 @@ func initHealthChecker(
 	}
 	// A health checker has the same lifetime with the given etcd client.
 	ctx := client.Ctx()
+	syncerDone := make(chan struct{})
 	// Sync etcd endpoints and check the last health time of each endpoint periodically.
-	go healthChecker.syncer(ctx)
+	go func() {
+		defer close(syncerDone)
+		healthChecker.syncer(ctx)
+	}()
 	// Inspect the health of each endpoint by reading the health key periodically.
-	go healthChecker.inspector(ctx)
+	go healthChecker.inspector(ctx, syncerDone)
 }
 
 func (checker *healthChecker) syncer(ctx context.Context) {
@@ -108,7 +113,7 @@ func (checker *healthChecker) syncer(ctx context.Context) {
 	}
 }
 
-func (checker *healthChecker) inspector(ctx context.Context) {
+func (checker *healthChecker) inspector(ctx context.Context, syncerDone <-chan struct{}) {
 	defer logutil.LogPanic()
 	ticker := time.NewTicker(checker.tickerInterval)
 	defer ticker.Stop()
@@ -118,6 +123,9 @@ func (checker *healthChecker) inspector(ctx context.Context) {
 		case <-ctx.Done():
 			log.Info("etcd client is closed, exit the health inspector goroutine",
 				zap.String("source", checker.source))
+			// The syncer may still be creating a healthy client after the context is
+			// canceled. Wait for it to stop so every client it created is closed.
+			<-syncerDone
 			checker.close()
 			return
 		case <-ticker.C:
@@ -173,19 +181,27 @@ type healthProbe struct {
 
 // See https://github.com/etcd-io/etcd/blob/85b640cee793e25f3837c47200089d14a8392dc7/etcdctl/ctlv3/command/ep_command.go#L105-L145
 func (checker *healthChecker) patrol(ctx context.Context) (lastEps, pickedEps []string, changed bool) {
-	var (
-		count   = checker.clientCount()
-		probeCh = make(chan healthProbe, count)
-		wg      sync.WaitGroup
-	)
+	type entry struct {
+		ep         string
+		healthyCli *healthyClient
+	}
+	var entries []entry
 	checker.healthyClients.Range(func(key, value any) bool {
-		wg.Add(1)
-		go func(key, value any) {
-			defer wg.Done()
+		entries = append(entries, entry{ep: key.(string), healthyCli: value.(*healthyClient)})
+		return true
+	})
+
+	// We wait for every probe before draining the channel, so size it from the
+	// same snapshot used to launch probes.
+	probeCh := make(chan healthProbe, len(entries))
+	failpoint.InjectCall("patrolBeforeLaunchProbes")
+	var wg sync.WaitGroup
+	for _, entry := range entries {
+		wg.Go(func() {
 			defer logutil.LogPanic()
 			var (
-				ep          = key.(string)
-				healthyCli  = value.(*healthyClient)
+				ep          = entry.ep
+				healthyCli  = entry.healthyCli
 				client      = healthyCli.Client
 				healthState = healthyCli.healthState
 				latency     = healthyCli.latency
@@ -208,9 +224,8 @@ func (checker *healthChecker) patrol(ctx context.Context) (lastEps, pickedEps []
 			checker.storeClient(ep, client, start)
 			// Send the healthy probe result to the channel.
 			probeCh <- healthProbe{ep, took}
-		}(key, value)
-		return true
-	})
+		})
+	}
 	wg.Wait()
 	close(probeCh)
 	lastEps = checker.client.Endpoints()
@@ -399,15 +414,6 @@ func (checker *healthChecker) update() {
 		}
 		return true
 	})
-}
-
-func (checker *healthChecker) clientCount() int {
-	count := 0
-	checker.healthyClients.Range(func(_, _ any) bool {
-		count++
-		return true
-	})
-	return count
 }
 
 func (checker *healthChecker) loadClient(ep string) *healthyClient {

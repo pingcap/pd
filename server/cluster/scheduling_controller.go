@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/log"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/schedule"
 	"github.com/tikv/pd/pkg/schedule/checker"
 	sc "github.com/tikv/pd/pkg/schedule/config"
@@ -36,13 +37,19 @@ import (
 	"github.com/tikv/pd/pkg/schedule/scatter"
 	"github.com/tikv/pd/pkg/schedule/schedulers"
 	"github.com/tikv/pd/pkg/schedule/splitter"
-	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/statistics"
 	"github.com/tikv/pd/pkg/statistics/buckets"
 	"github.com/tikv/pd/pkg/statistics/utils"
 	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/syncutil"
+	"github.com/tikv/pd/server/config"
 )
+
+// embeddedBoundaryWatcher keeps the watcher and its configuration reference from the same run.
+type embeddedBoundaryWatcher struct {
+	watcher *keyspace.BoundaryWatcher
+	options *config.PersistOptions
+}
 
 // schedulingController is used to manage all schedulers and checkers.
 type schedulingController struct {
@@ -77,27 +84,38 @@ func newSchedulingController(parentCtx context.Context, basicCluster *core.Basic
 	}
 }
 
-func (sc *schedulingController) stopSchedulingJobs() bool {
+func (c *RaftCluster) stopSchedulingJobs() bool {
+	sc := c.schedulingController
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 	if !sc.running {
 		return false
 	}
+	watch := c.boundaryWatcher.Swap(nil)
 	sc.coordinator.Stop()
 	sc.cancel()
 	sc.wg.Wait()
+	if watch != nil {
+		watch.watcher.Close()
+	}
 	sc.running = false
 	log.Info("scheduling service is stopped")
 	return true
 }
 
-func (sc *schedulingController) startSchedulingJobs(cluster sche.ClusterInformer, hbstreams *hbstream.HeartbeatStreams) {
+func (c *RaftCluster) startSchedulingJobs(cluster sche.ClusterInformer, hbstreams *hbstream.HeartbeatStreams) {
+	sc := c.schedulingController
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 	if sc.running {
 		return
 	}
 	sc.initCoordinatorLocked(sc.parentCtx, cluster, hbstreams)
+	if c.etcdClient != nil {
+		watcher := keyspace.StartBoundaryWatcher(sc.ctx, c.etcdClient, "pd-keyspace-meta-watcher",
+			&keyspace.BoundaryCache{}, sc.coordinator.GetCheckerController().AddSuspectKeyRange, true /* retryInitialLoad */)
+		c.boundaryWatcher.Store(&embeddedBoundaryWatcher{watcher: watcher, options: c.opt})
+	}
 	sc.wg.Add(3)
 	go sc.runCoordinator()
 	go sc.runStatsBackgroundJobs()
@@ -114,6 +132,9 @@ func (sc *schedulingController) initCoordinator(ctx context.Context, cluster sch
 }
 
 func (sc *schedulingController) initCoordinatorLocked(ctx context.Context, cluster sche.ClusterInformer, hbstreams *hbstream.HeartbeatStreams) {
+	// Stop the coordinator that is replaced. It is not running: it was stopped,
+	// or kept for the APIs while the scheduling service was independent.
+	sc.cancel()
 	sc.ctx, sc.cancel = context.WithCancel(ctx)
 	sc.coordinator = schedule.NewCoordinator(sc.ctx, cluster, hbstreams)
 }
@@ -314,6 +335,11 @@ func (sc *schedulingController) GetStoresLoads() map[uint64]statistics.StoreKind
 	return sc.hotStat.GetStoresLoads()
 }
 
+// GetStoreReadCPURecentMax returns the recent max read CPU usage of a store.
+func (sc *schedulingController) GetStoreReadCPURecentMax(storeID uint64) float64 {
+	return sc.hotStat.GetStoreReadCPURecentMax(storeID)
+}
+
 // IsRegionHot checks if a region is in hot state.
 func (sc *schedulingController) IsRegionHot(region *core.RegionInfo) bool {
 	return sc.hotStat.IsRegionHot(region, sc.opt.GetHotRegionCacheHitsThreshold())
@@ -500,24 +526,13 @@ func (sc *schedulingController) AddSuspectKeyRange(start, end []byte) {
 	sc.coordinator.GetCheckerController().AddSuspectKeyRange(start, end)
 }
 
-func (sc *schedulingController) getEvictLeaderStores() (evictStores []uint64) {
+func (sc *schedulingController) getEvictLeaderStores() []uint64 {
 	sc.mu.RLock()
 	defer sc.mu.RUnlock()
 	if sc.coordinator == nil {
 		return nil
 	}
-	handler, ok := sc.coordinator.GetSchedulersController().GetSchedulerHandlers()[types.EvictLeaderScheduler.String()]
-	if !ok {
-		return
-	}
-	type evictLeaderHandler interface {
-		EvictStoreIDs() []uint64
-	}
-	h, ok := handler.(evictLeaderHandler)
-	if !ok {
-		return
-	}
-	return h.EvictStoreIDs()
+	return sc.coordinator.GetSchedulersController().GetEvictLeaderStoreIDs()
 }
 
 // IsPrepared return true if the prepare checker is ready.
@@ -528,6 +543,15 @@ func (sc *schedulingController) IsPrepared() bool {
 	sc.mu.RLock()
 	defer sc.mu.RUnlock()
 	return sc.coordinator.GetPrepareChecker().IsPrepared()
+}
+
+func (sc *schedulingController) areStoresPrepared() bool {
+	if sc == nil {
+		return false
+	}
+	sc.mu.RLock()
+	defer sc.mu.RUnlock()
+	return sc.coordinator != nil && sc.coordinator.GetPrepareChecker().AreStoresPrepared()
 }
 
 // SetPrepared set the prepare check to prepared. Only for test purpose.

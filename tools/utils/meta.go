@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -376,7 +377,7 @@ func ratioCount(total int, ratio float64) int {
 }
 
 func (rs *Regions) randomPickCount(indexes []int, count int) []int {
-	shuffled := append([]int(nil), indexes...)
+	shuffled := slices.Clone(indexes)
 	rs.rng.Shuffle(len(shuffled), func(i, j int) {
 		shuffled[i], shuffled[j] = shuffled[j], shuffled[i]
 	})
@@ -384,7 +385,7 @@ func (rs *Regions) randomPickCount(indexes []int, count int) []int {
 }
 
 func pickCount(indexes []int, count int) []int {
-	return append([]int(nil), indexes[:count]...)
+	return slices.Clone(indexes[:count])
 }
 
 func varyAround(rng *rand.Rand, base uint64) uint64 {

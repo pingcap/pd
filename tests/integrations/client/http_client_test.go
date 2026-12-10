@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/docker/go-units"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
@@ -34,9 +35,11 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	pdClient "github.com/tikv/pd/client"
 	pd "github.com/tikv/pd/client/http"
+	"github.com/tikv/pd/client/metrics"
 	"github.com/tikv/pd/client/pkg/retry"
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/keyspace"
@@ -46,6 +49,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/tsoutil"
 	"github.com/tikv/pd/pkg/versioninfo"
@@ -82,6 +86,8 @@ func TestHTTPClientTestSuiteWithServiceDiscovery(t *testing.T) {
 
 func (suite *httpClientTestSuite) SetupSuite() {
 	re := suite.Require()
+	// Initialize client metrics before background discovery can observe them.
+	metrics.InitAndRegisterMetrics(nil)
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/member/skipCampaignLeaderCheck", "return(true)"))
 	suite.ctx, suite.cancelFunc = context.WithCancel(context.Background())
 
@@ -1001,43 +1007,37 @@ func (suite *httpClientTestSuite) TestRedirectWithMetrics() {
 
 func (suite *httpClientTestSuite) TestUpdateKeyspaceGCManagementType() {
 	re := suite.Require()
-	client := suite.client
-	ctx, cancel := context.WithCancel(suite.ctx)
-	defer cancel()
-
-	// Use the correct bootstrap keyspace name based on build type
-	var keyspaceName string
+	ctx := suite.ctx
+	name := keyspace.GetBootstrapKeyspaceName()
+	mode, opposite := keyspace.UnifiedGC, keyspace.KeyspaceLevelGC
 	if kerneltype.IsNextGen() {
-		keyspaceName = constant.SystemKeyspaceName
-	} else {
-		keyspaceName = constant.DefaultKeyspaceName
+		mode, opposite = opposite, mode
 	}
-	expectGCManagementType := "test-type"
-
-	keyspaceSafePointVersionConfig := pd.KeyspaceGCManagementTypeConfig{
-		Config: pd.KeyspaceGCManagementType{
-			GCManagementType: expectGCManagementType,
-		},
-	}
-	err := client.UpdateKeyspaceGCManagementType(ctx, keyspaceName, &keyspaceSafePointVersionConfig)
+	// The typed helper and generic patch both accept idempotent mode updates.
+	err := suite.client.UpdateKeyspaceGCManagementType(ctx, name, &pd.KeyspaceGCManagementTypeConfig{Config: pd.KeyspaceGCManagementType{GCManagementType: mode}})
 	re.NoError(err)
-
-	keyspaceMetaRes, err := client.GetKeyspaceMetaByName(ctx, keyspaceName)
+	meta, err := suite.client.UpdateKeyspaceConfig(ctx, name, &pd.UpdateKeyspaceConfigParams{Config: map[string]*string{keyspace.GCManagementType: &mode}})
 	re.NoError(err)
-	val, ok := keyspaceMetaRes.Config[keyspace.GCManagementType]
-
-	// Check it can get expect key and value in keyspace meta config.
-	re.True(ok)
-	re.Equal(expectGCManagementType, val)
-
-	// Check it doesn't support update config to keyspace.KeyspaceLevelGC now.
-	keyspaceSafePointVersionConfig = pd.KeyspaceGCManagementTypeConfig{
-		Config: pd.KeyspaceGCManagementType{
-			GCManagementType: keyspace.KeyspaceLevelGC,
-		},
+	re.Equal(mode, meta.Config[keyspace.GCManagementType])
+	err = suite.client.UpdateKeyspaceGCManagementType(ctx, name, &pd.KeyspaceGCManagementTypeConfig{})
+	re.EqualError(err, "gc_management_type must not be empty")
+	for _, value := range []string{opposite, "test-type"} {
+		err = suite.client.UpdateKeyspaceGCManagementType(ctx, name, &pd.KeyspaceGCManagementTypeConfig{Config: pd.KeyspaceGCManagementType{GCManagementType: value}})
+		re.ErrorContains(err, "400 Bad Request")
 	}
-	err = client.UpdateKeyspaceGCManagementType(suite.ctx, keyspaceName, &keyspaceSafePointVersionConfig)
-	re.Error(err)
+	legacy, empty := "v2", ""
+	for _, patch := range []map[string]*string{
+		{"safe_point_version": &legacy},
+		{"safe_point_version": nil},
+		{keyspace.GCManagementType: &opposite},
+		{keyspace.GCManagementType: &empty},
+	} {
+		_, err = suite.client.UpdateKeyspaceConfig(ctx, name, &pd.UpdateKeyspaceConfigParams{Config: patch})
+		re.ErrorContains(err, "400 Bad Request")
+	}
+	loaded, err := suite.client.GetKeyspaceMetaByName(ctx, name)
+	re.NoError(err)
+	re.Equal(mode, loaded.Config[keyspace.GCManagementType])
 }
 
 func (suite *httpClientTestSuite) TestUpdateKeyspaceConfig() {
@@ -1157,9 +1157,7 @@ func (suite *httpClientTestSuite) TestRetryOnLeaderChange() {
 	defer cancel()
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		bo := retry.InitialBackoffer(100*time.Millisecond, time.Second, 0)
 		client := suite.client.WithBackoffer(bo)
 		for {
@@ -1167,7 +1165,11 @@ func (suite *httpClientTestSuite) TestRetryOnLeaderChange() {
 			if err != nil && strings.Contains(err.Error(), "context canceled") {
 				return
 			}
-			if !as.NoError(err) || !as.Len(healths, 2) {
+			if err != nil {
+				suite.T().Errorf("get health status: %v", err)
+				return
+			}
+			if !as.Len(healths, 2) {
 				return
 			}
 			select {
@@ -1176,7 +1178,7 @@ func (suite *httpClientTestSuite) TestRetryOnLeaderChange() {
 			default:
 			}
 		}
-	}()
+	})
 
 	leader := suite.cluster.GetLeaderServer()
 	re.NotNil(leader)
@@ -1298,6 +1300,40 @@ func (suite *httpClientTestSuite) TestGetGCSafePoint() {
 	msg, err = client.DeleteGCSafePoint(ctx, "non_exist")
 	re.NoError(err)
 	re.Equal("Delete service GC safepoint successfully.", msg)
+
+	suite.Run("force-delete-observation", func() {
+		re := suite.Require()
+		const serviceID = "http-force-delete-observed"
+		now := time.Now()
+		ts := uint64(now.Add(-80*time.Hour).UnixMilli()) << 18
+		_, err := gcStateManager.SetGCBarrier(constant.NullKeyspaceID, serviceID, ts, time.Duration(math.MaxInt64), now)
+		re.NoError(err)
+		_, err = gcStateManager.AdvanceTxnSafePoint(constant.NullKeyspaceID, ts, now)
+		re.NoError(err)
+		gather := func() []*dto.Metric {
+			families, err := prometheus.DefaultGatherer.Gather()
+			re.NoError(err)
+			var samples []*dto.Metric
+			for _, family := range families {
+				if family.GetName() != "pd_gc_barrier_timestamp_seconds" {
+					continue
+				}
+				for _, metric := range family.GetMetric() {
+					for _, label := range metric.GetLabel() {
+						if label.GetName() == "barrier_id" && label.GetValue() == serviceID {
+							samples = append(samples, metric)
+						}
+					}
+				}
+			}
+			return samples
+		}
+		re.Len(gather(), 1, "successful advancement publishes the nonexpiring barrier")
+		msg, err := client.DeleteGCSafePoint(ctx, serviceID)
+		re.NoError(err)
+		re.Equal("Delete service GC safepoint successfully.", msg)
+		re.Empty(gather(), "successful HTTP deletion must remove the sample without another advancement")
+	})
 }
 
 func (suite *httpClientTestSuite) TestGetSiblingsRegions() {
@@ -1352,11 +1388,22 @@ func (suite *httpClientTestSuite) TestAffinityGroups() {
 	ctx, cancel := context.WithCancel(suite.ctx)
 	defer cancel()
 
-	// Test key encoding: use raw keys that will be properly encoded
-	testKey1 := []byte("test_key_1")
-	testKey2 := []byte("test_key_2")
-	testKey3 := []byte("test_key_3")
-	testKey4 := []byte("test_key_4")
+	for id := uint64(1); id <= 3; id++ {
+		tests.MustHandleStoreHeartbeat(re, suite.cluster, &pdpb.StoreHeartbeatRequest{
+			Header: &pdpb.RequestHeader{ClusterId: keypath.ClusterID()},
+			Stats: &pdpb.StoreStats{
+				StoreId:   id,
+				Capacity:  10 * units.GiB,
+				UsedSize:  units.GiB,
+				Available: 9 * units.GiB,
+			},
+		})
+	}
+
+	testKey1 := testutil.TxnKeyspaceKey([]byte("test_key_1"))
+	testKey2 := testutil.TxnKeyspaceKey([]byte("test_key_2"))
+	testKey3 := testutil.TxnKeyspaceKey([]byte("test_key_3"))
+	testKey4 := testutil.TxnKeyspaceKey([]byte("test_key_4"))
 
 	// Test 1: Create affinity groups
 	affinityGroups := map[string][]pd.AffinityGroupKeyRange{
@@ -1408,8 +1455,8 @@ func (suite *httpClientTestSuite) TestAffinityGroups() {
 	re.Contains(allGroups, "test-group-2")
 
 	// Test 4: Add key ranges to affinity groups
-	testKey5 := []byte("test_key_5")
-	testKey6 := []byte("test_key_6")
+	testKey5 := testutil.TxnKeyspaceKey([]byte("test_key_5"))
+	testKey6 := testutil.TxnKeyspaceKey([]byte("test_key_6"))
 
 	addRanges := map[string][]pd.AffinityGroupKeyRange{
 		"test-group-1": {

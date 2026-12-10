@@ -16,6 +16,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"math"
 	"time"
 
@@ -28,13 +29,27 @@ import (
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/log"
 
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/gc"
 	"github.com/tikv/pd/pkg/keyspace/constant"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/grpcutil"
-	"github.com/tikv/pd/pkg/utils/tsoutil"
+	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
+	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 )
+
+const (
+	watchGCStatesRecvBatchSize   = 1024
+	maxWatchGCStatesResponseSize = 1 << 20
+)
+
+type gcStateChangeReceiver interface {
+	RecvBatch(maxChanges int) ([]gc.GCStateChange, error)
+	Done() <-chan struct{}
+	Err() error
+	CloseForSlowConsumer()
+}
 
 // UpdateGCSafePoint implements gRPC PDServer.
 //
@@ -141,9 +156,10 @@ func (s *GrpcServer) GetGCSafePoint(ctx context.Context, request *pdpb.GetGCSafe
 	}, nil
 }
 
-// UpdateServiceGCSafePoint update the safepoint for specific service
+// UpdateServiceGCSafePoint updates the safe point for a service.
 //
-// Deprecated: Use SetGCBarrier instead.
+// Deprecated: Use SetGlobalGCBarrier and DeleteGlobalGCBarrier for cluster-wide "native_br" protection.
+// Use SetGCBarrier and DeleteGCBarrier for protection within a single GC scope.
 //
 //nolint:staticcheck
 func (s *GrpcServer) UpdateServiceGCSafePoint(ctx context.Context, request *pdpb.UpdateServiceGCSafePointRequest) (resp *pdpb.UpdateServiceGCSafePointResponse, errRet error) {
@@ -189,26 +205,21 @@ func (s *GrpcServer) UpdateServiceGCSafePoint(ctx context.Context, request *pdpb
 	if rc == nil {
 		return &pdpb.UpdateServiceGCSafePointResponse{Header: grpcutil.NotBootstrappedHeader()}, nil
 	}
-	nowTSO, err := s.getGlobalTSO(ctx)
-	if err != nil {
-		return nil, err
-	}
-	now, _ := tsoutil.ParseTimestamp(nowTSO)
 	serviceID := string(request.ServiceId)
-	min, updated, err := s.gcStateManager.CompatibleUpdateServiceGCSafePoint(constant.NullKeyspaceID, serviceID, request.GetSafePoint(), request.GetTTL(), now)
+	min, updated, err := s.gcStateManager.UpdateServiceSafePointV1(ctx, serviceID, request.GetSafePoint(), request.GetTTL(), time.Time{})
 	if err != nil {
 		return nil, err
 	}
 	if updated {
 		log.Info("update service GC safe point",
 			zap.String("service-id", serviceID),
-			zap.Int64("expire-at", now.Unix()+request.GetTTL()),
-			zap.Uint64("safepoint", request.GetSafePoint()))
+			zap.Int64("ttl", request.GetTTL()),
+			zap.Uint64("requested-safepoint", request.GetSafePoint()))
 	}
 	return &pdpb.UpdateServiceGCSafePointResponse{
 		Header:       grpcutil.WrapHeader(),
 		ServiceId:    []byte(min.ServiceID),
-		TTL:          min.ExpiredAt - now.Unix(),
+		TTL:          min.ExpiredAt - time.Now().Unix(),
 		MinSafePoint: min.SafePoint,
 	}, nil
 }
@@ -375,22 +386,15 @@ func (s *GrpcServer) UpdateServiceSafePointV2(ctx context.Context, request *pdpb
 		return &pdpb.UpdateServiceSafePointV2Response{Header: grpcutil.NotBootstrappedHeader()}, nil
 	}
 
-	nowTSO, err := s.getGlobalTSO(ctx)
-	if err != nil {
-		return nil, err
-	}
-	now, _ := tsoutil.ParseTimestamp(nowTSO)
-
 	serviceID := string(request.ServiceId)
-	min, _, err := s.gcStateManager.CompatibleUpdateServiceGCSafePoint(request.GetKeyspaceId(), serviceID, request.GetSafePoint(), request.GetTtl(), now)
-
+	min, _, err := s.gcStateManager.CompatibleUpdateServiceGCSafePoint(request.GetKeyspaceId(), serviceID, request.GetSafePoint(), request.GetTtl(), time.Time{})
 	if err != nil {
 		return nil, err
 	}
 	return &pdpb.UpdateServiceSafePointV2Response{
 		Header:       grpcutil.WrapHeader(),
 		ServiceId:    []byte(min.ServiceID),
-		Ttl:          min.ExpiredAt - now.Unix(),
+		Ttl:          min.ExpiredAt - time.Now().Unix(),
 		MinSafePoint: min.SafePoint,
 	}, nil
 }
@@ -443,6 +447,9 @@ func (s *GrpcServer) GetAllGCSafePointV2(ctx context.Context, request *pdpb.GetA
 
 	gcStates, err := s.gcStateManager.GetAllKeyspacesGCStates(ctx, true)
 	if err != nil {
+		if errors.Is(err, errs.ErrNotLeader) {
+			return nil, errs.ErrNotLeader
+		}
 		return &pdpb.GetAllGCSafePointV2Response{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
 		}, nil
@@ -533,6 +540,154 @@ func gcStateToProto(gcState gc.GCState, now time.Time) *pdpb.GCState {
 	}
 }
 
+func gcStateChangeToProto(change gc.GCStateChange) (*pdpb.GCStateChange, error) {
+	if state, ok := change.Upsert(); ok {
+		state.GCBarriers = nil
+		return &pdpb.GCStateChange{Change: &pdpb.GCStateChange_Upsert{
+			Upsert: gcStateToProto(state, time.Time{}),
+		}}, nil
+	}
+	if keyspaceID, ok := change.RemovedKeyspaceID(); ok {
+		return &pdpb.GCStateChange{Change: &pdpb.GCStateChange_Removed{
+			Removed: &pdpb.KeyspaceScope{
+				Keyspace: &pdpb.KeyspaceScope_KeyspaceId{KeyspaceId: keyspaceID},
+			},
+		}}, nil
+	}
+	return nil, errors.New("invalid GC state change")
+}
+
+func splitWatchGCStatesResponses(changes []*pdpb.GCStateChange, maxSize int) []*pdpb.WatchGCStatesResponse {
+	if len(changes) == 0 {
+		return nil
+	}
+
+	responses := make([]*pdpb.WatchGCStatesResponse, 0, 1)
+	newResponse := func() (*pdpb.WatchGCStatesResponse, int) {
+		response := &pdpb.WatchGCStatesResponse{Header: grpcutil.WrapHeader()}
+		return response, response.Size()
+	}
+	current, currentSize := newResponse()
+	for _, change := range changes {
+		changeSize := (&pdpb.WatchGCStatesResponse{Changes: []*pdpb.GCStateChange{change}}).Size()
+		if len(current.Changes) > 0 && currentSize+changeSize > maxSize {
+			responses = append(responses, current)
+			current, currentSize = newResponse()
+		}
+
+		current.Changes = append(current.Changes, change)
+		currentSize += changeSize
+		if len(current.Changes) == 1 && currentSize > maxSize {
+			log.Warn("GC state change exceeds WatchGCStates response size",
+				zap.Int("serialized-size", currentSize),
+				zap.Int("max-size", maxSize))
+			responses = append(responses, current)
+			current, currentSize = newResponse()
+		}
+	}
+	if len(current.Changes) > 0 {
+		responses = append(responses, current)
+	}
+	return responses
+}
+
+func watchGCStatesErrorToStatus(err error) error {
+	switch {
+	case errors.Is(err, errs.ErrGCStateWatcherSlowConsumer):
+		return status.Error(codes.ResourceExhausted, err.Error())
+	case errors.Is(err, errs.ErrNotLeader):
+		return errs.ErrNotLeader
+	case errors.Is(err, errs.ErrGCStateInitialLoadDisabled):
+		return errs.ErrGCStateInitialLoadDisabled
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return status.FromContextError(err).Err()
+	default:
+		return status.Error(codes.Unavailable, err.Error())
+	}
+}
+
+func serveWatchGCStates(receiver gcStateChangeReceiver, stream pdpb.PD_WatchGCStatesServer, maxResponseSize int) error {
+	if err := receiver.Err(); err != nil {
+		return watchGCStatesErrorToStatus(err)
+	}
+	resultCh := make(chan error, 1)
+	sendState := make(chan bool)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		defer logutil.LogPanic()
+		resultCh <- sendWatchGCStates(receiver, stream, maxResponseSize, sendState, done)
+	}()
+	// Do not join the worker here: returning lets gRPC tear down the transport
+	// stream, which interrupts a Send blocked on flow control.
+	// Only in-flight sends have a deadline; initial loading and idle watches
+	// may remain active for as long as the client keeps making progress.
+	sendTimeout := 30 * time.Second
+	failpoint.InjectCall("watchGCStatesSendTimeout", &sendTimeout)
+	sendTimer := time.NewTimer(sendTimeout)
+	sendTimer.Stop()
+	defer sendTimer.Stop()
+	var sendTimeoutCh <-chan time.Time
+	for {
+		select {
+		case err := <-resultCh:
+			if cause := receiver.Err(); cause != nil {
+				return watchGCStatesErrorToStatus(cause)
+			}
+			return err
+		case <-receiver.Done():
+			return watchGCStatesErrorToStatus(receiver.Err())
+		case sending := <-sendState:
+			if sending {
+				sendTimer.Reset(sendTimeout)
+				sendTimeoutCh = sendTimer.C
+			} else {
+				sendTimer.Stop()
+				sendTimeoutCh = nil
+			}
+		case <-sendTimeoutCh:
+			receiver.CloseForSlowConsumer()
+			return watchGCStatesErrorToStatus(receiver.Err())
+		}
+	}
+}
+
+func sendWatchGCStates(receiver gcStateChangeReceiver, stream pdpb.PD_WatchGCStatesServer, maxResponseSize int, sendState chan<- bool, done <-chan struct{}) error {
+	for {
+		changes, err := receiver.RecvBatch(watchGCStatesRecvBatchSize)
+		if err != nil {
+			return watchGCStatesErrorToStatus(err)
+		}
+		protoChanges := make([]*pdpb.GCStateChange, 0, len(changes))
+		for _, change := range changes {
+			converted, err := gcStateChangeToProto(change)
+			if err != nil {
+				log.Error("failed to convert GC state change", zap.Error(err))
+				return status.Error(codes.Internal, err.Error())
+			}
+			protoChanges = append(protoChanges, converted)
+		}
+		for _, response := range splitWatchGCStatesResponses(protoChanges, maxResponseSize) {
+			if err := receiver.Err(); err != nil {
+				return watchGCStatesErrorToStatus(err)
+			}
+			select {
+			case <-done:
+				return nil
+			case sendState <- true:
+			}
+			if err := stream.Send(response); err != nil {
+				return err
+			}
+			select {
+			case <-done:
+				return nil
+			case sendState <- false:
+			}
+		}
+	}
+}
+
 // AdvanceGCSafePoint tries to advance the GC safe point.
 func (s *GrpcServer) AdvanceGCSafePoint(ctx context.Context, request *pdpb.AdvanceGCSafePointRequest) (*pdpb.AdvanceGCSafePointResponse, error) {
 	done, err := s.rateLimitCheck()
@@ -557,6 +712,9 @@ func (s *GrpcServer) AdvanceGCSafePoint(ctx context.Context, request *pdpb.Advan
 	}
 	oldGCSafePoint, newGCSafePoint, err := s.gcStateManager.AdvanceGCSafePoint(getKeyspaceID(request.GetKeyspaceScope()), request.GetTarget())
 	if err != nil {
+		if errors.Is(err, errs.ErrNotLeader) {
+			return nil, errs.ErrNotLeader
+		}
 		return &pdpb.AdvanceGCSafePointResponse{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
 		}, nil
@@ -594,6 +752,9 @@ func (s *GrpcServer) AdvanceTxnSafePoint(ctx context.Context, request *pdpb.Adva
 
 	res, err := s.gcStateManager.AdvanceTxnSafePoint(getKeyspaceID(request.GetKeyspaceScope()), request.GetTarget(), time.Now())
 	if err != nil {
+		if errors.Is(err, errs.ErrNotLeader) {
+			return nil, errs.ErrNotLeader
+		}
 		return &pdpb.AdvanceTxnSafePointResponse{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
 		}, nil
@@ -637,6 +798,9 @@ func (s *GrpcServer) SetGCBarrier(ctx context.Context, request *pdpb.SetGCBarrie
 	ttl := typeutil.SaturatingStdDurationFromSeconds(request.GetTtlSeconds())
 	newBarrier, err := s.gcStateManager.SetGCBarrier(keyspaceID, barrierID, barrierTS, ttl, now)
 	if err != nil {
+		if errors.Is(err, errs.ErrNotLeader) {
+			return nil, errs.ErrNotLeader
+		}
 		return &pdpb.SetGCBarrierResponse{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
 		}, nil
@@ -726,6 +890,9 @@ func (s *GrpcServer) GetGCState(ctx context.Context, request *pdpb.GetGCStateReq
 		)
 	}
 	if err != nil {
+		if errors.Is(err, errs.ErrNotLeader) {
+			return nil, errs.ErrNotLeader
+		}
 		return &pdpb.GetGCStateResponse{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
 		}, nil
@@ -775,6 +942,9 @@ func (s *GrpcServer) GetAllKeyspacesGCStates(ctx context.Context, request *pdpb.
 
 	gcStates, err := s.gcStateManager.GetAllKeyspacesGCStates(ctx, request.GetExcludeGcBarriers())
 	if err != nil {
+		if errors.Is(err, errs.ErrNotLeader) {
+			return nil, errs.ErrNotLeader
+		}
 		return &pdpb.GetAllKeyspacesGCStatesResponse{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
 		}, nil
@@ -806,6 +976,43 @@ func (s *GrpcServer) GetAllKeyspacesGCStates(ctx context.Context, request *pdpb.
 	}, nil
 }
 
+// WatchGCStates streams effective GC state changes on NextGen.
+// Loading initial states requires warmup to be enabled for the current leader term.
+func (s *GrpcServer) WatchGCStates(request *pdpb.WatchGCStatesRequest, stream pdpb.PD_WatchGCStatesServer) error {
+	if !kerneltype.IsNextGen() {
+		return status.Error(codes.Unimplemented, "watch gc states requires nextgen")
+	}
+	done, err := s.rateLimitCheck()
+	if err != nil {
+		return err
+	}
+	if done != nil {
+		defer done()
+	}
+	forwardedHost := grpcutil.GetForwardedHost(stream.Context())
+	if forwardedHost != "" {
+		if err := s.validatePDForwardedHost(forwardedHost); err != nil {
+			return err
+		}
+	}
+	if !s.isLocalRequest(forwardedHost) {
+		return s.forwardWatchGCStates(request, stream, forwardedHost)
+	}
+	if err := s.validateRequest(request.GetHeader()); err != nil {
+		return err
+	}
+	if s.GetRaftCluster() == nil {
+		return status.Error(codes.Unavailable, errs.ErrNotBootstrapped.FastGenByArgs().Error())
+	}
+
+	watcher, err := s.gcStateManager.WatchGCStates(stream.Context(), request.GetSkipLoadingInitial())
+	if err != nil {
+		return watchGCStatesErrorToStatus(err)
+	}
+	defer watcher.Close()
+	return serveWatchGCStates(watcher, stream, maxWatchGCStatesResponseSize)
+}
+
 // SetGlobalGCBarrier sets a global GC barrier.
 func (s *GrpcServer) SetGlobalGCBarrier(ctx context.Context, request *pdpb.SetGlobalGCBarrierRequest) (*pdpb.SetGlobalGCBarrierResponse, error) {
 	done, err := s.rateLimitCheck()
@@ -829,20 +1036,28 @@ func (s *GrpcServer) SetGlobalGCBarrier(ctx context.Context, request *pdpb.SetGl
 		return &pdpb.SetGlobalGCBarrierResponse{Header: grpcutil.NotBootstrappedHeader()}, nil
 	}
 
-	now := time.Now()
 	barrierID := request.GetBarrierId()
 	barrierTS := request.GetBarrierTs()
 	ttl := typeutil.SaturatingStdDurationFromSeconds(request.GetTtlSeconds())
-	newBarrier, err := s.gcStateManager.SetGlobalGCBarrier(ctx, barrierID, barrierTS, ttl, now)
+	newBarrier, err := s.gcStateManager.SetGlobalGCBarrier(ctx, barrierID, barrierTS, ttl, time.Time{})
 	if err != nil {
 		return &pdpb.SetGlobalGCBarrierResponse{
 			Header: grpcutil.WrapErrorToHeader(pdpb.ErrorType_UNKNOWN, err.Error()),
 		}, nil
 	}
 
+	// Set returns the applied TTL. Reads and deletes report the remaining TTL.
+	ttlSeconds := request.GetTtlSeconds()
+	if newBarrier.ExpirationTime.Time == nil {
+		ttlSeconds = math.MaxInt64
+	}
 	return &pdpb.SetGlobalGCBarrierResponse{
-		Header:         grpcutil.WrapHeader(),
-		NewBarrierInfo: globalGCBarrierToProto(newBarrier, now),
+		Header: grpcutil.WrapHeader(),
+		NewBarrierInfo: &pdpb.GlobalGCBarrierInfo{
+			BarrierId:  newBarrier.BarrierID,
+			BarrierTs:  newBarrier.BarrierTS,
+			TtlSeconds: ttlSeconds,
+		},
 	}, nil
 }
 

@@ -48,7 +48,6 @@ const (
 	storeLeaderEvicted
 	storeBusy
 	storeDisconnected
-	storePreparing
 	storeLowSpace
 	degradedBoundary
 
@@ -68,8 +67,6 @@ func (c storeCondition) String() string {
 		return "busy"
 	case storeDisconnected:
 		return "disconnected"
-	case storePreparing:
-		return "preparing"
 	case storeLowSpace:
 		return "low-space"
 	case storeDown:
@@ -119,11 +116,16 @@ func calcGroupAvailability(
 	return worstCondition.groupAvailability()
 }
 
-// ObserveAvailableRegion observes available Region and collects information to update the Peer distribution within the Group.
+// ObserveAvailableRegion uses a healthy region's peer distribution to recover
+// or update an affinity target if the observed group instance, version, and
+// revision are still current.
 func (m *Manager) ObserveAvailableRegion(region *core.RegionInfo, group *GroupState) {
 	// Use the peer distribution of the first observed available Region as the result.
 	// In the future, we may want to use a more sophisticated strategy rather than first-win.
-	if group == nil || group.AffinitySchedulingAllowed {
+	if group == nil {
+		return
+	}
+	if group.AffinitySchedulingAllowed {
 		return
 	}
 	leaderStoreID := region.GetLeader().GetStoreId()
@@ -131,7 +133,7 @@ func (m *Manager) ObserveAvailableRegion(region *core.RegionInfo, group *GroupSt
 	for i, voter := range region.GetVoters() {
 		voterStoreIDs[i] = voter.GetStoreId()
 	}
-	_, _ = m.updateAffinityGroupPeersWithAffinityVer(group.ID, group.affinityVer, leaderStoreID, voterStoreIDs)
+	_, _ = m.updateAffinityGroupPeersWithState(group.ID, group, leaderStoreID, voterStoreIDs)
 }
 
 // startAvailabilityCheckLoop starts a goroutine to periodically check store availability and invalidate groups with unavailable stores.
@@ -160,13 +162,12 @@ func (m *Manager) startAvailabilityCheckLoop() {
 
 // checkGroupsAvailability checks the condition of stores and invalidates groups with unavailable stores.
 func (m *Manager) checkGroupsAvailability() {
-	if !m.IsAvailable() {
-		return
-	}
-	unavailableStores := m.collectUnavailableStores()
-	isUnavailableStoresChanged, groupAvailabilityChanges := m.getGroupAvailabilityChanges(unavailableStores)
-	if isUnavailableStoresChanged {
-		m.setGroupAvailabilityChanges(unavailableStores, groupAvailabilityChanges)
+	m.RLock()
+	hasGroups := len(m.groups) > 0
+	generation := m.storeConditionsGeneration
+	m.RUnlock()
+	if hasGroups {
+		m.applyStoreScan(m.collectUnavailableStores(), generation)
 	}
 	m.collectMetrics()
 }
@@ -187,96 +188,108 @@ func (m *Manager) collectUnavailableStores() map[uint64]storeCondition {
 	stores := m.storeSetInformer.GetStores()
 	lowSpaceRatio := m.conf.GetLowSpaceRatio()
 	for _, store := range stores {
-		switch {
-		// First the conditions that will mark the group as expired
-		case store.IsRemoved() || store.IsPhysicallyDestroyed():
-			unavailableStores[store.GetID()] = storeRemoved
-		case store.IsRemoving():
-			unavailableStores[store.GetID()] = storeRemoving
-		case store.IsUnhealthy():
-			unavailableStores[store.GetID()] = storeDown
-
-		// Then the conditions that will mark the group as degraded
-		case !store.AllowLeaderTransferIn() || m.conf.CheckLabelProperty(config.RejectLeader, store.GetLabels()) ||
-			store.EvictedAsSlowStore() || store.EvictedAsStoppingStore() || store.IsEvictedAsSlowTrend():
-			unavailableStores[store.GetID()] = storeLeaderEvicted
-		case store.IsBusy():
-			unavailableStores[store.GetID()] = storeBusy
-		case store.IsDisconnected():
-			unavailableStores[store.GetID()] = storeDisconnected
-		case store.IsLowSpace(lowSpaceRatio):
-			unavailableStores[store.GetID()] = storeLowSpace
-		case store.IsPreparing():
-			unavailableStores[store.GetID()] = storePreparing
+		if condition := m.checkStoreCondition(store, lowSpaceRatio); condition != storeAvailable {
+			unavailableStores[store.GetID()] = condition
 		}
-		// Note: We intentionally do NOT check:
-		// - IsSlow(): Performance issue, not availability issue
 	}
 	return unavailableStores
 }
 
-func (m *Manager) getGroupAvailabilityChanges(unavailableStores map[uint64]storeCondition) (isUnavailableStoresChanged bool, groupAvailabilityChanges map[string]groupAvailability) {
-	groupAvailabilityChanges = make(map[string]groupAvailability)
-	availableGroupCount := 0
-	unavailableGroupCount := 0
+func (m *Manager) checkStoreCondition(store *core.StoreInfo, lowSpaceRatio float64) storeCondition {
+	switch {
+	// First the conditions that will mark the group as expired.
+	case store == nil || store.IsRemoved() || store.IsPhysicallyDestroyed():
+		return storeRemoved
+	case store.IsRemoving():
+		return storeRemoving
+	case store.IsUnhealthy():
+		return storeDown
 
-	// Validate whether unavailableStores has changed.
+	// Check replica-wide conditions before conditions that only affect leaders.
+	case store.IsLowSpace(lowSpaceRatio):
+		return storeLowSpace
+	case store.IsDisconnected():
+		return storeDisconnected
+	case store.IsBusy():
+		return storeBusy
+	case !store.AllowLeaderTransferIn() || m.conf.CheckLabelProperty(config.RejectLeader, store.GetLabels()) ||
+		store.EvictedAsSlowStore() || store.EvictedAsStoppingStore() || store.IsEvictedAsSlowTrend():
+		return storeLeaderEvicted
+	}
+	// IsSlow and IsPreparing do not make a store unavailable.
+	return storeAvailable
+}
+
+func (m *Manager) applyStoreScan(unavailableStores map[uint64]storeCondition, generation uint64) bool {
 	m.RLock()
-	isUnavailableStoresChanged = !maps.Equal(unavailableStores, m.unavailableStores)
-	if !isUnavailableStoresChanged {
-		m.RUnlock()
-		return false, nil
+	needUpdate := generation == m.storeConditionsGeneration &&
+		(!m.storeConditionsKnown || !maps.Equal(unavailableStores, m.unavailableStores))
+	m.RUnlock()
+	if !needUpdate {
+		return false
 	}
 
-	// Analyze which Groups have changed availability
-	// Collect log messages to print after releasing lock
+	m.Lock()
+	wasKnown := m.storeConditionsKnown
+	isUnavailableStoresChanged := !maps.Equal(unavailableStores, m.unavailableStores)
+	if generation != m.storeConditionsGeneration || (wasKnown && !isUnavailableStoresChanged) {
+		m.Unlock()
+		return false
+	}
+	m.unavailableStores = unavailableStores
+	m.storeConditionsKnown = true
+	groupChanged := false
+	availableGroupCount := 0
+	unavailableGroupCount := 0
 	for _, groupInfo := range m.groups {
 		availability := groupInfo.GetAvailability()
-
-		// A Group in the expired status cannot be restored.
-		if availability == groupExpired {
-			unavailableGroupCount++
-			continue
+		if availability != groupExpired {
+			newAvailability := calcGroupAvailability(unavailableStores, groupInfo.LeaderStoreID, groupInfo.VoterStoreIDs)
+			if availability != newAvailability && (groupInfo.awaitingTarget == nil || newAvailability != groupAvailable) {
+				m.updateGroupAvailabilityLocked(groupInfo.ID, newAvailability)
+				availability = newAvailability
+				groupChanged = true
+			}
 		}
-
-		// Only Groups in the available or degraded status can be changed automatically.
-		newAvailability := calcGroupAvailability(unavailableStores, groupInfo.LeaderStoreID, groupInfo.VoterStoreIDs)
-		if availability != newAvailability {
-			groupAvailabilityChanges[groupInfo.ID] = newAvailability
-		}
-		if newAvailability == groupAvailable {
+		if availability == groupAvailable {
 			availableGroupCount++
 		} else {
 			unavailableGroupCount++
 		}
 	}
-	m.RUnlock()
+	m.Unlock()
 
-	if len(unavailableStores) > 0 {
+	applied := isUnavailableStoresChanged || groupChanged
+	if len(unavailableStores) > 0 && availableGroupCount+unavailableGroupCount > 0 {
 		log.Warn("affinity groups invalidated due to unavailable stores",
 			zap.Int("unavailable-store-count", len(unavailableStores)),
 			zap.Int("unavailable-group-count", unavailableGroupCount),
 			zap.Int("available-group-count", availableGroupCount))
 	}
-
-	return
-}
-
-func (m *Manager) setGroupAvailabilityChanges(unavailableStores map[uint64]storeCondition, groupAvailabilityChanges map[string]groupAvailability) {
-	m.Lock()
-	defer m.Unlock()
-	m.unavailableStores = unavailableStores
-	for groupID, availability := range groupAvailabilityChanges {
-		m.updateGroupAvailabilityLocked(groupID, availability)
-	}
+	return applied
 }
 
 func (m *Manager) checkHasUnavailableStore(leaderStoreID uint64, voterStoreIDs []uint64) error {
 	m.RLock()
 	defer m.RUnlock()
+	return m.checkHasUnavailableStoreLocked(leaderStoreID, voterStoreIDs)
+}
+
+// Caller holds at least the read lock of RWMutex.
+func (m *Manager) checkHasUnavailableStoreLocked(leaderStoreID uint64, voterStoreIDs []uint64) error {
+	var lowSpaceRatio float64
+	if !m.storeConditionsKnown {
+		lowSpaceRatio = m.conf.GetLowSpaceRatio()
+	}
 	for _, storeID := range voterStoreIDs {
-		condition, ok := m.unavailableStores[storeID]
-		if ok && (!condition.affectsLeaderOnly() || storeID == leaderStoreID) {
+		store := m.storeSetInformer.GetStore(storeID)
+		condition := m.unavailableStores[storeID]
+		if store == nil {
+			condition = storeRemoved
+		} else if !m.storeConditionsKnown {
+			condition = m.checkStoreCondition(store, lowSpaceRatio)
+		}
+		if condition != storeAvailable && (!condition.affectsLeaderOnly() || storeID == leaderStoreID) {
 			return errs.ErrAffinityGroupContent.GenWithStackByArgs(fmt.Sprintf("store %d is %s", storeID, condition.String()))
 		}
 	}

@@ -20,6 +20,7 @@ import (
 	"runtime/trace"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/opentracing/opentracing-go"
@@ -79,7 +80,13 @@ type RPCClient interface {
 	// determine the safepoint for multiple services, it does not trigger a GC
 	// job. Use UpdateGCSafePoint to trigger the GC job if needed.
 	//
-	// Deprecated: This API is deprecated and replaced by SetGCBarrier and DeleteGCBarrier.
+	// For "native_br" over the V1 RPC, a successful update returns the stored barrier timestamp.
+	// If a positive safePoint is too low, PD preserves any existing barrier and returns the lowest
+	// timestamp it would have accepted for that request, with a nil error. A successful deletion returns zero.
+	//
+	// Deprecated: Callers that used the "native_br" service ID for cluster-wide protection
+	// should use SetGlobalGCBarrier and DeleteGlobalGCBarrier. To protect a single GC scope,
+	// use SetGCBarrier and DeleteGCBarrier.
 	UpdateServiceGCSafePoint(ctx context.Context, serviceID string, ttl int64, safePoint uint64) (uint64, error)
 	// ScatterRegion scatters the specified region. Should use it for a batch of regions,
 	// and the distribution of these regions will be dispersed.
@@ -149,32 +156,47 @@ type Client interface {
 var _ Client = (*client)(nil)
 
 // serviceModeKeeper is for service mode switching.
+// resourceManagerDiscovery is written under the mutex but may be read lock-free
+// from synchronous discovery callbacks that run while the write lock is held
+// (see innerClient.setServiceMode -> TSO Setup -> CheckMemberChanged ->
+// switchLeader -> onPDLeaderChanged), so it is stored as an atomic pointer.
 type serviceModeKeeper struct {
 	sync.RWMutex
 	serviceMode              pdpb.ServiceMode
 	tsoClient                *tso.Cli
 	tsoSvcDiscovery          sd.ServiceDiscovery
 	routerClient             *router.Cli
-	resourceManagerDiscovery *sd.ResourceManagerDiscovery
+	resourceManagerDiscovery atomic.Pointer[sd.ResourceManagerDiscovery]
 	msDiscovery              sd.ServiceDiscovery
 }
 
 func (k *serviceModeKeeper) close() {
 	k.Lock()
+	routerClient := k.routerClient
+	k.routerClient = nil
+	k.Unlock()
+	// Close routerClient outside the keeper lock (matching disableRouterClient)
+	// so waiting on dispatcher exit cannot deadlock with setServiceMode, while
+	// still stopping router streams before closing discovery connections.
+	if routerClient != nil {
+		routerClient.Close()
+	}
+
+	k.Lock()
 	defer k.Unlock()
+	// Stop TSO connection updates before closing the discovery's connections.
+	k.tsoClient.Close()
 	if k.tsoSvcDiscovery != nil {
 		k.tsoSvcDiscovery.Close()
 		k.tsoSvcDiscovery = nil
 	}
-	if k.resourceManagerDiscovery != nil {
-		k.resourceManagerDiscovery.Close()
-		k.resourceManagerDiscovery = nil
+	if resourceManagerDiscovery := k.resourceManagerDiscovery.Load(); resourceManagerDiscovery != nil {
+		resourceManagerDiscovery.Close()
+		k.resourceManagerDiscovery.Store(nil)
 	}
 	if k.msDiscovery != nil {
 		k.msDiscovery.Close()
 	}
-
-	k.tsoClient.Close()
 }
 
 type client struct {
@@ -531,6 +553,14 @@ func (c *client) getClientAndContext(ctx context.Context) (pdpb.PDClient, contex
 
 // GetTSAsync implements the TSOClient interface.
 func (c *client) GetTSAsync(ctx context.Context) tso.TSFuture {
+	return &tsoRetryFuture{
+		first:  c.dispatchTSORequest(ctx),
+		client: c.inner,
+		ctx:    ctx,
+	}
+}
+
+func (c *client) dispatchTSORequest(ctx context.Context) tso.TSFuture {
 	defer trace.StartRegion(ctx, "pdclient.GetTSAsync").End()
 	if span := opentracing.SpanFromContext(ctx); span != nil && span.Tracer() != nil {
 		span = span.Tracer().StartSpan("pdclient.GetTSAsync", opentracing.ChildOf(span.Context()))
@@ -550,7 +580,7 @@ func (c *client) GetLocalTSAsync(ctx context.Context, _ string) tso.TSFuture {
 }
 
 const (
-	// maxTSORetryTimes is the max retry times for TSO request.
+	// maxTSORetryTimes includes the first TSO attempt.
 	maxTSORetryTimes = 20
 	// retryInterval is the interval between two TSO requests.
 	retryInterval = 100 * time.Millisecond
@@ -558,43 +588,47 @@ const (
 
 // GetTS implements the TSOClient interface.
 func (c *client) GetTS(ctx context.Context) (physical int64, logical int64, err error) {
-	var retryCount int
 	maxRetries := maxTSORetryTimes
 	failpoint.Inject("mockMaxTSORetryTimes", func(val failpoint.Value) {
 		if newMax, ok := val.(int); ok {
 			maxRetries = newMax
 		}
 	})
+	return getTSWithRetry(ctx, maxRetries, func(error) (int64, int64, error) {
+		return c.dispatchTSORequest(ctx).Wait()
+	})
+}
 
-	for retryCount = range maxRetries {
-		resp := c.GetTSAsync(ctx)
-		physical, logical, err = resp.Wait()
-		// directly return if no error to avoid metrics recording
+func getTSWithRetry(ctx context.Context, maxAttempts int, attempt func(error) (int64, int64, error)) (physical, logical int64, err error) {
+	var retryCount int
+	if maxAttempts > 0 {
+		physical, logical, err = attempt(nil)
 		if err == nil {
-			return physical, logical, err
+			return
 		}
-
-		if !isRetryableGetTSError(err) {
-			break
+		var skipped, canceled bool
+		physical, logical, retryCount, canceled, err = retryTSO(ctx, err, maxAttempts-1,
+			func(round int, err error) (time.Duration, bool) {
+				if !isRetryableGetTSError(err) {
+					return 0, false
+				}
+				log.Debug("[pd] get tso failed, retrying", zap.Int("retry-count", round), zap.Error(err))
+				failpoint.Inject("skipRetry", func() {
+					skipped = true
+					failpoint.Return(0, false)
+				})
+				if round == 0 {
+					return 0, true
+				}
+				return retryInterval, true
+			},
+			attempt,
+		)
+		if canceled {
+			return 0, 0, errs.ErrClientGetTSO.Wrap(err).GenWithStackByCause()
 		}
-
-		log.Debug("[pd] get tso failed, retrying",
-			zap.Int("retry-count", retryCount),
-			zap.Error(err))
-		failpoint.Inject("skipRetry", func() {
-			failpoint.Return(physical, logical, err)
-		})
-
-		// If the leader changes or the callee ID mismatches, we need to retry.
-		// For the first time, we retry immediately to avoid impacting the latency.
-		var interval time.Duration
-		if retryCount != 0 {
-			interval = retryInterval
-		}
-		select {
-		case <-ctx.Done():
-			return 0, 0, errs.ErrClientGetTSO.Wrap(ctx.Err()).GenWithStackByCause()
-		case <-time.After(interval):
+		if skipped || err == nil {
+			return
 		}
 	}
 	failpoint.Inject("checkRetry", func(val failpoint.Value) {
@@ -609,7 +643,9 @@ func (c *client) GetTS(ctx context.Context) (physical int64, logical int64, err 
 }
 
 func isRetryableGetTSError(err error) bool {
-	return errs.IsLeaderChange(err) || errs.IsCalleeMismatch(err)
+	// A closed TSO stream, such as one evicted when the client switches to a new leader, does
+	// not mean that the TSO service fails, so retry on another stream.
+	return isTSOLeaderOrStreamError(err) || errs.IsCalleeMismatch(err)
 }
 
 // GetLocalTS implements the TSOClient interface.
@@ -722,12 +758,13 @@ func (c *client) GetRegion(ctx context.Context, key []byte, opts ...opt.GetRegio
 	ctx, cancel := context.WithTimeout(ctx, c.inner.option.Timeout)
 	defer cancel()
 
+	var option opt.GetRegionOp
+	option.Apply(opts...)
 	if routerClient := c.getRouterClient(); routerClient != nil {
-		return routerClient.GetRegion(ctx, key, opts...)
-	}
-	option := &opt.GetRegionOp{}
-	for _, opt := range opts {
-		opt(option)
+		region, err := routerClient.GetRegionWithOp(ctx, key, option)
+		if !errs.IsUnimplemented(err) {
+			return region, err
+		}
 	}
 	req := &pdpb.GetRegionRequest{
 		Header:      c.requestHeader(),
@@ -738,7 +775,7 @@ func (c *client) GetRegion(ctx context.Context, key []byte, opts ...opt.GetRegio
 		resp *pdpb.GetRegionResponse
 		err  error
 	)
-	serviceClient, cctx, isRouterServiceClient := c.inner.getServiceClient(ctx, option)
+	serviceClient, cctx, isRouterServiceClient := c.inner.getServiceClient(ctx, &option)
 	if serviceClient == nil {
 		return nil, errs.ErrClientGetProtoClient
 	}
@@ -774,14 +811,15 @@ func (c *client) GetPrevRegion(ctx context.Context, key []byte, opts ...opt.GetR
 	ctx, cancel := context.WithTimeout(ctx, c.inner.option.Timeout)
 	defer cancel()
 
+	var option opt.GetRegionOp
+	option.Apply(opts...)
 	if routerClient := c.getRouterClient(); routerClient != nil {
-		return routerClient.GetPrevRegion(ctx, key, opts...)
+		region, err := routerClient.GetPrevRegionWithOp(ctx, key, option)
+		if !errs.IsUnimplemented(err) {
+			return region, err
+		}
 	}
 
-	option := &opt.GetRegionOp{}
-	for _, opt := range opts {
-		opt(option)
-	}
 	req := &pdpb.GetRegionRequest{
 		Header:      c.requestHeader(),
 		RegionKey:   key,
@@ -791,7 +829,7 @@ func (c *client) GetPrevRegion(ctx context.Context, key []byte, opts ...opt.GetR
 		resp *pdpb.GetRegionResponse
 		err  error
 	)
-	serviceClient, cctx, isRouterServiceClient := c.inner.getServiceClient(ctx, option)
+	serviceClient, cctx, isRouterServiceClient := c.inner.getServiceClient(ctx, &option)
 	if serviceClient == nil {
 		return nil, errs.ErrClientGetProtoClient
 	}
@@ -825,14 +863,15 @@ func (c *client) GetRegionByID(ctx context.Context, regionID uint64, opts ...opt
 	ctx, cancel := context.WithTimeout(ctx, c.inner.option.Timeout)
 	defer cancel()
 
+	var option opt.GetRegionOp
+	option.Apply(opts...)
 	if routerClient := c.getRouterClient(); routerClient != nil {
-		return routerClient.GetRegionByID(ctx, regionID, opts...)
+		region, err := routerClient.GetRegionByIDWithOp(ctx, regionID, option)
+		if !errs.IsUnimplemented(err) {
+			return region, err
+		}
 	}
 
-	option := &opt.GetRegionOp{}
-	for _, opt := range opts {
-		opt(option)
-	}
 	req := &pdpb.GetRegionByIDRequest{
 		Header:      c.requestHeader(),
 		RegionId:    regionID,
@@ -842,7 +881,7 @@ func (c *client) GetRegionByID(ctx context.Context, regionID uint64, opts ...opt
 		resp *pdpb.GetRegionResponse
 		err  error
 	)
-	serviceClient, cctx, isRouterServiceClient := c.inner.getServiceClient(ctx, option)
+	serviceClient, cctx, isRouterServiceClient := c.inner.getServiceClient(ctx, &option)
 	if serviceClient == nil {
 		return nil, errs.ErrClientGetProtoClient
 	}
@@ -1173,7 +1212,13 @@ func (c *client) UpdateGCSafePoint(ctx context.Context, safePoint uint64) (uint6
 // determine the safepoint for multiple services, it does not trigger a GC
 // job. Use UpdateGCSafePoint to trigger the GC job if needed.
 //
-// Deprecated: This API is deprecated and replaced by SetGCBarrier and DeleteGCBarrier.
+// For "native_br" over the V1 RPC, a successful update returns the stored barrier timestamp.
+// If a positive safePoint is too low, PD preserves any existing barrier and returns the lowest
+// timestamp it would have accepted for that request, with a nil error. A successful deletion returns zero.
+//
+// Deprecated: Callers that used the "native_br" service ID for cluster-wide protection
+// should use SetGlobalGCBarrier and DeleteGlobalGCBarrier. To protect a single GC scope,
+// use SetGCBarrier and DeleteGCBarrier.
 func (c *client) UpdateServiceGCSafePoint(ctx context.Context, serviceID string, ttl int64, safePoint uint64) (uint64, error) {
 	if c.inner.keyspaceID != constants.NullKeyspaceID {
 		return c.updateServiceSafePointV2(ctx, c.inner.keyspaceID, serviceID, ttl, safePoint)

@@ -34,14 +34,19 @@ import (
 	"github.com/stretchr/testify/suite"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	etcdtypes "go.etcd.io/etcd/client/pkg/v3/types"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
 	"go.uber.org/goleak"
+	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/log"
 
+	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/syncutil"
 	"github.com/tikv/pd/pkg/utils/tempurl"
 	"github.com/tikv/pd/pkg/utils/testutil"
@@ -95,6 +100,103 @@ func TestMemberHelpers(t *testing.T) {
 	re.Equal(uint64(etcd1.Server.ID()), listResp3.Members[0].ID)
 }
 
+type fakeMaintenance struct {
+	clientv3.Maintenance
+	status func(ctx context.Context, endpoint string) (*clientv3.StatusResponse, error)
+}
+
+func (f *fakeMaintenance) Status(ctx context.Context, endpoint string) (*clientv3.StatusResponse, error) {
+	return f.status(ctx, endpoint)
+}
+
+func newMember(id uint64, urls ...string) *etcdserverpb.Member {
+	return &etcdserverpb.Member{ID: id, ClientURLs: urls}
+}
+
+func TestScanEtcdLeaderSkipsStalledMember(t *testing.T) {
+	re := require.New(t)
+	// Like an etcd client waiting for a stopped member, the first member never
+	// answers until its request context ends.
+	maintenance := &fakeMaintenance{status: func(ctx context.Context, endpoint string) (*clientv3.StatusResponse, error) {
+		if endpoint == "stopped" {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return &clientv3.StatusResponse{Leader: 2}, nil
+	}}
+	members := []*etcdserverpb.Member{newMember(1, "stopped"), newMember(2, "alive")}
+
+	// The outer context is much longer than the timeout, so the scan can only
+	// reach the second member if the first probe is bounded by the timeout.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	var found []uint64
+	ScanEtcdLeader(ctx, maintenance, members, 50*time.Millisecond,
+		func(member *etcdserverpb.Member, _ *clientv3.StatusResponse) bool {
+			found = append(found, member.ID)
+			return true
+		})
+	re.Equal([]uint64{2}, found)
+	re.Less(time.Since(start), 5*time.Second)
+}
+
+func TestScanEtcdLeaderSkipsUnusableMembers(t *testing.T) {
+	re := require.New(t)
+	maintenance := &fakeMaintenance{status: func(_ context.Context, endpoint string) (*clientv3.StatusResponse, error) {
+		if endpoint == "broken" {
+			return nil, errors.New("unreachable")
+		}
+		return &clientv3.StatusResponse{Leader: 4}, nil
+	}}
+	members := []*etcdserverpb.Member{
+		newMember(1), // not started yet
+		newMember(2, "broken"),
+		newMember(3, "follower"),
+		newMember(4, "leader"),
+	}
+
+	var found []uint64
+	ScanEtcdLeader(t.Context(), maintenance, members, time.Second,
+		func(member *etcdserverpb.Member, status *clientv3.StatusResponse) bool {
+			found = append(found, member.ID)
+			re.Equal(member.ID, status.Leader)
+			return true
+		})
+	re.Equal([]uint64{4}, found)
+}
+
+func TestScanEtcdLeaderCallbackControlsScan(t *testing.T) {
+	re := require.New(t)
+	var probed []string
+	maintenance := &fakeMaintenance{status: func(_ context.Context, endpoint string) (*clientv3.StatusResponse, error) {
+		probed = append(probed, endpoint)
+		// Both members claim to be the leader, as a stale old leader may.
+		if endpoint == "a" {
+			return &clientv3.StatusResponse{Leader: 1}, nil
+		}
+		return &clientv3.StatusResponse{Leader: 2}, nil
+	}}
+	members := []*etcdserverpb.Member{newMember(1, "a"), newMember(2, "b")}
+
+	var found []uint64
+	ScanEtcdLeader(t.Context(), maintenance, members, time.Second,
+		func(member *etcdserverpb.Member, _ *clientv3.StatusResponse) bool {
+			found = append(found, member.ID)
+			return member.ID == 2
+		})
+	re.Equal([]uint64{1, 2}, found)
+
+	probed, found = nil, nil
+	ScanEtcdLeader(t.Context(), maintenance, members, time.Second,
+		func(member *etcdserverpb.Member, _ *clientv3.StatusResponse) bool {
+			found = append(found, member.ID)
+			return true
+		})
+	re.Equal([]uint64{1}, found)
+	re.Equal([]string{"a"}, probed)
+}
+
 func TestEtcdKVGet(t *testing.T) {
 	re := require.New(t)
 	_, client, clean := NewTestEtcdCluster(t, 1, nil)
@@ -143,7 +245,10 @@ func TestEtcdKVPutWithTTL(t *testing.T) {
 	_, err = EtcdKVPutWithTTL(context.TODO(), client, "test/ttl2", "val2", 4)
 	re.NoError(err)
 
-	time.Sleep(3 * time.Second)
+	testutil.Eventually(re, func() bool {
+		resp, err := EtcdKVGet(client, "test/ttl1")
+		return err == nil && resp.Count == 0
+	})
 	// test/ttl1 is outdated
 	resp, err := EtcdKVGet(client, "test/ttl1")
 	re.NoError(err)
@@ -153,7 +258,10 @@ func TestEtcdKVPutWithTTL(t *testing.T) {
 	re.NoError(err)
 	re.Equal("val2", string(resp.Kvs[0].Value))
 
-	time.Sleep(2 * time.Second)
+	testutil.Eventually(re, func() bool {
+		resp, err := EtcdKVGet(client, "test/ttl2")
+		return err == nil && resp.Count == 0
+	})
 
 	// test/ttl2 is also outdated
 	resp, err = EtcdKVGet(client, "test/ttl2")
@@ -476,6 +584,47 @@ func (suite *loopWatcherTestSuite) TestLoadNoExistedKey() {
 	re.Empty(cache)
 }
 
+func (suite *loopWatcherTestSuite) TestWatcherRetriesFailedInitialSnapshot() {
+	re := suite.Require()
+	ctx, cancel := context.WithTimeout(suite.T().Context(), 10*time.Second)
+	defer cancel()
+	const key = "TestWatcherRetriesFailedInitialSnapshot"
+	suite.put(re, key, "invalid")
+
+	loadError := errors.New("invalid snapshot value")
+	var failures atomic.Int32
+	watcher := NewLoopWatcher(ctx, &suite.wg, suite.client, "test", key,
+		func([]*clientv3.Event) error { return nil },
+		func(kv *mvccpb.KeyValue) error {
+			if string(kv.Value) == "invalid" {
+				return loadError
+			}
+			return nil
+		},
+		func(*mvccpb.KeyValue) error { return nil },
+		func([]*clientv3.Event) error { return nil },
+		false, /* withPrefix */
+	)
+	watcher.SetLoadRetryTimes(1)
+	watcher.SetRetryInitialLoad()
+	watcher.SetSnapshotCallbacks(nil, func(complete bool) {
+		if !complete {
+			failures.Add(1)
+		}
+	})
+	watcher.watchChangeRetryInterval = time.Millisecond
+	watcher.StartWatchLoop()
+
+	testutil.Eventually(re, func() bool { return failures.Load() >= 2 })
+	suite.put(re, key, "valid")
+	select {
+	case err := <-watcher.isLoadedCh:
+		re.NoError(err)
+	case <-ctx.Done():
+		re.FailNow("initial snapshot did not recover")
+	}
+}
+
 func (suite *loopWatcherTestSuite) TestWatcherLoadInitializesEmptyReconciliationSnapshot() {
 	re := suite.Require()
 	watcher := NewLoopWatcher(
@@ -628,6 +777,73 @@ func (suite *loopWatcherTestSuite) TestWatcherLoadReturnsLifecycleErrors() {
 		_, err := watcher.load(suite.ctx)
 		re.ErrorIs(err, postErr)
 	})
+}
+
+func (suite *loopWatcherTestSuite) TestWatcherLoadLogRedact() {
+	const payload = `{"start_key":"736563726574","end_key":"7a"}`
+	callbackErr := errors.New("put callback failed")
+	for _, consistent := range []bool{false, true} {
+		for _, mode := range []struct {
+			name string
+			typ  logutil.RedactInfoLogType
+		}{
+			{"off", logutil.RedactInfoLogOFF},
+			{"on", logutil.RedactInfoLogON},
+			{"marker", logutil.RedactInfoLogMarker},
+		} {
+			suite.Run(fmt.Sprintf("consistent-%t/%s", consistent, mode.name), func() {
+				re := suite.Require()
+				prefix := suite.T().Name() + "/"
+				suite.put(re, prefix+"a", payload)
+				suite.put(re, prefix+"b", payload)
+				values := make([]string, 0, 2)
+				watcher := NewLoopWatcher(
+					suite.ctx, &suite.wg, suite.client, "redact", prefix,
+					func([]*clientv3.Event) error { return nil },
+					func(kv *mvccpb.KeyValue) error {
+						values = append(values, string(kv.Value))
+						if string(kv.Key) == prefix+"b" {
+							return callbackErr
+						}
+						return nil
+					},
+					func(*mvccpb.KeyValue) error { return nil },
+					func([]*clientv3.Event) error { return nil },
+					true, /* withPrefix */
+				)
+				if consistent {
+					watcher.SetConsistentLoad()
+				}
+				fname := testutil.InitTempFileLogger(suite.T(), "debug")
+				var (
+					lg    *zap.Logger
+					props *log.ZapProperties
+				)
+				re.NoError(logutil.SetupLogger(&log.Config{}, &lg, &props, mode.typ))
+				suite.T().Cleanup(func() {
+					re.NoError(logutil.SetupLogger(&log.Config{}, &lg, &props, logutil.RedactInfoLogOFF))
+				})
+
+				_, err := watcher.load(suite.ctx)
+				re.Same(callbackErr, err)
+				re.Equal([]string{payload, payload}, values)
+				output, err := os.ReadFile(fname)
+				re.NoError(err)
+				re.Contains(string(output), "put successfully in watch loop when loading")
+				re.Contains(string(output), "put failed in watch loop when loading")
+				re.Contains(string(output), `[error="put callback failed"]`)
+				if mode.typ == logutil.RedactInfoLogON {
+					re.Equal(2, strings.Count(string(output), "[value=?]"))
+					re.NotContains(string(output), "736563726574")
+				} else {
+					re.Contains(string(output), "736563726574")
+					if mode.typ == logutil.RedactInfoLogMarker {
+						re.Equal(2, strings.Count(string(output), `[value="‹`))
+					}
+				}
+			})
+		}
+	}
 }
 
 func (suite *loopWatcherTestSuite) TestWatcherLoadKeepsDefaultCallbackSemantics() {
@@ -787,7 +1003,11 @@ func (suite *loopWatcherTestSuite) TestCallBack() {
 	for i := range 10 {
 		suite.put(re, fmt.Sprintf("TestCallBack%d", i), "")
 	}
-	time.Sleep(time.Second)
+	testutil.Eventually(re, func() bool {
+		cache.RLock()
+		defer cache.RUnlock()
+		return len(cache.data) == 10
+	})
 	cache.RLock()
 	re.Len(cache.data, 10)
 	cache.RUnlock()
@@ -798,7 +1018,11 @@ func (suite *loopWatcherTestSuite) TestCallBack() {
 		_, err = suite.client.Delete(ctx, key)
 		re.NoError(err)
 	}
-	time.Sleep(time.Second)
+	testutil.Eventually(re, func() bool {
+		cache.RLock()
+		defer cache.RUnlock()
+		return len(cache.data) == 0
+	})
 	cache.RLock()
 	re.Empty(cache.data)
 	cache.RUnlock()
@@ -986,7 +1210,8 @@ func (suite *loopWatcherTestSuite) TestWatcherAtomicLoadCallbacksDiscardIncomple
 
 	ctx, cancel := context.WithCancel(suite.ctx)
 	staged := make(map[string]string)
-	published := false
+	var started, published bool
+	completed := true
 	watcher := NewLoopWatcher(
 		ctx,
 		&suite.wg,
@@ -1006,13 +1231,14 @@ func (suite *loopWatcherTestSuite) TestWatcherAtomicLoadCallbacksDiscardIncomple
 		},
 		true, /* withPrefix */
 	)
-	watcher.SetConsistentLoad()
-	watcher.SetAtomicLoadCallbacks()
+	watcher.SetSnapshotCallbacks(func() { started = true }, func(complete bool) { completed = complete })
 	watcher.SetLoadBatchSize(1)
 
 	_, err := watcher.load(ctx)
 	re.NoError(err)
 	re.NotEmpty(staged)
+	re.True(started)
+	re.False(completed)
 	re.False(published)
 }
 
@@ -1084,6 +1310,155 @@ func (suite *loopWatcherTestSuite) TestWatcherLoadKeepsDefaultPaginationAcrossCo
 	}, published)
 	re.NoError(err)
 	re.Equal(advanceRevision+1, revision)
+}
+
+func TestLoopWatcherResumesBatchedHistory(t *testing.T) {
+	t.Run("stream error", func(t *testing.T) {
+		checkBatchedHistoryResume(t, false)
+	})
+	t.Run("closed channel", func(t *testing.T) {
+		checkBatchedHistoryResume(t, true)
+	})
+}
+
+func checkBatchedHistoryResume(t *testing.T, closeChannel bool) {
+	t.Helper()
+	re := require.New(t)
+	firstBatchApplied := make(chan struct{})
+	firstBatchHeader := make(chan int64, 1)
+	var firstStreamOpened atomic.Bool
+	_, client, clean := NewTestEtcdCluster(t, 1, &TestEtcdClusterOptions{
+		ClientCfgModifier: func(cfg *clientv3.Config) {
+			cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainStreamInterceptor(
+				func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, stream grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+					cs, err := stream(ctx, desc, cc, method, opts...)
+					if err != nil || method != "/etcdserverpb.Watch/Watch" || !firstStreamOpened.CompareAndSwap(false, true) {
+						return cs, err
+					}
+					return &interruptHistoryStream{
+						ClientStream: cs,
+						applied:      firstBatchApplied,
+						header:       firstBatchHeader,
+						closeChannel: closeChannel,
+					}, nil
+				},
+			))
+		},
+	})
+	defer clean()
+
+	const prefix = "batched-history/"
+	const historySize = 1002 // etcd batches historical watch responses at 1000 distinct revisions.
+	setupCtx := t.Context()
+	snapshot, err := client.Get(setupCtx, prefix, clientv3.WithPrefix())
+	re.NoError(err)
+	expected := make(map[string]string, historySize+1)
+	for i := range historySize {
+		key, value := fmt.Sprintf("%s%d", prefix, i), fmt.Sprintf("value-%d", i)
+		_, err := client.Put(setupCtx, key, value)
+		re.NoError(err)
+		expected[key] = value
+	}
+
+	watchCtx, cancelWatch := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancelWatch()
+	const marker = prefix + "after-disconnect"
+	applied := make(map[string]string, historySize+1)
+	var putCount int
+	var firstBatchLastRev int64
+	var emptyPostCalls int
+	watcher := NewLoopWatcher(watchCtx, &sync.WaitGroup{}, client, "batched-history", prefix,
+		func([]*clientv3.Event) error { return nil },
+		func(kv *mvccpb.KeyValue) error {
+			applied[string(kv.Key)] = string(kv.Value)
+			putCount++
+			return nil
+		},
+		func(*mvccpb.KeyValue) error { return nil },
+		func(events []*clientv3.Event) error {
+			if len(events) == 0 {
+				emptyPostCalls++
+				cancelWatch()
+				return nil
+			}
+			last := events[len(events)-1].Kv
+			if firstBatchLastRev == 0 {
+				firstBatchLastRev = last.ModRevision
+				close(firstBatchApplied)
+			}
+			if string(last.Key) == marker {
+				cancelWatch()
+			}
+			return nil
+		}, true)
+
+	nextRevision, err := watcher.watch(watchCtx, snapshot.Header.Revision+1)
+	re.Zero(emptyPostCalls, "the watch invoked postEventsFn without events")
+	if closeChannel {
+		re.ErrorIs(err, errs.ErrEtcdWatcherCancel)
+	} else {
+		re.ErrorIs(err, rpctypes.ErrNoLeader)
+	}
+	select {
+	case header := <-firstBatchHeader:
+		re.Less(firstBatchLastRev, header, "the first batch must end before the response header revision")
+	default:
+		re.FailNow("the watch exited before receiving the first batch header")
+	}
+
+	// The marker ends the second watch even if it skips the remaining history.
+	_, err = client.Put(watchCtx, marker, marker)
+	re.NoError(err)
+	expected[marker] = marker
+	_, err = watcher.watch(watchCtx, nextRevision)
+	re.NoError(err)
+	re.Zero(emptyPostCalls)
+	re.Contains(applied, marker)
+	re.Len(applied, putCount, "watch replayed events")
+	re.Equal(len(expected), putCount, "watch resumed at revision %d, want %d", nextRevision, firstBatchLastRev+1)
+	re.Equal(firstBatchLastRev+1, nextRevision)
+	re.Equal(expected, applied)
+}
+
+type interruptHistoryStream struct {
+	grpc.ClientStream
+	applied      <-chan struct{}
+	header       chan<- int64
+	closeChannel bool
+	watchID      int64
+	sent         bool
+}
+
+func (s *interruptHistoryStream) RecvMsg(msg any) error {
+	if s.sent {
+		// Hold back all later responses until LoopWatcher applies the first batch.
+		select {
+		case <-s.applied:
+			if s.closeChannel {
+				// clientv3 closes the watch channel without forwarding this
+				// cancellation response when it has no compaction revision.
+				*msg.(*etcdserverpb.WatchResponse) = etcdserverpb.WatchResponse{
+					WatchId:  s.watchID,
+					Canceled: true,
+				}
+				s.applied = nil
+				return nil
+			}
+			return rpctypes.ErrGRPCNoLeader
+		case <-s.Context().Done():
+			return s.Context().Err()
+		}
+	}
+	if err := s.ClientStream.RecvMsg(msg); err != nil {
+		return err
+	}
+	resp := msg.(*etcdserverpb.WatchResponse)
+	if len(resp.Events) > 0 {
+		s.header <- resp.Header.Revision
+		s.watchID = resp.WatchId
+		s.sent = true
+	}
+	return nil
 }
 
 func (suite *loopWatcherTestSuite) TestWatcherBreak() {
@@ -1853,6 +2228,24 @@ func (suite *loopWatcherTestSuite) TestWatcherReloadsFailedAtomicWatchBatch() {
 	ctx, cancel := context.WithCancel(suite.ctx)
 	defer cancel()
 
+	streams := make(chan context.Context, 1)
+	client, err := clientv3.New(clientv3.Config{
+		Endpoints: suite.client.Endpoints(),
+		DialOptions: []grpc.DialOption{grpc.WithChainStreamInterceptor(func(
+			ctx context.Context, desc *grpc.StreamDesc, conn *grpc.ClientConn, method string, stream grpc.Streamer, opts ...grpc.CallOption,
+		) (grpc.ClientStream, error) {
+			if method == "/etcdserverpb.Watch/Watch" {
+				select {
+				case streams <- ctx:
+				default:
+				}
+			}
+			return stream(ctx, desc, conn, method, opts...)
+		})},
+	})
+	re.NoError(err)
+	defer func() { re.NoError(client.Close()) }()
+
 	const prefix = "TestWatcherReloadsFailedAtomicWatchBatch/"
 	validKey := prefix + "valid"
 	invalidKey := prefix + "invalid"
@@ -1862,13 +2255,13 @@ func (suite *loopWatcherTestSuite) TestWatcherReloadsFailedAtomicWatchBatch() {
 	cache := make(map[string]string)
 	var pending map[string]string
 	invalidErr := errors.New("invalid watch value")
-	firstFailure := make(chan struct{})
+	firstReloadFailure := make(chan struct{})
 	published := make(chan struct{}, 1)
-	failed := false
+	failures := 0
 	watcher := NewLoopWatcher(
 		ctx,
 		&sync.WaitGroup{},
-		suite.client,
+		client,
 		"test",
 		prefix,
 		func([]*clientv3.Event) error {
@@ -1878,12 +2271,9 @@ func (suite *loopWatcherTestSuite) TestWatcherReloadsFailedAtomicWatchBatch() {
 		func(kv *mvccpb.KeyValue) error {
 			key := string(kv.Key)
 			if key == invalidKey {
-				if !failed {
-					failed = true
-					if _, err := suite.client.Delete(suite.ctx, invalidKey); err != nil {
-						return err
-					}
-					close(firstFailure)
+				failures++
+				if failures == 2 {
+					close(firstReloadFailure)
 				}
 				return invalidErr
 			}
@@ -1928,10 +2318,18 @@ func (suite *loopWatcherTestSuite) TestWatcherReloadsFailedAtomicWatchBatch() {
 	re.NoError(err)
 
 	select {
-	case <-firstFailure:
+	case <-firstReloadFailure:
 	case <-time.After(3 * time.Second):
-		suite.T().Fatal("watcher did not process the failed batch")
+		suite.T().Fatal("watcher did not attempt to reload the failed batch")
 	}
+	select {
+	case stream := <-streams:
+		re.ErrorIs(stream.Err(), context.Canceled, "failed stream must close before the snapshot reload")
+	default:
+		suite.T().Fatal("watch RPC was not observed")
+	}
+	_, err = suite.client.Delete(ctx, invalidKey)
+	re.NoError(err)
 	select {
 	case <-published:
 	case <-time.After(3 * time.Second):
@@ -1999,8 +2397,7 @@ func (suite *loopWatcherTestSuite) TestWatcherRequestProgress() {
 	checkWatcherRequestProgress := func(injectWatchChanBlock bool) {
 		ctx, cancel := context.WithCancel(suite.ctx)
 		defer cancel()
-		fname := testutil.InitTempFileLogger("debug")
-		defer os.RemoveAll(fname)
+		fname := testutil.InitTempFileLogger(suite.T(), "debug")
 		watcherName := "request-progress-test"
 		if injectWatchChanBlock {
 			watcherName = "request-progress-block-test"
@@ -2097,9 +2494,9 @@ func (suite *loopWatcherTestSuite) put(re *require.Assertions, key, value string
 
 func TestWriteKeyToFile(t *testing.T) {
 	re := require.New(t)
-	tempFile, err := os.CreateTemp("", "testfile")
+	tempFile, err := os.CreateTemp(t.TempDir(), "testfile")
 	re.NoError(err)
-	defer os.Remove(tempFile.Name())
+	re.NoError(tempFile.Close())
 
 	key := "test/key123"
 	op := "get"
@@ -2114,9 +2511,9 @@ func TestWriteKeyToFile(t *testing.T) {
 
 func TestWriteKeyToFileMultipleKeys(t *testing.T) {
 	re := require.New(t)
-	tempFile, err := os.CreateTemp("", "testfile")
+	tempFile, err := os.CreateTemp(t.TempDir(), "testfile")
 	re.NoError(err)
-	defer os.Remove(tempFile.Name())
+	re.NoError(tempFile.Close())
 
 	keys := []string{"test/key123", "another/key456", "key789"}
 	op := "put"

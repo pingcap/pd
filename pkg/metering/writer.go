@@ -21,6 +21,7 @@ package metering
 
 import (
 	"context"
+	"maps"
 	"math"
 	"slices"
 	"sync"
@@ -97,9 +98,7 @@ func validateMeteringConfig(c *config.MeteringConfig) error {
 		return errors.New("type is required for the metering config")
 	}
 	switch c.Type {
-	case storage.ProviderTypeS3:
-		fallthrough
-	case storage.ProviderTypeOSS:
+	case storage.ProviderTypeS3, storage.ProviderTypeOSS, storage.ProviderTypeTOS:
 		if len(c.Region) == 0 {
 			return errors.New("region is required for the metering config")
 		}
@@ -305,8 +304,6 @@ func (mw *Writer) GetCollectors() map[string]Collector {
 	mw.RLock()
 	defer mw.RUnlock()
 	collectors := make(map[string]Collector, len(mw.collectors))
-	for k, v := range mw.collectors {
-		collectors[k] = v
-	}
+	maps.Copy(collectors, mw.collectors)
 	return collectors
 }
