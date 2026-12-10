@@ -416,7 +416,6 @@ func (td *tsoDispatcher) handleProcessRequestError(
 	case errs.IsLeaderChange(err):
 		// A stream can fail after discovery has selected a new target leader.
 		if stream.hasNewLeader(svcDiscovery.GetServingURL()) {
-			svcDiscovery.ScheduleCheckMemberChanged()
 			break
 		}
 		// If the leader changed, we better call `CheckMemberChanged` blockingly to

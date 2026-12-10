@@ -120,7 +120,9 @@ func TestTSOStreamBuild(t *testing.T) {
 						require.Equal(t, mockStreamURL, stream.leaderURL)
 					}
 					time.Sleep(2 * time.Second)
+					synctest.Wait()
 					require.NoError(t, ctx.Err(), "construction deadlines must not cancel published streams")
+					require.NoError(t, stream.GetRecvError(), "published streams must outlive the construction deadline")
 					cancel()
 					stream.WaitForClosed()
 				})
