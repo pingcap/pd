@@ -37,6 +37,13 @@ func newDiagnosticHandler(svr *server.Server, rd *render.Render) *diagnosticHand
 	}
 }
 
+// @Tags		schedulers
+// @Summary	Get the diagnostic result for a scheduler.
+// @Param		name	path	string	true	"Scheduler name"
+// @Produce	json
+// @Success	200	{object}	schedulers.DiagnosticResult
+// @Failure	500	{string}	string
+// @Router		/schedulers/diagnostic/{name} [get]
 func (h *diagnosticHandler) getDiagnosticResult(w http.ResponseWriter, r *http.Request) {
 	name := mux.Vars(r)["name"]
 	result, err := h.handler.GetDiagnosticResult(name)

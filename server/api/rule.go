@@ -512,7 +512,7 @@ func (h *ruleHandler) GetPlacementRuleByGroup(w http.ResponseWriter, r *http.Req
 // DeletePlacementRuleByGroup deletes group config and all rules belong to the group.
 //
 //	@Tags		rule
-//	@Summary	Get group config and all rules belong to the group.
+//	@Summary	Delete the group config and all rules in the group.
 //	@Param		group	path	string	true	"The name or name pattern of group"
 //	@Param		regexp	query	bool	false	"Use regular expression"	default(false)
 //	@Produce	plain
@@ -520,7 +520,7 @@ func (h *ruleHandler) GetPlacementRuleByGroup(w http.ResponseWriter, r *http.Req
 //	@Failure	400	{string}	string	"Bad request."
 //	@Failure	412	{string}	string	"Placement rules feature is disabled."
 //	@Failure	500	{string}	string	"PD server failed to proceed the request."
-//	@Router		/config/placement-rule [delete]
+//	@Router		/config/placement-rule/{group} [delete]
 func (h *ruleHandler) DeletePlacementRuleByGroup(w http.ResponseWriter, r *http.Request) {
 	manager := getRuleManager(r)
 	group := mux.Vars(r)["group"]

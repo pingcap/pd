@@ -9,6 +9,7 @@ linters:
     - depguard
     - durationcheck
     - exptostd
+    - forbidigo
     - gocheckcompilerdirectives
     - gochecksumtype
     - gocritic
@@ -47,6 +48,15 @@ linters:
         - (net/http.ResponseWriter).Write
         - github.com/pingcap/log.Sync
         - (github.com/tikv/pd/pkg/ratelimit.Runner).RunTask
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: '^http\.Error$'
+          pkg: '^net/http$'
+          msg: Use apiutil.ErrorResp or render.Render.
+        - pattern: '^fmt\.Print.*$'
+          pkg: '^fmt$'
+          msg: Use structured logging.
     gocritic:
       disabled-checks:
         - regexpMust
@@ -292,6 +302,17 @@ linters:
       - legacy
       - std-error-handling
     rules:
+      - linters:
+          - forbidigo
+        path-except: '(^|/)server/api/[^/]+\.go$'
+      - linters:
+          - forbidigo
+        path: '_test\.go$'
+      # Rate-limit middleware preserves the plain-text 429 response.
+      - linters:
+          - forbidigo
+        path: '(^|/)server/api/middleware\.go$'
+        source: '^\s*http\.Error\(w, http\.StatusText\(http\.StatusTooManyRequests\), http\.StatusTooManyRequests\)$'
       - linters:
           - errcheck
         path: (pkg/mock/.*\.go)
