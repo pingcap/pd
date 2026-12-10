@@ -259,39 +259,45 @@ func TestSingleReplicaSyntheticMoveAndLeaderUpdates(t *testing.T) {
 	require.Equal(t, uint32(1), count)
 }
 
-func TestBackpressureKeepsOneLatestStatePerRegion(t *testing.T) {
-	w := testWorkload(t, 100, 3, config.WorkloadOptions{ReportRatio: 1})
-	require.NoError(t, w.step(context.Background(), 60, preloading))
-	require.Equal(t, 100, w.queued)
+func TestBackpressurePreservesEveryHeartbeat(t *testing.T) {
+	const rate = uint64(65536)
+	w := testWorkload(t, 1, 3, config.WorkloadOptions{HotReadRatio: 1, HotWriteRatio: 1, ReadBytes: rate, WriteBytes: rate})
 	r := &w.regions[0]
-	for range 1000 {
-		w.enqueue(0)
-		for _, p := range r.meta.Peers {
-			if w.transfer(0, p) {
-				break
-			}
-		}
+	first, second := r.leader, r.meta.Peers[1]
+	w.now = 1
+	w.wake(0)
+	w.now = 2
+	w.wake(0)
+	w.now = 3
+	require.True(t, w.transfer(0, second))
+	w.now = 4
+	w.wake(0)
+	w.now = 5
+	require.True(t, w.transfer(0, first))
+	require.Equal(t, 5, w.queued)
+	for _, expected := range []struct {
+		store, leader, term, start, end, read, write, queries uint64
+	}{
+		{first.StoreId, first.Id, 1, 0, 1, rate, rate, rate / 128},
+		{first.StoreId, first.Id, 1, 1, 2, rate, rate, rate / 128},
+		{first.StoreId, first.Id, 3, 2, 5, rate, 3 * rate, rate / 128},
+		{second.StoreId, second.Id, 2, 0, 3, 0, 3 * rate, 0},
+		{second.StoreId, second.Id, 2, 3, 4, rate, rate, rate / 128},
+	} {
+		packet := takeHeartbeat(w, expected.store)
+		require.NotNil(t, packet)
+		heartbeat := packet.request
+		require.Equal(t, expected.leader, heartbeat.Leader.Id)
+		require.Equal(t, expected.term, heartbeat.Term)
+		require.Equal(t, uint64(w.start.Unix())+expected.start, heartbeat.Interval.StartTimestamp)
+		require.Equal(t, uint64(w.start.Unix())+expected.end, heartbeat.Interval.EndTimestamp)
+		require.Equal(t, expected.read, heartbeat.BytesRead)
+		require.Equal(t, expected.write, heartbeat.BytesWritten)
+		require.Equal(t, expected.queries, heartbeat.QueryStats.Put)
+		require.Equal(t, w.start.Add(time.Duration(expected.end)*time.Second), packet.due)
 	}
-	require.Equal(t, 100, w.queued)
-	seen := map[int]bool{}
-	for id := 1; id < len(w.stores); id++ {
-		for i := w.stores[id].head; i >= 0; i = w.regions[i].next {
-			require.False(t, seen[i])
-			seen[i] = true
-			require.Equal(t, uint64(id), w.regions[i].queuedStore)
-		}
-	}
-	require.Len(t, seen, 100)
-	packets := drainHeartbeats(w)
-	require.Len(t, packets, 100)
 	require.Zero(t, w.queued)
-	for _, p := range packets {
-		if p.request.Region.Id == r.meta.Id {
-			require.Equal(t, r.leader.Id, p.request.Leader.Id)
-			require.Equal(t, r.term, p.request.Term)
-		}
-	}
-	require.Positive(t, w.metrics.Coalesced.Load())
+	require.Empty(t, drainHeartbeats(w))
 }
 
 func TestReadPeerReportsPreserveFullStoreFlow(t *testing.T) {
@@ -303,7 +309,7 @@ func TestReadPeerReportsPreserveFullStoreFlow(t *testing.T) {
 	w = newWorkload(cfg, w.header, 100, 3, nil, metrics.New(prometheus.NewRegistry()), w.start)
 	require.NoError(t, w.step(context.Background(), 20, preloading))
 	stats := w.storeHeartbeat(1)
-	require.Len(t, stats.PeerStats, hotPeerCapacity)
+	require.Len(t, stats.PeerStats, 4000)
 	require.Equal(t, uint64(4000*32768*20), stats.BytesRead)
 	for _, p := range stats.PeerStats {
 		require.Equal(t, uint64(32768*20), p.ReadBytes)
@@ -325,7 +331,7 @@ func BenchmarkSteadyWorkload(b *testing.B) {
 	}
 	drain := func() {
 		for i := 1; i < len(w.stores); i++ {
-			for w.stores[i].head >= 0 {
+			for w.stores[i].head != nil {
 				w.stores[i].waiter = replies[i]
 				w.dispatch(uint64(i))
 				<-replies[i]
@@ -486,34 +492,28 @@ func TestPreloadRequiresCurrentInventory(t *testing.T) {
 	check(false)
 }
 
-func TestMetadataReportsPreserveWriteSamples(t *testing.T) {
+func TestMetadataReportsUseTiKVSampling(t *testing.T) {
 	const rate = uint64(65536)
 	w := testWorkload(t, 1, 3, config.WorkloadOptions{HotWriteRatio: 1, WriteBytes: rate})
-	ctx := t.Context()
-	cache := statistics.NewHotPeerCache(ctx, core.NewBasicCluster(), statutils.Write)
+	cache := statistics.NewHotPeerCache(t.Context(), core.NewBasicCluster(), statutils.Write)
 	var written uint64
-	for second := int64(1); second <= 9; second++ {
-		w.now = second
+	for second := uint64(1); second <= 9; second++ {
+		w.now = int64(second)
 		w.wake(0)
 		packet := takeHeartbeat(w, w.regions[0].leader.StoreId)
 		require.NotNil(t, packet)
 		r := packet.request
 		interval := r.Interval.EndTimestamp - r.Interval.StartTimestamp
+		require.Equal(t, uint64(1), interval)
+		require.Equal(t, uint64(w.start.Unix())+second, r.Interval.EndTimestamp)
+		require.Equal(t, rate, r.BytesWritten)
 		region := core.RegionFromHeartbeat(r, 0)
 		loads := make([]float64, statutils.RegionStatCount)
 		loads[statutils.RegionWriteBytes] = float64(r.BytesWritten)
 		loads[statutils.RegionWriteKeys] = float64(r.KeysWritten)
 		loads[statutils.RegionWriteQueryNum] = float64(r.QueryStats.GetPut())
-		accepted := cache.CheckPeerFlow(region, r.Region.Peers, loads, interval)
-		if second%int64(statistics.HotRegionReportMinInterval) == 0 {
-			require.Equal(t, uint64(statistics.HotRegionReportMinInterval)*rate, r.BytesWritten)
-			require.Len(t, accepted, w.cfg.Replica)
-			written += r.BytesWritten
-		} else {
-			require.Zero(t, interval)
-			require.Zero(t, r.BytesWritten)
-			require.Empty(t, accepted)
-		}
+		require.Empty(t, cache.CheckPeerFlow(region, r.Region.Peers, loads, interval))
+		written += r.BytesWritten
 	}
 	require.Equal(t, uint64(9)*rate, written)
 }
@@ -548,42 +548,77 @@ func TestOperatorDeletionCancellation(t *testing.T) {
 }
 
 func TestReadPeerSelectionMatchesFullSort(t *testing.T) {
-	for _, count := range []int{2999, 3000, 3001, 10000} {
+	for _, count := range []int{2999, 3000, 4000, 4999, 5000, 5001, 10000} {
 		t.Run(strconv.Itoa(count), func(t *testing.T) {
 			w := testWorkload(t, 1, 1, config.WorkloadOptions{})
 			s := &w.stores[1]
-			var expected []readSample
+			var candidates []readSample
 			for i := range count {
-				id, rate := uint64(i+1), uint64(8192+(i%17)*1024)
+				id, rate := uint64(i+1), uint64(8192+(i*17)%10000)
 				s.reads[id] = &readPeer{rate: rate}
 				s.readRate += rate
-				expected = append(expected, readSample{region: id, bytes: rate * 10})
+				candidates = append(candidates, readSample{region: id, bytes: rate * 10})
 			}
 			w.now = 10
 			stats := w.storeHeartbeat(1)
 			require.Equal(t, 10*s.readRate, stats.BytesRead)
-			slices.SortFunc(expected, func(a, b readSample) int {
-				if a.bytes > b.bytes || (a.bytes == b.bytes && a.region < b.region) {
-					return -1
+			expected := candidates
+			if count >= 5000 {
+				selected := make(map[uint64]readSample)
+				for dimension := range 5 {
+					loads := func(sample readSample) uint64 {
+						return [5]uint64{sample.bytes / 64, sample.bytes, sample.bytes / 128, 0, 0}[dimension]
+					}
+					slices.SortFunc(candidates, func(a, b readSample) int {
+						if loads(a) > loads(b) {
+							return -1
+						}
+						if loads(a) < loads(b) {
+							return 1
+						}
+						if dimension < 3 && a.bytes != b.bytes {
+							if a.bytes > b.bytes {
+								return -1
+							}
+							return 1
+						}
+						if a.region < b.region {
+							return -1
+						}
+						if a == b {
+							return 0
+						}
+						return 1
+					})
+					for _, sample := range candidates[:1000] {
+						selected[sample.region] = sample
+					}
 				}
-				if a == b {
-					return 0
+				expected = nil
+				for _, sample := range selected {
+					expected = append(expected, sample)
 				}
-				return 1
-			})
-			if count >= 3*hotPeerCapacity {
-				expected = expected[:hotPeerCapacity]
 			}
+			slices.SortFunc(expected, compareReadSamples)
 			actual := make([]readSample, 0, len(stats.PeerStats))
 			for _, peer := range stats.PeerStats {
 				actual = append(actual, readSample{region: peer.RegionId, bytes: peer.ReadBytes})
 			}
-			if count < 3*hotPeerCapacity {
-				slices.SortFunc(actual, compareReadSamples)
-			}
+			slices.SortFunc(actual, compareReadSamples)
 			require.Equal(t, expected, actual)
 		})
 	}
+}
+
+func TestReadPeerAdmissionUsesFixedTiKVThreshold(t *testing.T) {
+	w := testWorkload(t, 1, 1, config.WorkloadOptions{HotReadRatio: 1, ReadBytes: 8192})
+	store := w.regions[0].leader.StoreId
+	w.now = 9
+	require.Empty(t, w.storeHeartbeat(store).PeerStats)
+	w.now = 20
+	stats := w.storeHeartbeat(store)
+	require.Len(t, stats.PeerStats, 1)
+	require.Equal(t, uint64(11*8192), stats.PeerStats[0].ReadBytes)
 }
 
 func BenchmarkReadPeerReports(b *testing.B) {

@@ -425,7 +425,7 @@ func run(ctx context.Context, cfg *config.Config) error {
 		})
 	}
 	err = group.Wait()
-	log.Info("heartbeat benchmark finished", zap.Uint64("planned", m.Planned.Load()), zap.Uint64("sent", m.Sent.Load()), zap.Uint64("coalesced", m.Coalesced.Load()), zap.Uint64("errors", m.Errors.Load()), zap.Uint64("stale", m.Stale.Load()))
+	log.Info("heartbeat benchmark finished", zap.Uint64("planned", m.Planned.Load()), zap.Uint64("sent", m.Sent.Load()), zap.Uint64("errors", m.Errors.Load()), zap.Uint64("stale", m.Stale.Load()))
 	return err
 }
 
@@ -626,7 +626,7 @@ func drive(ctx context.Context, w *workload, opts *config.Options, initialSent c
 			now := time.Now()
 			if now.Sub(lastLog) >= 10*time.Second {
 				sent := w.metrics.Sent.Load()
-				log.Info("heartbeat workload", zap.Float64("sent-per-second", float64(sent-lastSent)/now.Sub(lastLog).Seconds()), zap.Int("queued", w.queued), zap.Uint64("coalesced", w.metrics.Coalesced.Load()))
+				log.Info("heartbeat workload", zap.Float64("sent-per-second", float64(sent-lastSent)/now.Sub(lastLog).Seconds()), zap.Int("queued", w.queued))
 				lastSent, lastLog = sent, now
 			}
 		}

@@ -29,7 +29,6 @@ import (
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/codec"
-	"github.com/tikv/pd/pkg/statistics"
 	"github.com/tikv/pd/tools/pd-heartbeat-bench/config"
 	"github.com/tikv/pd/tools/pd-heartbeat-bench/metrics"
 )
@@ -39,25 +38,31 @@ const (
 	idleInterval    = int64(300)
 	peerDelay       = int64(5)
 	hotPeerCapacity = 1000
+	hotPeerMetrics  = 5
 )
 
 type regionState struct {
 	// Published metadata is immutable: queued/in-flight requests may reference it.
-	meta                                       *metapb.Region
-	leader                                     *metapb.Peer
-	term                                       uint64
-	size, keys                                 uint64
-	baseline, hotRead, hotWrite                bool
-	initialStore                               uint64
-	awakeUntil, nextHeartbeat, finishAt        int64
-	pending                                    *metapb.Peer
-	removeAfter                                uint64
-	flowAt, lastFlowReport                     int64
-	readRate, writeRate, readBytes, writeBytes uint64
-	queuedStore                                uint64
-	prev, next                                 int
-	queuedAt                                   int64
-	registered                                 bool
+	meta                                *metapb.Region
+	leader                              *metapb.Peer
+	term                                uint64
+	size, keys                          uint64
+	baseline, hotRead, hotWrite         bool
+	initialStore                        uint64
+	awakeUntil, nextHeartbeat, finishAt int64
+	pending                             *metapb.Peer
+	removeAfter                         uint64
+	flowAt                              int64
+	readRate, writeRate, writeBytes     uint64
+	reports                             []peerReport
+	registered                          bool
+}
+
+// peerReport follows the lifetime and sampling baseline of one local TiKV peer.
+type peerReport struct {
+	readBytes, logicalWriteBytes                    uint64
+	lastReadBytes, lastWrittenBytes, lastWriteBytes uint64
+	lastReport                                      int64
 }
 
 type readPeer struct {
@@ -72,7 +77,7 @@ type storeState struct {
 	logicalWriteRate, logicalWriteBytes        uint64
 	flowAt, lastHeartbeat                      int64
 	reads                                      map[uint64]*readPeer
-	head, tail                                 int
+	head, tail                                 *heartbeat
 	waiter                                     chan *heartbeat
 }
 
@@ -92,6 +97,7 @@ type heartbeat struct {
 	request *pdpb.RegionHeartbeatRequest
 	due     time.Time
 	initial bool
+	next    *heartbeat
 }
 type heartbeatPull struct {
 	store uint64
@@ -126,8 +132,6 @@ func newWorkload(cfg *config.Config, h *pdpb.RequestHeader, firstID, version uin
 	w.stores = make([]storeState, cfg.StoreCount+1)
 	for i := 1; i < len(w.stores); i++ {
 		w.stores[i].reads = make(map[uint64]*readPeer)
-		w.stores[i].head = -1
-		w.stores[i].tail = -1
 	}
 	keyspaceStart := codec.EncodeKeyspaceBoundary(codec.TxnKeyspaceModePrefix, 0)
 	keyspaceEnd := codec.EncodeKeyspaceBoundary(codec.TxnKeyspaceModePrefix, 1)
@@ -161,7 +165,7 @@ func newWorkload(cfg *config.Config, h *pdpb.RequestHeader, firstID, version uin
 			meta.Peers = append(meta.Peers, &metapb.Peer{Id: id + uint64(j) + 1, StoreId: store})
 		}
 		r := &w.regions[i]
-		*r = regionState{meta: meta, leader: meta.Peers[0], term: 1, size: uint64(cfg.RegionSize), keys: cfg.RegionKeys, initialStore: meta.Peers[0].StoreId, nextHeartbeat: -1, queuedAt: -1}
+		*r = regionState{meta: meta, leader: meta.Peers[0], term: 1, size: uint64(cfg.RegionSize), keys: cfg.RegionKeys, initialStore: meta.Peers[0].StoreId, nextHeartbeat: -1, reports: make([]peerReport, len(meta.Peers))}
 		w.contribute(r, true)
 		w.schedule(i, reportEvent, 1+int64(w.hash(i, 0)%uint64(regionInterval)))
 	}
@@ -208,11 +212,23 @@ func (w *workload) schedule(i int, kind uint8, at int64) {
 	w.wheel[at%int64(len(w.wheel))] = append(w.wheel[at%int64(len(w.wheel))], timedEvent{i, kind, at})
 }
 
+func (r *regionState) leaderReport() *peerReport {
+	for i, p := range r.meta.Peers {
+		if p.Id == r.leader.Id {
+			return &r.reports[i]
+		}
+	}
+	panic("region leader is not a peer")
+}
 func (r *regionState) advance(now int64) {
 	dt := uint64(now - r.flowAt)
-	r.readBytes += dt * r.readRate
-	r.writeBytes += dt * r.writeRate
-	r.flowAt = now
+	if dt > 0 {
+		report := r.leaderReport()
+		report.readBytes += dt * r.readRate
+		report.logicalWriteBytes += dt * r.writeRate
+		r.writeBytes += dt * r.writeRate
+		r.flowAt = now
+	}
 }
 func (s *storeState) advance(now int64) {
 	dt := uint64(now - s.flowAt)
@@ -332,80 +348,55 @@ func (w *workload) awaken(i int) {
 	}
 	w.enqueue(i)
 }
-func (w *workload) dequeue(i int) {
-	r := &w.regions[i]
-	s := &w.stores[r.queuedStore]
-	if r.prev < 0 {
-		s.head = r.next
-	} else {
-		w.regions[r.prev].next = r.next
-	}
-	if r.next < 0 {
-		s.tail = r.prev
-	} else {
-		w.regions[r.next].prev = r.prev
-	}
-	r.queuedStore = 0
-}
-
 func (w *workload) enqueue(i int) {
 	w.metrics.Planned.Add(1)
-	r := &w.regions[i]
-	store := r.leader.StoreId
-	if r.queuedStore != 0 {
-		w.metrics.Coalesced.Add(1)
-		if r.queuedStore == store {
-			return
-		}
-		w.dequeue(i)
+	packet := w.heartbeat(i)
+	s := &w.stores[packet.request.Leader.StoreId]
+	if s.tail == nil {
+		s.head = packet
 	} else {
-		w.queued++
-		r.queuedAt = w.now
+		s.tail.next = packet
 	}
-	r.queuedStore = store
-	s := &w.stores[store]
-	r.prev = s.tail
-	r.next = -1
-	if s.tail >= 0 {
-		w.regions[s.tail].next = i
-	} else {
-		s.head = i
-	}
-	s.tail = i
-	w.dispatch(store)
+	s.tail = packet
+	w.queued++
+	w.dispatch(packet.request.Leader.StoreId)
 }
 func (w *workload) dispatch(store uint64) {
 	s := &w.stores[store]
-	for s.waiter != nil && s.head >= 0 {
-		i := s.head
-		w.dequeue(i)
-		w.queued--
-		w.metrics.InFlight.Add(1)
-		s.waiter <- w.heartbeat(i)
-		s.waiter = nil
+	if s.waiter == nil || s.head == nil {
+		return
 	}
+	packet := s.head
+	s.head = packet.next
+	packet.next = nil
+	if s.head == nil {
+		s.tail = nil
+	}
+	w.queued--
+	w.metrics.InFlight.Add(1)
+	s.waiter <- packet
+	s.waiter = nil
 }
 func (w *workload) heartbeat(i int) *heartbeat {
 	r := &w.regions[i]
 	r.advance(w.now)
+	report := r.leaderReport()
 	request := &pdpb.RegionHeartbeatRequest{
 		Header: w.header, Region: r.meta, Leader: r.leader, Term: r.term,
 		ApproximateSize: r.size, ApproximateKeys: r.keys,
-		Interval: &pdpb.TimeInterval{StartTimestamp: uint64(w.start.Unix() + w.now), EndTimestamp: uint64(w.start.Unix() + w.now)},
+		Interval:  &pdpb.TimeInterval{StartTimestamp: uint64(w.start.Unix() + report.lastReport), EndTimestamp: uint64(w.start.Unix() + w.now)},
+		BytesRead: report.readBytes - report.lastReadBytes, BytesWritten: r.writeBytes - report.lastWrittenBytes,
+		KeysRead: report.readBytes/64 - report.lastReadBytes/64, KeysWritten: r.writeBytes/64 - report.lastWrittenBytes/64,
+		QueryStats: &pdpb.QueryStats{Get: report.readBytes/128 - report.lastReadBytes/128, Put: report.logicalWriteBytes/128 - report.lastWriteBytes/128},
 	}
-	// Metadata updates must not consume samples that PD's hot cache will discard.
-	if w.now-r.lastFlowReport >= statistics.HotRegionReportMinInterval {
-		request.Interval.StartTimestamp = uint64(w.start.Unix() + r.lastFlowReport)
-		request.BytesRead, request.BytesWritten = r.readBytes, r.writeBytes
-		request.KeysRead, request.KeysWritten = r.readBytes/64, r.writeBytes/64
-		request.QueryStats = &pdpb.QueryStats{Get: r.readBytes / 128, Put: r.writeBytes / 128}
-		r.readBytes, r.writeBytes = 0, 0
-		r.lastFlowReport = w.now
-	}
+	// TiKV advances the local peer's baseline whenever it generates a report,
+	// including short intervals that PD may discard from its hot cache.
+	report.lastReadBytes, report.lastWrittenBytes = report.readBytes, r.writeBytes
+	report.lastWriteBytes, report.lastReport = report.logicalWriteBytes, w.now
 	if r.pending != nil {
 		request.PendingPeers = []*metapb.Peer{r.pending}
 	}
-	packet := &heartbeat{request: request, due: w.start.Add(time.Duration(r.queuedAt) * time.Second), initial: !r.registered}
+	packet := &heartbeat{request: request, due: w.start.Add(time.Duration(w.now) * time.Second), initial: !r.registered}
 	r.registered = true
 	return packet
 }
@@ -416,29 +407,39 @@ func (w *workload) storeHeartbeat(id uint64) *pdpb.StoreStats {
 		BytesRead: s.readBytes, BytesWritten: s.writeBytes, KeysRead: s.readBytes / 64, KeysWritten: s.writeBytes / 64,
 		QueryStats: &pdpb.QueryStats{Get: s.readBytes / 128, Put: s.logicalWriteBytes / 128},
 		Interval:   &pdpb.TimeInterval{StartTimestamp: uint64(w.start.Unix() + s.lastHeartbeat), EndTimestamp: uint64(w.start.Unix() + w.now)}}
-	var samples *readSamples
-	if len(s.reads) >= 3*hotPeerCapacity {
-		samples = new(readSamples)
+	var candidates []readSample
+	if len(s.reads) > 0 {
+		candidates = make([]readSample, 0, min(len(s.reads), hotPeerMetrics*hotPeerCapacity))
 	}
+	var rankings *[2]readSamples
 	bounded := false
 	for region, p := range s.reads {
 		p.bytes += uint64(w.now-p.at) * p.rate
 		p.at = w.now
-		if p.bytes > 0 && p.bytes >= 8*1024*uint64(w.now-s.lastHeartbeat) {
+		// TiKV applies fixed ten-second admission thresholds. With this
+		// profile's proportional keys/queries and zero CPU, bytes suffice.
+		if p.bytes >= 8*1024*10 {
 			sample := readSample{region: region, bytes: p.bytes}
-			if samples == nil {
-				stats.PeerStats = append(stats.PeerStats, sample.peerStat())
-			} else if !bounded {
-				*samples = append(*samples, sample)
-				if len(*samples) == 3*hotPeerCapacity {
-					slices.SortFunc(*samples, compareReadSamples)
-					*samples = (*samples)[:hotPeerCapacity]
-					heap.Init(samples)
+			if !bounded {
+				candidates = append(candidates, sample)
+				if len(candidates) == hotPeerMetrics*hotPeerCapacity {
+					// Byte order is a valid common TopN for proportional keys
+					// and queries. Both zero-CPU rankings use region ID order.
+					rankings = new([2]readSamples)
+					rankings[1].byRegion = true
+					for dim := range rankings {
+						rankings[dim].values = make([]readSample, 0, hotPeerCapacity)
+						for _, candidate := range candidates {
+							rankings[dim].retain(candidate)
+						}
+					}
+					candidates = candidates[:0]
 					bounded = true
 				}
-			} else if compareReadSamples(sample, (*samples)[0]) < 0 {
-				(*samples)[0] = sample
-				heap.Fix(samples, 0)
+			} else {
+				for dim := range rankings {
+					rankings[dim].retain(sample)
+				}
 			}
 		}
 		p.bytes = 0
@@ -446,15 +447,25 @@ func (w *workload) storeHeartbeat(id uint64) *pdpb.StoreStats {
 			delete(s.reads, region)
 		}
 	}
-	// Keys and queries are proportional to bytes, so all three rankings agree.
 	if bounded {
-		slices.SortFunc(*samples, compareReadSamples)
-	}
-	if samples != nil {
-		stats.PeerStats = make([]*pdpb.PeerStat, 0, len(*samples))
-		for _, p := range *samples {
-			stats.PeerStats = append(stats.PeerStats, p.peerStat())
+		seen := make(map[uint64]struct{}, hotPeerCapacity)
+		for dim := range rankings {
+			for _, sample := range rankings[dim].values {
+				if _, ok := seen[sample.region]; !ok {
+					seen[sample.region] = struct{}{}
+					candidates = append(candidates, sample)
+				}
+			}
 		}
+	}
+	// TiKV leaves ties and output order unspecified; use region IDs for
+	// reproducible ties and sort only the bounded selection.
+	if bounded {
+		slices.SortFunc(candidates, compareReadSamples)
+	}
+	stats.PeerStats = make([]*pdpb.PeerStat, 0, len(candidates))
+	for _, sample := range candidates {
+		stats.PeerStats = append(stats.PeerStats, sample.peerStat())
 	}
 	s.readBytes = 0
 	s.writeBytes = 0
@@ -465,7 +476,10 @@ func (w *workload) storeHeartbeat(id uint64) *pdpb.StoreStats {
 
 // readSamples keeps the worst retained sample at the heap root.
 type readSample struct{ region, bytes uint64 }
-type readSamples []readSample
+type readSamples struct {
+	values   []readSample
+	byRegion bool
+}
 
 func (s readSample) peerStat() *pdpb.PeerStat {
 	return &pdpb.PeerStat{RegionId: s.region, ReadBytes: s.bytes, ReadKeys: s.bytes / 64, QueryStats: &pdpb.QueryStats{Get: s.bytes / 128}}
@@ -477,14 +491,33 @@ func compareReadSamples(a, b readSample) int {
 	}
 	return cmp.Compare(a.region, b.region)
 }
-func (s *readSamples) Len() int           { return len(*s) }
-func (s *readSamples) Less(i, j int) bool { return compareReadSamples((*s)[i], (*s)[j]) > 0 }
-func (s *readSamples) Swap(i, j int)      { (*s)[i], (*s)[j] = (*s)[j], (*s)[i] }
-func (s *readSamples) Push(v any)         { *s = append(*s, v.(readSample)) }
+func (s *readSamples) compare(a, b readSample) int {
+	if !s.byRegion {
+		if n := cmp.Compare(b.bytes, a.bytes); n != 0 {
+			return n
+		}
+	}
+	return cmp.Compare(a.region, b.region)
+}
+func (s *readSamples) retain(sample readSample) {
+	if len(s.values) < hotPeerCapacity {
+		s.values = append(s.values, sample)
+		if len(s.values) == hotPeerCapacity {
+			heap.Init(s)
+		}
+	} else if s.compare(sample, s.values[0]) < 0 {
+		s.values[0] = sample
+		heap.Fix(s, 0)
+	}
+}
+func (s *readSamples) Len() int           { return len(s.values) }
+func (s *readSamples) Less(i, j int) bool { return s.compare(s.values[i], s.values[j]) > 0 }
+func (s *readSamples) Swap(i, j int)      { s.values[i], s.values[j] = s.values[j], s.values[i] }
+func (s *readSamples) Push(v any)         { s.values = append(s.values, v.(readSample)) }
 func (s *readSamples) Pop() any {
-	last := len(*s) - 1
-	v := (*s)[last]
-	*s = (*s)[:last]
+	last := len(s.values) - 1
+	v := s.values[last]
+	s.values = s.values[:last]
 	return v
 }
 
@@ -579,6 +612,7 @@ func (w *workload) applyPeer(i int, cp *pdpb.ChangePeer) error {
 				p := *peer
 				p.Role = role
 				r.meta.Peers = append(r.meta.Peers, &p)
+				r.reports = append(r.reports, peerReport{lastWrittenBytes: r.writeBytes})
 				r.pending = &p
 				w.schedule(i, finishEvent, w.now+peerDelay)
 			} else {
@@ -593,6 +627,7 @@ func (w *workload) applyPeer(i int, cp *pdpb.ChangePeer) error {
 		w.change(i, func(r *regionState) {
 			cloneMeta(r)
 			r.meta.Peers = slices.Delete(r.meta.Peers, existing, existing+1)
+			r.reports = slices.Delete(r.reports, existing, existing+1)
 			r.meta.RegionEpoch.ConfVer++
 			if r.pending != nil && r.pending.Id == peer.Id {
 				r.pending = nil

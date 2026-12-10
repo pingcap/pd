@@ -26,7 +26,7 @@ func TestMetricsExposeCountersAndHistograms(t *testing.T) {
 	m := New(registry)
 	m.Planned.Add(5)
 	m.Sent.Add(3)
-	m.Coalesced.Add(2)
+	m.Queued.Set(2)
 	m.Lag.Observe(0.2)
 	m.Lag.Observe(2)
 	families, err := registry.Gather()
@@ -40,8 +40,12 @@ func TestMetricsExposeCountersAndHistograms(t *testing.T) {
 		if len(f.GetMetric()) > 0 && f.GetMetric()[0].GetCounter() != nil {
 			values[f.GetName()] = f.GetMetric()[0].GetCounter().GetValue()
 		}
+		if len(f.GetMetric()) > 0 && f.GetMetric()[0].GetGauge() != nil {
+			values[f.GetName()] = f.GetMetric()[0].GetGauge().GetValue()
+		}
 	}
 	require.Equal(t, 5.0, values["pd_heartbeat_bench_planned_total"])
 	require.Equal(t, 3.0, values["pd_heartbeat_bench_sent_total"])
-	require.Equal(t, 2.0, values["pd_heartbeat_bench_coalesced_total"])
+	require.Equal(t, 2.0, values["pd_heartbeat_bench_queued_heartbeats"])
+	require.NotContains(t, values, "pd_heartbeat_bench_coalesced_total")
 }

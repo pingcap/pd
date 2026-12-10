@@ -92,7 +92,7 @@ Without hotspots, injected changes or PD scheduling, periodic region heartbeat
 rate is approximately `N * (a / 60 + (1 - a) / 300)` per second, where `N` is
 `region-count` and `a` is `report-ratio`. For one million regions and `a = 0.1`,
 that is about 4,667/s. This excludes preload and store heartbeats; actual delivered
-load also depends on queueing and coalescing.
+load also depends on queueing and transport backpressure.
 
 ### Timed phases
 
@@ -164,9 +164,13 @@ the corresponding file settings. Legacy options are described below.
 
 ## Model and limits
 
+The heartbeat producer follows TiKV raftstore v1 at
+[`0d3207800f35`](https://github.com/tikv/tikv/tree/0d3207800f350a8e32a99cec496be703bc48e641).
 A single state owner advances a one-second timing wheel; independent store
-workers send immutable snapshots. There is no global send-round barrier and no
-goroutine or timer per region. Store heartbeats run every 10 seconds independently
+workers send immutable snapshots through one FIFO per store. Each trigger creates
+a request immediately, including its metadata and sampling interval. Requests
+remain on their originating store stream across leader changes. There is no
+global send-round barrier and no goroutine or timer per region. Store heartbeats run every 10 seconds independently
 of region heartbeats. Periodic reports are spread across stores and time.
 Background and hot populations are stable, seeded and independent of the current
 leader's store. Event generation follows wall-clock time independently of send
@@ -178,16 +182,24 @@ rather than replaying stale terms. Reuse assumes the same mock store population.
 With at least three regions, initial ranges include default APIv2 keyspace
 boundaries so PD need not split the inventory during initialization.
 
-Flow is integrated over its sampling interval, independently of metadata
-updates. Samples shorter than PD's minimum hot-region interval (three seconds)
-remain accumulated; immediate metadata reports carry a zero-length flow interval
-until the sample is ready. This compact profile
-derives keys at 64 bytes/key and queries at 128 bytes/query. Logical read traffic
-is leader-local; write bytes are attributed to all replicas. Read-peer reports
-apply a reporting floor and bounded selection; their three rankings agree because
-keys and queries are derived from bytes. Store inventory includes idle replicas;
-pending snapshots update send/receive snapshot counts. Region and store
-heartbeats have independent flow intervals.
+Flow counters and the last region-report baseline belong to each peer. Every
+generated heartbeat advances its peer's baseline, including intervals shorter
+than PD's three-second hot-cache minimum. PD applies its usual filtering; the
+generator does not combine short samples. A new leader uses its own peer's last
+report rather than inheriting the previous leader's interval. Write bytes accrue
+on all replicas; reads and logical queries accrue on the leader. Snapshot-created
+peers begin accumulating write bytes at creation. Region and store heartbeats
+have independent flow intervals.
+
+This compact profile derives keys at 64 bytes/key and queries at 128 bytes/query.
+Store read-peer admission uses TiKV's fixed ten-second thresholds. With these
+proportional rates and zero CPU, the byte/key floor is 80 KiB per report.
+Fewer than 5,000 eligible peers are all reported; larger populations report the
+union of the top 1,000 peers by read keys, bytes, queries, unified-read CPU and
+scheduler CPU. CPU values remain zero and participate in selection. Read-key
+and query ties follow byte order; byte and CPU ties use region ID for
+reproducibility. TiKV leaves tie selection and output order unspecified. Store inventory includes idle replicas, and pending snapshots update
+send/receive snapshot counts.
 
 PD's transfer-leader, ChangePeer and ChangePeerV2 responses use the same state
 transitions as injected changes, with epoch checks and immutable metadata. Joint
@@ -200,8 +212,9 @@ accepted joint transition; this does not wait for all PD operators to disappear.
 With `execute-operators = false`, PD operators can remain outstanding; configure
 PD scheduling consistently across runs.
 
-This profile models control-plane state, not Raft or disk execution. Snapshot
-progress uses fixed delays; CPU, buckets, follower reads, split/merge, witnesses,
+Active/idle populations approximate raftstore v1 hibernation; they do not execute
+its Raft-dependent wake/sleep checks. This profile models control-plane state,
+not Raft or disk execution. Snapshot progress uses fixed delays; CPU, buckets, follower reads, split/merge, witnesses,
 and leader reconnection are not modeled. An unsupported split/merge/witness
 operator or an unexpected transport/PD error fails the run.
 
@@ -236,9 +249,8 @@ counters, processing histograms, asynchronous task backlog, CPU, heap and GC:
 | `planned_total` | Heartbeat triggers from timers and state changes |
 | `sent_total` | Successful client `Send` calls |
 | `preloaded_total` | First heartbeat sends completed |
-| `coalesced_total` | Triggers merged into an already pending region |
-| `queued_regions` | Regions waiting to be sent |
-| `send_lag_seconds` | First pending trigger to client send |
+| `queued_heartbeats` | Requests waiting to be sent |
+| `send_lag_seconds` | Request generation to client send |
 | `send_duration_seconds` | Client send/backpressure duration |
 | `simulation_lag_seconds` | Generator clock delay |
 | `events_total{type}` | Applied workload/control transitions |
@@ -246,10 +258,13 @@ counters, processing histograms, asynchronous task backlog, CPU, heap and GC:
 | `stale_total` | PD rejected an overtaken old region heartbeat |
 | `phase` | Phase index; -1 preload, -2 drain |
 
-A region occupies at most one pending queue position, including across leader
-changes. Slow stores coalesce triggers into the latest state. Rising coalescing,
-queue length or lag means the configured load is not being delivered as separate
-heartbeats. A successful `Send` is not PD acceptance: RegionHeartbeat has no
+Every generated region heartbeat occupies its own queue position. Slow streams
+retain requests in FIFO order, matching TiKV's unbounded client queue. Memory
+therefore grows with backlog; use queue depth, send lag and simulation lag to
+identify a load the generator or PD cannot keep up with. The former
+`coalesced_total` and `queued_regions` metrics have been replaced by
+`queued_heartbeats` because queue entries are requests, not unique regions.
+A successful `Send` is not PD acceptance: RegionHeartbeat has no
 per-message success ACK. Old/new leader streams can arrive out of order; PD
 stale-region rejections are counted separately. Include these in the difference
 between sent and accepted traffic.
