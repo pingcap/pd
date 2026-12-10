@@ -663,6 +663,23 @@ func TestCPUHeartbeatCacheAndSync(t *testing.T) {
 			saveCache: true,
 			needSync:  true,
 		},
+		{
+			// A read CPU delta must not short-circuit a concurrent flow change away from sync.
+			name: "cpu_stats and flow",
+			optionsA: []RegionCreateOption{
+				func(region *RegionInfo) {
+					region.cpuStats = &pdpb.CPUStats{UnifiedRead: 80}
+				},
+			},
+			optionsB: []RegionCreateOption{
+				func(region *RegionInfo) {
+					region.cpuStats = &pdpb.CPUStats{UnifiedRead: 100}
+				},
+				SetWrittenBytes(100000),
+			},
+			saveCache: true,
+			needSync:  true,
+		},
 	}
 
 	for _, testCase := range testCases {
