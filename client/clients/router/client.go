@@ -57,6 +57,11 @@ const (
 	// follower recovery takes at most the remaining cooldown plus the next daemon
 	// tick (approaching 90s before transport and scheduling time).
 	defaultRouterUnsupportedCooldown = sd.MemberUpdateInterval / 2
+	// connectionChooseRetryBaseDelay and connectionChooseRetryMaxDelay bound the
+	// backoff between retries in dispatcher's connection-selection loop so an
+	// unavailable PD does not spin CPU or flood logs.
+	connectionChooseRetryBaseDelay = 10 * time.Millisecond
+	connectionChooseRetryMaxDelay  = 100 * time.Millisecond
 )
 
 var errQueryRegionUnimplemented = status.Error(codes.Unimplemented, "query region is unimplemented")
@@ -595,7 +600,14 @@ func (c *Cli) updateMsConnection(ctx context.Context) {
 			continue
 		}
 		cctx, cancel := context.WithCancel(ctx)
+		var dialTimer *time.Timer
+		if c.option != nil && c.option.Timeout > 0 {
+			dialTimer = time.AfterFunc(c.option.Timeout, cancel)
+		}
 		stream, err := routerpb.NewRouterClient(conn).QueryRegion(cctx)
+		if dialTimer != nil && !dialTimer.Stop() {
+			cancel()
+		}
 		if err != nil {
 			log.Warn("[router] failed to create the router service stream connection", errs.ZapError(err))
 			cancel()
@@ -645,7 +657,14 @@ func (c *Cli) updateConnection(ctx context.Context) {
 		log.Debug("[router] the router leader remains unchanged", zap.String("url", url))
 	} else {
 		cctx, cancel := context.WithCancel(ctx)
+		var dialTimer *time.Timer
+		if c.option != nil && c.option.Timeout > 0 {
+			dialTimer = time.AfterFunc(c.option.Timeout, cancel)
+		}
 		stream, err := pdpb.NewPDClient(cc).QueryRegion(cctx)
+		if dialTimer != nil && !dialTimer.Stop() {
+			cancel()
+		}
 		if err != nil {
 			log.Error("[router] failed to create the leader router stream connection", errs.ZapError(err))
 		}
@@ -684,7 +703,14 @@ func (c *Cli) updateConnection(ctx context.Context) {
 				continue
 			}
 			cctx, cancel := context.WithCancel(ctx)
+			var dialTimer *time.Timer
+			if c.option != nil && c.option.Timeout > 0 {
+				dialTimer = time.AfterFunc(c.option.Timeout, cancel)
+			}
 			stream, err := pdpb.NewPDClient(conn).QueryRegion(cctx)
+			if dialTimer != nil && !dialTimer.Stop() {
+				cancel()
+			}
 			if err != nil {
 				log.Error("[router] failed to create the router stream connection", errs.ZapError(err))
 				cancel()
@@ -741,6 +767,7 @@ func (c *Cli) dispatcher() {
 		leaderRetryCh     chan *Request
 		streamURL         string
 		timeoutTimer      *time.Timer
+		retryTimer        *time.Timer
 		resetTimeoutTimer = func() {
 			if timeoutTimer == nil {
 				timeoutTimer = time.NewTimer(c.option.Timeout)
@@ -748,19 +775,21 @@ func (c *Cli) dispatcher() {
 				timeoutTimer.Reset(c.option.Timeout)
 			}
 		}
-		ctx, cancel = context.WithCancel(c.ctx)
+		ctx = c.ctx
 	)
 
 	log.Info("[router] dispatcher is started")
 	defer func() {
 		log.Info("[router] dispatcher is exiting")
-		cancel()
 		if timeoutTimer != nil {
 			timeoutTimer.Stop()
 		}
-		cancelErr := ctx.Err()
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+		c.batchController.FinishCollectedRequests(requestFinisher(nil, nil), errs.ErrClientRouterClosed)
 		for len(leaderRetryCh) > 0 {
-			finishRegionRequest(<-leaderRetryCh, nil, cancelErr)
+			finishRegionRequest(<-leaderRetryCh, nil, errs.ErrClientRouterClosed)
 		}
 		log.Info("[router] dispatcher exited")
 	}()
@@ -792,10 +821,17 @@ batchLoop:
 
 		// Step 2: Choose a stream connection to send the router request.
 		resetTimeoutTimer()
+		abortConnectionTimeout := func() {
+			log.Error("[router] router stream connection is not ready until timeout, abort the batch")
+			c.svcDiscovery.ScheduleCheckMemberChanged()
+			c.batchController.FinishCollectedRequests(requestFinisher(nil, nil), errs.ErrClientRouterConnectionTimeout)
+		}
 		var (
 			processQueryFunc processFn
+			cancelStream     context.CancelFunc
 			retry            bool
 			isMsStream       bool
+			retryDelay       = connectionChooseRetryBaseDelay
 		)
 	connectionCtxChoosingLoop:
 		for {
@@ -804,35 +840,62 @@ batchLoop:
 			case <-ctx.Done():
 				return
 			case <-timeoutTimer.C:
-				log.Error("[router] router stream connection is not ready until timeout, abort the batch")
-				c.svcDiscovery.ScheduleCheckMemberChanged()
-				c.batchController.FinishCollectedRequests(requestFinisher(nil, nil), errs.ErrClientRouterConnectionTimeout)
+				abortConnectionTimeout()
 				continue batchLoop
 			default:
 			}
 			if isLeaderRetryBatch {
 				isMsStream = false
-				processQueryFunc, streamURL, retry = c.sendToPD(ctx, true)
+				processQueryFunc, cancelStream, streamURL, retry = c.sendToPD(ctx, true)
 			} else {
-				processQueryFunc, streamURL = c.sendToMs(ctx)
+				processQueryFunc, cancelStream, streamURL = c.sendToMs(ctx)
 				if processQueryFunc != nil {
 					isMsStream = true
 					retry = false
 				} else {
 					isMsStream = false
-					processQueryFunc, streamURL, retry = c.sendToPD(ctx, false)
+					processQueryFunc, cancelStream, streamURL, retry = c.sendToPD(ctx, false)
 				}
 			}
 			if retry {
+				if retryTimer == nil {
+					retryTimer = time.NewTimer(retryDelay)
+				} else {
+					retryTimer.Reset(retryDelay)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-timeoutTimer.C:
+					retryTimer.Stop()
+					abortConnectionTimeout()
+					continue batchLoop
+				case <-retryTimer.C:
+					retryDelay = min(retryDelay*2, connectionChooseRetryMaxDelay)
+				}
 				continue connectionCtxChoosingLoop
 			}
 			break connectionCtxChoosingLoop
 		}
 
-		// Step 3: Dispatch the router requests to the stream connection.
-		// TODO: timeout handling if the stream takes too long to process the requests.
+		// Step 3: Dispatch the router requests to the stream connection with a
+		// per-batch timeout so a wedged stream is canceled and rebuilt.
+		var processTimer *time.Timer
+		if cancelStream != nil && c.option.Timeout > 0 {
+			processTimer = time.AfterFunc(c.option.Timeout, cancelStream)
+		}
 		retryRequests, err := processQueryFunc()
+		timedOut := processTimer != nil && !processTimer.Stop()
+		if timedOut {
+			cancelStream()
+		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if timedOut && (errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled) {
+				err = errs.ErrClientRouterConnectionTimeout
+			}
 			if !c.handleProcessRequestError(ctx, streamURL, isMsStream, err) {
 				return
 			}
@@ -853,11 +916,11 @@ batchLoop:
 	}
 }
 
-func (c *Cli) sendToPD(ctx context.Context, forceLeader bool) (processFn, string, bool) {
+func (c *Cli) sendToPD(ctx context.Context, forceLeader bool) (processFn, context.CancelFunc, string, bool) {
 	if !c.available() {
 		return func() ([]*Request, error) {
 			return nil, errQueryRegionUnimplemented
-		}, "", false
+		}, nil, "", false
 	}
 	allowFollowerHandle := !forceLeader && c.option.GetEnableFollowerHandle()
 	// Check whether allow the follower to handle this batch of requests.
@@ -873,32 +936,37 @@ func (c *Cli) sendToPD(ctx context.Context, forceLeader bool) (processFn, string
 		})
 	}
 
-	var connectionCtx *cctx.ConnectionCtx[pdpb.PD_QueryRegionClient]
-	if allowFollowerHandle {
-		connectionCtx = c.conCtxMgr.RandomlyPick()
-		failpoint.Inject("forceUseFollower", func(val failpoint.Value) {
-			if url, ok := val.(string); ok {
-				connectionCtx = c.conCtxMgr.GetConnectionCtx(url)
-			}
-		})
-	} else {
-		connectionCtx = c.conCtxMgr.GetConnectionCtx(c.getLeaderURL())
+	pickConnectionCtx := func() *cctx.ConnectionCtx[pdpb.PD_QueryRegionClient] {
+		if allowFollowerHandle {
+			cc := c.conCtxMgr.RandomlyPick()
+			failpoint.Inject("forceUseFollower", func(val failpoint.Value) {
+				if url, ok := val.(string); ok {
+					cc = c.conCtxMgr.GetConnectionCtx(url)
+				}
+			})
+			return cc
+		}
+		return c.conCtxMgr.GetConnectionCtx(c.getLeaderURL())
 	}
+	connectionCtx := pickConnectionCtx()
 	if connectionCtx == nil {
 		log.Info("[router] router stream connection is not ready")
 		c.updateConnection(ctx)
-		return nil, "", true
+		connectionCtx = pickConnectionCtx()
+		if connectionCtx == nil {
+			return nil, nil, "", true
+		}
 	}
 	if !c.supportsQueryRegion(connectionCtx.StreamURL) {
 		c.conCtxMgr.Release(connectionCtx.StreamURL)
-		return nil, "", true
+		return nil, nil, "", true
 	}
 	// Check if the stream connection is canceled.
 	select {
 	case <-connectionCtx.Ctx.Done():
 		log.Info("[router] router stream connection is canceled", zap.String("stream-url", connectionCtx.StreamURL))
 		c.conCtxMgr.Release(connectionCtx.StreamURL)
-		return nil, "", true
+		return nil, nil, "", true
 	default:
 	}
 	isFollower := connectionCtx.StreamURL != c.getLeaderURL()
@@ -909,13 +977,13 @@ func (c *Cli) sendToPD(ctx context.Context, forceLeader bool) (processFn, string
 			isFollower,
 			forceLeader,
 		)
-	}, connectionCtx.StreamURL, false
+	}, connectionCtx.Cancel, connectionCtx.StreamURL, false
 }
 
 type processFn func() ([]*Request, error)
 
-// sendToMs returns the stream function, stream url
-func (c *Cli) sendToMs(ctx context.Context) (processFn, string) {
+// sendToMs returns the stream function, cancel function, and stream url.
+func (c *Cli) sendToMs(ctx context.Context) (processFn, context.CancelFunc, string) {
 	allowRouterServiceHandle := c.msConCtxMgr.Size() > 0
 	if allowRouterServiceHandle {
 		// We need to ensure all requests in a same batch allow to be handled by the router service.
@@ -929,25 +997,25 @@ func (c *Cli) sendToMs(ctx context.Context) (processFn, string) {
 	}
 	allowRouterServiceHandle = allowRouterServiceHandle && c.msConCtxMgr.Size() > 0
 	if !allowRouterServiceHandle {
-		return nil, ""
+		return nil, nil, ""
 	}
 	connectionCtx := c.msConCtxMgr.RandomlyPick()
 	if connectionCtx == nil {
 		log.Info("[router] router service stream connection is not ready")
 		c.updateMsConnection(ctx)
-		return nil, ""
+		return nil, nil, ""
 	}
-	streamCtx, streamURL, stream := connectionCtx.Ctx, connectionCtx.StreamURL, connectionCtx.Stream
+	streamCtx, streamCancel, streamURL, stream := connectionCtx.Ctx, connectionCtx.Cancel, connectionCtx.StreamURL, connectionCtx.Stream
 	select {
 	case <-streamCtx.Done():
 		log.Info("[router] router service stream connection is canceled", zap.String("stream-url", streamURL))
 		c.msConCtxMgr.Release(streamURL)
-		return nil, ""
+		return nil, nil, ""
 	default:
 	}
 	return func() ([]*Request, error) {
 		return c.processRequestsInner(stream.Send, stream.Recv, false, false)
-	}, streamURL
+	}, streamCancel, streamURL
 }
 
 type recvFn func() (*pdpb.QueryRegionResponse, error)
@@ -1115,9 +1183,11 @@ func (c *Cli) handleProcessRequestError(
 	default:
 	}
 
-	// Delete the stream connection context.
+	// Delete the stream connection context and wake connectionDaemon to rebuild
+	// immediately instead of waiting for the next MemberUpdateInterval tick.
 	c.conCtxMgr.Release(streamURL)
 	c.msConCtxMgr.Release(streamURL)
+	c.scheduleUpdateConnection()
 
 	if errs.IsLeaderChange(err) {
 		// If the leader changes, we better call `CheckMemberChanged` blockingly to
