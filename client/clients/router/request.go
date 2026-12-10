@@ -15,7 +15,9 @@
 package router
 
 import (
+	"bytes"
 	"context"
+	stderrors "errors"
 	"runtime/trace"
 	"sync"
 	"time"
@@ -69,7 +71,10 @@ func (req *Request) wait() (*Region, error) {
 		defer trace.StartRegion(req.requestCtx, "pdclient.regionReqDone").End()
 		now := time.Now()
 		if err != nil {
-			if errs.IsUnimplemented(err) {
+			if req.clientCtx.Err() != nil && req.requestCtx.Err() == nil {
+				return nil, ErrClientClosed
+			}
+			if errs.IsUnimplemented(err) || stderrors.Is(err, ErrClientClosed) {
 				return nil, err
 			}
 			metrics.CmdFailedDurationQueryRegionWait.Observe(now.Sub(start).Seconds())
@@ -82,7 +87,43 @@ func (req *Request) wait() (*Region, error) {
 	case <-req.requestCtx.Done():
 		return nil, errors.WithStack(req.requestCtx.Err())
 	case <-req.clientCtx.Done():
-		return nil, errors.WithStack(req.clientCtx.Err())
+		if req.requestCtx.Err() != nil {
+			return nil, errors.WithStack(req.requestCtx.Err())
+		}
+		return nil, ErrClientClosed
+	}
+}
+
+func cloneKey(key []byte) []byte {
+	if len(key) == 0 {
+		return []byte{}
+	}
+	return bytes.Clone(key)
+}
+
+func (c *Cli) checkEnqueueCtx(ctx context.Context) error {
+	if c.ctx.Err() != nil {
+		return ErrClientClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.WithStack(err)
+	}
+	return nil
+}
+
+func (c *Cli) enqueueAndWait(ctx context.Context, req *Request) (*Region, error) {
+	select {
+	case c.requestCh <- req:
+		return req.wait()
+	case <-c.ctx.Done():
+		c.reqPool.Put(req)
+		if err := ctx.Err(); err != nil {
+			return nil, errors.WithStack(err)
+		}
+		return nil, ErrClientClosed
+	case <-ctx.Done():
+		c.reqPool.Put(req)
+		return nil, errors.WithStack(ctx.Err())
 	}
 }
 
@@ -98,15 +139,12 @@ func (c *Cli) GetRegionWithOp(ctx context.Context, key []byte, op opt.GetRegionO
 	if !c.canRoute(op) {
 		return nil, errQueryRegionUnimplemented
 	}
-	req := c.newRequest(ctx, op)
-	// handle nil key as empty key
-	if key == nil {
-		key = []byte{}
+	if err := c.checkEnqueueCtx(ctx); err != nil {
+		return nil, err
 	}
-	req.key = key
-
-	c.requestCh <- req
-	return req.wait()
+	req := c.newRequest(ctx, op)
+	req.key = cloneKey(key)
+	return c.enqueueAndWait(ctx, req)
 }
 
 // GetPrevRegion implements the Client interface.
@@ -121,15 +159,12 @@ func (c *Cli) GetPrevRegionWithOp(ctx context.Context, key []byte, op opt.GetReg
 	if !c.canRoute(op) {
 		return nil, errQueryRegionUnimplemented
 	}
-	req := c.newRequest(ctx, op)
-	// handle nil key as empty key
-	if key == nil {
-		key = []byte{}
+	if err := c.checkEnqueueCtx(ctx); err != nil {
+		return nil, err
 	}
-	req.prevKey = key
-
-	c.requestCh <- req
-	return req.wait()
+	req := c.newRequest(ctx, op)
+	req.prevKey = cloneKey(key)
+	return c.enqueueAndWait(ctx, req)
 }
 
 // GetRegionByID implements the Client interface.
@@ -144,9 +179,10 @@ func (c *Cli) GetRegionByIDWithOp(ctx context.Context, regionID uint64, op opt.G
 	if !c.canRoute(op) {
 		return nil, errQueryRegionUnimplemented
 	}
+	if err := c.checkEnqueueCtx(ctx); err != nil {
+		return nil, err
+	}
 	req := c.newRequest(ctx, op)
 	req.id = regionID
-
-	c.requestCh <- req
-	return req.wait()
+	return c.enqueueAndWait(ctx, req)
 }

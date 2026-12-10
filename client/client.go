@@ -16,6 +16,7 @@ package pd
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
 	"runtime/trace"
 	"strings"
@@ -165,15 +166,14 @@ type serviceModeKeeper struct {
 	serviceMode              pdpb.ServiceMode
 	tsoClient                *tso.Cli
 	tsoSvcDiscovery          sd.ServiceDiscovery
-	routerClient             *router.Cli
+	routerClient             atomic.Pointer[router.Cli]
 	resourceManagerDiscovery atomic.Pointer[sd.ResourceManagerDiscovery]
 	msDiscovery              sd.ServiceDiscovery
 }
 
 func (k *serviceModeKeeper) close() {
 	k.Lock()
-	routerClient := k.routerClient
-	k.routerClient = nil
+	routerClient := k.routerClient.Swap(nil)
 	k.Unlock()
 	// Close routerClient outside the keeper lock (matching disableRouterClient)
 	// so waiting on dispatcher exit cannot deadlock with setServiceMode, while
@@ -703,9 +703,11 @@ func (c *client) GetMinTS(ctx context.Context) (physical int64, logical int64, e
 }
 
 func (c *client) getRouterClient() *router.Cli {
-	c.inner.RLock()
-	defer c.inner.RUnlock()
-	return c.inner.routerClient
+	return c.inner.getRouterClient()
+}
+
+func (c *client) shouldFallbackToUnary(err error) bool {
+	return errs.IsUnimplemented(err) || (goerrors.Is(err, router.ErrClientClosed) && c.inner.ctx.Err() == nil)
 }
 
 // GetRegionFromMember implements the RPCClient interface.
@@ -762,7 +764,7 @@ func (c *client) GetRegion(ctx context.Context, key []byte, opts ...opt.GetRegio
 	option.Apply(opts...)
 	if routerClient := c.getRouterClient(); routerClient != nil {
 		region, err := routerClient.GetRegionWithOp(ctx, key, option)
-		if !errs.IsUnimplemented(err) {
+		if !c.shouldFallbackToUnary(err) {
 			return region, err
 		}
 	}
@@ -815,7 +817,7 @@ func (c *client) GetPrevRegion(ctx context.Context, key []byte, opts ...opt.GetR
 	option.Apply(opts...)
 	if routerClient := c.getRouterClient(); routerClient != nil {
 		region, err := routerClient.GetPrevRegionWithOp(ctx, key, option)
-		if !errs.IsUnimplemented(err) {
+		if !c.shouldFallbackToUnary(err) {
 			return region, err
 		}
 	}
@@ -867,7 +869,7 @@ func (c *client) GetRegionByID(ctx context.Context, regionID uint64, opts ...opt
 	option.Apply(opts...)
 	if routerClient := c.getRouterClient(); routerClient != nil {
 		region, err := routerClient.GetRegionByIDWithOp(ctx, regionID, option)
-		if !errs.IsUnimplemented(err) {
+		if !c.shouldFallbackToUnary(err) {
 			return region, err
 		}
 	}

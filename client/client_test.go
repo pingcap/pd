@@ -231,6 +231,7 @@ type mockCompatibilityPDServer struct {
 	queryRegionOpenCount  atomic.Int32
 	queryRegionActive     atomic.Int32
 	queryRegionFrameCount atomic.Int32
+	onQueryRegionFrame    atomic.Pointer[func(context.Context)]
 }
 
 func startMockCompatibilityPDCluster(t *testing.T, supportedFlags ...bool) ([]*mockCompatibilityPDServer, func(leaderIdx int)) {
@@ -365,6 +366,9 @@ func (s *mockCompatibilityPDServer) QueryRegion(stream pdpb.PD_QueryRegionServer
 			return err
 		}
 		s.queryRegionFrameCount.Add(1)
+		if hook := s.onQueryRegionFrame.Load(); hook != nil && *hook != nil {
+			(*hook)(stream.Context())
+		}
 		regionResp := &pdpb.RegionResponse{
 			Region: s.region,
 			Leader: s.peer,
@@ -764,4 +768,131 @@ func TestQueryRegionUpgradeAndRollbackRecovery(t *testing.T) {
 		re.Equal(unaryAfterRecovery, srv.getRegionCount.Load())
 		re.Greater(srv.queryRegionFrameCount.Load(), framesBefore)
 	})
+}
+
+func TestRouterClientDynamicDisableFallbackAndToggle(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	servers, setLeader := startMockCompatibilityPDCluster(t, true, true)
+	srv0, srv1 := servers[0], servers[1]
+
+	cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv0.url, srv1.url}, SecurityOption{})
+	re.NoError(err)
+	t.Cleanup(cli.Close)
+
+	// Confirm QueryRegion streaming works initially.
+	re.Eventually(func() bool {
+		r, callErr := cli.GetRegion(ctx, []byte("b"))
+		return callErr == nil && r.Meta.GetId() == 2 && srv0.queryRegionFrameCount.Load() >= 1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Deterministic barrier: block the server mid-QueryRegion, then disable the
+	// router client while the request is in flight and assert transparent unary fallback.
+	frameEntered := make(chan struct{}, 1)
+	releaseFrame := make(chan struct{})
+	hook := func(streamCtx context.Context) {
+		select {
+		case frameEntered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-releaseFrame:
+		case <-streamCtx.Done():
+		}
+	}
+	srv0.onQueryRegionFrame.Store(&hook)
+
+	unaryBeforeDisable := srv0.getRegionCount.Load()
+	callResCh := make(chan error, 1)
+	go func() {
+		r, callErr := cli.GetRegion(ctx, []byte("b"))
+		if callErr != nil {
+			callResCh <- callErr
+			return
+		}
+		if r.Meta.GetId() != 2 {
+			callResCh <- fmt.Errorf("unexpected region id: %d", r.Meta.GetId())
+			return
+		}
+		callResCh <- nil
+	}()
+	select {
+	case <-frameEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for QueryRegion frame to reach server")
+	}
+	re.NoError(cli.UpdateOption(opt.EnableRouterClient, false))
+	select {
+	case callErr := <-callResCh:
+		re.NoError(callErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight GetRegion did not fall back to unary on disable")
+	}
+	re.Greater(srv0.getRegionCount.Load(), unaryBeforeDisable)
+	srv0.onQueryRegionFrame.Store(nil)
+	close(releaseFrame)
+	re.NoError(cli.UpdateOption(opt.EnableRouterClient, true))
+	re.Eventually(func() bool {
+		return cli.(*client).getRouterClient() != nil
+	}, time.Second, 10*time.Millisecond)
+
+	// Rapidly toggle EnableRouterClient ON/OFF while issuing concurrent requests.
+	// In-flight requests interrupted by disable must transparently fall back to unary.
+	var (
+		wg        sync.WaitGroup
+		stopCalls atomic.Bool
+	)
+	errCh := make(chan error, 16)
+	recordErr := func(callErr error) {
+		select {
+		case errCh <- callErr:
+		default:
+		}
+	}
+	for range 4 {
+		wg.Go(func() {
+			for !stopCalls.Load() {
+				r, callErr := cli.GetRegion(ctx, []byte("b"))
+				if callErr != nil || r.Meta.GetId() != 2 {
+					recordErr(fmt.Errorf("GetRegion failed: err=%v, region=%v", callErr, r))
+					return
+				}
+				pr, callErr := cli.GetPrevRegion(ctx, []byte("b"))
+				if callErr != nil || pr.Meta.GetId() != 2 {
+					recordErr(fmt.Errorf("GetPrevRegion failed: err=%v, region=%v", callErr, pr))
+					return
+				}
+				ir, callErr := cli.GetRegionByID(ctx, 2)
+				if callErr != nil || ir.Meta.GetId() != 2 {
+					recordErr(fmt.Errorf("GetRegionByID failed: err=%v, region=%v", callErr, ir))
+					return
+				}
+			}
+		})
+	}
+
+	for i := range 20 {
+		re.NoError(cli.UpdateOption(opt.EnableRouterClient, i%2 == 1))
+		time.Sleep(5 * time.Millisecond)
+	}
+	stopCalls.Store(true)
+	wg.Wait()
+	select {
+	case callErr := <-errCh:
+		re.NoError(callErr)
+	default:
+	}
+
+	// Re-enable and switch leader to srv1: verifies innerClient callback forwarding
+	// drives SyncLeaderURL on the newly recreated router client after toggles.
+	re.NoError(cli.UpdateOption(opt.EnableRouterClient, true))
+	re.Eventually(func() bool {
+		return cli.(*client).getRouterClient() != nil
+	}, time.Second, 10*time.Millisecond)
+	setLeader(1)
+	re.NoError(cli.GetServiceDiscovery().CheckMemberChanged())
+	re.Eventually(func() bool {
+		r, callErr := cli.GetRegion(ctx, []byte("b"))
+		return callErr == nil && r.Meta.GetId() == 2 && srv1.queryRegionFrameCount.Load() >= 1
+	}, 2*time.Second, 10*time.Millisecond)
 }
