@@ -93,13 +93,14 @@ var (
 		}, []string{"reason"})
 
 	// columnarSyncDuplicateKeyspaceTotal counts extra copies of one keyspace
-	// inside a single snapshot. Those bytes are summed and the heartbeat still succeeds.
+	// inside a single snapshot. One stat per keyspace is the expected shape.
+	// The copies are summed and the heartbeat still succeeds.
 	columnarSyncDuplicateKeyspaceTotal = prometheus.NewCounter(
 		prometheus.CounterOpts{
 			Namespace: "pd",
 			Subsystem: "cluster",
 			Name:      "columnar_sync_duplicate_keyspace_total",
-			Help:      "Extra occurrences of the same keyspace in one columnar sync snapshot.",
+			Help:      "Extra occurrences of the same keyspace in one columnar sync snapshot. Those bytes are summed.",
 		})
 )
 

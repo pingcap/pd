@@ -203,9 +203,12 @@ type RaftCluster struct {
 	changedRegions           chan *core.RegionInfo
 	keyspaceGroupManager     *keyspace.GroupManager
 	independentServices      sync.Map
-	hbstreams                *hbstream.HeartbeatStreams
-	tsoAllocator             *tso.Allocator
-	onTSOReady               func(*election.Lease)
+	// meteringWriter publishes columnar-sync snapshots when this process stops
+	// leading. Nil when metering is not configured.
+	meteringWriter *metering.Writer
+	hbstreams      *hbstream.HeartbeatStreams
+	tsoAllocator   *tso.Allocator
+	onTSOReady     func(*election.Lease)
 
 	// heartbeatRunner is used to process the subtree update task asynchronously.
 	heartbeatRunner ratelimit.Runner
@@ -575,11 +578,12 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 		c.wg.Add(1)
 		go c.runKeyspaceAssignmentPatrol(keyspaceManager)
 	}
-	// Register at most once per process. A later campaign must reuse this
-	// collector: RegisterCollector overwrites by category, and a new empty
-	// collector would drop bytes that have not been flushed plus the accepted
-	// report set. Leadership loss does not unregister it.
-	ensureColumnarSyncCollector(s.GetMeteringWriter(), keyspaceNamerFrom(keyspaceManager))
+	// Register at most once per process. A later campaign reuses the collector
+	// and starts a new term. RegisterCollector overwrites by category, and a
+	// new collector would drop pending bytes. Leadership loss does not
+	// unregister it. Stop flushes this term and clears it.
+	c.meteringWriter = s.GetMeteringWriter()
+	ensureColumnarSyncCollector(c.meteringWriter, keyspaceNamerFrom(keyspaceManager))
 
 	c.stopGCStateManager = s.GetGCStateManager().OnNodeBecomesLeader()
 
@@ -1125,6 +1129,7 @@ func (c *RaftCluster) Stop() {
 		miscRunner         ratelimit.Runner
 		logRunner          ratelimit.Runner
 		syncRegionRunner   ratelimit.Runner
+		meteringWriter     *metering.Writer
 	)
 
 	c.Lock()
@@ -1149,6 +1154,7 @@ func (c *RaftCluster) Stop() {
 	if c.stopGCStateManager != nil {
 		c.stopGCStateManager()
 	}
+	meteringWriter = c.meteringWriter
 	c.Unlock()
 
 	if cancel != nil {
@@ -1171,6 +1177,10 @@ func (c *RaftCluster) Stop() {
 	}
 
 	c.wg.Wait()
+	// Heartbeats already fail once this member resigns. Publish the snapshots
+	// accepted for this term, then drop that term's pending bytes and report
+	// ids so the next term starts empty.
+	finishColumnarSyncTerm(meteringWriter)
 	log.Info("raft cluster is stopped")
 }
 

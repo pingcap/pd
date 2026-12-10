@@ -15,6 +15,7 @@
 package cluster
 
 import (
+	"context"
 	"sync"
 	"time"
 
@@ -36,11 +37,20 @@ const (
 	columnarSyncCollectorCategory = "columnar-sync"
 	columnarSyncMeteringVersion   = "1"
 	columnarSyncBytesField        = "column_write_bytes"
-	// columnarSyncReportRetention is how long a seen (store, report) stays
-	// accepted after the last time this process saw it. Aggregate does not
-	// clear it. A replay after this quiet period is added again.
+	// columnarSyncReportRetention is how long this PD leader term remembers a
+	// (store, report) after the last time it saw it. Aggregate does not clear
+	// it. A replay after this quiet period is added again.
+	//
+	// A store heartbeat that stays quiet for a full minute and then replays the
+	// same report_id is treated as rare. Remembering every id across PD members
+	// until the bytes are durable, so a replay is charged exactly once, needs
+	// shared storage on the heartbeat path. This collector keeps the id for one
+	// minute and accepts a second charge after it expires.
 	columnarSyncReportRetention = time.Minute
 	columnarSyncReportIDLen     = 16
+	// columnarSyncLargeDelta is the snapshot delta that is logged and still
+	// recorded. 1 TB.
+	columnarSyncLargeDelta = uint64(1_000_000_000_000)
 )
 
 // keyspaceNamer resolves a keyspace id without holding the collector lock.
@@ -64,24 +74,48 @@ type columnarSyncReportKey struct {
 }
 
 // columnarSyncCollector sums row-to-columnar bytes into the current minute.
-// The metering writer calls Aggregate. Name lookup happens after the lock is
-// released. The accepted set lives across Aggregate.
+// Aggregate takes pending and leaves the accepted set. Leadership loss flushes
+// pending and then clears that PD leader term's state.
 type columnarSyncCollector struct {
-	mu         sync.Mutex
-	keyspaces  keyspaceNamer
-	pending    map[uint32]uint64
-	accepted   map[columnarSyncReportKey]time.Time
-	now        func() time.Time
+	// mu guards accepting, pending, accepted, and term.
+	mu sync.Mutex
+	// accepting is false after this PD leader term stops, until the next term begins.
+	// Heartbeats and put-back both observe the term that owns the bytes.
+	accepting bool
+	// keyspaces resolves names outside mu. Nil means there is no keyspace manager.
+	keyspaces keyspaceNamer
+	// pending holds snapshots not yet written, summed by keyspace across stores.
+	pending map[uint32]uint64
+	// accepted is the (store, report) this PD leader term has already summed.
+	// It expires columnarSyncReportRetention after the last time the id was seen.
+	accepted map[columnarSyncReportKey]time.Time
+	// term identifies this PD leader term's collected state. Aggregate copies it
+	// with pending. putBack restores bytes only when the term is unchanged.
+	term uint64
+	// now is the clock for report-id expiry. Tests replace it.
+	now func() time.Time
+	// warnNoName logs the missing keyspace manager once.
 	warnNoName sync.Once
 }
 
 func newColumnarSyncCollector(keyspaces keyspaceNamer) *columnarSyncCollector {
-	return &columnarSyncCollector{
+	collector := &columnarSyncCollector{
 		keyspaces: keyspaces,
-		pending:   make(map[uint32]uint64),
-		accepted:  make(map[columnarSyncReportKey]time.Time),
 		now:       time.Now,
 	}
+	collector.resetCollectedStat()
+	collector.accepting = true
+	return collector
+}
+
+// resetCollectedStat replaces pending and accepted with empty maps and advances
+// term, so an in-flight Aggregate cannot put those bytes back. The caller must
+// already hold mu. newColumnarSyncCollector is the exception: it calls this
+// before the collector is shared.
+func (c *columnarSyncCollector) resetCollectedStat() {
+	c.term++
+	c.pending = make(map[uint32]uint64)
+	c.accepted = make(map[columnarSyncReportKey]time.Time)
 }
 
 // Category implements metering.Collector.
@@ -93,20 +127,45 @@ func (*columnarSyncCollector) Category() string { return columnarSyncCollectorCa
 func (*columnarSyncCollector) Collect(any) {}
 
 // ensureColumnarSyncCollector registers the collector the first time this
-// process becomes leader. A later campaign keeps the registered value.
+// process becomes leader. A later campaign keeps the registered value and
+// starts a new term from an empty pending map and accepted set.
 // RegisterCollector replaces the collector for a category, so constructing a
-// new one here would drop bytes that have not been flushed.
+// new one here would drop bytes that have not been flushed. Leadership loss
+// does not unregister it. Stop flushes and clears the term.
 func ensureColumnarSyncCollector(writer *metering.Writer, keyspaces keyspaceNamer) {
 	if writer == nil {
 		log.Info("no metering writer provided, the columnar sync collector will not be registered")
 		return
 	}
-	if _, ok := writer.GetCollectors()[columnarSyncCollectorCategory].(*columnarSyncCollector); ok {
+	if collector, ok := writer.GetCollectors()[columnarSyncCollectorCategory].(*columnarSyncCollector); ok {
 		log.Info("reuse the registered columnar sync collector")
+		collector.beginTerm()
 		return
 	}
 	log.Info("register the columnar sync collector")
 	writer.RegisterCollector(newColumnarSyncCollector(keyspaces))
+}
+
+// finishColumnarSyncTerm publishes this PD leader term's pending snapshots and
+// drops the accepted report ids. The collector object stays registered. A
+// follower's minute loop then aggregates an empty pending map.
+func finishColumnarSyncTerm(writer *metering.Writer) {
+	if writer == nil {
+		return
+	}
+	collector, ok := writer.GetCollectors()[columnarSyncCollectorCategory].(*columnarSyncCollector)
+	if !ok || collector == nil {
+		return
+	}
+	collector.stopAccepting()
+	// The metering writer flushes once a minute. This PD leader term can end
+	// between flushes, and clearTerm drops pending. The next term starts from
+	// an empty accepted set, so it cannot tell which snapshots this term
+	// already counted. Write them now. The SDK accepts only a minute boundary.
+	// Use the next minute so this write does not replace the file for the
+	// current minute.
+	writer.FlushCategory(context.Background(), columnarSyncCollectorCategory, columnarSyncFlushTimestamp(time.Now()))
+	collector.clearTerm()
 }
 
 // HandleColumnarSyncReport records one store heartbeat snapshot.
@@ -142,8 +201,11 @@ func columnarSyncReportID(raw []byte) ([columnarSyncReportIDLen]byte, bool) {
 	return id, id != [columnarSyncReportIDLen]byte{}
 }
 
-// mergeColumnarSyncStats sums repeated keyspaces in one snapshot.
-// The returned count is the number of extra occurrences, not the number of keyspaces.
+// mergeColumnarSyncStats sums bytes when one snapshot repeats a keyspace.
+// A snapshot should carry one stat per keyspace. Each extra copy is counted
+// in columnarSyncDuplicateKeyspaceTotal. The heartbeat still succeeds, and
+// the copies are added together. The returned count is the number of extra
+// occurrences, not the number of keyspaces.
 func mergeColumnarSyncStats(stats []*pdpb.ColumnarSyncStat) (map[uint32]uint64, int) {
 	merged := make(map[uint32]uint64, len(stats))
 	seen := make(map[uint32]struct{}, len(stats))
@@ -168,6 +230,9 @@ func (c *columnarSyncCollector) accept(storeID uint64, reportID [columnarSyncRep
 	key := columnarSyncReportKey{storeID: storeID, reportID: reportID}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !c.accepting {
+		return
+	}
 	c.gcAcceptedLocked(now)
 	if _, exists := c.accepted[key]; exists {
 		c.accepted[key] = now.Add(columnarSyncReportRetention)
@@ -179,6 +244,12 @@ func (c *columnarSyncCollector) accept(storeID uint64, reportID [columnarSyncRep
 	for id, bytes := range stats {
 		if bytes == 0 {
 			continue
+		}
+		if bytes >= columnarSyncLargeDelta {
+			log.Warn("columnar sync delta reaches at least 1TB",
+				zap.Uint64("store-id", storeID),
+				zap.Uint32("keyspace-id", id),
+				zap.Uint64("delta-bytes", bytes))
 		}
 		c.pending[id] += bytes
 	}
@@ -193,12 +264,34 @@ func (c *columnarSyncCollector) gcAcceptedLocked(now time.Time) {
 	}
 }
 
+func (c *columnarSyncCollector) stopAccepting() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.accepting = false
+}
+
+func (c *columnarSyncCollector) clearTerm() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resetCollectedStat()
+	c.accepting = false
+}
+
+func (c *columnarSyncCollector) beginTerm() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resetCollectedStat()
+	c.accepting = true
+}
+
 // Aggregate implements metering.Collector. It takes the pending map, resolves
 // names outside the lock, and puts unresolved bytes back with +=.
+// The accepted set stays until the report id expires or the term ends.
 func (c *columnarSyncCollector) Aggregate() []map[string]any {
 	c.mu.Lock()
 	pending := c.pending
 	c.pending = make(map[uint32]uint64)
+	term := c.term
 	c.gcAcceptedLocked(c.now())
 	c.mu.Unlock()
 
@@ -209,7 +302,7 @@ func (c *columnarSyncCollector) Aggregate() []map[string]any {
 		c.warnNoName.Do(func() {
 			log.Warn("columnar sync collector has no keyspace manager, bytes stay pending")
 		})
-		c.putBack(pending)
+		c.putBack(pending, term)
 		return nil
 	}
 
@@ -225,16 +318,20 @@ func (c *columnarSyncCollector) Aggregate() []map[string]any {
 			records = append(records, record)
 		}
 	}
-	c.putBack(putBack)
+	c.putBack(putBack, term)
 	return records
 }
 
-func (c *columnarSyncCollector) putBack(bytesByKeyspace map[uint32]uint64) {
+func (c *columnarSyncCollector) putBack(bytesByKeyspace map[uint32]uint64, term uint64) {
 	if len(bytesByKeyspace) == 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// A new PD leader term has replaced the maps these bytes came from.
+	if c.term != term {
+		return
+	}
 	for id, bytes := range bytesByKeyspace {
 		if bytes == 0 {
 			continue
@@ -293,4 +390,10 @@ func (c *columnarSyncCollector) acceptedUntil(storeID uint64, reportID [columnar
 	defer c.mu.Unlock()
 	expireAt, ok := c.accepted[columnarSyncReportKey{storeID: storeID, reportID: reportID}]
 	return expireAt, ok
+}
+
+// columnarSyncFlushTimestamp is the next minute boundary. The metering SDK
+// rejects a timestamp that is not divisible by 60.
+func columnarSyncFlushTimestamp(now time.Time) int64 {
+	return now.Truncate(time.Minute).Add(time.Minute).Unix()
 }

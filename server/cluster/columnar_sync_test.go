@@ -98,7 +98,9 @@ func TestColumnarSyncRetentionRefreshesFromLastSight(t *testing.T) {
 	HandleColumnarSyncReport(writer, 1, columnarReport(1, columnarStat(7, 100)))
 	re.Equal(uint64(100), recordBytes(t, collector.Aggregate(), "ks"))
 
-	// Quiet for the full retention after the last sight. The same id is new again.
+	// Quiet for the full retention after the last sight. The same id is charged
+	// again. A replay that late is accepted; exactly-once across that gap is
+	// not what this retention window provides.
 	now = now.Add(columnarSyncReportRetention)
 	HandleColumnarSyncReport(writer, 1, columnarReport(1, columnarStat(7, 100)))
 	re.Equal(uint64(100), recordBytes(t, collector.Aggregate(), "ks"))
@@ -142,6 +144,7 @@ func TestColumnarSyncDuplicateKeyspaceInOneSnapshotIsSummed(t *testing.T) {
 	writer := &metering.Writer{}
 	writer.RegisterCollector(collector)
 	before := testutil.ToFloat64(columnarSyncDuplicateKeyspaceTotal)
+	// One stat per keyspace is the expected snapshot. Repeats are counted and summed.
 
 	HandleColumnarSyncReport(writer, 1, columnarReport(1,
 		columnarStat(7, 40),
@@ -270,7 +273,11 @@ func TestColumnarSyncReusesCollectorAcrossCampaigns(t *testing.T) {
 	ensureColumnarSyncCollector(writer, enabledNamer(7))
 	second := writer.GetCollectors()[columnarSyncCollectorCategory].(*columnarSyncCollector)
 	re.Same(first, second)
-	re.Equal(uint64(40), recordBytes(t, second.Aggregate(), "ks"))
+	// A later campaign starts a new term. Stop publishes the previous term
+	// before that campaign; beginTerm does not carry the old pending bytes.
+	re.Zero(second.pendingBytes(7))
+	_, stillAccepted := second.acceptedUntil(1, reportID(1))
+	re.False(stillAccepted)
 
 	// Replacing the category with a new collector is the loss this registration
 	// path has to avoid. The new collector does not see the unflushed bytes.
@@ -280,6 +287,74 @@ func TestColumnarSyncReusesCollectorAcrossCampaigns(t *testing.T) {
 	re.NotSame(first, writer.GetCollectors()[columnarSyncCollectorCategory])
 	re.Empty(replacement.Aggregate())
 	re.Equal(uint64(15), first.pendingBytes(7))
+}
+
+func TestColumnarSyncTermEndClearsPendingAndNextTermStartsEmpty(t *testing.T) {
+	re := require.New(t)
+	collector := newColumnarSyncCollector(enabledNamer(7))
+	writer := registerCollector(collector)
+	HandleColumnarSyncReport(writer, 1, columnarReport(1, columnarStat(7, 40)))
+	re.Equal(uint64(40), collector.pendingBytes(7))
+
+	finishColumnarSyncTerm(writer)
+	re.Zero(collector.pendingBytes(7))
+	_, ok := collector.acceptedUntil(1, reportID(1))
+	re.False(ok)
+	// Heartbeats after resign are ignored until the next term begins.
+	HandleColumnarSyncReport(writer, 1, columnarReport(2, columnarStat(7, 999)))
+	re.Zero(collector.pendingBytes(7))
+
+	ensureColumnarSyncCollector(writer, enabledNamer(7))
+	re.Same(collector, writer.GetCollectors()[columnarSyncCollectorCategory])
+	// The same report id is new in the next term.
+	HandleColumnarSyncReport(writer, 1, columnarReport(1, columnarStat(7, 40)))
+	re.Equal(uint64(40), recordBytes(t, collector.Aggregate(), "ks"))
+}
+
+func TestColumnarSyncFlushTimestampIsTheNextMinute(t *testing.T) {
+	re := require.New(t)
+	now := time.Unix(1_700_000_001, 0)
+	got := columnarSyncFlushTimestamp(now)
+	re.Zero(got % 60)
+	re.Equal(now.Truncate(time.Minute).Add(time.Minute).Unix(), got)
+	re.Equal(int64(1_700_000_100), columnarSyncFlushTimestamp(time.Unix(1_700_000_040, 0)))
+}
+
+func TestColumnarSyncPutBackDoesNotCrossPDLeaderTerm(t *testing.T) {
+	re := require.New(t)
+	namer := &fakeKeyspaceNamer{
+		states:   map[uint32]keyspacepb.KeyspaceState{7: keyspacepb.KeyspaceState_ENABLED},
+		nameErrs: map[uint32]error{7: errors.New("storage unavailable")},
+	}
+	collector := newColumnarSyncCollector(namer)
+	writer := registerCollector(collector)
+	HandleColumnarSyncReport(writer, 1, columnarReport(1, columnarStat(7, 100)))
+	re.Equal(uint64(100), collector.pendingBytes(7))
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	namer.onName = func(uint32) {
+		close(entered)
+		<-release
+	}
+	done := make(chan []map[string]any, 1)
+	go func() {
+		done <- collector.Aggregate()
+	}()
+	<-entered
+	collector.clearTerm()
+	collector.beginTerm()
+	close(release)
+
+	re.Empty(<-done)
+	re.Zero(collector.pendingBytes(7))
+}
+
+func TestColumnarSyncLargeDeltaIsRecorded(t *testing.T) {
+	re := require.New(t)
+	collector := newColumnarSyncCollector(enabledNamer(7))
+	HandleColumnarSyncReport(registerCollector(collector), 1, columnarReport(1, columnarStat(7, columnarSyncLargeDelta)))
+	re.Equal(columnarSyncLargeDelta, recordBytes(t, collector.Aggregate(), "ks"))
 }
 
 type fakeKeyspaceNamer struct {
