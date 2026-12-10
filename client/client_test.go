@@ -765,3 +765,45 @@ func TestQueryRegionUpgradeAndRollbackRecovery(t *testing.T) {
 		re.Greater(srv.queryRegionFrameCount.Load(), framesBefore)
 	})
 }
+
+func TestRouterClientCallbackForwardingOnToggle(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	servers, setLeader := startMockCompatibilityPDCluster(t, true, true)
+	srv0, srv1 := servers[0], servers[1]
+
+	cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv0.url, srv1.url}, SecurityOption{})
+	re.NoError(err)
+	t.Cleanup(cli.Close)
+
+	re.Eventually(func() bool {
+		r, callErr := cli.GetRegion(ctx, []byte("b"))
+		return callErr == nil && r.Meta.GetId() == 2 && srv0.queryRegionFrameCount.Load() >= 1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Toggle EnableRouterClient repeatedly, waiting for each transition so
+	// EnableRouterClientCh coalescing cannot mask actual destroy/recreate cycles.
+	for range 10 {
+		prev := cli.(*client).getRouterClient()
+		re.NotNil(prev)
+		re.NoError(cli.UpdateOption(opt.EnableRouterClient, false))
+		re.Eventually(func() bool {
+			return cli.(*client).getRouterClient() == nil
+		}, time.Second, 5*time.Millisecond)
+
+		re.NoError(cli.UpdateOption(opt.EnableRouterClient, true))
+		re.Eventually(func() bool {
+			cur := cli.(*client).getRouterClient()
+			return cur != nil && cur != prev
+		}, time.Second, 5*time.Millisecond)
+	}
+
+	// Switch leader after toggles and verify innerClient callback forwarding
+	// drives connection updates on the newly recreated router client.
+	setLeader(1)
+	re.NoError(cli.GetServiceDiscovery().CheckMemberChanged())
+	re.Eventually(func() bool {
+		r, callErr := cli.GetRegion(ctx, []byte("b"))
+		return callErr == nil && r.Meta.GetId() == 2 && srv1.queryRegionFrameCount.Load() >= 1
+	}, 2*time.Second, 10*time.Millisecond)
+}
