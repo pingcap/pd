@@ -821,6 +821,11 @@ batchLoop:
 
 		// Step 2: Choose a stream connection to send the router request.
 		resetTimeoutTimer()
+		abortConnectionTimeout := func() {
+			log.Error("[router] router stream connection is not ready until timeout, abort the batch")
+			c.svcDiscovery.ScheduleCheckMemberChanged()
+			c.batchController.FinishCollectedRequests(requestFinisher(nil, nil), errs.ErrClientRouterConnectionTimeout)
+		}
 		var (
 			processQueryFunc processFn
 			cancelStream     context.CancelFunc
@@ -835,9 +840,7 @@ batchLoop:
 			case <-ctx.Done():
 				return
 			case <-timeoutTimer.C:
-				log.Error("[router] router stream connection is not ready until timeout, abort the batch")
-				c.svcDiscovery.ScheduleCheckMemberChanged()
-				c.batchController.FinishCollectedRequests(requestFinisher(nil, nil), errs.ErrClientRouterConnectionTimeout)
+				abortConnectionTimeout()
 				continue batchLoop
 			default:
 			}
@@ -863,6 +866,10 @@ batchLoop:
 				select {
 				case <-ctx.Done():
 					return
+				case <-timeoutTimer.C:
+					retryTimer.Stop()
+					abortConnectionTimeout()
+					continue batchLoop
 				case <-retryTimer.C:
 					retryDelay = min(retryDelay*2, connectionChooseRetryMaxDelay)
 				}
