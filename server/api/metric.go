@@ -79,15 +79,6 @@ func newQueryMetric(s *server.Server) *queryMetric {
 	}
 }
 
-// @Tags		metrics
-// @Summary	Proxy a Prometheus instant or range query to the configured metric storage.
-// @Produce	json
-// @Success	200	{object}	map[string]any
-// @Failure	502	{object}	map[string]any
-// @Router		/metric/query [get]
-// @Router		/metric/query [post]
-// @Router		/metric/query_range [get]
-// @Router		/metric/query_range [post]
 func (h *queryMetric) queryMetric(w http.ResponseWriter, r *http.Request) {
 	transport, err := h.getTransport()
 	if err != nil {

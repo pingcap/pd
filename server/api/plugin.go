@@ -21,11 +21,10 @@ import (
 	"net/http"
 	"os"
 
-	"github.com/unrolled/render"
-
 	"github.com/tikv/pd/pkg/schedule"
 	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/server"
+	"github.com/unrolled/render"
 )
 
 type pluginHandler struct {
@@ -40,7 +39,7 @@ func newPluginHandler(handler *server.Handler, rd *render.Render) *pluginHandler
 	}
 }
 
-// loadPlugin loads a plugin.
+// LoadPlugin loads a plugin.
 // FIXME: details of input json body params
 //
 //	@Tags		plugin
@@ -52,11 +51,11 @@ func newPluginHandler(handler *server.Handler, rd *render.Render) *pluginHandler
 //	@Failure	400	{string}	string	"The input is invalid."
 //	@Failure	500	{string}	string	"PD server failed to proceed the request."
 //	@Router		/plugin [post]
-func (h *pluginHandler) loadPlugin(w http.ResponseWriter, r *http.Request) {
+func (h *pluginHandler) LoadPlugin(w http.ResponseWriter, r *http.Request) {
 	h.processPluginCommand(w, r, schedule.PluginLoad)
 }
 
-// unloadPlugin unloads a plugin.
+// UnloadPlugin unloads a plugin.
 // FIXME: details of input json body params
 //
 //	@Tags		plugin
@@ -68,7 +67,7 @@ func (h *pluginHandler) loadPlugin(w http.ResponseWriter, r *http.Request) {
 //	@Failure	400	{string}	string	"The input is invalid."
 //	@Failure	500	{string}	string	"PD server failed to proceed the request."
 //	@Router		/plugin [delete]
-func (h *pluginHandler) unloadPlugin(w http.ResponseWriter, r *http.Request) {
+func (h *pluginHandler) UnloadPlugin(w http.ResponseWriter, r *http.Request) {
 	h.processPluginCommand(w, r, schedule.PluginUnload)
 }
 

@@ -19,7 +19,6 @@ import (
 
 	"github.com/unrolled/render"
 
-	"github.com/tikv/pd/pkg/tso"
 	"github.com/tikv/pd/server"
 )
 
@@ -46,29 +45,4 @@ func newTSOHandler(svr *server.Server, rd *render.Render) *tsoHandler {
 //	@Router		/tso/allocator/transfer/{name} [post]
 func (h *tsoHandler) TransferLocalTSOAllocator(w http.ResponseWriter, _ *http.Request) {
 	h.rd.JSON(w, http.StatusOK, "The transfer command is deprecated.")
-}
-
-type tsoAdminHandler struct {
-	handler *tso.AdminHandler
-}
-
-func newTSOAdminHandler(svr *server.Server, rd *render.Render) *tsoAdminHandler {
-	return &tsoAdminHandler{handler: tso.NewAdminHandler(svr.GetHandler(), rd)}
-}
-
-// ResetTS resets the timestamp oracle.
-//
-//	@Tags		admin
-//	@Summary	Reset the timestamp oracle.
-//	@Accept		json
-//	@Param		body	body	object	true	"Timestamp as a decimal string in the tso field and optional force-use-larger boolean"
-//	@Produce	json
-//	@Success	200	{string}	string
-//	@Failure	400	{string}	string
-//	@Failure	403	{string}	string
-//	@Failure	500	{string}	string
-//	@Failure	503	{string}	string
-//	@Router		/admin/reset-ts [post]
-func (h *tsoAdminHandler) ResetTS(w http.ResponseWriter, r *http.Request) {
-	h.handler.ResetTS(w, r)
 }

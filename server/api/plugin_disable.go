@@ -30,13 +30,11 @@ func newPluginHandler(*server.Handler, *render.Render) *pluginHandler {
 	return &pluginHandler{}
 }
 
-// Intentionally no swagger mark because this build disables plugins.
 func (*pluginHandler) loadPlugin(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 	w.Write([]byte("load plugin is disabled, please `PLUGIN=1 $(MAKE) pd-server` first"))
 }
 
-// Intentionally no swagger mark because this build disables plugins.
 func (*pluginHandler) unloadPlugin(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 	w.Write([]byte("unload plugin is disabled, please `PLUGIN=1 $(MAKE) pd-server` first"))

@@ -191,12 +191,6 @@ func (h *adminHandler) SavePersistFile(w http.ResponseWriter, r *http.Request) {
 	h.rd.Text(w, http.StatusOK, "")
 }
 
-// @Tags		admin
-// @Summary	Set the snapshot recovery marker.
-// @Produce	plain
-// @Success	200	{string}	string
-// @Failure	500	{string}	string
-// @Router		/admin/cluster/markers/snapshot-recovering [post]
 func (h *adminHandler) markSnapshotRecovering(w http.ResponseWriter, _ *http.Request) {
 	if err := h.svr.MarkSnapshotRecovering(); err != nil {
 		h.rd.Text(w, http.StatusInternalServerError, err.Error())
@@ -205,12 +199,6 @@ func (h *adminHandler) markSnapshotRecovering(w http.ResponseWriter, _ *http.Req
 	h.rd.Text(w, http.StatusOK, "")
 }
 
-// @Tags		admin
-// @Summary	Get the snapshot recovery marker.
-// @Produce	json
-// @Success	200	{object}	RecoveryStatusResponse
-// @Failure	500	{string}	string
-// @Router		/admin/cluster/markers/snapshot-recovering [get]
 func (h *adminHandler) isSnapshotRecovering(w http.ResponseWriter, r *http.Request) {
 	marked, err := h.svr.IsSnapshotRecovering(r.Context())
 	if err != nil {
@@ -220,12 +208,6 @@ func (h *adminHandler) isSnapshotRecovering(w http.ResponseWriter, r *http.Reque
 	h.rd.JSON(w, http.StatusOK, &RecoveryStatusResponse{Marked: marked})
 }
 
-// @Tags		admin
-// @Summary	Clear the snapshot recovery marker.
-// @Produce	plain
-// @Success	200	{string}	string
-// @Failure	500	{string}	string
-// @Router		/admin/cluster/markers/snapshot-recovering [delete]
 func (h *adminHandler) unmarkSnapshotRecovering(w http.ResponseWriter, r *http.Request) {
 	if err := h.svr.UnmarkSnapshotRecovering(r.Context()); err != nil {
 		h.rd.Text(w, http.StatusInternalServerError, err.Error())
@@ -234,12 +216,6 @@ func (h *adminHandler) unmarkSnapshotRecovering(w http.ResponseWriter, r *http.R
 	h.rd.Text(w, http.StatusOK, "")
 }
 
-// @Tags		admin
-// @Summary	Set the point-in-time restore marker.
-// @Produce	plain
-// @Success	200	{string}	string
-// @Failure	500	{string}	string
-// @Router		/admin/cluster/markers/pitr-restore-mode [post]
 func (h *adminHandler) markPitrRestoreMode(w http.ResponseWriter, _ *http.Request) {
 	if err := h.svr.MarkPitrRestoreMode(); err != nil {
 		h.rd.Text(w, http.StatusInternalServerError, err.Error())
@@ -248,12 +224,6 @@ func (h *adminHandler) markPitrRestoreMode(w http.ResponseWriter, _ *http.Reques
 	h.rd.Text(w, http.StatusOK, "")
 }
 
-// @Tags		admin
-// @Summary	Get the point-in-time restore marker.
-// @Produce	json
-// @Success	200	{object}	RecoveryStatusResponse
-// @Failure	500	{string}	string
-// @Router		/admin/cluster/markers/pitr-restore-mode [get]
 func (h *adminHandler) isPitrRestoreMode(w http.ResponseWriter, r *http.Request) {
 	marked, err := h.svr.IsPitrRestoreMode(r.Context())
 	if err != nil {
@@ -263,12 +233,6 @@ func (h *adminHandler) isPitrRestoreMode(w http.ResponseWriter, r *http.Request)
 	h.rd.JSON(w, http.StatusOK, &RecoveryStatusResponse{Marked: marked})
 }
 
-// @Tags		admin
-// @Summary	Clear the point-in-time restore marker.
-// @Produce	plain
-// @Success	200	{string}	string
-// @Failure	500	{string}	string
-// @Router		/admin/cluster/markers/pitr-restore-mode [delete]
 func (h *adminHandler) unmarkPitrRestoreMode(w http.ResponseWriter, r *http.Request) {
 	if err := h.svr.UnmarkPitrRestoreMode(r.Context()); err != nil {
 		h.rd.Text(w, http.StatusInternalServerError, err.Error())
@@ -277,17 +241,8 @@ func (h *adminHandler) unmarkPitrRestoreMode(w http.ResponseWriter, r *http.Requ
 	h.rd.Text(w, http.StatusOK, "")
 }
 
-// @Tags		admin
-// @Summary	Recover the base allocation ID during snapshot recovery.
-// @Accept		json
-// @Param		body	body	object	true	"Base allocation ID as a decimal string in the id field"
-// @Produce	plain
-// @Success	200	{string}	string
-// @Failure	400	{string}	string
-// @Failure	403	{string}	string
-// @Failure	500	{string}	string
-// @Failure	503	{string}	string
-// @Router		/admin/base-alloc-id [post]
+// RecoverAllocID recover base alloc id
+// body should be in {"id": "123"} format
 func (h *adminHandler) recoverAllocID(w http.ResponseWriter, r *http.Request) {
 	var input map[string]any
 	if err := apiutil.ReadJSONRespondError(h.rd, w, r.Body, &input); err != nil {

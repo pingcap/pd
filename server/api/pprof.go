@@ -149,30 +149,30 @@ func (h *pprofHandler) PProfZip(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Profile dumps the pprof profile.
+// PProfProfile dumps the pprof profile
 //
 //	@Tags		debug
 //	@Summary	debug profile of PD servers.
 //	@Router		/debug/pprof/profile [get]
-func (*pprofHandler) Profile(w http.ResponseWriter, r *http.Request) {
+func (*pprofHandler) PProfProfile(w http.ResponseWriter, r *http.Request) {
 	pp.Profile(w, r)
 }
 
-// Trace dumps the pprof trace.
+// PProfTrace dumps the pprof trace
 //
 //	@Tags		debug
 //	@Summary	debug trace of PD servers.
 //	@Router		/debug/pprof/trace [get]
-func (*pprofHandler) Trace(w http.ResponseWriter, r *http.Request) {
+func (*pprofHandler) PProfTrace(w http.ResponseWriter, r *http.Request) {
 	pp.Trace(w, r)
 }
 
-// Symbol dumps the pprof symbol.
+// PProfSymbol dumps the pprof symbol
 //
 //	@Tags		debug
 //	@Summary	debug symbol of PD servers.
 //	@Router		/debug/pprof/symbol [get]
-func (*pprofHandler) Symbol(w http.ResponseWriter, r *http.Request) {
+func (*pprofHandler) PProfSymbol(w http.ResponseWriter, r *http.Request) {
 	pp.Symbol(w, r)
 }
 

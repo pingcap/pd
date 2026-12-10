@@ -44,8 +44,19 @@ func NewAdminHandler(handler Handler, rd *render.Render) *AdminHandler {
 	}
 }
 
-// ResetTS handles requests to reset the timestamp oracle.
-//
+// ResetTS is the http.HandlerFunc of ResetTS
+// FIXME: details of input json body params
+// @Tags     admin
+// @Summary  Reset the ts.
+// @Accept   json
+// @Param    body  body  object  true  "json params"
+// @Produce  json
+// @Success  200  {string}  string  "Reset ts successfully."
+// @Failure  400  {string}  string  "The input is invalid."
+// @Failure  403  {string}  string  "Reset ts is forbidden."
+// @Failure  500  {string}  string  "TSO server failed to proceed the request."
+// @Failure  503  {string}  string  "It's a temporary failure, please retry."
+// @Router   /admin/reset-ts [post]
 // if force-use-larger=true:
 //
 //	reset ts to max(current ts, input ts).
