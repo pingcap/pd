@@ -17,7 +17,6 @@ package batch
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -142,60 +141,4 @@ func TestFetchPendingRequests(t *testing.T) {
 	re.Equal(testMaxBatchSize, bc.collectedRequestCount)
 	// Drain the requestCh.
 	<-requestCh
-}
-
-func TestFilterCollectedRequests(t *testing.T) {
-	re := require.New(t)
-	ctx := context.Background()
-	bc := NewController[*int](8, nil, nil)
-	requestCh := make(chan *int, 8)
-	vals := make([]int, 5)
-	for i := range vals {
-		vals[i] = i
-		requestCh <- &vals[i]
-	}
-	re.NoError(bc.FetchPendingRequests(ctx, requestCh, nil, 0))
-	re.Equal(5, bc.GetCollectedRequestCount())
-
-	bc.FilterCollectedRequests(func(v *int) bool {
-		return *v%2 == 1
-	})
-	re.Equal(2, bc.GetCollectedRequestCount())
-	got := bc.GetCollectedRequests()
-	re.Equal(1, *got[0])
-	re.Equal(3, *got[1])
-	// Trailing slots are cleared to avoid retaining pointers.
-	for i := 2; i < 5; i++ {
-		re.Nil(bc.collectedRequests[i])
-	}
-
-	bc.FilterCollectedRequests(func(*int) bool { return false })
-	re.Equal(0, bc.GetCollectedRequestCount())
-	re.Nil(bc.collectedRequests[0])
-	re.Nil(bc.collectedRequests[1])
-}
-
-func TestFetchWithCanceledContextDoesNotConsumeWork(t *testing.T) {
-	re := require.New(t)
-	canceledCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	bc := NewController[int](8, nil, nil)
-	requestCh := make(chan int, 2)
-	tokenCh := make(chan struct{}, 1)
-	requestCh <- 1
-	tokenCh <- struct{}{}
-
-	for range 20 {
-		re.ErrorIs(bc.FetchPendingRequests(canceledCtx, requestCh, tokenCh, 0), context.Canceled)
-		re.Len(requestCh, 1)
-		re.Len(tokenCh, 1)
-		re.Equal(0, bc.GetCollectedRequestCount())
-
-		timer := time.NewTimer(0)
-		<-timer.C
-		re.ErrorIs(bc.FetchRequestsWithTimer(canceledCtx, requestCh, timer), context.Canceled)
-		re.Len(requestCh, 1)
-		re.Equal(0, bc.GetCollectedRequestCount())
-	}
 }

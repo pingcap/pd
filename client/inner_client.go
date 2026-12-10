@@ -80,10 +80,6 @@ func (c *innerClient) init(updateKeyspaceIDCb sd.UpdateKeyspaceIDFunc) error {
 	}
 	c.msDiscovery = sd.NewRouterServiceDiscovery(c.ctx, c, c.serviceDiscovery,
 		c.tlsCfg, c.option)
-	c.serviceDiscovery.AddMembersChangedCallback(c.onRouterMembersChanged)
-	if c.msDiscovery != nil {
-		c.msDiscovery.AddMembersChangedCallback(c.onRouterMembersChanged)
-	}
 
 	// Check if the router client has been enabled.
 	if c.option.GetEnableRouterClient() {
@@ -117,33 +113,35 @@ func (c *innerClient) routerClientInitializer() {
 
 func (c *innerClient) enableRouterClient() {
 	// Check if the router client has been enabled.
-	if c.routerClient.Load() != nil {
+	c.RLock()
+	if c.routerClient != nil {
+		c.RUnlock()
 		return
 	}
+	c.RUnlock()
 	// Create a new router client first before acquiring the lock.
 	routerClient := router.NewClient(c.ctx, c.serviceDiscovery, c.msDiscovery, c.option)
 	c.Lock()
 	// Double check if the router client has been enabled.
-	if c.routerClient.Load() != nil {
+	if c.routerClient != nil {
 		// Release the lock and close the router client.
 		c.Unlock()
 		routerClient.Close()
 		return
 	}
-	c.routerClient.Store(routerClient)
+	c.routerClient = routerClient
 	c.Unlock()
-	// Sync the latest leader URL after publishing routerClient in case a leader
-	// switch raced with NewClient before onPDLeaderChanged could see it.
-	_ = routerClient.SyncLeaderURL()
 }
 
 func (c *innerClient) disableRouterClient() {
 	c.Lock()
-	routerClient := c.routerClient.Swap(nil)
-	c.Unlock()
-	if routerClient == nil {
+	if c.routerClient == nil {
+		c.Unlock()
 		return
 	}
+	routerClient := c.routerClient
+	c.routerClient = nil
+	c.Unlock()
 	// Close the router client after the lock is released.
 	routerClient.Close()
 }
@@ -260,9 +258,6 @@ func (c *innerClient) scheduleUpdateTokenConnection(string) error {
 // holds the service-mode write lock (setServiceMode -> TSO Setup ->
 // CheckMemberChanged -> switchLeader).
 func (c *innerClient) onPDLeaderChanged(string) error {
-	if rc := c.getRouterClient(); rc != nil {
-		_ = rc.SyncLeaderURL()
-	}
 	rmDiscovery := c.resourceManagerDiscovery.Load()
 	if rmDiscovery != nil && rmDiscovery.GetConn() != nil {
 		return nil
@@ -273,16 +268,6 @@ func (c *innerClient) onPDLeaderChanged(string) error {
 	default:
 	}
 	return nil
-}
-
-func (c *innerClient) onRouterMembersChanged() {
-	if rc := c.getRouterClient(); rc != nil {
-		rc.ScheduleUpdateConnection()
-	}
-}
-
-func (c *innerClient) getRouterClient() *router.Cli {
-	return c.routerClient.Load()
 }
 
 func (c *innerClient) cancelTokenConnection() {

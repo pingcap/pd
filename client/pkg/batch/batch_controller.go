@@ -81,9 +81,6 @@ func (bc *Controller[T]) FetchPendingRequests(ctx context.Context, requestCh <-c
 	// Wait until BOTH the first request and the token have arrived.
 	// TODO: `bc.collectedRequestCount` should never be non-empty here. Consider do assertion here.
 	bc.collectedRequestCount = 0
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	for {
 		// If the batch size reaches the maxBatchSize limit but the token haven't arrived yet, don't receive more
 		// requests, and return when token is ready.
@@ -186,9 +183,6 @@ fetchPendingRequestsLoop:
 // FetchRequestsWithTimer tries to fetch requests until the given timer ticks. The caller must set the timer properly
 // before calling this function.
 func (bc *Controller[T]) FetchRequestsWithTimer(ctx context.Context, requestCh <-chan T, timer *time.Timer) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 batchingLoop:
 	for bc.collectedRequestCount < bc.maxBatchSize {
 		select {
@@ -240,23 +234,6 @@ func (bc *Controller[T]) GetCollectedRequests() []T {
 // GetCollectedRequestCount returns the number of collected requests.
 func (bc *Controller[T]) GetCollectedRequestCount() int {
 	return bc.collectedRequestCount
-}
-
-// FilterCollectedRequests compacts the collected requests in place, keeping only
-// those for which keep returns true.
-func (bc *Controller[T]) FilterCollectedRequests(keep func(T) bool) {
-	n := 0
-	for i := range bc.collectedRequestCount {
-		if keep(bc.collectedRequests[i]) {
-			bc.collectedRequests[n] = bc.collectedRequests[i]
-			n++
-		}
-	}
-	var zero T
-	for i := n; i < bc.collectedRequestCount; i++ {
-		bc.collectedRequests[i] = zero
-	}
-	bc.collectedRequestCount = n
 }
 
 // AdjustBestBatchSize stabilizes the latency with the AIAD algorithm.

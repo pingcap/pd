@@ -193,9 +193,6 @@ type Cli struct {
 	option *opt.Option
 
 	svcDiscovery sd.ServiceDiscovery
-	// leaderMu serializes leaderURL updates so SyncLeaderURL / UpdateLeaderURL
-	// cannot overwrite a newer leader URL with a stale read.
-	leaderMu sync.Mutex
 	// leaderURL is the URL of the router leader.
 	leaderURL atomic.Value
 	// conCtxMgr is used to store the context of the router stream connection(s).
@@ -223,8 +220,6 @@ type Cli struct {
 }
 
 // NewClient returns a new router client.
-// Callers own forwarding leader-switch and member-change notifications from
-// svcDiscovery / msDiscovery via SyncLeaderURL and ScheduleUpdateConnection.
 func NewClient(
 	ctx context.Context,
 	svcDiscovery sd.ServiceDiscovery,
@@ -261,6 +256,11 @@ func NewClient(
 		),
 	}
 	c.leaderURL.Store(svcDiscovery.GetServingURL())
+	c.svcDiscovery.ExecAndAddLeaderSwitchedCallback(c.updateLeaderURL)
+	c.svcDiscovery.AddMembersChangedCallback(c.scheduleUpdateConnection)
+	if c.msDiscovery != nil {
+		c.msDiscovery.AddMembersChangedCallback(c.scheduleUpdateConnection)
+	}
 
 	c.wg.Add(2)
 	go c.connectionDaemon()
@@ -379,19 +379,13 @@ func (c *Cli) getLeaderURL() string {
 	return url.(string)
 }
 
-// SyncLeaderURL refreshes the cached leader URL from svcDiscovery under
-// leaderMu and schedules a connection refresh if the leader changed.
-func (c *Cli) SyncLeaderURL() error {
-	c.leaderMu.Lock()
-	url := c.svcDiscovery.GetServingURL()
+func (c *Cli) updateLeaderURL(url string) error {
 	oldURL := c.getLeaderURL()
 	if oldURL == url {
-		c.leaderMu.Unlock()
 		return nil
 	}
 	c.leaderURL.Store(url)
-	c.leaderMu.Unlock()
-	c.ScheduleUpdateConnection()
+	c.scheduleUpdateConnection()
 
 	log.Info("[router] switch the router leader serving url",
 		zap.String("old-url", oldURL), zap.String("new-url", url))
@@ -552,8 +546,8 @@ func (c *Cli) clearUnsupported(url string) bool {
 	return hadURL
 }
 
-// ScheduleUpdateConnection is used to schedule an update to the connection(s).
-func (c *Cli) ScheduleUpdateConnection() {
+// scheduleUpdateConnection is used to schedule an update to the connection(s).
+func (c *Cli) scheduleUpdateConnection() {
 	select {
 	case c.updateConnectionCh <- struct{}{}:
 	default:
@@ -848,19 +842,6 @@ batchLoop:
 				log.Error("[router] failed to fetch the pending router requests", errs.ZapError(err))
 			}
 			return
-		}
-
-		// Drop requests whose caller context already expired while waiting in the
-		// queue so they are never dispatched over the stream and indices stay aligned.
-		c.batchController.FilterCollectedRequests(func(req *Request) bool {
-			if reqErr := req.requestCtx.Err(); reqErr != nil {
-				finishRegionRequest(req, nil, reqErr)
-				return false
-			}
-			return true
-		})
-		if c.batchController.GetCollectedRequestCount() == 0 {
-			continue batchLoop
 		}
 
 		// Step 2: Choose a stream connection to send the router request.
@@ -1240,7 +1221,7 @@ func (c *Cli) handleProcessRequestError(
 	// immediately instead of waiting for the next MemberUpdateInterval tick.
 	c.conCtxMgr.Release(streamURL)
 	c.msConCtxMgr.Release(streamURL)
-	c.ScheduleUpdateConnection()
+	c.scheduleUpdateConnection()
 
 	if errs.IsLeaderChange(err) {
 		// If the leader changes, we better call `CheckMemberChanged` blockingly to
