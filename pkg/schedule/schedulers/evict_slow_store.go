@@ -650,11 +650,12 @@ func (s *evictSlowStoreScheduler) ReloadConfig() error {
 // SlowStoreEvicted, abort Controller.AddScheduler, and keep the scheduler from ever reaching
 // reconcileDiskSlowStoreGroup, which is what drops such ids at runtime.
 //
-// Every mark is attempted and the errors are returned together. On release-8.5,
-// Controller.AddScheduler does not call CleanConfig when PrepareConfig fails, so on failure
-// PrepareConfig undoes the marks and pauses it applied itself and sets prepareUndone. That
-// stops CleanConfig, which AddSchedulerHandler's still-registered handler runs on removal,
-// from undoing them a second time.
+// Every mark is attempted and the errors are returned together. release-8.5 lacks #11300,
+// so Controller.AddScheduler does not call CleanConfig when PrepareConfig fails. On failure
+// PrepareConfig therefore undoes the marks and pauses it applied itself and sets
+// prepareUndone, which turns the later CleanConfig (run by AddSchedulerHandler's
+// still-registered handler on removal, or by AddScheduler once #11300 is backported) into a
+// no-op so nothing is undone twice. With #11300 in place this local rollback is redundant.
 func (s *evictSlowStoreScheduler) PrepareConfig(cluster sche.SchedulerCluster) error {
 	var (
 		errs    []error
