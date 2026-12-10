@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -283,19 +285,23 @@ func (c *RuleChecker) addRulePeerWithOptions(region *core.RegionInfo, fit *place
 // with an extra voter, which can leave a majority of the voters in one failure
 // domain. For example, when a rule's label constraint changes, the new voter
 // usually lands in the same zone as the orphan voter it replaces, and losing
-// that zone would lose the quorum. A joint change only needs a quorum in the
-// current and in the final configuration, and the region passes through both
-// of them with add-then-remove as well, so it is never less available.
+// that zone would lose the quorum. During the joint change the region needs a
+// quorum in both the current and the new configuration, so the swap is only
+// done when the new configuration survives the loss of every failure domain
+// that the current one survives (see keepsFaultTolerance). Then the region is
+// never less available during the swap than it is now.
 // See https://github.com/tikv/pd/issues/11790.
 //
 // The swap only removes an orphan that fixOrphanPeers would remove anyway once
 // rf is satisfied: every other rule must already be satisfied, and no peer of
 // the region may be down, pending or on a disconnected store. Otherwise orphan
 // peers are kept as extra replicas (see fixOrphanPeers), so it returns nil and
-// the caller falls back to adding the peer. It also returns nil when joint
-// consensus is unavailable, because without it no order of single changes
-// avoids both the extra voter and a two-voter configuration, or when the new
-// peer is a learner or a witness, or when there is no orphan voter.
+// the caller falls back to adding the peer. It also returns nil when the
+// region is short of peers and adding the peer keeps fault tolerance, so the
+// region grows first, when joint consensus is unavailable, because without it
+// no order of single changes avoids both the extra voter and a two-voter
+// configuration, when the new peer is a learner or a witness, or when no
+// orphan voter can be swapped without weakening fault tolerance.
 func (c *RuleChecker) replaceOrphanWithRulePeer(region *core.RegionInfo, fit *placement.RegionFit, rf *placement.RuleFit, newPeer *metapb.Peer) *operator.Operator {
 	if len(fit.OrphanPeers) == 0 || !core.IsVoter(newPeer) || core.IsWitness(newPeer) {
 		return nil
@@ -307,10 +313,16 @@ func (c *RuleChecker) replaceOrphanWithRulePeer(region *core.RegionInfo, fit *pl
 	if len(region.GetDownPeers()) > 0 || len(region.GetPendingPeers()) > 0 {
 		return nil
 	}
+	// Look up every store once and use these snapshots below: a store can be
+	// removed from the cluster at any time, for example by tombstone cleanup,
+	// so a second lookup could return nil.
+	stores := make(map[uint64]*core.StoreInfo, len(region.GetPeers()))
 	for _, p := range region.GetPeers() {
-		if s := c.cluster.GetStore(p.GetStoreId()); s == nil || s.IsDisconnected() {
+		s := c.cluster.GetStore(p.GetStoreId())
+		if s == nil || s.IsDisconnected() {
 			return nil
 		}
+		stores[p.GetStoreId()] = s
 	}
 	for _, other := range fit.RuleFits {
 		if other != rf && !other.IsSatisfied() {
@@ -321,20 +333,39 @@ func (c *RuleChecker) replaceOrphanWithRulePeer(region *core.RegionInfo, fit *pl
 	if target == nil {
 		return nil
 	}
+	voters := make([]*core.StoreInfo, 0, len(region.GetVoters()))
+	for _, p := range region.GetVoters() {
+		voters = append(voters, stores[p.GetStoreId()])
+	}
+	// An under-replicated region grows back to its replica count with
+	// add-rule-peer first, unless the extra voter would itself weaken fault
+	// tolerance, which is the window this swap exists to avoid.
+	if fit.ExtraCount() < 0 && keepsFaultTolerance(voters, append(slices.Clone(voters), target), rf.Rule.LocationLabels) {
+		return nil
+	}
 	// Prefer the orphan voter that shares the most location labels with the
 	// new peer, which is the one whose failure domain would otherwise get an
-	// extra voter. Any orphan voter is safe to swap, because the joint change
-	// only goes through configurations that add-then-remove also goes through.
+	// extra voter. Skip an orphan if swapping it would weaken fault tolerance,
+	// for example by moving a voter into a zone that already holds as many
+	// voters as the region can lose.
 	var orphan *metapb.Peer
 	bestShared := -1
 	for _, p := range fit.OrphanPeers {
 		if !core.IsVoter(p) || core.IsWitness(p) {
 			continue
 		}
-		shared := sharedLocationLabels(c.cluster.GetStore(p.GetStoreId()), target, rf.Rule.LocationLabels)
-		if shared > bestShared {
-			orphan, bestShared = p, shared
+		s := stores[p.GetStoreId()]
+		if s == nil {
+			continue
 		}
+		shared := sharedLocationLabels(s, target, rf.Rule.LocationLabels)
+		if shared <= bestShared {
+			continue
+		}
+		if !keepsFaultTolerance(voters, replaceStore(voters, s, target), rf.Rule.LocationLabels) {
+			continue
+		}
+		orphan, bestShared = p, shared
 	}
 	if orphan == nil {
 		return nil
@@ -355,6 +386,9 @@ func (c *RuleChecker) replaceOrphanWithRulePeer(region *core.RegionInfo, fit *pl
 // is unset on either store ends the match, so a store without location labels
 // never ranks as close to target as a store in target's failure domain.
 func sharedLocationLabels(s, target *core.StoreInfo, labels []string) int {
+	if s == nil || target == nil {
+		return 0
+	}
 	for i, key := range labels {
 		v1, v2 := s.GetLabelValue(key), target.GetLabelValue(key)
 		if v1 == "" || v2 == "" || !strings.EqualFold(v1, v2) {
@@ -362,6 +396,69 @@ func sharedLocationLabels(s, target *core.StoreInfo, labels []string) int {
 		}
 	}
 	return len(labels)
+}
+
+// replaceStore returns a copy of stores with removed replaced by added.
+func replaceStore(stores []*core.StoreInfo, removed, added *core.StoreInfo) []*core.StoreInfo {
+	replaced := make([]*core.StoreInfo, 0, len(stores))
+	for _, s := range stores {
+		if s.GetID() == removed.GetID() {
+			s = added
+		}
+		replaced = append(replaced, s)
+	}
+	return replaced
+}
+
+// keepsFaultTolerance reports whether a region whose voters move from the
+// stores in from to the stores in to still keeps a quorum after losing any
+// single failure domain whose loss it survives now. The failure domains are
+// the stores themselves and, for each prefix of labels, the groups of stores
+// with the same values of those labels, so with labels zone and rack a zone, a
+// rack within a zone and a store are each a failure domain. A store that does
+// not set one of the labels is its own failure domain at that level.
+func keepsFaultTolerance(from, to []*core.StoreInfo, labels []string) bool {
+	for level := 0; level <= len(labels); level++ {
+		fromCounts := domainVoterCounts(from, labels, level)
+		for domain, n := range domainVoterCounts(to, labels, level) {
+			if !survivesLoss(len(to), n) && survivesLoss(len(from), fromCounts[domain]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// domainVoterCounts counts the voters in each failure domain defined by the
+// first level labels. Level len(labels) counts the voters on each store.
+func domainVoterCounts(voters []*core.StoreInfo, labels []string, level int) map[string]int {
+	counts := make(map[string]int, len(voters))
+	for _, s := range voters {
+		counts[failureDomain(s, labels, level)]++
+	}
+	return counts
+}
+
+func failureDomain(s *core.StoreInfo, labels []string, level int) string {
+	storeDomain := "store/" + strconv.FormatUint(s.GetID(), 10)
+	if level >= len(labels) {
+		return storeDomain
+	}
+	values := make([]string, 0, level+1)
+	for _, key := range labels[:level+1] {
+		v := s.GetLabelValue(key)
+		if v == "" {
+			return storeDomain
+		}
+		values = append(values, strings.ToLower(v))
+	}
+	return "labels/" + strings.Join(values, "\x00")
+}
+
+// survivesLoss reports whether a configuration of n voters keeps a quorum
+// after losing lost of them.
+func survivesLoss(n, lost int) bool {
+	return n-lost >= n/2+1
 }
 
 // The peer's store may in Offline or Down, need to be replace.
