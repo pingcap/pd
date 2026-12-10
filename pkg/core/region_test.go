@@ -622,15 +622,18 @@ func TestCPUHeartbeatCacheAndSync(t *testing.T) {
 	baseRegion := NewRegionInfo(meta, meta.Peers[0])
 
 	testCases := []struct {
-		name     string
-		optionsA []RegionCreateOption
-		optionsB []RegionCreateOption
-		needSync bool
+		name      string
+		optionsA  []RegionCreateOption
+		optionsB  []RegionCreateOption
+		saveCache bool
+		needSync  bool
 	}{
 		{
-			name:     "legacy cpu_usage",
-			optionsA: []RegionCreateOption{SetCPUUsage(80)},
-			optionsB: []RegionCreateOption{SetCPUUsage(100)},
+			// The legacy scalar alone must not republish the whole region.
+			name:      "legacy cpu_usage",
+			optionsA:  []RegionCreateOption{SetCPUUsage(80)},
+			optionsB:  []RegionCreateOption{SetCPUUsage(100)},
+			saveCache: false,
 		},
 		{
 			name: "unified read cpu",
@@ -644,18 +647,21 @@ func TestCPUHeartbeatCacheAndSync(t *testing.T) {
 					region.cpuStats = &pdpb.CPUStats{UnifiedRead: 100}
 				},
 			},
+			saveCache: true,
 		},
 		{
-			name:     "cpu and pending peer",
-			optionsA: []RegionCreateOption{SetCPUUsage(80)},
-			optionsB: []RegionCreateOption{SetCPUUsage(100), WithPendingPeers(meta.Peers[1:2])},
-			needSync: true,
+			name:      "cpu and pending peer",
+			optionsA:  []RegionCreateOption{SetCPUUsage(80)},
+			optionsB:  []RegionCreateOption{SetCPUUsage(100), WithPendingPeers(meta.Peers[1:2])},
+			saveCache: true,
+			needSync:  true,
 		},
 		{
-			name:     "cpu and down peer",
-			optionsA: []RegionCreateOption{SetCPUUsage(80)},
-			optionsB: []RegionCreateOption{SetCPUUsage(100), WithDownPeers([]*pdpb.PeerStats{{Peer: meta.Peers[1], DownSeconds: 600}})},
-			needSync: true,
+			name:      "cpu and down peer",
+			optionsA:  []RegionCreateOption{SetCPUUsage(80)},
+			optionsB:  []RegionCreateOption{SetCPUUsage(100), WithDownPeers([]*pdpb.PeerStats{{Peer: meta.Peers[1], DownSeconds: 600}})},
+			saveCache: true,
+			needSync:  true,
 		},
 	}
 
@@ -665,7 +671,7 @@ func TestCPUHeartbeatCacheAndSync(t *testing.T) {
 			region := baseRegion.Clone(testCase.optionsB...)
 			saveKV, saveCache, needSync, _ := regionGuide(ContextTODO(), region, origin)
 			require.False(t, saveKV)
-			require.True(t, saveCache)
+			require.Equal(t, testCase.saveCache, saveCache)
 			require.Equal(t, testCase.needSync, needSync)
 		})
 	}

@@ -1108,8 +1108,9 @@ func GenerateRegionGuideFunc(enableLog bool) RegionGuideFunc {
 			}
 			// Split scatter retries use the cached region read CPU to project leader moves.
 			// SyncRegions does not serialize region CPU fields.
-			if region.GetCPUUsage() != origin.GetCPUUsage() ||
-				region.GetReadCPUUsage() != origin.GetReadCPUUsage() {
+			// Only cpu_stats drives this refresh. A legacy cpu_usage-only heartbeat must not
+			// republish the whole region, or it can overwrite a newer concurrent flow update.
+			if region.GetReadCPUUsage() != origin.GetReadCPUUsage() {
 				saveCache = true
 			}
 		}
