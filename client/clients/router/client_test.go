@@ -948,3 +948,82 @@ func TestRouterDropsCanceledRequestsBeforeDispatch(t *testing.T) {
 	re.Equal([][]byte{[]byte("active-prev-key")}, stream.requests[0].GetPrevKeys())
 	re.Empty(stream.requests[0].GetIds())
 }
+
+func TestRouterAllExpiredLeaderRetryBatchDoesNotDeadlock(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	followerCtx, followerCancel := context.WithCancel(ctx)
+	leaderCtx, leaderCancel := context.WithCancel(ctx)
+
+	missCtx, cancelMiss := context.WithCancel(t.Context())
+	followerStream := &queryRegionTestStream{
+		beforeRecv: func() {
+			// Cancel the missed request right before follower returns a miss, so
+			// it enters leaderRetryCh already expired.
+			cancelMiss()
+		},
+		response: &pdpb.QueryRegionResponse{
+			Header: &pdpb.ResponseHeader{},
+		},
+	}
+	leaderStream := &queryRegionTestStream{
+		response: &pdpb.QueryRegionResponse{
+			Header:   &pdpb.ResponseHeader{},
+			KeyIdMap: []uint64{77},
+			RegionsById: map[uint64]*pdpb.RegionResponse{
+				77: newMockRegionResponse(77),
+			},
+		},
+	}
+
+	o := opt.NewOption()
+	o.SetEnableFollowerHandle(true)
+	cli := &Cli{
+		ctx:             ctx,
+		cancel:          cancel,
+		option:          o,
+		svcDiscovery:    sd.NewMockServiceDiscovery(nil, nil),
+		conCtxMgr:       cctx.NewManager[pdpb.PD_QueryRegionClient](),
+		msConCtxMgr:     cctx.NewManager[routerpb.Router_QueryRegionClient](),
+		requestCh:       make(chan *Request, 8),
+		batchController: batch.NewController[*Request](8, requestFinisher(nil, nil), nil),
+	}
+	cli.leaderURL.Store(queryRegionTestLeaderURL)
+	re.True(cli.conCtxMgr.Store(followerCtx, followerCancel, "follower", followerStream))
+	re.True(cli.conCtxMgr.Store(leaderCtx, leaderCancel, queryRegionTestLeaderURL, leaderStream))
+	re.NoError(failpoint.Enable("github.com/tikv/pd/client/clients/router/forceUseFollower", `return("follower")`))
+	t.Cleanup(func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/client/clients/router/forceUseFollower"))
+	})
+
+	missedReq := newTestRequest(missCtx, opt.WithAllowFollowerHandle())
+	missedReq.key = []byte("expired-on-retry")
+	cli.requestCh <- missedReq
+
+	cli.wg.Add(1)
+	go cli.dispatcher()
+	t.Cleanup(func() {
+		cancel()
+		cli.wg.Wait()
+		cli.conCtxMgr.ReleaseAll()
+	})
+
+	select {
+	case err := <-missedReq.done:
+		re.ErrorIs(err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for expired leader retry request")
+	}
+
+	// Follow-up active leader-only request must still be processed (dispatcher not deadlocked).
+	followUp := newTestRequest(t.Context())
+	followUp.key = []byte("after-expired-retry")
+	cli.requestCh <- followUp
+	select {
+	case err := <-followUp.done:
+		re.NoError(err)
+		re.Equal(uint64(77), followUp.region.Meta.GetId())
+	case <-time.After(5 * time.Second):
+		t.Fatal("dispatcher deadlocked after all-expired leaderRetryCh batch")
+	}
+}

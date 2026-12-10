@@ -795,6 +795,13 @@ batchLoop:
 		batchRequestCh := c.requestCh
 		if isLeaderRetryBatch {
 			batchRequestCh = leaderRetryCh
+			// Disable collection-time filtering for leaderRetryCh so draining an
+			// all-expired retry batch never blocks waiting for a new item on a
+			// channel that only dispatcher writes to; filterCanceledRequests below
+			// drops expired items immediately after FetchPendingRequests returns.
+			c.batchController.SetRequestFilter(nil)
+		} else {
+			c.batchController.SetRequestFilter(keepActiveRegionRequest)
 		}
 		err := c.batchController.FetchPendingRequests(ctx, batchRequestCh, nil, 0)
 		if err != nil {
