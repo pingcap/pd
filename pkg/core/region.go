@@ -1171,7 +1171,7 @@ func (r *RegionsInfo) CheckAndPutRegion(region *RegionInfo) []*RegionInfo {
 	origin := r.getRegionLocked(region.GetID())
 	var ols rootRegionOverlaps
 	if origin == nil || !bytes.Equal(origin.GetStartKey(), region.GetStartKey()) || !bytes.Equal(origin.GetEndKey(), region.GetEndKey()) {
-		ols = r.getRootOverlapsLocked(region)
+		ols = r.getRootOverlapsLocked(&regionItem{RegionInfo: region})
 	}
 	err := check(region, origin, ols.regions)
 	if err != nil {
@@ -1207,7 +1207,7 @@ func (r *RegionsInfo) AtomicCheckAndPutRegion(ctx *MetaProcessContext, region *R
 	var ols rootRegionOverlaps
 	origin := r.getRegionLocked(region.GetID())
 	if origin == nil || !bytes.Equal(origin.GetStartKey(), region.GetStartKey()) || !bytes.Equal(origin.GetEndKey(), region.GetEndKey()) {
-		ols = r.getRootOverlapsLocked(region)
+		ols = r.getRootOverlapsLocked(&regionItem{RegionInfo: region})
 	}
 	tracer.OnCheckOverlapsFinished()
 	err := check(region, origin, ols.regions)
@@ -1233,7 +1233,7 @@ func (r *RegionsInfo) CheckAndPutRootTree(ctx *MetaProcessContext, region *Regio
 	var ols rootRegionOverlaps
 	origin := r.getRegionLocked(region.GetID())
 	if origin == nil || !bytes.Equal(origin.GetStartKey(), region.GetStartKey()) || !bytes.Equal(origin.GetEndKey(), region.GetEndKey()) {
-		ols = r.getRootOverlapsLocked(region)
+		ols = r.getRootOverlapsLocked(&regionItem{RegionInfo: region})
 	}
 	tracer.OnCheckOverlapsFinished()
 	err := check(region, origin, ols.regions)
@@ -1427,8 +1427,8 @@ type rootRegionOverlaps struct {
 
 // getRootOverlapsLocked reuses neighboring bounds for coverage and avoids a
 // forward scan when they already bound the entire overlap.
-func (r *RegionsInfo) getRootOverlapsLocked(region *RegionInfo) (overlaps rootRegionOverlaps) {
-	item := &regionItem{RegionInfo: region}
+func (r *RegionsInfo) getRootOverlapsLocked(item *regionItem) (overlaps rootRegionOverlaps) {
+	region := item.RegionInfo
 	start, prev, next, found := r.tree.tree.GetFloorWithNeighbors(item)
 	containsStart := found && start.contain(region.GetStartKey())
 	if containsStart {
@@ -1537,8 +1537,13 @@ func (r *RegionsInfo) setRegionLocked(region *RegionInfo, overlaps *rootRegionOv
 		}
 	}
 	if overlaps == nil {
-		found := r.getRootOverlapsLocked(region)
+		key := &regionItem{RegionInfo: region}
+		found := r.getRootOverlapsLocked(key)
 		overlaps = &found
+		if item == nil {
+			// Reuse the lookup key as the new Region's tree item.
+			item = key
+		}
 	}
 	index := -1
 	if origin != nil {
@@ -1562,7 +1567,9 @@ func (r *RegionsInfo) setRegionLocked(region *RegionInfo, overlaps *rootRegionOv
 		}
 		item.RegionInfo = region
 	} else {
-		item = &regionItem{RegionInfo: region}
+		if item == nil {
+			item = &regionItem{RegionInfo: region}
+		}
 		r.regions[region.GetID()] = item
 	}
 	removed := r.tree.update(item, true, overlaps.regions...)
