@@ -24,10 +24,30 @@ import (
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/replication_modepb"
+
+	"github.com/tikv/pd/pkg/core"
 )
 
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
+}
+
+func TestMarshalRegionsInfoJSONBucketVersion(t *testing.T) {
+	re := require.New(t)
+	regions := []*core.RegionInfo{
+		core.NewRegionInfo(&metapb.Region{Id: 1}, nil, core.SetBuckets(&metapb.Buckets{RegionId: 1, Version: 7})),
+		core.NewRegionInfo(&metapb.Region{Id: 2}, nil),
+	}
+	data, err := MarshalRegionsInfoJSON(t.Context(), regions)
+	re.NoError(err)
+
+	var result struct {
+		Regions []map[string]json.RawMessage `json:"regions"`
+	}
+	re.NoError(json.Unmarshal(data, &result))
+	re.Len(result.Regions, 2)
+	re.JSONEq("7", string(result.Regions[0]["bucket_version"]))
+	re.NotContains(result.Regions[1], "bucket_version")
 }
 
 func TestPeer(t *testing.T) {

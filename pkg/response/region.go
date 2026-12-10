@@ -191,9 +191,7 @@ func InitRegion(r *core.RegionInfo, s *RegionInfo) *RegionInfo {
 			s.Buckets[i] = core.HexRegionKeyStr(key)
 		}
 	}
-	if version := bucket.GetVersion(); version > 0 {
-		s.BucketVersion = version
-	}
+	s.BucketVersion = bucket.GetVersion()
 	return s
 }
 

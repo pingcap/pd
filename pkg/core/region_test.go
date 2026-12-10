@@ -427,6 +427,30 @@ func TestInherit(t *testing.T) {
 	re.Equal(uint64(1), new1.GetReportBuckets().Version)
 }
 
+func TestRegionFromHeartbeatCPUFields(t *testing.T) {
+	re := require.New(t)
+
+	peer := &metapb.Peer{Id: 11, StoreId: 1}
+	meta := &metapb.Region{Id: 100, Peers: []*metapb.Peer{peer}}
+	stats := &pdpb.CPUStats{UnifiedRead: 80, Scheduler: 20}
+	region := RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+		Region:   meta,
+		Leader:   peer,
+		CpuUsage: 100,
+		CpuStats: stats,
+	}, 0)
+	re.Equal(uint64(100), region.GetCPUUsage())
+	re.Equal(uint64(80), region.GetReadCPUUsage())
+
+	region = RegionFromHeartbeat(&schedulingpb.RegionHeartbeatRequest{
+		Region:   meta,
+		Leader:   peer,
+		CpuStats: stats,
+	}, 0)
+	re.Zero(region.GetCPUUsage())
+	re.Equal(uint64(80), region.GetReadCPUUsage())
+}
+
 func TestRegionRoundingFlow(t *testing.T) {
 	re := require.New(t)
 	testCases := []struct {
@@ -480,6 +504,19 @@ func TestRegionWriteRate(t *testing.T) {
 func TestNeedSync(t *testing.T) {
 	re := require.New(t)
 	RegionGuide := GenerateRegionGuideFunc(false)
+	withReadCPUUsage := func(v uint64) RegionCreateOption {
+		return func(region *RegionInfo) {
+			region.cpuStats = &pdpb.CPUStats{UnifiedRead: v}
+		}
+	}
+	withSchedulerCPUUsage := func(v uint64) RegionCreateOption {
+		return func(region *RegionInfo) {
+			if region.cpuStats == nil {
+				region.cpuStats = &pdpb.CPUStats{}
+			}
+			region.cpuStats.Scheduler = v
+		}
+	}
 	meta := &metapb.Region{
 		Id:          1000,
 		StartKey:    []byte("a"),
@@ -544,6 +581,21 @@ func TestNeedSync(t *testing.T) {
 			optionsB: []RegionCreateOption{SetWrittenBytes(100000), WithFlowRoundByDigit(127)},
 			needSync: true,
 		},
+		{
+			optionsA: []RegionCreateOption{SetCPUUsage(80)},
+			optionsB: []RegionCreateOption{SetCPUUsage(100)},
+			needSync: false,
+		},
+		{
+			optionsA: []RegionCreateOption{withReadCPUUsage(80)},
+			optionsB: []RegionCreateOption{withReadCPUUsage(100)},
+			needSync: false,
+		},
+		{
+			optionsA: []RegionCreateOption{withReadCPUUsage(80), withSchedulerCPUUsage(20)},
+			optionsB: []RegionCreateOption{withReadCPUUsage(80), withSchedulerCPUUsage(40)},
+			needSync: false,
+		},
 	}
 
 	for _, testCase := range testCases {
@@ -551,6 +603,71 @@ func TestNeedSync(t *testing.T) {
 		regionB := region.Clone(testCase.optionsB...)
 		_, _, needSync, _ := RegionGuide(ContextTODO(), regionA, regionB)
 		re.Equal(testCase.needSync, needSync)
+	}
+}
+
+func TestCPUHeartbeatCacheAndSync(t *testing.T) {
+	regionGuide := GenerateRegionGuideFunc(false)
+	meta := &metapb.Region{
+		Id:          1001,
+		StartKey:    []byte("a"),
+		EndKey:      []byte("z"),
+		RegionEpoch: &metapb.RegionEpoch{ConfVer: 100, Version: 100},
+		Peers: []*metapb.Peer{
+			{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
+			{Id: 12, StoreId: 2, Role: metapb.PeerRole_Voter},
+			{Id: 13, StoreId: 3, Role: metapb.PeerRole_Voter},
+		},
+	}
+	baseRegion := NewRegionInfo(meta, meta.Peers[0])
+
+	testCases := []struct {
+		name     string
+		optionsA []RegionCreateOption
+		optionsB []RegionCreateOption
+		needSync bool
+	}{
+		{
+			name:     "legacy cpu_usage",
+			optionsA: []RegionCreateOption{SetCPUUsage(80)},
+			optionsB: []RegionCreateOption{SetCPUUsage(100)},
+		},
+		{
+			name: "unified read cpu",
+			optionsA: []RegionCreateOption{
+				func(region *RegionInfo) {
+					region.cpuStats = &pdpb.CPUStats{UnifiedRead: 80}
+				},
+			},
+			optionsB: []RegionCreateOption{
+				func(region *RegionInfo) {
+					region.cpuStats = &pdpb.CPUStats{UnifiedRead: 100}
+				},
+			},
+		},
+		{
+			name:     "cpu and pending peer",
+			optionsA: []RegionCreateOption{SetCPUUsage(80)},
+			optionsB: []RegionCreateOption{SetCPUUsage(100), WithPendingPeers(meta.Peers[1:2])},
+			needSync: true,
+		},
+		{
+			name:     "cpu and down peer",
+			optionsA: []RegionCreateOption{SetCPUUsage(80)},
+			optionsB: []RegionCreateOption{SetCPUUsage(100), WithDownPeers([]*pdpb.PeerStats{{Peer: meta.Peers[1], DownSeconds: 600}})},
+			needSync: true,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			origin := baseRegion.Clone(testCase.optionsA...)
+			region := baseRegion.Clone(testCase.optionsB...)
+			saveKV, saveCache, needSync, _ := regionGuide(ContextTODO(), region, origin)
+			require.False(t, saveKV)
+			require.True(t, saveCache)
+			require.Equal(t, testCase.needSync, needSync)
+		})
 	}
 }
 
