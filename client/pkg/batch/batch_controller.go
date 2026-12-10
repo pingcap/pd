@@ -38,6 +38,8 @@ type Controller[T any] struct {
 
 	// The finisher function to cancel collected requests when an internal error occurs.
 	finisher FinisherFunc[T]
+	// Optional predicate to drop stale/canceled requests during collection and before dispatch.
+	requestFilter func(T) bool
 	// The observer to record the best batch size.
 	bestBatchObserver prometheus.Histogram
 	// The time after getting the first request and the token, and before performing extra batching.
@@ -89,17 +91,18 @@ func (bc *Controller[T]) FetchPendingRequests(ctx context.Context, requestCh <-c
 		// requests, and return when token is ready.
 		if bc.collectedRequestCount >= bc.maxBatchSize && !tokenAcquired {
 			if tokenCh == nil {
-				return nil
+				return ctx.Err()
 			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-tokenCh:
-				return nil
+				tokenAcquired = true
+				return ctx.Err()
 			}
 		}
 
-		if tokenCh != nil {
+		if tokenCh != nil && !tokenAcquired {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -121,7 +124,9 @@ func (bc *Controller[T]) FetchPendingRequests(ctx context.Context, requestCh <-c
 			case <-ctx.Done():
 				return ctx.Err()
 			case firstRequest := <-requestCh:
-				bc.pushRequest(firstRequest)
+				if !bc.pushRequest(firstRequest) {
+					continue
+				}
 			}
 		}
 
@@ -146,7 +151,7 @@ fetchPendingRequestsLoop:
 
 	// Check whether we should fetch more pending requests from the channel.
 	if bc.collectedRequestCount >= bc.maxBatchSize || maxBatchWaitInterval <= 0 {
-		return nil
+		return ctx.Err()
 	}
 
 	// Fetches more pending requests from the channel.
@@ -162,7 +167,7 @@ fetchPendingRequestsLoop:
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-after.C:
-				return nil
+				return ctx.Err()
 			}
 		}
 	}
@@ -177,10 +182,10 @@ fetchPendingRequestsLoop:
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
-			return nil
+			return ctx.Err()
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 // FetchRequestsWithTimer tries to fetch requests until the given timer ticks. The caller must set the timer properly
@@ -214,12 +219,22 @@ nonWaitingBatchLoop:
 		}
 	}
 
-	return nil
+	return ctx.Err()
 }
 
-func (bc *Controller[T]) pushRequest(req T) {
+func (bc *Controller[T]) pushRequest(req T) bool {
+	if bc.requestFilter != nil && !bc.requestFilter(req) {
+		return false
+	}
 	bc.collectedRequests[bc.collectedRequestCount] = req
 	bc.collectedRequestCount++
+	return true
+}
+
+// SetRequestFilter configures an optional predicate used to drop stale or
+// canceled requests both during collection and in FilterCollectedRequests.
+func (bc *Controller[T]) SetRequestFilter(filter func(T) bool) {
+	bc.requestFilter = filter
 }
 
 // IterCollectedRequests iterates the collected requests and calls the given function for each request.
@@ -242,20 +257,20 @@ func (bc *Controller[T]) GetCollectedRequestCount() int {
 	return bc.collectedRequestCount
 }
 
-// FilterCollectedRequests compacts the collected requests in place, keeping only
-// those for which keep returns true.
-func (bc *Controller[T]) FilterCollectedRequests(keep func(T) bool) {
+// FilterCollectedRequests compacts the collected requests in place using the
+// configured requestFilter, clearing trailing slots to avoid retaining pointers.
+func (bc *Controller[T]) FilterCollectedRequests() {
+	if bc.requestFilter == nil {
+		return
+	}
 	n := 0
 	for i := range bc.collectedRequestCount {
-		if keep(bc.collectedRequests[i]) {
+		if bc.requestFilter(bc.collectedRequests[i]) {
 			bc.collectedRequests[n] = bc.collectedRequests[i]
 			n++
 		}
 	}
-	var zero T
-	for i := n; i < bc.collectedRequestCount; i++ {
-		bc.collectedRequests[i] = zero
-	}
+	clear(bc.collectedRequests[n:bc.collectedRequestCount])
 	bc.collectedRequestCount = n
 }
 
@@ -284,7 +299,8 @@ func (bc *Controller[T]) FinishCollectedRequests(finisher FinisherFunc[T], err e
 			finisher(i, bc.collectedRequests[i], err)
 		}
 	}
-	// Prevent the finished requests from being processed again.
+	// Prevent the finished requests from being processed again and release references.
+	clear(bc.collectedRequests[:bc.collectedRequestCount])
 	bc.collectedRequestCount = 0
 }
 

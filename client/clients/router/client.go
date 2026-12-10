@@ -250,6 +250,7 @@ func NewClient(
 			metrics.QueryRegionBestBatchSize,
 		),
 	}
+	c.batchController.SetRequestFilter(keepActiveRegionRequest)
 	c.leaderURL.Store(svcDiscovery.GetServingURL())
 	c.svcDiscovery.ExecAndAddLeaderSwitchedCallback(c.updateLeaderURL)
 	c.svcDiscovery.AddMembersChangedCallback(c.scheduleUpdateConnection)
@@ -734,6 +735,20 @@ func (c *Cli) updateConnection(ctx context.Context) {
 	// TODO: support the forwarding mechanism for the router client.
 }
 
+func keepActiveRegionRequest(req *Request) bool {
+	if reqErr := req.requestCtx.Err(); reqErr != nil {
+		finishRegionRequest(req, nil, reqErr)
+		return false
+	}
+	return true
+}
+
+func (c *Cli) filterCanceledRequests() bool {
+	c.batchController.SetRequestFilter(keepActiveRegionRequest)
+	c.batchController.FilterCollectedRequests()
+	return c.batchController.GetCollectedRequestCount() > 0
+}
+
 func (c *Cli) dispatcher() {
 	defer c.wg.Done()
 
@@ -759,6 +774,7 @@ func (c *Cli) dispatcher() {
 			timeoutTimer.Stop()
 		}
 		cancelErr := ctx.Err()
+		c.cancelCollectedRequests(cancelErr)
 		for len(leaderRetryCh) > 0 {
 			finishRegionRequest(<-leaderRetryCh, nil, cancelErr)
 		}
@@ -792,14 +808,7 @@ batchLoop:
 
 		// Drop requests whose caller context already expired while waiting in the
 		// queue so they are never dispatched over the stream and indices stay aligned.
-		c.batchController.FilterCollectedRequests(func(req *Request) bool {
-			if reqErr := req.requestCtx.Err(); reqErr != nil {
-				finishRegionRequest(req, nil, reqErr)
-				return false
-			}
-			return true
-		})
-		if c.batchController.GetCollectedRequestCount() == 0 {
+		if !c.filterCanceledRequests() {
 			continue batchLoop
 		}
 
@@ -837,12 +846,20 @@ batchLoop:
 				}
 			}
 			if retry {
+				if !c.filterCanceledRequests() {
+					continue batchLoop
+				}
 				continue connectionCtxChoosingLoop
 			}
 			break connectionCtxChoosingLoop
 		}
 
 		// Step 3: Dispatch the router requests to the stream connection.
+		// Re-filter right before sending so requests that expired during Step 2
+		// are not dispatched over the stream.
+		if !c.filterCanceledRequests() {
+			continue batchLoop
+		}
 		// TODO: timeout handling if the stream takes too long to process the requests.
 		retryRequests, err := processQueryFunc()
 		if err != nil {

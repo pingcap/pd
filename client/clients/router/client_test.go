@@ -865,10 +865,12 @@ func TestRouterDropsCanceledRequestsBeforeDispatch(t *testing.T) {
 	streamCtx, streamCancel := context.WithCancel(ctx)
 	stream := &queryRegionTestStream{
 		response: &pdpb.QueryRegionResponse{
-			Header:   &pdpb.ResponseHeader{},
-			KeyIdMap: []uint64{42},
+			Header:       &pdpb.ResponseHeader{},
+			KeyIdMap:     []uint64{42},
+			PrevKeyIdMap: []uint64{43},
 			RegionsById: map[uint64]*pdpb.RegionResponse{
 				42: newMockRegionResponse(42),
+				43: newMockRegionResponse(43),
 			},
 		},
 	}
@@ -892,11 +894,17 @@ func TestRouterDropsCanceledRequestsBeforeDispatch(t *testing.T) {
 	canceledKeyReq.key = []byte("dropped-key")
 	activeKeyReq := newTestRequest(t.Context())
 	activeKeyReq.key = []byte("active-key")
+	canceledPrevKeyReq := newTestRequest(canceledCtx)
+	canceledPrevKeyReq.prevKey = []byte("dropped-prev-key")
+	activePrevKeyReq := newTestRequest(t.Context())
+	activePrevKeyReq.prevKey = []byte("active-prev-key")
 	canceledIDReq := newTestRequest(canceledCtx)
 	canceledIDReq.id = 99
 
 	cli.requestCh <- canceledKeyReq
 	cli.requestCh <- activeKeyReq
+	cli.requestCh <- canceledPrevKeyReq
+	cli.requestCh <- activePrevKeyReq
 	cli.requestCh <- canceledIDReq
 
 	cli.wg.Add(1)
@@ -907,22 +915,36 @@ func TestRouterDropsCanceledRequestsBeforeDispatch(t *testing.T) {
 		cli.conCtxMgr.ReleaseAll()
 	})
 
-	re.ErrorIs(<-canceledKeyReq.done, context.Canceled)
-	re.NoError(<-activeKeyReq.done)
+	waitDone := func(name string, req *Request) error {
+		t.Helper()
+		select {
+		case err := <-req.done:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s", name)
+			return nil
+		}
+	}
+
+	re.ErrorIs(waitDone("canceled key", canceledKeyReq), context.Canceled)
+	re.NoError(waitDone("active key", activeKeyReq))
 	re.Equal(uint64(42), activeKeyReq.region.Meta.GetId())
-	re.ErrorIs(<-canceledIDReq.done, context.Canceled)
+	re.ErrorIs(waitDone("canceled prevKey", canceledPrevKeyReq), context.Canceled)
+	re.NoError(waitDone("active prevKey", activePrevKeyReq))
+	re.Equal(uint64(43), activePrevKeyReq.region.Meta.GetId())
+	re.ErrorIs(waitDone("canceled id", canceledIDReq), context.Canceled)
 
 	// Enqueue a batch where every request is already canceled; stream.Send must not be called.
 	allCanceled := newTestRequest(canceledCtx)
 	allCanceled.key = []byte("only-canceled")
 	cli.requestCh <- allCanceled
-	re.ErrorIs(<-allCanceled.done, context.Canceled)
+	re.ErrorIs(waitDone("all canceled", allCanceled), context.Canceled)
 
 	cancel()
 	cli.wg.Wait()
 
 	re.Len(stream.requests, 1)
 	re.Equal([][]byte{[]byte("active-key")}, stream.requests[0].GetKeys())
-	re.Empty(stream.requests[0].GetPrevKeys())
+	re.Equal([][]byte{[]byte("active-prev-key")}, stream.requests[0].GetPrevKeys())
 	re.Empty(stream.requests[0].GetIds())
 }

@@ -157,9 +157,10 @@ func TestFilterCollectedRequests(t *testing.T) {
 	re.NoError(bc.FetchPendingRequests(ctx, requestCh, nil, 0))
 	re.Equal(5, bc.GetCollectedRequestCount())
 
-	bc.FilterCollectedRequests(func(v *int) bool {
+	bc.SetRequestFilter(func(v *int) bool {
 		return *v%2 == 1
 	})
+	bc.FilterCollectedRequests()
 	re.Equal(2, bc.GetCollectedRequestCount())
 	got := bc.GetCollectedRequests()
 	re.Equal(1, *got[0])
@@ -169,10 +170,22 @@ func TestFilterCollectedRequests(t *testing.T) {
 		re.Nil(bc.collectedRequests[i])
 	}
 
-	bc.FilterCollectedRequests(func(*int) bool { return false })
+	bc.SetRequestFilter(func(*int) bool { return false })
+	bc.FilterCollectedRequests()
 	re.Equal(0, bc.GetCollectedRequestCount())
 	re.Nil(bc.collectedRequests[0])
 	re.Nil(bc.collectedRequests[1])
+
+	// Filter during FetchPendingRequests skips rejected leading items without starving active ones.
+	bc.SetRequestFilter(func(v *int) bool { return *v >= 3 })
+	for i := range vals {
+		requestCh <- &vals[i]
+	}
+	re.NoError(bc.FetchPendingRequests(ctx, requestCh, nil, 0))
+	re.Equal(2, bc.GetCollectedRequestCount())
+	got = bc.GetCollectedRequests()
+	re.Equal(3, *got[0])
+	re.Equal(4, *got[1])
 }
 
 func TestFetchWithCanceledContextDoesNotConsumeWork(t *testing.T) {
@@ -193,8 +206,9 @@ func TestFetchWithCanceledContextDoesNotConsumeWork(t *testing.T) {
 		re.Equal(0, bc.GetCollectedRequestCount())
 
 		timer := time.NewTimer(0)
-		<-timer.C
+		time.Sleep(time.Millisecond)
 		re.ErrorIs(bc.FetchRequestsWithTimer(canceledCtx, requestCh, timer), context.Canceled)
+		timer.Stop()
 		re.Len(requestCh, 1)
 		re.Equal(0, bc.GetCollectedRequestCount())
 	}
