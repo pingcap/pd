@@ -3497,6 +3497,7 @@ func TestKeepsFaultTolerance(t *testing.T) {
 		{"two voters lose any store", []*core.StoreInfo{a1, b1}, []*core.StoreInfo{a1, c1}, labels, false},
 		{"no location labels", []*core.StoreInfo{a1, b1, c1}, []*core.StoreInfo{a1, b2, c1}, nil, true},
 		{"labels are case insensitive", []*core.StoreInfo{a1, b1, c1}, []*core.StoreInfo{a1, store(10, "b", "R1"), c1}, labels, true},
+		{"labels fold like CompareLocation", []*core.StoreInfo{a1, store(11, "Σ", "r1"), b1}, []*core.StoreInfo{store(12, "ς", "r1"), store(11, "Σ", "r1"), b1}, labels, false},
 	}
 	for _, tc := range testCases {
 		re.Equal(tc.expected, keepsFaultTolerance(tc.from, tc.to, tc.labels), tc.name)

@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.uber.org/zap"
 
@@ -450,9 +451,23 @@ func failureDomain(s *core.StoreInfo, labels []string, level int) string {
 		if v == "" {
 			return storeDomain
 		}
-		values = append(values, strings.ToLower(v))
+		values = append(values, foldLabelValue(v))
 	}
 	return "labels/" + strings.Join(values, "\x00")
+}
+
+// foldLabelValue returns a key that is the same for two label values exactly
+// when strings.EqualFold reports them equal, which is how CompareLocation
+// compares them. strings.ToLower is not enough: "Σ" and "ς" are equal
+// under EqualFold but lower-case to different strings.
+func foldLabelValue(v string) string {
+	return strings.Map(func(r rune) rune {
+		lowest := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			lowest = min(lowest, f)
+		}
+		return lowest
+	}, v)
 }
 
 // survivesLoss reports whether a configuration of n voters keeps a quorum
