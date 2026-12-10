@@ -408,11 +408,15 @@ func TestGetLeaderRuleConstraints(t *testing.T) {
 		GroupID: DefaultGroupID, ID: "follower", Role: Follower, Count: 1,
 		LabelConstraints: []LabelConstraint{{Key: "zone", Op: In, Values: []string{"z3"}}},
 	}))
-	// A witness voter can never hold a leader, so its rule adds no leader constraints either.
+	// With witness support disabled, fitting treats a witness rule as an ordinary voter rule,
+	// so its stores can hold leaders. Once enabled, its peers are witnesses and never lead.
+	witness := []LabelConstraint{{Key: "zone", Op: In, Values: []string{"z5"}}}
 	re.NoError(manager.SetRule(&Rule{
 		GroupID: DefaultGroupID, ID: "witness", Role: Voter, Count: 1, IsWitness: true,
-		LabelConstraints: []LabelConstraint{{Key: "zone", Op: In, Values: []string{"z5"}}},
+		LabelConstraints: witness,
 	}))
+	re.ElementsMatch([][]LabelConstraint{voters, witness}, manager.GetLeaderRuleConstraints())
+	manager.conf.SetEnableWitness(true)
 	re.Equal([][]LabelConstraint{voters}, manager.GetLeaderRuleConstraints())
 
 	// A ranged pool splits the key space, so the default rule applies to several ranges; it is
