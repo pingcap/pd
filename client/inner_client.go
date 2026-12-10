@@ -149,16 +149,21 @@ func (c *innerClient) disableRouterClient() {
 func (c *innerClient) setServiceMode(newMode pdpb.ServiceMode) {
 	c.Lock()
 	defer c.Unlock()
+	useTSOService := newMode == pdpb.ServiceMode_API_SVC_MODE && !c.option.UseTSOServerProxy
+	if newMode == c.serviceMode && c.tsoClient != nil && (c.tsoSvcDiscovery != nil) == useTSOService {
+		return
+	}
+	// Retry an unfinished provider switch even when the reported mode is unchanged.
+	c.resetTSOClientLocked(newMode)
 	if newMode == c.serviceMode {
 		return
 	}
-	c.resetTSOClientLocked(newMode)
 	c.resetResourceManagerDiscoveryLocked(newMode)
 	c.serviceMode = newMode
 	log.Info("[pd] service mode changed", zap.String("new-mode", newMode.String()))
 }
 
-// Reset a new TSO client.
+// resetTSOClientLocked replaces the TSO client only after discovery succeeds.
 func (c *innerClient) resetTSOClientLocked(mode pdpb.ServiceMode) {
 	// `UseTSOServerProxy` is intended to force using PD as the TSO provider,
 	// but should not block other components (e.g. RM) from switching service mode.
@@ -187,6 +192,8 @@ func (c *innerClient) resetTSOClientLocked(mode pdpb.ServiceMode) {
 			log.Error("[pd] failed to initialize tso service discovery",
 				zap.Strings("svr-urls", c.svrUrls),
 				zap.Error(err))
+			newTSOCli.Close()
+			newTSOSvcDiscovery.Close()
 			return
 		}
 		log.Info("[pd] tso provider changed to tso server")

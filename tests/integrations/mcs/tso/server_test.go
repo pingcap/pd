@@ -33,7 +33,9 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
@@ -866,6 +868,79 @@ func TestMonolithicTSOServiceSwitch(t *testing.T) {
 			runTSOServiceSwitch(t, false, fallback)
 		})
 	}
+}
+
+func TestTSOClientRecoversFromDiscoveryFailure(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	tc, err := tests.NewTestCluster(ctx, 1)
+	re.NoError(err)
+	defer tc.Destroy()
+	re.NoError(tc.RunInitialServers())
+	pdServer := tc.GetServer(tc.WaitLeader())
+	testutil.Eventually(re, pdServer.GetServer().GetTSOAllocator().GetMember().IsServing)
+	re.NoError(pdServer.BootstrapCluster())
+
+	var failDiscovery atomic.Bool
+	failDiscovery.Store(true)
+	failed := make(chan struct{}, 1)
+	newClient := func() (pd.Client, *atomic.Bool) {
+		directStream := new(atomic.Bool)
+		cli, err := pd.NewClientWithContext(ctx, caller.TestComponent,
+			[]string{pdServer.GetAddr()}, pd.SecurityOption{}, opt.WithMaxErrorRetry(1),
+			opt.WithGRPCDialOptions(
+				grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any,
+					cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption,
+				) error {
+					if method == "/tsopb.TSO/FindGroupByKeyspaceID" && failDiscovery.Load() {
+						select {
+						case failed <- struct{}{}:
+						default:
+						}
+						return status.Error(codes.Unavailable, "injected TSO discovery failure")
+					}
+					return invoker(ctx, method, req, reply, cc, opts...)
+				}),
+				grpc.WithStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc,
+					cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption,
+				) (grpc.ClientStream, error) {
+					stream, err := streamer(ctx, desc, cc, method, opts...)
+					if err == nil && method == "/tsopb.TSO/Tso" {
+						directStream.Store(true)
+					}
+					return stream, err
+				})))
+		re.NoError(err)
+		t.Cleanup(cli.Close)
+		return cli, directStream
+	}
+
+	existing, existingDirect := newClient()
+	var lastTS uint64
+	re.NoError(checkTSOMonotonic(ctx, existing, &lastTS, 1))
+	tsoCluster, err := tests.NewTestTSOCluster(ctx, 1, pdServer.GetAddr())
+	re.NoError(err)
+	defer tsoCluster.Destroy()
+	tsoCluster.WaitForDefaultPrimaryServing(re)
+	select {
+	case <-failed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("client did not attempt independent TSO discovery")
+	}
+
+	// A client created during the same outage has no previous TSO client to use.
+	fresh, freshDirect := newClient()
+	_, _, err = fresh.GetTS(ctx)
+	re.Error(err)
+	failDiscovery.Store(false)
+
+	// Keep the production mode-refresh interval. Both clients must reconnect
+	// directly to TSO; successful requests through the PD proxy do not prove it.
+	for _, direct := range []*atomic.Bool{existingDirect, freshDirect} {
+		testutil.Eventually(re, direct.Load)
+	}
+	re.NoError(checkTSOMonotonic(ctx, existing, &lastTS, 10))
+	re.NoError(checkTSOMonotonic(ctx, fresh, &lastTS, 10))
 }
 
 func TestTSORegistrationWaitsForStartup(t *testing.T) {
