@@ -15,6 +15,9 @@
 package filter
 
 import (
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -151,76 +154,109 @@ func TestRuleFitFilter(t *testing.T) {
 }
 
 func TestRuleFitFilterWithPlacementRule(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
 	opt := mockconfig.NewTestOptions()
-	testCluster := mockcluster.NewCluster(ctx, opt)
+	testCluster := mockcluster.NewCluster(t.Context(), opt)
 	testCluster.SetEnablePlacementRules(true)
 	ruleManager := testCluster.RuleManager
-	err := ruleManager.SetRules([]*placement.Rule{
-		{
-			GroupID: "test",
-			ID:      "r1",
-			Index:   100,
-			Role:    placement.Leader,
-			Count:   1,
-			LabelConstraints: []placement.LabelConstraint{
-				{Key: "dc", Op: "in", Values: []string{"dc1"}},
-			},
-			LocationLabels: []string{"dc", "zone", "host"},
-		},
-		{
-			GroupID: "test",
-			ID:      "r2",
-			Index:   100,
-			Role:    placement.Voter,
-			Count:   2,
-			LabelConstraints: []placement.LabelConstraint{
-				{Key: "dc", Op: "in", Values: []string{"dc1"}},
-			},
-			LocationLabels: []string{"dc", "zone", "host"},
-		},
-		{
-			GroupID: "test",
-			ID:      "r3",
-			Index:   100,
-			Role:    placement.Voter,
-			Count:   2,
-			LabelConstraints: []placement.LabelConstraint{
-				{Key: "dc", Op: "in", Values: []string{"dc2"}},
-			},
-			LocationLabels: []string{"dc", "zone", "host"},
-		},
+	setRules := func(rules ...*placement.Rule) error {
+		for i, rule := range rules {
+			rule.ID, rule.Index = strconv.Itoa(i), i
+		}
+		return ruleManager.SetGroupBundle(placement.GroupBundle{ID: placement.DefaultGroupID, Rules: rules})
+	}
+	for i, zone := range []string{"z1", "z2", "z3", "z4", "z5", "z6", "z5"} {
+		dc := "dc1"
+		if i >= 4 {
+			dc = "dc2"
+		}
+		testCluster.AddLabelsStore(uint64(i+1), 1, map[string]string{"dc": dc, "zone": zone, "host": "h" + strconv.Itoa(i+1)})
+	}
+	region := testCluster.MockRegionInfo(1, 1, []uint64{2, 3, 5, 6}, nil, &metapb.RegionEpoch{})
+	baseRegion := region.Clone(core.WithRemoveStorePeer(5), core.WithRemoveStorePeer(6))
+	peers := baseRegion.GetPeers()
+	checkTarget := func(t *testing.T, region *core.RegionInfo, fit *placement.RegionFit, target uint64, allowMove bool, want plan.StatusCode) {
+		t.Helper()
+		safeguard := NewPlacementLeaderSafeguardWithFit("", opt, testCluster.GetBasicCluster(), ruleManager,
+			region, testCluster.GetStore(region.GetLeader().GetStoreId()), fit, allowMove)
+		require.Equal(t, want, safeguard.Target(opt, testCluster.GetStore(target)).StatusCode)
+	}
+	rule := func(role placement.PeerRoleType, count int, key string, values ...string) *placement.Rule {
+		r := &placement.Rule{Role: role, Count: count}
+		if len(values) > 0 {
+			r.LabelConstraints = []placement.LabelConstraint{{Key: key, Op: placement.In, Values: values}}
+		}
+		return r
+	}
+	t.Run("existing isolation violation", func(t *testing.T) {
+		rack := rule(placement.Voter, 2, "dc", "dc2")
+		rack.LocationLabels, rack.IsolationLevel = []string{"dc", "zone", "host"}, "dc"
+		require.NoError(t, setRules(rule(placement.Leader, 1, "dc", "dc1"), rule(placement.Voter, 2, "dc", "dc1"), rack))
+		fit := ruleManager.FitRegionWithoutCache(testCluster, region)
+		require.True(t, fit.IsSatisfied())
+		require.False(t, fit.RuleFits[2].IsIsolationSatisfied())
+		checkTarget(t, region, fit, 6, true, plan.StatusStoreNotMatchRule)
+		checkTarget(t, region, fit, 2, false, plan.StatusOK)
 	})
-	re.NoError(err)
-	err = ruleManager.DeleteRule(placement.DefaultGroupID, placement.DefaultRuleID)
-	re.NoError(err)
-	stores := []struct {
-		storeID     uint64
-		regionCount int
-		labels      map[string]string
+	t.Run("move leader with required isolation", func(t *testing.T) {
+		voter := &placement.Rule{Role: placement.Voter, Count: 4, LocationLabels: []string{"dc", "zone"}, IsolationLevel: "zone"}
+		require.NoError(t, setRules(voter))
+		region := region.Clone(core.WithRemoveStorePeer(6))
+		fit := ruleManager.FitRegionWithoutCache(testCluster, region)
+		require.True(t, fit.RuleFits[0].IsIsolationSatisfied())
+		checkTarget(t, region, fit, 6, true, plan.StatusOK)
+		checkTarget(t, region, fit, 7, true, plan.StatusStoreNotMatchRule)
+	})
+	t.Run("ordered rules", func(t *testing.T) {
+		require.NoError(t, setRules(rule(placement.Voter, 1, "host", "h3"), rule(placement.Leader, 1, ""), rule(placement.Voter, 1, "")))
+		region := baseRegion.Clone(core.WithLeader(peers[1]))
+		for _, move := range []bool{false, true} {
+			checkTarget(t, region, nil, 1, move, plan.StatusOK)
+			checkTarget(t, region, nil, 3, move, plan.StatusStoreNotMatchRule)
+		}
+		checkTarget(t, region, nil, 4, false, plan.StatusStoreNotMatchRule)
+		checkTarget(t, region, nil, 4, true, plan.StatusOK)
+	})
+	require.NoError(t, setRules(rule(placement.Leader, 1, "host", "h1", "h2"),
+		rule(placement.Follower, 1, "host", "h2", "h3"), rule(placement.Follower, 1, "")))
+	store := testCluster.GetStore(3)
+	for _, tc := range []struct {
+		name   string
+		store  *core.StoreInfo
+		region *core.RegionInfo
+		want   plan.StatusCode
 	}{
-		{1, 1, map[string]string{"dc": "dc1", "zone": "z1", "host": "h1"}},
-		{2, 1, map[string]string{"dc": "dc1", "zone": "z2", "host": "h2"}},
-		{3, 1, map[string]string{"dc": "dc1", "zone": "z3", "host": "h3"}},
-		{4, 1, map[string]string{"dc": "dc1", "zone": "z4", "host": "h4"}},
-		{5, 1, map[string]string{"dc": "dc2", "zone": "z5", "host": "h5"}},
-		{6, 1, map[string]string{"dc": "dc2", "zone": "z6", "host": "h6"}},
+		{"healthy", store, baseRegion, plan.StatusOK},
+		{"removing", store.Clone(core.SetStoreState(metapb.StoreState_Offline, false)), baseRegion, plan.StatusStoreNotMatchRule},
+		{"disconnected", store.Clone(core.SetLastHeartbeatTS(time.Now().Add(-time.Minute))), baseRegion, plan.StatusStoreNotMatchRule},
+		{"down", store, baseRegion.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: peers[2]}})), plan.StatusStoreNotMatchRule},
+		{"pending", store, baseRegion.Clone(core.WithPendingPeers(peers[2:])), plan.StatusStoreNotMatchRule},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testCluster.PutStore(tc.store)
+			defer testCluster.PutStore(store)
+			checkTarget(t, tc.region, nil, 2, false, tc.want)
+		})
 	}
-	// Init cluster
-	for _, store := range stores {
-		testCluster.AddLabelsStore(store.storeID, store.regionCount, store.labels)
-	}
-	region := core.NewRegionInfo(&metapb.Region{Peers: []*metapb.Peer{
-		{StoreId: 1, Id: 1},
-		{StoreId: 2, Id: 2},
-		{StoreId: 3, Id: 3},
-		{StoreId: 5, Id: 4},
-		{StoreId: 6, Id: 5},
-	}}, &metapb.Peer{StoreId: 1, Id: 1})
-	leaderFilter := newRuleLeaderFitFilter("", testCluster.GetBasicCluster(), testCluster.GetRuleManager(), region, nil, 1, true)
-	re.Equal(plan.StatusText(plan.StatusStoreNotMatchRule), leaderFilter.Target(testCluster.GetSharedConfig(), testCluster.GetStore(6)).String())
+	t.Run("stale cached witness score", func(t *testing.T) {
+		testCluster.SetEnableWitness(true)
+		testCluster.SetPlacementRulesCacheEnabled(true)
+		testCluster.UpdateWitnessCount(3, 2)
+		require.NoError(t, setRules(rule(placement.Leader, 1, ""), rule(placement.Follower, 1, ""),
+			&placement.Rule{Role: placement.Follower, Count: 1, IsWitness: true}))
+		region := baseRegion.Clone(core.WithWitness(peers[2].GetId()))
+		testCluster.PutRegion(region)
+		fit := ruleManager.FitRegion(testCluster, region)
+		require.True(t, fit.IsSatisfied())
+		ruleManager.SetRegionFitCache(testCluster, region, fit)
+		for range 12 {
+			fit = ruleManager.FitRegion(testCluster, region)
+		}
+		require.Equal(t, 2, fit.RuleFits[2].WitnessScore)
+		testCluster.UpdateWitnessCount(3, 9)
+		require.Same(t, fit, ruleManager.FitRegion(testCluster, region))
+		require.Equal(t, 9, ruleManager.FitRegionWithoutCache(testCluster, region).RuleFits[2].WitnessScore)
+		checkTarget(t, region, fit, 2, false, plan.StatusOK)
+	})
 }
 
 func TestSendStateFilter(t *testing.T) {
@@ -512,6 +548,56 @@ func TestPlacementGuard(t *testing.T) {
 	testCluster.SetEnablePlacementRules(true)
 	re.IsType(newRuleFitFilter("", testCluster.GetBasicCluster(), testCluster.GetRuleManager(), region, nil, 1),
 		NewPlacementSafeguard("", testCluster.GetSharedConfig(), testCluster.GetBasicCluster(), testCluster.GetRuleManager(), region, store, nil))
+}
+
+func TestPlacementSafeguardWithPartialProfiles(t *testing.T) {
+	labels := []string{"zone", "rack", "host"}
+	distinct := []string{"//1", "/1/2", "2//2"}
+	for zone := 3; zone <= 16; zone++ {
+		distinct = append(distinct, strconv.Itoa(zone)+"//3")
+	}
+	distinct = append(distinct, "1/1/")
+	for _, tc := range []struct {
+		name      string
+		locations []string
+		target    string
+		want      plan.StatusCode
+	}{
+		{"17 voters with duplicates", append(slices.Repeat([]string{"//1"}, 14), "/1/2", "2//2", "1/1/"), "1/1/1", plan.StatusOK},
+		{"18 distinct partial profiles", distinct, "1/1/1", plan.StatusOK},
+		{"changed host reduces guaranteed groups", []string{"//1", "//2", "/1/1", "/2/1"}, "/2/2", plan.StatusStoreNotMatchRule},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := mockconfig.NewTestOptions()
+			opt.SetPlacementRuleEnabled(false)
+			cluster := mockcluster.NewCluster(t.Context(), opt)
+			count := len(tc.locations)
+			cluster.SetMaxReplicas(count)
+			cluster.SetLocationLabels(labels)
+			cluster.SetIsolationLevel("host")
+			cluster.SetEnablePlacementRules(true)
+
+			followers := make([]uint64, count-1)
+			for i, location := range append(slices.Clone(tc.locations), tc.target) {
+				id := uint64(i + 1)
+				values := make(map[string]string, len(labels))
+				for j, value := range strings.Split(location, "/") {
+					values[labels[j]] = value
+				}
+				cluster.AddLabelsStore(id, 1, values)
+				if i > 0 && i < count {
+					followers[i-1] = id
+				}
+			}
+			region := cluster.MockRegionInfo(1, 1, followers, nil, &metapb.RegionEpoch{})
+			basic, rules := cluster.GetBasicCluster(), cluster.GetRuleManager()
+			fit := rules.FitRegion(basic, region)
+			require.True(t, fit.IsSatisfied())
+			safeguard := NewPlacementSafeguard("balance-region", cluster.GetSharedConfig(), basic, rules,
+				region, cluster.GetStore(uint64(count)), fit)
+			require.Equal(t, tc.want, safeguard.Target(cluster.GetSharedConfig(), cluster.GetStore(uint64(count+1))).StatusCode)
+		})
+	}
 }
 
 func TestSpecialUseFilter(t *testing.T) {

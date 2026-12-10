@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strconv"
 	"testing"
 	"time"
 
@@ -34,12 +35,15 @@ import (
 
 	"github.com/pingcap/kvproto/pkg/metapb"
 
+	"github.com/tikv/pd/pkg/cache"
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
+	"github.com/tikv/pd/pkg/schedule/checker"
 	"github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/operator"
+	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/schedule/plan"
 	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/storage"
@@ -179,6 +183,102 @@ func (suite *balanceLeaderSchedulerTestSuite) TestBalanceLimit() {
 	ops := suite.schedule()
 	re.Len(ops, 1)
 	operatorutil.CheckTransferLeader(re, ops[0], operator.OpLeader, 4, 2)
+}
+
+func (suite *balanceLeaderSchedulerTestSuite) TestBalanceLeaderPlacementRules() {
+	tc := suite.tc
+	tc.SetEnablePlacementRules(true)
+	manager := tc.GetRuleManager()
+	ctx := suite.T().Context()
+	ruleChecker := checker.NewRuleChecker(ctx, tc, manager, cache.NewIDTTL(ctx, time.Minute, 3*time.Minute))
+	rule := func(role placement.PeerRoleType, count int, stores ...string) placement.Rule {
+		r := placement.Rule{Role: role, Count: count}
+		if len(stores) > 0 {
+			r.LabelConstraints = []placement.LabelConstraint{{Key: "store", Op: placement.In, Values: stores}}
+		}
+		return r
+	}
+	checkerRules := []placement.Rule{rule(placement.Voter, 1, "3"), rule(placement.Leader, 1), rule(placement.Voter, 1)}
+	followerRules := []placement.Rule{rule(placement.Leader, 1), rule(placement.Follower, 2)}
+	overlapRules := []placement.Rule{rule(placement.Leader, 1), rule(placement.Follower, 1, "1", "2"), rule(placement.Follower, 1, "2", "3")}
+	orphanRules := []placement.Rule{rule(placement.Leader, 1, "1", "3"), rule(placement.Follower, 1, "2", "3"), rule(placement.Voter, 1, "1", "2", "4")}
+
+	for _, test := range []struct {
+		name                    string
+		source, target, offline uint64
+		rules                   []placement.Rule
+	}{
+		{"keep the rule checker's leader", 3, 2, 0, checkerRules},
+		{"remove leader", 1, 2, 1, followerRules},
+		{"overlapping follower rules", 1, 3, 1, overlapRules},
+		{"healthy orphan", 2, 3, 0, orphanRules},
+		{"removing orphan", 2, 3, 4, orphanRules},
+	} {
+		suite.Run(test.name, func() {
+			re := suite.Require()
+			counts := []int{0, 16, 0}
+			if test.source == 1 {
+				counts = []int{16, 0, 0}
+			}
+			if test.source == 2 {
+				counts = []int{0, 16, 4, 8}
+			}
+			for i, count := range counts {
+				store := uint64(i + 1)
+				tc.AddLeaderStore(store, count)
+				tc.SetStoreLabel(store, map[string]string{"store": strconv.Itoa(i + 1)})
+			}
+			rules := make([]*placement.Rule, len(test.rules))
+			for i, rule := range test.rules {
+				rule.ID, rule.Index = strconv.Itoa(i), i
+				rules[i] = &rule
+			}
+			re.NoError(manager.SetGroupBundle(placement.GroupBundle{ID: placement.DefaultGroupID, Rules: rules}))
+			region := tc.MockRegionInfo(1, 1, []uint64{2, 3, 4}[:len(counts)-1], nil, nil)
+			region = region.Clone(core.WithLeader(region.GetStorePeer(test.source)))
+			tc.PutRegion(region)
+			if test.offline != 0 {
+				tc.SetStoreOffline(test.offline)
+				re.True(tc.GetStore(test.offline).IsRemoving())
+				re.False(tc.GetStore(test.offline).IsDisconnected())
+			}
+			switch test.source {
+			case 3:
+				tc.SetStoreEvictLeader(1, true)
+				op := ruleChecker.Check(region)
+				operatorutil.CheckTransferLeader(re, op, 0, 3, 2)
+				after := operator.ApplyOperatorStep(region, op)
+				tc.PutRegion(after)
+				re.Empty(suite.schedule())
+				re.Nil(ruleChecker.Check(after))
+				return
+			case 1:
+				blocked := uint64(3)
+				if test.target == 3 {
+					blocked = 2
+					tc.SetStoreOffline(blocked)
+					re.Empty(suite.schedule())
+					tc.SetStoreUp(blocked)
+				}
+				tc.SetStoreEvictLeader(blocked, true)
+			}
+			ops := suite.schedule()
+			re.Len(ops, 1)
+			operatorutil.CheckTransferLeader(re, ops[0], operator.OpLeader, test.source, test.target)
+			after := operator.ApplyOperatorStep(region, ops[0])
+			if test.source == 1 {
+				re.True(manager.FitRegionWithoutCache(tc, after).IsSatisfied())
+			} else {
+				op := ruleChecker.Check(region)
+				operatorutil.CheckTransferLeader(re, op, 0, test.source, test.target)
+				re.Equal("fix-leader-role", op.Desc())
+				remove := ruleChecker.Check(after)
+				operatorutil.CheckRemovePeer(re, remove, 4)
+				re.Equal("remove-orphan-peer", remove.Desc())
+				re.NotNil(operator.ApplyOperatorStep(after, remove).GetStorePeer(3))
+			}
+		})
+	}
 }
 
 func (suite *balanceLeaderSchedulerTestSuite) TestBalanceLeaderSchedulePolicy() {
