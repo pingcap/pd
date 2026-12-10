@@ -46,8 +46,8 @@ const (
 // Classification uses the state first. GetEnabledKeyspaceNameByID hides a
 // disabled keyspace, a missing keyspace, and a storage failure behind one error.
 type keyspaceNamer interface {
-	GetKeyspaceStateByID(id uint32) (keyspacepb.KeyspaceState, error)
-	GetKeyspaceNameByID(id uint32) (string, error)
+	GetKeyspaceStateByID(keyspaceID uint32) (keyspacepb.KeyspaceState, error)
+	GetKeyspaceNameByID(keyspaceID uint32) (string, error)
 }
 
 func keyspaceNamerFrom(manager *keyspace.Manager) keyspaceNamer {
@@ -66,11 +66,11 @@ type columnarSyncWatermarkKey struct {
 
 // columnarSyncCollector turns per-store cumulative totals into per-minute deltas.
 // Aggregate takes pending and leaves the watermark. Leadership loss flushes
-// pending and then clears the term.
+// pending and then clears that PD leader term's state.
 type columnarSyncCollector struct {
 	// mu guards accepting, pending, watermark, and tracked.
 	mu sync.Mutex
-	// accepting is false after this term stops, until the next term begins.
+	// accepting is false after this PD leader term stops, until the next PD leader term begins.
 	// Heartbeats and put-back both observe it.
 	accepting bool
 	// keyspaces resolves names outside mu. Nil means there is no keyspace manager.
@@ -79,7 +79,7 @@ type columnarSyncCollector struct {
 	pending map[uint32]uint64
 	// watermark is the cumulative total already seen for one store and keyspace.
 	watermark map[columnarSyncWatermarkKey]uint64
-	// tracked is the start time of the generation this term bills for a store.
+	// tracked is the start time of the generation this PD leader term bills for a store.
 	// A missing store has not been seen. A different start time is a new process.
 	tracked map[uint64]uint32
 	// warnNoName logs the missing keyspace manager once.
@@ -88,12 +88,15 @@ type columnarSyncCollector struct {
 
 func newColumnarSyncCollector(keyspaces keyspaceNamer) *columnarSyncCollector {
 	collector := &columnarSyncCollector{keyspaces: keyspaces}
-	collector.resetLocked()
+	collector.resetCollectedStat()
 	collector.accepting = true
 	return collector
 }
 
-func (c *columnarSyncCollector) resetLocked() {
+// resetCollectedStat replaces pending, watermark, and tracked with empty maps.
+// The caller must already hold mu. newColumnarSyncCollector is the exception:
+// it calls this before the collector is shared.
+func (c *columnarSyncCollector) resetCollectedStat() {
 	c.pending = make(map[uint32]uint64)
 	c.watermark = make(map[columnarSyncWatermarkKey]uint64)
 	c.tracked = make(map[uint64]uint32)
@@ -126,9 +129,9 @@ func ensureColumnarSyncCollector(writer *metering.Writer, keyspaces keyspaceName
 	writer.RegisterCollector(newColumnarSyncCollector(keyspaces))
 }
 
-// finishColumnarSyncTerm publishes this term's pending deltas and drops the
-// watermark. The collector object stays registered. A follower's minute loop
-// then aggregates an empty pending map.
+// finishColumnarSyncTerm publishes this PD leader term's pending deltas and
+// drops the watermark. The collector object stays registered. A follower's
+// minute loop then aggregates an empty pending map.
 func finishColumnarSyncTerm(writer *metering.Writer) {
 	if writer == nil {
 		return
@@ -138,6 +141,9 @@ func finishColumnarSyncTerm(writer *metering.Writer) {
 		return
 	}
 	collector.stopAccepting()
+	// The metering writer flushes once a minute. This PD leader term can end
+	// between flushes, and clearTerm drops pending. The next PD leader term
+	// only records a baseline, so it cannot bill these deltas. Write them now.
 	writer.FlushCategory(context.Background(), columnarSyncCollectorCategory, time.Now().Unix())
 	collector.clearTerm()
 }
@@ -175,20 +181,22 @@ func mergeColumnarSyncStats(stats []*pdpb.ColumnarSyncStat) (map[uint32]uint64, 
 		if stat == nil {
 			continue
 		}
-		id := stat.GetKeyspaceId()
+		keyspaceID := stat.GetKeyspaceId()
 		bytes := stat.GetColumnWriteBytes()
-		if prev, ok := merged[id]; ok {
+		if prev, ok := merged[keyspaceID]; ok {
 			duplicated++
 			if bytes > prev {
-				merged[id] = bytes
+				merged[keyspaceID] = bytes
 			}
 			continue
 		}
-		merged[id] = bytes
+		merged[keyspaceID] = bytes
 	}
 	return merged, duplicated
 }
 
+// accept records one store heartbeat's cumulative totals for this PD leader term.
+// stats maps a keyspace ID to that process total.
 func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, stats map[uint32]uint64, duplicated int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -200,39 +208,43 @@ func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, stats m
 	}
 	prevStart, tracked := c.tracked[storeID]
 	if !tracked {
-		// First time this term sees the store. Record the baseline only.
-		for id, bytes := range stats {
-			c.watermark[columnarSyncWatermarkKey{storeID, id}] = bytes
+		// This PD leader term has not seen the store. Keep the totals as a
+		// baseline and do not bill them.
+		for keyspaceID, bytes := range stats {
+			c.watermark[columnarSyncWatermarkKey{storeID, keyspaceID}] = bytes
 		}
 		c.tracked[storeID] = startTime
 		return
 	}
 	if prevStart != startTime {
-		// The store restarted. The new counter has not been billed before.
+		// The tikv instance restarted. Drop the old generation and bill each new total.
 		c.deleteStoreLocked(storeID)
-		for id, bytes := range stats {
-			c.addDeltaLocked(storeID, startTime, id, bytes)
+		for keyspaceID, bytes := range stats {
+			c.addDeltaLocked(storeID, startTime, keyspaceID, bytes)
 		}
 		c.tracked[storeID] = startTime
 		return
 	}
-	for id, bytes := range stats {
-		key := columnarSyncWatermarkKey{storeID, id}
+	for keyspaceID, bytes := range stats {
+		key := columnarSyncWatermarkKey{storeID, keyspaceID}
 		prev, ok := c.watermark[key]
 		if !ok {
-			c.addDeltaLocked(storeID, startTime, id, bytes)
+			// The keyspace was absent from the baseline because its total was
+			// zero then. The whole total is unbilled.
+			c.addDeltaLocked(storeID, startTime, keyspaceID, bytes)
 			continue
 		}
 		if bytes <= prev {
+			// A replay or an older heartbeat. The watermark already covers it.
 			continue
 		}
-		c.addDeltaLocked(storeID, startTime, id, bytes-prev)
+		c.addDeltaLocked(storeID, startTime, keyspaceID, bytes-prev)
 	}
 }
 
 func (c *columnarSyncCollector) addDeltaLocked(storeID uint64, startTime, keyspaceID uint32, delta uint64) {
 	if delta >= columnarSyncLargeDelta {
-		log.Warn("columnar sync delta is at least 1TB",
+		log.Warn("columnar sync delta reach at least 1TB",
 			zap.Uint64("store-id", storeID),
 			zap.Uint32("start-time", startTime),
 			zap.Uint32("keyspace-id", keyspaceID),
@@ -282,14 +294,14 @@ func (c *columnarSyncCollector) stopAccepting() {
 func (c *columnarSyncCollector) clearTerm() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.resetLocked()
+	c.resetCollectedStat()
 	c.accepting = false
 }
 
 func (c *columnarSyncCollector) beginTerm() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.resetLocked()
+	c.resetCollectedStat()
 	c.accepting = true
 }
 
@@ -316,10 +328,10 @@ func (c *columnarSyncCollector) Aggregate() []map[string]any {
 
 	records := make([]map[string]any, 0, len(pending))
 	putBack := make(map[uint32]uint64)
-	for id, bytes := range pending {
-		record, retry := c.classify(id, bytes)
+	for keyspaceID, bytes := range pending {
+		record, retry := c.classifyKeyspace(keyspaceID, bytes)
 		if retry {
-			putBack[id] += bytes
+			putBack[keyspaceID] += bytes
 			continue
 		}
 		if record != nil {
@@ -336,34 +348,35 @@ func (c *columnarSyncCollector) putBack(bytesByKeyspace map[uint32]uint64, accep
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// The term ended while names were resolving. Do not restore deltas that
-	// this term already decided to drop.
+	// The PD leader term ended while names were resolving. Do not restore
+	// deltas that this PD leader term already decided to drop.
 	if !accepting || !c.accepting {
 		return
 	}
-	for id, bytes := range bytesByKeyspace {
+	for keyspaceID, bytes := range bytesByKeyspace {
 		if bytes == 0 {
 			continue
 		}
-		c.pending[id] += bytes
+		c.pending[keyspaceID] += bytes
 	}
 }
 
-// classify returns a metering record, or asks the caller to put the bytes back.
+// classifyKeyspace returns a metering record, or asks the caller to put the bytes back.
 // A false retry with a nil record means the bytes are dropped on purpose.
 // The watermark is not moved here; Accept already advanced it.
-func (c *columnarSyncCollector) classify(id uint32, bytes uint64) (map[string]any, bool) {
-	state, err := c.keyspaces.GetKeyspaceStateByID(id)
+func (c *columnarSyncCollector) classifyKeyspace(keyspaceID uint32, bytes uint64) (map[string]any, bool) {
+	state, err := c.keyspaces.GetKeyspaceStateByID(keyspaceID)
 	if err != nil {
 		if errors.ErrorEqual(err, errs.ErrKeyspaceNotFound) {
 			columnarSyncRejectedTotal.WithLabelValues("keyspace_not_found").Inc()
 			return nil, false
 		}
+		// Any other error means we should retry later.
 		return nil, true
 	}
 	switch state {
 	case keyspacepb.KeyspaceState_ENABLED:
-		name, nameErr := c.keyspaces.GetKeyspaceNameByID(id)
+		name, nameErr := c.keyspaces.GetKeyspaceNameByID(keyspaceID)
 		if nameErr != nil || name == "" {
 			return nil, true
 		}
@@ -381,7 +394,7 @@ func (c *columnarSyncCollector) classify(id uint32, bytes uint64) (map[string]an
 		// ARCHIVED and TOMBSTONE are deleted keyspaces. Any other state is
 		// not billed until it is enabled.
 		log.Debug("drop columnar sync bytes for a keyspace that is not enabled",
-			zap.Uint32("keyspace-id", id),
+			zap.Uint32("keyspace-id", keyspaceID),
 			zap.Stringer("state", state),
 			zap.Uint64("bytes", bytes))
 		columnarSyncRejectedTotal.WithLabelValues("keyspace_inactive").Inc()
@@ -389,10 +402,10 @@ func (c *columnarSyncCollector) classify(id uint32, bytes uint64) (map[string]an
 	}
 }
 
-func (c *columnarSyncCollector) pendingBytes(id uint32) uint64 {
+func (c *columnarSyncCollector) pendingBytes(keyspaceID uint32) uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.pending[id]
+	return c.pending[keyspaceID]
 }
 
 func (c *columnarSyncCollector) watermarkBytes(storeID uint64, keyspaceID uint32) (uint64, bool) {
