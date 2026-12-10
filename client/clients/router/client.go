@@ -250,6 +250,7 @@ func NewClient(
 			metrics.QueryRegionBestBatchSize,
 		),
 	}
+	c.batchController.SetRequestFilter(keepActiveRegionRequest)
 	c.leaderURL.Store(svcDiscovery.GetServingURL())
 	c.svcDiscovery.ExecAndAddLeaderSwitchedCallback(c.updateLeaderURL)
 	c.svcDiscovery.AddMembersChangedCallback(c.scheduleUpdateConnection)
@@ -734,6 +735,20 @@ func (c *Cli) updateConnection(ctx context.Context) {
 	// TODO: support the forwarding mechanism for the router client.
 }
 
+func keepActiveRegionRequest(req *Request) bool {
+	if reqErr := req.requestCtx.Err(); reqErr != nil {
+		finishRegionRequest(req, nil, reqErr)
+		return false
+	}
+	return true
+}
+
+func (c *Cli) filterCanceledRequests() bool {
+	c.batchController.SetRequestFilter(keepActiveRegionRequest)
+	c.batchController.FilterCollectedRequests()
+	return c.batchController.GetCollectedRequestCount() > 0
+}
+
 func (c *Cli) dispatcher() {
 	defer c.wg.Done()
 
@@ -759,6 +774,7 @@ func (c *Cli) dispatcher() {
 			timeoutTimer.Stop()
 		}
 		cancelErr := ctx.Err()
+		c.cancelCollectedRequests(cancelErr)
 		for len(leaderRetryCh) > 0 {
 			finishRegionRequest(<-leaderRetryCh, nil, cancelErr)
 		}
@@ -779,6 +795,13 @@ batchLoop:
 		batchRequestCh := c.requestCh
 		if isLeaderRetryBatch {
 			batchRequestCh = leaderRetryCh
+			// Disable collection-time filtering for leaderRetryCh so draining an
+			// all-expired retry batch never blocks waiting for a new item on a
+			// channel that only dispatcher writes to; filterCanceledRequests below
+			// drops expired items immediately after FetchPendingRequests returns.
+			c.batchController.SetRequestFilter(nil)
+		} else {
+			c.batchController.SetRequestFilter(keepActiveRegionRequest)
 		}
 		err := c.batchController.FetchPendingRequests(ctx, batchRequestCh, nil, 0)
 		if err != nil {
@@ -788,6 +811,12 @@ batchLoop:
 				log.Error("[router] failed to fetch the pending router requests", errs.ZapError(err))
 			}
 			return
+		}
+
+		// Drop requests whose caller context already expired while waiting in the
+		// queue so they are never dispatched over the stream and indices stay aligned.
+		if !c.filterCanceledRequests() {
+			continue batchLoop
 		}
 
 		// Step 2: Choose a stream connection to send the router request.
@@ -824,12 +853,20 @@ batchLoop:
 				}
 			}
 			if retry {
+				if !c.filterCanceledRequests() {
+					continue batchLoop
+				}
 				continue connectionCtxChoosingLoop
 			}
 			break connectionCtxChoosingLoop
 		}
 
 		// Step 3: Dispatch the router requests to the stream connection.
+		// Re-filter right before sending so requests that expired during Step 2
+		// are not dispatched over the stream.
+		if !c.filterCanceledRequests() {
+			continue batchLoop
+		}
 		// TODO: timeout handling if the stream takes too long to process the requests.
 		retryRequests, err := processQueryFunc()
 		if err != nil {
