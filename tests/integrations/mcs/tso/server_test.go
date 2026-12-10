@@ -1209,7 +1209,8 @@ func TestPDModeSwitchBetweenMicroserviceAndMonolithMultipleTimes(t *testing.T) {
 	})
 
 	tc, err := tests.NewTestClusterWithKeyspaceGroup(ctx, 1, func(conf *config.Config, _ string) {
-		conf.Microservice.EnableTSODynamicSwitching = false
+		// This test returns to PD after stopping TSO, so fallback must be enabled.
+		conf.Microservice.EnableTSODynamicSwitching = true
 		conf.Keyspace.WaitRegionSplit = false
 	})
 	re.NoError(err)
@@ -1274,6 +1275,7 @@ func TestPDModeSwitchBetweenMicroserviceAndMonolithMultipleTimes(t *testing.T) {
 
 			re.True(pdServer.WaitLeader(), "normal-mode PD did not become ready while mode cleanup was pending")
 			checkPDLeaderAPIAvailable(ctx, re, pdServer)
+			testutil.Eventually(re, pdServer.GetServer().GetTSOAllocator().GetMember().IsServing)
 			checkPDTSOAvailable(ctx, re, pdServer)
 			checkKeyspaceTSOAvailable(ctx, re, pdServer, modeSwitchUserKeyspaceName)
 		} else {
@@ -1303,14 +1305,10 @@ func TestPDModeSwitchBetweenMicroserviceAndMonolithMultipleTimes(t *testing.T) {
 				close(cleanupRelease)
 			})
 		}
-		// Disabled switching keeps the shared primary on ordinary PD. A standby
-		// TSO server must not issue timestamps concurrently under another lease.
-		testutil.Eventually(re, pdServer.GetServer().GetTSOAllocator().GetMember().IsServing)
-		for _, standby := range tsoCluster.GetServers() {
-			allocator, err := standby.GetTSOAllocator(0)
-			re.NoError(err)
-			re.False(allocator.GetMember().IsServing())
-		}
+		// Independent TSO takes over once startup and registration complete.
+		waitTSOServiceReady(re, tsoCluster)
+		re.False(pdServer.GetServer().GetTSOAllocator().GetMember().IsServing())
+		checkMicroserviceTSOAvailable(ctx, re, pdServer)
 		checkPDTSOAvailable(ctx, re, pdServer)
 		checkKeyspaceTSOAvailable(ctx, re, pdServer, modeSwitchUserKeyspaceName)
 		waitDefaultKeyspaceGroupMembers(re, pdServer, nil)

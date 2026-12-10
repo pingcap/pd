@@ -452,6 +452,7 @@ func checkInitializationFailureCleanup(t *testing.T, failureHook string, corrupt
 	clearFailure()
 	re.NoError(failpoint.Disable(campaignHook))
 	testutil.Eventually(re, svr.IsServing)
+	testutil.Eventually(re, svr.GetTSOAllocator().GetMember().IsServing)
 	next := requestEarlyTSO(t, earlyTSOStream(t, client, ""), leader.GetClusterID())
 	re.Negative(tsoutil.CompareTimestamp(previous, next))
 }
@@ -575,6 +576,7 @@ func TestEarlyTSOInitializationWritesAfterLeadershipLoss(t *testing.T) {
 			re.Empty(rules.Kvs)
 			resumeNext()
 			testutil.Eventually(re, svr.IsServing)
+			testutil.Eventually(re, svr.GetTSOAllocator().GetMember().IsServing)
 			rules, err = svr.GetClient().Get(t.Context(), keypath.RulesPathPrefix(), clientv3.WithPrefix())
 			re.NoError(err)
 			re.NotEmpty(rules.Kvs)
@@ -631,6 +633,7 @@ func TestEarlyTSORegionCleanupAfterLeadershipLoss(t *testing.T) {
 	re.Equal(parent, loaded)
 	resumeNext()
 	testutil.Eventually(re, svr.IsServing)
+	testutil.Eventually(re, svr.GetTSOAllocator().GetMember().IsServing)
 	region := svr.DirectlyGetRaftCluster().GetRegion(parent.GetId())
 	re.NotNil(region, "recovered leader skipped the successor's replacement region")
 	re.Equal(parent, region.GetMeta())
@@ -713,6 +716,7 @@ func TestEarlyTSOCampaignFailureStopsBootstrapCluster(t *testing.T) {
 
 	resumes[1]()
 	testutil.Eventually(re, svr.IsServing)
+	testutil.Eventually(re, svr.GetTSOAllocator().GetMember().IsServing)
 	re.True(svr.DirectlyGetRaftCluster().IsRunning())
 	next := requestEarlyTSO(t, earlyTSOStream(t, client, ""), leader.GetClusterID())
 	re.Negative(tsoutil.CompareTimestamp(previous, next))
