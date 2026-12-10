@@ -994,6 +994,43 @@ tidb-cert-path = "/path/client.pem"
 		re.Equal(test.EnableTelemetry, cfg.Dashboard.EnableTelemetry)
 	}
 	defaultEnableTelemetry = originalDefaultEnableTelemetry
+
+	// Test the enable-log-search switch.
+	// Omitted `enable-log-search` defaults to true.
+	cfg = NewConfig()
+	meta, err = toml.Decode(cfgData, &cfg)
+	re.NoError(err)
+	err = cfg.Adjust(&meta, false)
+	re.NoError(err)
+	re.True(cfg.Dashboard.EnableLogSearch)
+
+	// Explicit `enable-log-search = false` stays false.
+	cfgDataDisabled := cfgData + `
+enable-log-search = false
+`
+	cfg = NewConfig()
+	meta, err = toml.Decode(cfgDataDisabled, &cfg)
+	re.NoError(err)
+	err = cfg.Adjust(&meta, false)
+	re.NoError(err)
+	re.False(cfg.Dashboard.EnableLogSearch)
+
+	// Explicit `enable-log-search = true` stays true.
+	cfgDataEnabled := cfgData + `
+enable-log-search = true
+`
+	cfg = NewConfig()
+	meta, err = toml.Decode(cfgDataEnabled, &cfg)
+	re.NoError(err)
+	err = cfg.Adjust(&meta, false)
+	re.NoError(err)
+	re.True(cfg.Dashboard.EnableLogSearch)
+
+	// Adjust without configuration metadata still applies the default.
+	cfg = NewConfig()
+	err = cfg.Adjust(nil, false)
+	re.NoError(err)
+	re.True(cfg.Dashboard.EnableLogSearch)
 }
 
 func TestReplicationMode(t *testing.T) {
