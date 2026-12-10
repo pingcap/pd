@@ -1,0 +1,111 @@
+# Copyright 2026 TiKV Project Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Check PR Template
+'on':
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+permissions: {}
+
+jobs:
+  check-pr-template:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate PR title and body
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 - <<'PYTHON'
+          import os
+          import re
+          import sys
+
+
+          def validate(title, body):
+              problems = []
+              title_pattern = (
+                  r"^(?:\*|\.[A-Za-z0-9_./-]+|[A-Za-z0-9_][A-Za-z0-9_./-]*)"
+                  r"(?:,\s*(?:\.[A-Za-z0-9_./-]+|[A-Za-z0-9_][A-Za-z0-9_./-]*))*:\s+\S"
+              )
+              title_without_suffix = re.sub(r" \(#\d+\)\Z", "", title)
+              # Preserve the lowercase package prefixes required by the shell validator.
+              prefix = title.partition(":")[0]
+              package_title = re.match(title_pattern, title) and prefix == prefix.lower()
+              revert_title = re.fullmatch(r'Revert ".+"', title_without_suffix)
+              if len(title_without_suffix) > 70 or not (package_title or revert_title):
+                  problems.append("title must use the PD package prefix and be at most 70 characters")
+
+              fences = {}
+
+              def remove_markup(match):
+                  if match["fence"] is not None:
+                      fences.setdefault(match["tag"].strip(), []).append(match["content"])
+                      return "\n"
+                  return ""
+
+              comment = r"<!--.*?-->"
+              markup = (comment + r"|^ {0,3}(?P<fence>(?P<marker>`|~)(?P=marker){2,})(?!(?P=marker))"
+                        r"(?P<tag>[^\n]*)\n(?P<content>.*?)^ {0,3}(?P=fence)(?P=marker)*[ \t]*$")
+              prose = re.sub(markup, remove_markup, body, flags=re.MULTILINE | re.DOTALL)
+              issue = r"Issue Number:[ \t]*(?:close|closes|ref)[ \t]+#[0-9]+"
+              issue += r"(?:[ \t]*,[ \t]*(?:close|closes|ref)[ \t]+#[0-9]+)*[ \t]*"
+              if not any(re.fullmatch(issue, line, re.IGNORECASE) for line in prose.splitlines()):
+                  problems.append("body must link issues on an Issue Number: line")
+
+              commit_messages = fences.get("commit-message", [])
+
+              def keep_description_markup(match):
+                  if match["fence"] is None:
+                      return ""
+                  if (match["tag"].strip() == "commit-message"
+                          and re.sub(comment, "", match["content"], flags=re.DOTALL).strip()):
+                      # Keep a placeholder so headings inside the fence stay hidden.
+                      return "commit-message\n"
+                  return "\n"
+
+              description_text = re.sub(markup, keep_description_markup, body, flags=re.MULTILINE | re.DOTALL)
+              description = re.search(r"^###[ \t]+What is changed and how does it work\?[ \t]*$\n"
+                                      r"(.*?)(?=^###[ \t]|\Z)", description_text, re.MULTILINE | re.DOTALL)
+              if description is None or not description[1].strip():
+                  problems.append("What is changed and how does it work? must include prose or a non-empty commit-message block")
+              if any(re.search(r"Signed-off-by:", block, re.IGNORECASE) for block in commit_messages):
+                  problems.append("commit-message blocks must exclude Signed-off-by:")
+
+              checklist = re.search(r"^###[ \t]+Check List[ \t]*$\n(.*?)(?=^#{1,3}[ \t]|\Z)",
+                                    prose, re.MULTILINE | re.DOTALL)
+              tests = None
+              if checklist:
+                  tests = re.search(r"^Tests[ \t]*$\n(.*?)(?=^[ \t]*[^\s-]|\Z)",
+                                    checklist[1], re.MULTILINE | re.DOTALL)
+              test_bullet = (r"^[ \t]*-[ \t]+(?:\[[xX ]\][ \t]+)?"
+                             r"(?:Unit tests?|Integration test|Manual test|No code)"
+                             r"(?:[ \t]+\(.+\))?(?::[ \t]+\S.*)?[ \t]*$")
+              if tests is None or not re.search(test_bullet, tests[1], re.MULTILINE):
+                  problems.append("Check List / Tests must include a valid test bullet")
+
+              if not any(block.strip() for block in fences.get("release-note", [])):
+                  problems.append("body must include a non-empty release-note block")
+              return problems
+
+
+          title = os.environ.get("PR_TITLE") or ""
+          body = os.environ.get("PR_BODY") or ""
+          body = body.replace("\r\n", "\n").replace("\r", "\n")
+          problems = validate(title, body)
+          for problem in problems:
+              print(f"ERROR: {problem}", file=sys.stderr)
+          sys.exit(bool(problems))
+          PYTHON

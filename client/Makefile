@@ -27,12 +27,13 @@ basic-test: failpoint-enable
 	CGO_ENABLED=1 go test ./... || { $(MAKE) failpoint-disable && exit 1; }
 	$(MAKE) failpoint-disable
 
-# gotest runs a targeted go test with failpoints automatically enabled/disabled.
+# gotest runs a targeted go test with automatic failpoint cleanup. Preserve regex anchors in GOTEST_ARGS.
 # Usage: make gotest GOTEST_ARGS='./... -run TestFoo -count=1'
 GOTEST_ARGS ?= ./...
-gotest: failpoint-enable
-	go test $(GOTEST_ARGS) || { $(MAKE) failpoint-disable && exit 1; }
-	$(MAKE) failpoint-disable
+.PHONY: gotest
+gotest:
+	$(MAKE) -C .. install-test-tools
+	"$(CURDIR)/../scripts/gotest.sh" $(value GOTEST_ARGS)
 
 ci-test-job:
 	if [ -f covprofile ]; then rm covprofile; fi

@@ -3,10 +3,12 @@ default: build
 
 # Development validation.
 all: dev
-dev: build check tools test
+dev:
+	$(MAKE) -j1 build check tools && $(MAKE) test
 
 # Lightweight development validation.
-dev-basic: build check basic-test
+dev-basic:
+	$(MAKE) -j1 build check && $(MAKE) basic-test
 
 .PHONY: default all dev dev-basic
 
@@ -202,14 +204,23 @@ install-tools: install-easyjson
 	@grep '_' tools.go | sed 's/"//g' | awk '$$2 != "$(EASYJSON_PACKAGE)" {print $$2}' | xargs go install
 
 install-test-tools:
-	@mkdir -p $(GO_TOOLS_BIN_PATH)
+	@mkdir -p "$(GO_TOOLS_BIN_PATH)"
 	@go install github.com/pingcap/failpoint/failpoint-ctl
 
 .PHONY: install-easyjson install-tools install-test-tools
 
 #### Static checks ####
 
-check: tidy static generate-errdoc
+check:
+	$(MAKE) -j1 tidy static generate-errdoc check-repo test-scripts
+
+check-repo:
+	@ go run ./scripts/repochk
+
+test-scripts:
+	@ echo "test-scripts ..."
+	@ python3 -B -m unittest discover -s scripts -p '*_test.py' -v
+	@ go test -count=1 ./scripts/repochk
 
 static: install-tools pre-build
 	@ echo "gofmt ..."
@@ -250,7 +261,7 @@ generate-easyjson: install-easyjson
 	@echo "generating easyjson..."
 	easyjson -all ./pkg/response/region.go
 
-.PHONY: check static tidy generate-errdoc check-plugin
+.PHONY: check check-repo static tidy generate-errdoc check-plugin test-scripts
 
 #### Test utils ####
 
@@ -281,8 +292,8 @@ TEST_PKGS = $(filter $(shell find . -iname "*_test.go" -exec dirname {} \; | \
                      sort -u | sed -e "s/^\./github.com\/tikv\/pd/"),$(PACKAGES))
 BASIC_TEST_PKGS = $(filter-out $(PD_PKG)/tests%,$(TEST_PKGS))
 
-SUBMODULES := $(filter $(shell find . -iname "go.mod" -exec dirname {} \;),\
-				$(filter-out .,$(shell find . -iname "Makefile" -exec dirname {} \;)))
+SUBMODULES := $(filter $(shell find . -path './.git' -prune -o -path './.dashboard*' -prune -o -iname "go.mod" -exec dirname {} \;),\
+				$(filter-out .,$(shell find . -path './.git' -prune -o -path './.dashboard*' -prune -o -iname "Makefile" -exec dirname {} \;)))
 
 test: install-tools
 	# testing all pkgs...
@@ -299,10 +310,9 @@ basic-test: install-tools
 # gotest runs a targeted go test with failpoints automatically enabled/disabled.
 # Usage: make gotest GOTEST_ARGS='./pkg/gctuner -run TestInitGCTuner -count=1'
 GOTEST_ARGS ?= ./...
-gotest: install-tools
-	@$(FAILPOINT_ENABLE)
-	go test $(GOTEST_ARGS) || { $(FAILPOINT_DISABLE); exit 1; }
-	@$(FAILPOINT_DISABLE)
+gotest:
+	@command -v failpoint-ctl > /dev/null || $(MAKE) install-test-tools
+	./scripts/gotest.sh $(value GOTEST_ARGS)
 
 JOB_COUNT ?= 10
 JOB_LAYOUT ?= standard
