@@ -750,13 +750,20 @@ func (c *Cli) newPDQueryRegionStream(
 	cancel context.CancelFunc,
 	conn *grpc.ClientConn,
 ) (pdpb.PD_QueryRegionClient, error) {
-	var timer *time.Timer
+	var (
+		timer     *time.Timer
+		timerDone chan struct{}
+	)
 	if c.option != nil && c.option.Timeout > 0 {
-		timer = time.AfterFunc(c.option.Timeout, cancel)
+		timerDone = make(chan struct{})
+		timer = time.AfterFunc(c.option.Timeout, func() {
+			defer close(timerDone)
+			cancel()
+		})
 	}
 	stream, err := pdpb.NewPDClient(conn).QueryRegion(ctx)
-	if timer != nil {
-		timer.Stop()
+	if timer != nil && !timer.Stop() {
+		<-timerDone
 	}
 	return stream, err
 }
@@ -766,13 +773,20 @@ func (c *Cli) newMsQueryRegionStream(
 	cancel context.CancelFunc,
 	conn *grpc.ClientConn,
 ) (routerpb.Router_QueryRegionClient, error) {
-	var timer *time.Timer
+	var (
+		timer     *time.Timer
+		timerDone chan struct{}
+	)
 	if c.option != nil && c.option.Timeout > 0 {
-		timer = time.AfterFunc(c.option.Timeout, cancel)
+		timerDone = make(chan struct{})
+		timer = time.AfterFunc(c.option.Timeout, func() {
+			defer close(timerDone)
+			cancel()
+		})
 	}
 	stream, err := routerpb.NewRouterClient(conn).QueryRegion(ctx)
-	if timer != nil {
-		timer.Stop()
+	if timer != nil && !timer.Stop() {
+		<-timerDone
 	}
 	return stream, err
 }
@@ -913,17 +927,20 @@ batchLoop:
 		// per-batch timeout so a wedged stream is canceled and rebuilt.
 		var (
 			timedOut     atomic.Bool
+			timerDone    chan struct{}
 			processTimer *time.Timer
 		)
 		if cancelStream != nil && c.option.Timeout > 0 {
+			timerDone = make(chan struct{})
 			processTimer = time.AfterFunc(c.option.Timeout, func() {
+				defer close(timerDone)
 				timedOut.Store(true)
 				cancelStream()
 			})
 		}
 		retryRequests, err := processQueryFunc()
-		if processTimer != nil {
-			processTimer.Stop()
+		if processTimer != nil && !processTimer.Stop() {
+			<-timerDone
 		}
 		if err != nil {
 			if ctx.Err() != nil {
