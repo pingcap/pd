@@ -790,6 +790,19 @@ batchLoop:
 			return
 		}
 
+		// Drop requests whose caller context already expired while waiting in the
+		// queue so they are never dispatched over the stream and indices stay aligned.
+		c.batchController.FilterCollectedRequests(func(req *Request) bool {
+			if reqErr := req.requestCtx.Err(); reqErr != nil {
+				finishRegionRequest(req, nil, reqErr)
+				return false
+			}
+			return true
+		})
+		if c.batchController.GetCollectedRequestCount() == 0 {
+			continue batchLoop
+		}
+
 		// Step 2: Choose a stream connection to send the router request.
 		resetTimeoutTimer()
 		var (
