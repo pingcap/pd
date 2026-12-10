@@ -95,17 +95,17 @@ func TestEmbeddedTSOFallbackPolicy(t *testing.T) {
 			}
 			a := NewAllocator(t.Context(), 0, p, &staleUpdateStorage{}, allocatorConfig)
 			t.Cleanup(a.Close)
-			re.Equal(step.allowed, a.canCampaign())
+			re.Equal(step.allowed, a.canCampaignProvider())
 			re.NoError(p.Campaign(t.Context(), 10))
 			t.Cleanup(p.Resign)
-			err := a.preparePrimary(t.Context())
+			err := a.admitPrimaryProvider(t.Context())
 			if !step.allowed {
 				re.ErrorIs(err, errs.ErrCheckCampaign)
 				return
 			}
 			re.NoError(err)
 			p.Resign()
-			re.ErrorIs(a.preparePrimary(t.Context()), errs.ErrCheckCampaign,
+			re.ErrorIs(a.admitPrimaryProvider(t.Context()), errs.ErrCheckCampaign,
 				"a withdrawn lease must not change the persisted provider")
 		})
 	}

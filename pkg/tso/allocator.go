@@ -36,7 +36,6 @@ import (
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/member"
 	"github.com/tikv/pd/pkg/storage/endpoint"
-	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/logutil"
 )
@@ -306,7 +305,7 @@ func (a *Allocator) primaryElectionLoop() {
 			log.Info("the tso primary has changed, try to re-campaign a primary",
 				append(a.logFields, zap.Stringer("old-tso-primary", primary))...)
 		}
-		if !m.CanCampaign() || !a.canCampaign() {
+		if !m.CanCampaign() || !a.canCampaignProvider() {
 			select {
 			case <-a.ctx.Done():
 				return
@@ -339,23 +338,6 @@ func (a *Allocator) primaryElectionLoop() {
 
 		a.campaignPrimary(expectedPrimary)
 	}
-}
-
-// canCampaign avoids repeatedly granting and revoking leases while fallback is
-// disabled. preparePrimary repeats the condition under the acquired lease.
-func (a *Allocator) canCampaign() bool {
-	cfg, embedded := a.cfg.(EmbeddedConfig)
-	if !embedded || a.keyspaceGroupID != 0 || cfg.IsTSOFallbackEnabled() {
-		return true
-	}
-	ctx, cancel := context.WithTimeout(a.ctx, etcdutil.DefaultRequestTimeout)
-	defer cancel()
-	resp, err := a.member.Client().Get(ctx, keypath.TSOPrimaryModePath())
-	if err != nil {
-		log.Warn("failed to load TSO provider mode", append(a.logFields, zap.Error(err))...)
-		return false
-	}
-	return len(resp.Kvs) == 0
 }
 
 // campaignPrimary campaigns the TSO primary for this keyspace group. expectedPrimary
@@ -401,7 +383,7 @@ func (a *Allocator) campaignPrimary(expectedPrimary string) {
 	// maintain the leadership, after this, TSO can be service.
 	a.member.GetLeadership().Keep(ctx)
 	log.Info("campaign tso primary ok", a.logFields...)
-	if err := a.preparePrimary(ctx); err != nil {
+	if err := a.admitPrimaryProvider(ctx); err != nil {
 		log.Info("TSO primary is not admitted", append(a.logFields, zap.Error(err))...)
 		select {
 		case <-ctx.Done():
@@ -471,38 +453,6 @@ func (a *Allocator) campaignPrimary(expectedPrimary string) {
 			return
 		}
 	}
-}
-
-// preparePrimary preserves provider selection after the primary lease disappears.
-// It runs before initialization, while the shared election excludes other issuers.
-func (a *Allocator) preparePrimary(ctx context.Context) error {
-	if a.keyspaceGroupID != 0 {
-		return nil
-	}
-	term, ok := a.member.GetLeadership().CaptureTerm()
-	if !ok {
-		return errs.ErrCheckCampaign
-	}
-	cmps := term.Comparisons()
-	op := clientv3.OpPut(keypath.TSOPrimaryModePath(), "tso")
-	if cfg, embedded := a.cfg.(EmbeddedConfig); embedded {
-		// Absence represents ordinary bootstrap or a completed return to PD.
-		op = clientv3.OpDelete(keypath.TSOPrimaryModePath())
-		if !cfg.IsTSOFallbackEnabled() {
-			cmps = append(cmps, clientv3.Compare(clientv3.CreateRevision(keypath.TSOPrimaryModePath()), "=", 0))
-		}
-	}
-	ctx, cancel := context.WithTimeout(ctx, etcdutil.DefaultRequestTimeout)
-	defer cancel()
-	resp, err := a.member.Client().Txn(ctx).If(cmps...).
-		Then(op).Commit()
-	if err != nil {
-		return err
-	}
-	if !resp.Succeeded {
-		return errs.ErrCheckCampaign
-	}
-	return nil
 }
 
 // GetPrimaryAddr returns the address of primary in the election group.

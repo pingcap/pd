@@ -46,7 +46,7 @@ func ExpectedPrimaryPath(p *MsParam) string {
 }
 
 // TSOPrimaryModePath retains independent TSO selection across primary leases.
-// It is absent before independent TSO is used and after an enabled fallback to PD.
+// It is absent before independent TSO is selected and after PD is admitted to fall back.
 func TSOPrimaryModePath() string {
 	return ElectionPath(&MsParam{ServiceName: constant.TSOServiceName}) + "-mode"
 }

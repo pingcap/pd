@@ -633,11 +633,6 @@ func (c *RaftCluster) checkTSOService() {
 	if _, electionManaged := c.tsoAllocator.GetMember().(*member.Participant); electionManaged {
 		// Participant-backed allocators own initialization and cleanup through
 		// their shared primary election, independently of RaftCluster bootstrap.
-		if c.tsoAllocator.GetMember().IsServing() {
-			c.UnsetServiceIndependent(constant.TSOServiceName)
-		} else {
-			c.SetServiceIndependent(constant.TSOServiceName)
-		}
 		return
 	}
 
@@ -656,8 +651,13 @@ func (c *RaftCluster) runServiceCheckJob() {
 		schedulingTicker.Reset(time.Millisecond)
 	})
 	defer schedulingTicker.Stop()
-	tsoTicker := time.NewTicker(tsoServiceCheckInterval)
-	defer tsoTicker.Stop()
+	// Only legacy Member-backed allocators need RaftCluster to retry initialization.
+	var tsoTick <-chan time.Time
+	if _, electionManaged := c.tsoAllocator.GetMember().(*member.Participant); !electionManaged {
+		tsoTicker := time.NewTicker(tsoServiceCheckInterval)
+		defer tsoTicker.Stop()
+		tsoTick = tsoTicker.C
+	}
 
 	for {
 		select {
@@ -673,7 +673,7 @@ func (c *RaftCluster) runServiceCheckJob() {
 				c.checkSchedulingService()
 			}
 			c.RUnlock()
-		case <-tsoTicker.C:
+		case <-tsoTick:
 			// ensure raft cluster is running
 			// avoid unexpected startTSOJobsIfNeeded when raft cluster is stopping
 			// ref: https://github.com/tikv/pd/issues/8781
@@ -3107,6 +3107,12 @@ func IsClientURL(addr string, etcdClient *clientv3.Client) bool {
 
 // IsServiceIndependent returns whether the service is independent.
 func (c *RaftCluster) IsServiceIndependent(name string) bool {
+	if name == constant.TSOServiceName && c.tsoAllocator != nil {
+		if _, electionManaged := c.tsoAllocator.GetMember().(*member.Participant); electionManaged {
+			// Preserve the cluster-level status without a periodically copied flag.
+			return !c.tsoAllocator.GetMember().IsServing()
+		}
+	}
 	_, exist := c.independentServices.Load(name)
 	return exist
 }

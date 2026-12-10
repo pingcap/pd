@@ -59,13 +59,13 @@ import (
 	bs "github.com/tikv/pd/pkg/basicserver"
 	"github.com/tikv/pd/pkg/cgroup"
 	"github.com/tikv/pd/pkg/core"
-	"github.com/tikv/pd/pkg/election"
 	"github.com/tikv/pd/pkg/encryption"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/gc"
 	"github.com/tikv/pd/pkg/id"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
+	"github.com/tikv/pd/pkg/mcs/discovery"
 	ms_server "github.com/tikv/pd/pkg/mcs/metastorage/server"
 	"github.com/tikv/pd/pkg/mcs/registry"
 	rm_server "github.com/tikv/pd/pkg/mcs/resourcemanager/server"
@@ -184,7 +184,7 @@ type Server struct {
 	keyspaceManager *keyspace.Manager
 	// keyspace group manager
 	keyspaceGroupManager *keyspace.GroupManager
-	tsoServiceDiscovery  *keyspace.GroupManager
+	tsoServiceDiscovery  *discovery.TSOServiceDiscovery
 	// meta-service group manager
 	metaServiceGroupManager *keyspace.MetaServiceGroupManager
 	// metering writer
@@ -550,13 +550,6 @@ func (s *Server) startServer(ctx context.Context, migrationCutoff int64) error {
 	s.tsoAllocator = s.newEmbeddedTSOAllocator(tsoStorage)
 	s.basicCluster = core.NewBasicCluster()
 	s.cluster = cluster.NewRaftCluster(ctx, s.GetMember(), s.GetBasicCluster(), s.GetStorage(), syncer.NewRegionSyncer(s), s.client, s.httpClient, s.tsoAllocator)
-	s.cluster.SetTSOReadyCallback(func(lease *election.Lease) {
-		if lease != nil {
-			s.tsoMember.beginTerm(lease)
-		} else {
-			s.tsoMember.endTerm()
-		}
-	})
 	// This package's own heartbeat/bucket-report metrics can't be cleaned up from
 	// within RaftCluster's bury path without an import cycle, so RaftCluster invokes
 	// this callback instead.
@@ -567,12 +560,7 @@ func (s *Server) startServer(ctx context.Context, migrationCutoff int64) error {
 		Member: s.member.MemberValue(),
 		Step:   keyspace.AllocStep,
 	})
-	// Ordinary PD also watches TSO discovery, without enabling group assignment
-	// or the other microservices for its keyspace manager.
-	s.tsoServiceDiscovery = keyspace.NewKeyspaceGroupManager(s.ctx, s.storage, s.client)
-	if s.IsKeyspaceGroupEnabled() {
-		s.keyspaceGroupManager = s.tsoServiceDiscovery
-	}
+	s.initTSOServiceDiscovery()
 	s.metaServiceGroupManager = keyspace.NewMetaServiceGroupManager(
 		s.storage,
 		s.cfg.Keyspace.GetMetaServiceGroups(),
@@ -665,9 +653,10 @@ func (s *Server) Close() {
 	if s.gcStateManager != nil {
 		s.gcStateManager.CloseBarrierMetrics()
 	}
-	if discovery := s.getTSOServiceDiscovery(); discovery != nil {
-		discovery.Close()
+	if s.keyspaceGroupManager != nil {
+		s.keyspaceGroupManager.Close()
 	}
+	s.tsoServiceDiscovery.Close()
 	if s.tsoAllocator != nil {
 		s.tsoAllocator.Close()
 	}
@@ -1795,17 +1784,6 @@ func (s *Server) IsServiceIndependent(name string) bool {
 		}
 	}
 	return false
-}
-
-func (s *Server) isTSOServiceIndependent(primary *servicePrimary) bool {
-	if s.tsoAllocator != nil && s.tsoAllocator.GetMember().IsServing() {
-		return false
-	}
-	if primary != nil {
-		return !primary.embedded
-	}
-	dynamic := s.IsTSOFallbackEnabled()
-	return (s.isKeyspaceGroupEnabled && !dynamic) || (dynamic && s.getTSOServiceDiscovery().HasTSOService())
 }
 
 // DirectlyGetRaftCluster returns raft cluster directly.

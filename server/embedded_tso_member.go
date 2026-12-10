@@ -15,61 +15,11 @@
 package server
 
 import (
-	"strings"
 	"sync/atomic"
 
-	"github.com/pingcap/kvproto/pkg/pdpb"
-	"github.com/pingcap/kvproto/pkg/tsopb"
-
 	"github.com/tikv/pd/pkg/election"
-	"github.com/tikv/pd/pkg/keyspace"
-	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/member"
-	"github.com/tikv/pd/pkg/storage/endpoint"
-	"github.com/tikv/pd/pkg/tso"
-	"github.com/tikv/pd/pkg/utils/keypath"
-	"github.com/tikv/pd/pkg/utils/memberutil"
 )
-
-const embeddedTSONamePrefix = "pd/embedded-tso/"
-
-// IsTSOFallbackEnabled reports whether independent TSO may fall back to PD.
-func (s *Server) IsTSOFallbackEnabled() bool {
-	return s.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled()
-}
-
-// Embedded TSO participates in the independent service's election in every PD mode.
-// Discovery determines preference; only the shared primary lease grants the
-// right to initialize a window and issue timestamps.
-func (s *Server) newEmbeddedTSOAllocator(storage endpoint.TSOStorage) *tso.Allocator {
-	p := member.NewParticipant(s.electionClient, keypath.MsParam{ServiceName: mcs.TSOServiceName})
-	name := embeddedTSONamePrefix + s.Name()
-	p.InitInfo(&tsopb.Participant{
-		Name: name, Id: memberutil.GenerateUniqueID(name),
-		ListenUrls: strings.Split(s.cfg.AdvertiseClientUrls, ","),
-	}, "embedded TSO primary election")
-	p.SetCampaignChecker(func(*election.Leadership) bool {
-		if !s.tsoMember.IsServing() {
-			return false
-		}
-		dynamic := s.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled()
-		if !dynamic && s.IsKeyspaceGroupEnabled() {
-			return false
-		}
-		// Independent TSO may take over even when fallback is disabled.
-		return !s.getTSOServiceDiscovery().HasTSOService()
-	})
-	return tso.NewAllocator(s.ctx, 0, p, storage, s)
-}
-
-// getTSOServiceDiscovery reuses group discovery in API mode while ordinary PD
-// keeps its existing keyspace assignment and API behavior.
-func (s *Server) getTSOServiceDiscovery() *keyspace.GroupManager {
-	if s.keyspaceGroupManager != nil {
-		return s.keyspaceGroupManager
-	}
-	return s.tsoServiceDiscovery
-}
 
 // embeddedTSOMember admits TSO primary campaigns only after the PD term has
 // loaded its configuration. Campaigns and cleanup are serialized by leaderLoop.
@@ -102,19 +52,4 @@ func (m *embeddedTSOMember) IsServing() bool {
 func (m *embeddedTSOMember) Resign() {
 	m.endTerm()
 	m.Member.Resign()
-}
-
-// getTSOLeader also advertises a leader whose embedded TSO is ready while the
-// rest of PD is still initializing. Other PD request gates use GetLeader and
-// Member.IsServing so they cannot access partially initialized cluster state.
-func (s *Server) getTSOLeader() *pdpb.Member {
-	if leader := s.GetLeader(); leader != nil {
-		return leader
-	}
-	if !s.IsClosed() && s.tsoAllocator != nil &&
-		!s.IsServiceIndependent(mcs.TSOServiceName) &&
-		s.tsoAllocator.GetMember().IsServing() {
-		return s.member.Member()
-	}
-	return nil
 }
