@@ -306,6 +306,15 @@ type RegionHeartbeatRequest interface {
 	GetApproximateSize() uint64
 	GetApproximateKeys() uint64
 	GetBucketMeta() *metapb.BucketMeta
+	GetCpuStats() *pdpb.CPUStats
+}
+
+type regionHeartbeatExtraFields interface {
+	GetCpuUsage() uint64
+	GetApproximateKvSize() uint64
+	GetApproximateIaKvSize() uint64
+	GetApproximateColumnarKvSize() uint64
+	GetReplicationStatus() *replication_modepb.RegionReplicationStatus
 }
 
 // RegionFromHeartbeat constructs a Region from region heartbeat.
@@ -335,16 +344,16 @@ func RegionFromHeartbeat(heartbeat RegionHeartbeatRequest, flowRoundDivisor uint
 		source:           Heartbeat,
 		flowRoundDivisor: flowRoundDivisor,
 		bucketMeta:       heartbeat.GetBucketMeta(),
+		cpuStats:         heartbeat.GetCpuStats(),
 	}
 
-	// scheduling service doesn't need the following fields.
-	if h, ok := heartbeat.(*pdpb.RegionHeartbeatRequest); ok {
+	// Only PD heartbeats carry legacy CPU usage, storage accounting, and replication status.
+	if h, ok := heartbeat.(regionHeartbeatExtraFields); ok {
+		region.cpuUsage = h.GetCpuUsage()
 		region.approximateKvSize = int64(h.GetApproximateKvSize() / units.MiB)
 		region.approximateIAKvSize = int64(h.GetApproximateIaKvSize() / units.MiB)
 		region.approximateColumnarKvSize = int64(h.GetApproximateColumnarKvSize() / units.MiB)
 		region.replicationStatus = h.GetReplicationStatus()
-		region.cpuStats = h.GetCpuStats()
-		region.cpuUsage = h.CpuUsage
 	}
 
 	if region.writtenKeys >= ImpossibleFlowSize || region.writtenBytes >= ImpossibleFlowSize {
@@ -1054,7 +1063,7 @@ func GenerateRegionGuideFunc(enableLog bool) RegionGuideFunc {
 				saveKV, saveCache = true, true
 				return
 			}
-			// Once flow has changed, will update the cache.
+			// Once flow has changed, update both the cache and follower sync stream.
 			// Because keys and bytes are strongly related, only bytes are judged.
 			if region.GetRoundBytesWritten() != origin.GetRoundBytesWritten() ||
 				region.GetRoundBytesRead() != origin.GetRoundBytesRead() ||
@@ -1098,6 +1107,9 @@ func GenerateRegionGuideFunc(enableLog bool) RegionGuideFunc {
 				return
 			}
 			// Split scatter retries use the cached region read CPU to project leader moves.
+			// SyncRegions does not serialize region CPU fields.
+			// Only cpu_stats drives this refresh. A legacy cpu_usage-only heartbeat must not
+			// republish the whole region, or it can overwrite a newer concurrent flow update.
 			if region.GetReadCPUUsage() != origin.GetReadCPUUsage() {
 				saveCache = true
 			}
