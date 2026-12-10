@@ -64,13 +64,7 @@ const (
 	connectionChooseRetryMaxDelay  = 100 * time.Millisecond
 )
 
-var (
-	errQueryRegionUnimplemented = status.Error(codes.Unimplemented, "query region is unimplemented")
-	// ErrClientClosed is returned when the router client is closed while a request
-	// is being enqueued or processed, allowing callers to fall back to unary RPCs
-	// if the parent PD client is still active.
-	ErrClientClosed = errors.New("router client is closed")
-)
+var errQueryRegionUnimplemented = status.Error(codes.Unimplemented, "query region is unimplemented")
 
 // Region contains information of a region's meta and its peers.
 type Region struct {
@@ -810,9 +804,9 @@ func (c *Cli) dispatcher() {
 		if retryTimer != nil {
 			retryTimer.Stop()
 		}
-		c.batchController.FinishCollectedRequests(requestFinisher(nil, nil), ErrClientClosed)
+		c.batchController.FinishCollectedRequests(requestFinisher(nil, nil), errs.ErrClientRouterClosed)
 		for len(leaderRetryCh) > 0 {
-			finishRegionRequest(<-leaderRetryCh, nil, ErrClientClosed)
+			finishRegionRequest(<-leaderRetryCh, nil, errs.ErrClientRouterClosed)
 		}
 		log.Info("[router] dispatcher exited")
 	}()

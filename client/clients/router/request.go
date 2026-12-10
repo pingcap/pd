@@ -72,9 +72,9 @@ func (req *Request) wait() (*Region, error) {
 		now := time.Now()
 		if err != nil {
 			if req.clientCtx.Err() != nil && req.requestCtx.Err() == nil {
-				return nil, ErrClientClosed
+				return nil, errs.ErrClientRouterClosed
 			}
-			if errs.IsUnimplemented(err) || stderrors.Is(err, ErrClientClosed) {
+			if errs.IsUnimplemented(err) || stderrors.Is(err, errs.ErrClientRouterClosed) {
 				return nil, err
 			}
 			metrics.CmdFailedDurationQueryRegionWait.Observe(now.Sub(start).Seconds())
@@ -90,7 +90,7 @@ func (req *Request) wait() (*Region, error) {
 		if req.requestCtx.Err() != nil {
 			return nil, errors.WithStack(req.requestCtx.Err())
 		}
-		return nil, ErrClientClosed
+		return nil, errs.ErrClientRouterClosed
 	}
 }
 
@@ -103,7 +103,7 @@ func cloneKey(key []byte) []byte {
 
 func (c *Cli) checkEnqueueCtx(ctx context.Context) error {
 	if c.ctx.Err() != nil {
-		return ErrClientClosed
+		return errs.ErrClientRouterClosed
 	}
 	if err := ctx.Err(); err != nil {
 		return errors.WithStack(err)
@@ -120,7 +120,7 @@ func (c *Cli) enqueueAndWait(ctx context.Context, req *Request) (*Region, error)
 		if err := ctx.Err(); err != nil {
 			return nil, errors.WithStack(err)
 		}
-		return nil, ErrClientClosed
+		return nil, errs.ErrClientRouterClosed
 	case <-ctx.Done():
 		c.reqPool.Put(req)
 		return nil, errors.WithStack(ctx.Err())

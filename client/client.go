@@ -707,7 +707,7 @@ func (c *client) getRouterClient() *router.Cli {
 }
 
 func (c *client) shouldFallbackToUnary(err error) bool {
-	return errs.IsUnimplemented(err) || (goerrors.Is(err, router.ErrClientClosed) && c.inner.ctx.Err() == nil)
+	return errs.IsUnimplemented(err) || (goerrors.Is(err, errs.ErrClientRouterClosed) && c.inner.ctx.Err() == nil)
 }
 
 // GetRegionFromMember implements the RPCClient interface.

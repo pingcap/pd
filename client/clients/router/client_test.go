@@ -919,7 +919,7 @@ func TestRouterRequestLifecycleAndBackoff(t *testing.T) {
 		clientCancel()
 		select {
 		case callErr := <-doneCh:
-			re.ErrorIs(callErr, ErrClientClosed)
+			re.ErrorIs(callErr, errs.ErrClientRouterClosed)
 		case <-time.After(time.Second):
 			t.Fatal("enqueue deadlocked after router client close")
 		}
