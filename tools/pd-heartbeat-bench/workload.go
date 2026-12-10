@@ -16,6 +16,7 @@ package main
 
 import (
 	"cmp"
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/codec"
+	"github.com/tikv/pd/pkg/statistics"
 	"github.com/tikv/pd/tools/pd-heartbeat-bench/config"
 	"github.com/tikv/pd/tools/pd-heartbeat-bench/metrics"
 )
@@ -50,7 +52,7 @@ type regionState struct {
 	awakeUntil, nextHeartbeat, finishAt        int64
 	pending                                    *metapb.Peer
 	removeAfter                                uint64
-	flowAt, lastHeartbeat                      int64
+	flowAt, lastFlowReport                     int64
 	readRate, writeRate, readBytes, writeBytes uint64
 	queuedStore                                uint64
 	prev, next                                 int
@@ -386,18 +388,25 @@ func (w *workload) dispatch(store uint64) {
 func (w *workload) heartbeat(i int) *heartbeat {
 	r := &w.regions[i]
 	r.advance(w.now)
-	request := &pdpb.RegionHeartbeatRequest{Header: w.header, Region: r.meta, Leader: r.leader, Term: r.term, ApproximateSize: r.size, ApproximateKeys: r.keys,
-		BytesRead: r.readBytes, BytesWritten: r.writeBytes, KeysRead: r.readBytes / 64, KeysWritten: r.writeBytes / 64,
-		QueryStats: &pdpb.QueryStats{Get: r.readBytes / 128, Put: r.writeBytes / 128},
-		Interval:   &pdpb.TimeInterval{StartTimestamp: uint64(w.start.Unix() + r.lastHeartbeat), EndTimestamp: uint64(w.start.Unix() + w.now)}}
+	request := &pdpb.RegionHeartbeatRequest{
+		Header: w.header, Region: r.meta, Leader: r.leader, Term: r.term,
+		ApproximateSize: r.size, ApproximateKeys: r.keys,
+		Interval: &pdpb.TimeInterval{StartTimestamp: uint64(w.start.Unix() + w.now), EndTimestamp: uint64(w.start.Unix() + w.now)},
+	}
+	// Metadata updates must not consume samples that PD's hot cache will discard.
+	if w.now-r.lastFlowReport >= statistics.HotRegionReportMinInterval {
+		request.Interval.StartTimestamp = uint64(w.start.Unix() + r.lastFlowReport)
+		request.BytesRead, request.BytesWritten = r.readBytes, r.writeBytes
+		request.KeysRead, request.KeysWritten = r.readBytes/64, r.writeBytes/64
+		request.QueryStats = &pdpb.QueryStats{Get: r.readBytes / 128, Put: r.writeBytes / 128}
+		r.readBytes, r.writeBytes = 0, 0
+		r.lastFlowReport = w.now
+	}
 	if r.pending != nil {
 		request.PendingPeers = []*metapb.Peer{r.pending}
 	}
 	packet := &heartbeat{request: request, due: w.start.Add(time.Duration(r.queuedAt) * time.Second), initial: !r.registered}
 	r.registered = true
-	r.readBytes = 0
-	r.writeBytes = 0
-	r.lastHeartbeat = w.now
 	return packet
 }
 func (w *workload) storeHeartbeat(id uint64) *pdpb.StoreStats {
@@ -407,32 +416,95 @@ func (w *workload) storeHeartbeat(id uint64) *pdpb.StoreStats {
 		BytesRead: s.readBytes, BytesWritten: s.writeBytes, KeysRead: s.readBytes / 64, KeysWritten: s.writeBytes / 64,
 		QueryStats: &pdpb.QueryStats{Get: s.readBytes / 128, Put: s.logicalWriteBytes / 128},
 		Interval:   &pdpb.TimeInterval{StartTimestamp: uint64(w.start.Unix() + s.lastHeartbeat), EndTimestamp: uint64(w.start.Unix() + w.now)}}
+	var samples *readSamples
+	if len(s.reads) >= 3*hotPeerCapacity {
+		samples = new(readSamples)
+	}
+	bounded := false
 	for region, p := range s.reads {
 		p.bytes += uint64(w.now-p.at) * p.rate
 		p.at = w.now
 		if p.bytes > 0 && p.bytes >= 8*1024*uint64(w.now-s.lastHeartbeat) {
-			stats.PeerStats = append(stats.PeerStats, &pdpb.PeerStat{RegionId: region, ReadBytes: p.bytes, ReadKeys: p.bytes / 64, QueryStats: &pdpb.QueryStats{Get: p.bytes / 128}})
+			sample := readSample{region: region, bytes: p.bytes}
+			if samples == nil {
+				stats.PeerStats = append(stats.PeerStats, sample.peerStat())
+			} else if !bounded {
+				*samples = append(*samples, sample)
+				if len(*samples) == 3*hotPeerCapacity {
+					slices.SortFunc(*samples, compareReadSamples)
+					*samples = (*samples)[:hotPeerCapacity]
+					heap.Init(samples)
+					bounded = true
+				}
+			} else if compareReadSamples(sample, (*samples)[0]) < 0 {
+				(*samples)[0] = sample
+				heap.Fix(samples, 0)
+			}
 		}
 		p.bytes = 0
 		if p.rate == 0 {
 			delete(s.reads, region)
 		}
 	}
-	// Generated keys/queries are proportional to bytes, so all three rankings agree.
-	if len(stats.PeerStats) >= 3*hotPeerCapacity {
-		slices.SortFunc(stats.PeerStats, func(a, b *pdpb.PeerStat) int {
-			if n := cmp.Compare(b.ReadBytes, a.ReadBytes); n != 0 {
-				return n
-			}
-			return cmp.Compare(a.RegionId, b.RegionId)
-		})
-		stats.PeerStats = stats.PeerStats[:hotPeerCapacity]
+	// Keys and queries are proportional to bytes, so all three rankings agree.
+	if bounded {
+		slices.SortFunc(*samples, compareReadSamples)
+	}
+	if samples != nil {
+		stats.PeerStats = make([]*pdpb.PeerStat, 0, len(*samples))
+		for _, p := range *samples {
+			stats.PeerStats = append(stats.PeerStats, p.peerStat())
+		}
 	}
 	s.readBytes = 0
 	s.writeBytes = 0
 	s.logicalWriteBytes = 0
 	s.lastHeartbeat = w.now
 	return stats
+}
+
+// readSamples keeps the worst retained sample at the heap root.
+type readSample struct{ region, bytes uint64 }
+type readSamples []readSample
+
+func (s readSample) peerStat() *pdpb.PeerStat {
+	return &pdpb.PeerStat{RegionId: s.region, ReadBytes: s.bytes, ReadKeys: s.bytes / 64, QueryStats: &pdpb.QueryStats{Get: s.bytes / 128}}
+}
+
+func compareReadSamples(a, b readSample) int {
+	if n := cmp.Compare(b.bytes, a.bytes); n != 0 {
+		return n
+	}
+	return cmp.Compare(a.region, b.region)
+}
+func (s *readSamples) Len() int           { return len(*s) }
+func (s *readSamples) Less(i, j int) bool { return compareReadSamples((*s)[i], (*s)[j]) > 0 }
+func (s *readSamples) Swap(i, j int)      { (*s)[i], (*s)[j] = (*s)[j], (*s)[i] }
+func (s *readSamples) Push(v any)         { *s = append(*s, v.(readSample)) }
+func (s *readSamples) Pop() any {
+	last := len(*s) - 1
+	v := (*s)[last]
+	*s = (*s)[:last]
+	return v
+}
+
+func (r *regionState) joint() bool {
+	return slices.ContainsFunc(r.meta.Peers, func(p *metapb.Peer) bool {
+		return p.Role == metapb.PeerRole_IncomingVoter || p.Role == metapb.PeerRole_DemotingVoter
+	})
+}
+
+func (r *regionState) transitioning() bool {
+	return r.pending != nil || r.removeAfter != 0 || r.joint()
+}
+
+// During drain, only leadership transfer and joint exit may continue an accepted
+// joint transition. Snapshot completion and injected moves use finish events.
+func (w *workload) continuesJoint(resp *pdpb.RegionHeartbeatResponse) bool {
+	i, ok := w.index(resp.RegionId)
+	return ok && w.regions[i].joint() && resp.ChangePeer == nil &&
+		(resp.ChangePeerV2 == nil || len(resp.ChangePeerV2.Changes) == 0) &&
+		resp.Merge == nil && resp.SplitRegion == nil && resp.SwitchWitnesses == nil
 }
 
 func cloneMeta(r *regionState) {
@@ -671,7 +743,7 @@ func (w *workload) finish(i int) {
 	}
 	w.enqueue(i)
 }
-func (w *workload) step(ctx context.Context, now int64, inject bool) error {
+func (w *workload) step(ctx context.Context, now int64, stage runStage) error {
 	for w.now < now {
 		w.now++
 		slot := w.now % int64(len(w.wheel))
@@ -685,7 +757,7 @@ func (w *workload) step(ctx context.Context, now int64, inject bool) error {
 			r := &w.regions[e.region]
 			switch e.kind {
 			case reportEvent:
-				if r.nextHeartbeat != e.at {
+				if stage == draining || r.nextHeartbeat != e.at {
 					continue
 				}
 				w.enqueue(e.region)
@@ -704,7 +776,7 @@ func (w *workload) step(ctx context.Context, now int64, inject bool) error {
 				}
 			}
 		}
-		if inject {
+		if stage == measuring {
 			if err := w.inject(ctx); err != nil {
 				return err
 			}
@@ -719,7 +791,9 @@ func (w *workload) inject(ctx context.Context) error {
 	rates := [4]float64{p.WakeRate, p.LeaderRate + n*p.LeaderUpdateRatio/60, p.PeerRate + n*p.EpochUpdateRatio/60, n * p.SpaceUpdateRatio / 60}
 	for kind, rate := range rates {
 		w.budgets[kind] += rate
-		for count := 0; w.budgets[kind] >= 1; count++ {
+		attempts := uint64(w.budgets[kind])
+		w.budgets[kind] -= float64(attempts)
+		for count := range attempts {
 			if count%1024 == 0 {
 				select {
 				case <-ctx.Done():
@@ -727,7 +801,6 @@ func (w *workload) inject(ctx context.Context) error {
 				default:
 				}
 			}
-			w.budgets[kind]--
 			i := w.rng.IntN(len(w.regions))
 			r := &w.regions[i]
 			switch kind {

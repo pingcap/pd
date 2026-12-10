@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/docker/go-units"
@@ -187,6 +188,9 @@ func (c *Config) Validate() error {
 	if c.RegionSize == 0 || c.RegionKeys == 0 || c.StoreCapacity == 0 || c.InitEpochVer == 0 {
 		return errors.New("region-size, region-keys, store-capacity and epoch-ver must be positive")
 	}
+	if c.Round > int(math.MaxInt64/int64(time.Minute)) {
+		return errors.New("round exceeds the supported duration")
+	}
 	if c.Round < 0 || c.Duration.Duration < 0 {
 		return errors.New("round and duration must not be negative")
 	}
@@ -223,6 +227,9 @@ func (w WorkloadOptions) Validate(stores int) error {
 	} {
 		if math.IsNaN(value) || math.IsInf(value, 0) {
 			return errors.Errorf("%s must be finite", name)
+		}
+		if (name == "wake-rate" || name == "leader-rate" || name == "peer-rate") && value > 1<<53 {
+			return errors.Errorf("%s exceeds the exact event-count range", name)
 		}
 		if value < 0 || (name != "wake-rate" && name != "leader-rate" && name != "peer-rate" && value > 1) {
 			return errors.Errorf("invalid %s", name)

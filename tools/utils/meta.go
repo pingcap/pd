@@ -115,10 +115,8 @@ func PutStores(ctx context.Context, cli pdpb.PDClient, header *pdpb.RequestHeade
 }
 
 const (
-	defaultRegionSize    = 128
-	defaultRegionKeys    = 8
-	coldByteUnit         = 128
-	coldKeyUnit          = 8
+	bytesUnit            = 128
+	keysUint             = 8
 	queryUnit            = 8
 	hotByteUnit          = 16 * units.KiB
 	hotKeysUint          = 256
@@ -126,57 +124,14 @@ const (
 	regionReportInterval = 60 // 60s
 )
 
-type regionOptions struct {
-	initialVersion uint64
-	regionSize     uint64
-	regionKeys     uint64
-	randomSeed     uint64
-}
-
-// RegionOption configures generated regions.
-type RegionOption func(*regionOptions)
-
-// WithInitialVersion sets the initial Region epoch version.
-func WithInitialVersion(version uint64) RegionOption {
-	return func(opts *regionOptions) {
-		opts.initialVersion = version
-	}
-}
-
-// WithRegionSize sets the initial approximate Region size in bytes.
-func WithRegionSize(size uint64) RegionOption {
-	return func(opts *regionOptions) {
-		opts.regionSize = size
-	}
-}
-
-// WithRegionKeys sets the initial approximate key count of each Region.
-func WithRegionKeys(keys uint64) RegionOption {
-	return func(opts *regionOptions) {
-		opts.regionKeys = keys
-	}
-}
-
-// WithRandomSeed sets the seed used to select and update Regions.
-func WithRandomSeed(seed uint64) RegionOption {
-	return func(opts *regionOptions) {
-		opts.randomSeed = seed
-	}
-}
-
 // Regions simulates all regions to heartbeat.
 type Regions struct {
-	regionCount         int
-	replicaCount        int
-	maxVersion          uint64
-	regionSize          uint64
-	regionKeys          uint64
-	reportOrder         []int
-	rng                 *rand.Rand
-	lastReportTimestamp uint64
+	regionCount  int
+	replicaCount int
+	maxVersion   uint64
 	// Regions is the list of all regions to heartbeat.
 	Regions []*pdpb.RegionHeartbeatRequest
-	// AwakenRegions contains the Regions that report in the current round.
+	// AwakenRegions is the number of regions to awaken.
 	AwakenRegions atomic.Value
 
 	UpdateRound int
@@ -188,41 +143,18 @@ type Regions struct {
 }
 
 // NewRegions initializes the regions with the given region count and replica count.
-func NewRegions(regionCount, replicaCount, storeCount int, header *pdpb.RequestHeader, opts ...RegionOption) *Regions {
-	options := regionOptions{
-		initialVersion: 1,
-		regionSize:     defaultRegionSize,
-		regionKeys:     defaultRegionKeys,
-		randomSeed:     1,
-	}
-	for _, opt := range opts {
-		opt(&options)
-	}
-	rng := rand.New(rand.NewPCG(options.randomSeed, options.randomSeed^0x9e3779b97f4a7c15))
-	now := uint64(time.Now().Unix())
+func NewRegions(regionCount, replicaCount, storeCount int, header *pdpb.RequestHeader) *Regions {
 	rs := &Regions{
-		regionCount:         regionCount,
-		replicaCount:        replicaCount,
-		Regions:             make([]*pdpb.RegionHeartbeatRequest, 0, regionCount),
-		UpdateRound:         0,
-		maxVersion:          options.initialVersion,
-		regionSize:          options.regionSize,
-		regionKeys:          options.regionKeys,
-		reportOrder:         make([]int, regionCount),
-		rng:                 rng,
-		lastReportTimestamp: now,
+		regionCount:  regionCount,
+		replicaCount: replicaCount,
+		Regions:      make([]*pdpb.RegionHeartbeatRequest, 0, regionCount),
+		UpdateRound:  0,
+		maxVersion:   1,
 	}
-	for i := range rs.reportOrder {
-		rs.reportOrder[i] = i
-	}
-	// Keep the silent Region set stable across rounds without biasing it toward
-	// a contiguous key range.
-	rs.rng.Shuffle(len(rs.reportOrder), func(i, j int) {
-		rs.reportOrder[i], rs.reportOrder[j] = rs.reportOrder[j], rs.reportOrder[i]
-	})
 
 	// Generate regions
 	id := uint64(1)
+	now := uint64(time.Now().Unix())
 
 	for i := range regionCount {
 		region := &pdpb.RegionHeartbeatRequest{
@@ -233,13 +165,13 @@ func NewRegions(regionCount, replicaCount, storeCount int, header *pdpb.RequestH
 				EndKey:      codec.GenerateTableKey(int64(i + 1)),
 				RegionEpoch: &metapb.RegionEpoch{ConfVer: 2, Version: rs.maxVersion},
 			},
-			ApproximateSize: rs.regionSize,
+			ApproximateSize: bytesUnit,
 			Interval: &pdpb.TimeInterval{
-				StartTimestamp: now - regionReportInterval,
-				EndTimestamp:   now,
+				StartTimestamp: now,
+				EndTimestamp:   now + regionReportInterval,
 			},
 			QueryStats:      &pdpb.QueryStats{},
-			ApproximateKeys: rs.regionKeys,
+			ApproximateKeys: keysUint,
 			Term:            1,
 		}
 		id += 1
@@ -264,33 +196,30 @@ func NewRegions(regionCount, replicaCount, storeCount int, header *pdpb.RequestH
 }
 
 // Update updates the regions with the given options.
-func (rs *Regions) Update(options *config.Options) {
+func (rs *Regions) Update(regionCount, replicaCount int, options *config.Options) {
 	rs.UpdateRound += 1
-	workload := options.Snapshot()
 
-	reportCount := ratioCount(rs.regionCount, workload.ReportRatio)
-	reportRegions := append([]int(nil), rs.reportOrder[:reportCount]...)
-	// Every ratio uses the total Region count as its denominator. Update sets
-	// are selected from reported Regions, so updated Regions are always awake.
-	rs.updateFlow = pickCount(reportRegions, min(reportCount, ratioCount(rs.regionCount, workload.FlowUpdateRatio)))
-	rs.updateLeader = rs.randomPickCount(reportRegions, min(reportCount, ratioCount(rs.regionCount, workload.LeaderUpdateRatio)))
-	rs.updateEpoch = rs.randomPickCount(reportRegions, min(reportCount, ratioCount(rs.regionCount, workload.EpochUpdateRatio)))
-	rs.updateSpace = rs.randomPickCount(reportRegions, min(reportCount, ratioCount(rs.regionCount, workload.SpaceUpdateRatio)))
+	// Generate sample index
+	indexes := make([]int, regionCount)
+	for i := range indexes {
+		indexes[i] = i
+	}
+	reportRegions := pick(indexes, regionCount, options.GetReportRatio())
+
+	reportCount := len(reportRegions)
+	rs.updateFlow = pick(reportRegions, reportCount, options.GetFlowUpdateRatio())
+	rs.updateLeader = randomPick(reportRegions, reportCount, options.GetLeaderUpdateRatio())
+	rs.updateEpoch = randomPick(reportRegions, reportCount, options.GetEpochUpdateRatio())
+	rs.updateSpace = randomPick(reportRegions, reportCount, options.GetSpaceUpdateRatio())
 	var (
 		updatedStatisticsMap = make(map[int]*pdpb.RegionHeartbeatRequest)
-		awakenRegions        = make([]*pdpb.RegionHeartbeatRequest, 0, reportCount)
+		awakenRegions        []*pdpb.RegionHeartbeatRequest
 	)
 
 	// update leader
 	for _, i := range rs.updateLeader {
 		region := rs.Regions[i]
-		for peerIndex, peer := range region.Region.Peers {
-			if peer.GetId() == region.Leader.GetId() {
-				region.Leader = region.Region.Peers[(peerIndex+1)%rs.replicaCount]
-				region.Term++
-				break
-			}
-		}
+		region.Leader = region.Region.Peers[rs.UpdateRound%replicaCount]
 	}
 	// update epoch
 	for _, i := range rs.updateEpoch {
@@ -303,32 +232,37 @@ func (rs *Regions) Update(options *config.Options) {
 	// update space
 	for _, i := range rs.updateSpace {
 		region := rs.Regions[i]
-		region.ApproximateSize = varyAround(rs.rng, rs.regionSize)
-		region.ApproximateKeys = varyAround(rs.rng, rs.regionKeys)
+		region.ApproximateSize = uint64(bytesUnit * rand.Float64())
+		region.ApproximateKeys = uint64(keysUint * rand.Float64())
 	}
 	// update flow
 	for _, i := range rs.updateFlow {
 		region := rs.Regions[i]
-		if region.Leader.StoreId <= uint64(workload.HotStoreCount) {
-			region.BytesWritten = uint64(hotByteUnit * (1 + rs.rng.Float64()) * regionReportInterval)
-			region.BytesRead = uint64(hotByteUnit * (1 + rs.rng.Float64()) * regionReportInterval)
-			region.KeysWritten = uint64(hotKeysUint * (1 + rs.rng.Float64()) * regionReportInterval)
-			region.KeysRead = uint64(hotKeysUint * (1 + rs.rng.Float64()) * regionReportInterval)
+		if region.Leader.StoreId <= uint64(options.GetHotStoreCount()) {
+			region.BytesWritten = uint64(hotByteUnit * (1 + rand.Float64()) * 60)
+			region.BytesRead = uint64(hotByteUnit * (1 + rand.Float64()) * 10)
+			region.KeysWritten = uint64(hotKeysUint * (1 + rand.Float64()) * 60)
+			region.KeysRead = uint64(hotKeysUint * (1 + rand.Float64()) * 10)
 			region.QueryStats = &pdpb.QueryStats{
-				Get: uint64(hotQueryUnit * (1 + rs.rng.Float64()) * regionReportInterval),
-				Put: uint64(hotQueryUnit * (1 + rs.rng.Float64()) * regionReportInterval),
+				Get: uint64(hotQueryUnit * (1 + rand.Float64()) * 10),
+				Put: uint64(hotQueryUnit * (1 + rand.Float64()) * 60),
 			}
 		} else {
-			region.BytesWritten = uint64(coldByteUnit * rs.rng.Float64())
-			region.BytesRead = uint64(coldByteUnit * rs.rng.Float64())
-			region.KeysWritten = uint64(coldKeyUnit * rs.rng.Float64())
-			region.KeysRead = uint64(coldKeyUnit * rs.rng.Float64())
+			region.BytesWritten = uint64(bytesUnit * rand.Float64())
+			region.BytesRead = uint64(bytesUnit * rand.Float64())
+			region.KeysWritten = uint64(keysUint * rand.Float64())
+			region.KeysRead = uint64(keysUint * rand.Float64())
 			region.QueryStats = &pdpb.QueryStats{
-				Get: uint64(queryUnit * rs.rng.Float64()),
-				Put: uint64(queryUnit * rs.rng.Float64()),
+				Get: uint64(queryUnit * rand.Float64()),
+				Put: uint64(queryUnit * rand.Float64()),
 			}
 		}
 		updatedStatisticsMap[i] = region
+	}
+	// update interval
+	for _, region := range rs.Regions {
+		region.Interval.StartTimestamp = region.Interval.EndTimestamp
+		region.Interval.EndTimestamp = region.Interval.StartTimestamp + regionReportInterval
 	}
 	for _, i := range reportRegions {
 		region := rs.Regions[i]
@@ -346,101 +280,37 @@ func (rs *Regions) Update(options *config.Options) {
 	rs.AwakenRegions.Store(awakenRegions)
 }
 
-// PrepareReportIntervals prepares Region heartbeat payloads for the actual round
-// start time. Update generates nominal 60-second flow counters; store statistics
-// must consume them before this method scales them to the elapsed active round.
-// A waking Region's interval includes its silent rounds, without adding traffic
-// for that silent time.
-func (rs *Regions) PrepareReportIntervals(reportTime time.Time) {
-	endTimestamp := uint64(reportTime.Unix())
-	elapsed := endTimestamp - min(rs.lastReportTimestamp, endTimestamp)
-	for _, region := range rs.ReportedRegions() {
-		if rs.UpdateRound == 0 {
-			region.Interval.StartTimestamp = endTimestamp - min(endTimestamp, uint64(regionReportInterval))
-			region.Interval.EndTimestamp = endTimestamp
+func randomPick(slice []int, total int, ratio float64) []int {
+	rand.Shuffle(total, func(i, j int) {
+		slice[i], slice[j] = slice[j], slice[i]
+	})
+	return slices.Clone(slice[0:int(float64(total)*ratio)])
+}
+
+func pick(slice []int, total int, ratio float64) []int {
+	return slices.Clone(slice[0:int(float64(total)*ratio)])
+}
+
+// HandleRegionHeartbeat handles the region heartbeat for the given store.
+func (rs *Regions) HandleRegionHeartbeat(wg *sync.WaitGroup, stream pdpb.PD_RegionHeartbeatClient, storeID uint64, rep report.Report) {
+	defer wg.Done()
+	var regions, toUpdate []*pdpb.RegionHeartbeatRequest
+	updatedRegions := rs.AwakenRegions.Load()
+	if updatedRegions == nil {
+		toUpdate = rs.Regions
+	} else {
+		toUpdate = updatedRegions.([]*pdpb.RegionHeartbeatRequest)
+	}
+	for _, region := range toUpdate {
+		if region.Leader.StoreId != storeID {
 			continue
 		}
-		region.Interval.StartTimestamp = min(region.Interval.EndTimestamp, endTimestamp)
-		region.Interval.EndTimestamp = endTimestamp
-		region.BytesWritten = region.BytesWritten * elapsed / regionReportInterval
-		region.BytesRead = region.BytesRead * elapsed / regionReportInterval
-		region.KeysWritten = region.KeysWritten * elapsed / regionReportInterval
-		region.KeysRead = region.KeysRead * elapsed / regionReportInterval
-		region.QueryStats.Get = region.QueryStats.Get * elapsed / regionReportInterval
-		region.QueryStats.Put = region.QueryStats.Put * elapsed / regionReportInterval
+		regions = append(regions, region)
 	}
-	rs.lastReportTimestamp = endTimestamp
-}
 
-func ratioCount(total int, ratio float64) int {
-	return int(float64(total) * ratio)
-}
-
-func (rs *Regions) randomPickCount(indexes []int, count int) []int {
-	shuffled := slices.Clone(indexes)
-	rs.rng.Shuffle(len(shuffled), func(i, j int) {
-		shuffled[i], shuffled[j] = shuffled[j], shuffled[i]
-	})
-	return shuffled[:count]
-}
-
-func pickCount(indexes []int, count int) []int {
-	return slices.Clone(indexes[:count])
-}
-
-func varyAround(rng *rand.Rand, base uint64) uint64 {
-	value := uint64(float64(base) * (0.5 + rng.Float64()))
-	if value == base {
-		return value + 1
-	}
-	return value
-}
-
-// ReportedRegions returns the Regions that report in the current round.
-func (rs *Regions) ReportedRegions() []*pdpb.RegionHeartbeatRequest {
-	reported := rs.AwakenRegions.Load()
-	if reported == nil {
-		return rs.Regions
-	}
-	return reported.([]*pdpb.RegionHeartbeatRequest)
-}
-
-// GroupReportedRegionsByLeader groups current reporting Regions in one scan.
-func (rs *Regions) GroupReportedRegionsByLeader(storeCount int) [][]*pdpb.RegionHeartbeatRequest {
-	groups := make([][]*pdpb.RegionHeartbeatRequest, storeCount+1)
-	for _, region := range rs.ReportedRegions() {
-		storeID := region.GetLeader().GetStoreId()
-		if storeID > 0 && storeID <= uint64(storeCount) {
-			groups[storeID] = append(groups[storeID], region)
-		}
-	}
-	return groups
-}
-
-// MaxVersion returns the largest generated Region epoch version.
-func (rs *Regions) MaxVersion() uint64 {
-	return rs.maxVersion
-}
-
-// HandleRegionHeartbeat sends one store's Region heartbeats. The measured
-// duration is client-side stream send/backpressure time, not PD processing
-// latency. Use PD's server-side metrics for processing latency.
-func (*Regions) HandleRegionHeartbeat(
-	ctx context.Context,
-	wg *sync.WaitGroup,
-	stream pdpb.PD_RegionHeartbeatClient,
-	storeID uint64,
-	regions []*pdpb.RegionHeartbeatRequest,
-	rep report.Report,
-) {
-	defer wg.Done()
-	batchStart := time.Now()
+	start := time.Now()
 	var err error
 	for _, region := range regions {
-		if ctx.Err() != nil {
-			return
-		}
-		start := time.Now()
 		err = stream.Send(region)
 		rep.Results() <- report.Result{Start: start, End: time.Now(), Err: err}
 		if err == io.EOF {
@@ -456,14 +326,11 @@ func (*Regions) HandleRegionHeartbeat(
 			return
 		}
 	}
-	log.Info("store finished one round of region heartbeat sends",
-		zap.Uint64("store-id", storeID),
-		zap.Duration("send-duration", time.Since(batchStart)),
-		zap.Int("reported-region-count", len(regions)))
+	log.Info("store finish one round region heartbeat", zap.Uint64("store-id", storeID), zap.Duration("cost-time", time.Since(start)), zap.Int("reported-region-count", len(regions)))
 }
 
 // Result prints the result of the region heartbeat.
-func (rs *Regions) Result(sec float64) {
+func (rs *Regions) Result(regionCount int, sec float64) {
 	if rs.UpdateRound == 0 {
 		// There was no difference in the first round
 		return
@@ -482,16 +349,12 @@ func (rs *Regions) Result(sec float64) {
 	for _, i := range rs.updateFlow {
 		updated[i] = struct{}{}
 	}
-	reportedCount := len(rs.ReportedRegions())
-	unchangedReportedCount := reportedCount - len(updated)
-	silentCount := rs.regionCount - reportedCount
+	inactiveCount := regionCount - len(updated)
 
-	log.Info("region heartbeat workload rates",
-		zap.String("reported-rps", fmt.Sprintf("%.4f", float64(reportedCount)/sec)),
-		zap.String("leader-update-rps", fmt.Sprintf("%.4f", float64(len(rs.updateLeader))/sec)),
-		zap.String("epoch-update-rps", fmt.Sprintf("%.4f", float64(len(rs.updateEpoch))/sec)),
-		zap.String("space-update-rps", fmt.Sprintf("%.4f", float64(len(rs.updateSpace))/sec)),
-		zap.String("flow-update-rps", fmt.Sprintf("%.4f", float64(len(rs.updateFlow))/sec)),
-		zap.Int("reported-unchanged-count", unchangedReportedCount),
-		zap.Int("silent-count", silentCount))
+	log.Info("update speed of each category", zap.String("rps", fmt.Sprintf("%.4f", float64(regionCount)/sec)),
+		zap.String("save-tree", fmt.Sprintf("%.4f", float64(len(rs.updateLeader))/sec)),
+		zap.String("save-kv", fmt.Sprintf("%.4f", float64(len(rs.updateEpoch))/sec)),
+		zap.String("save-space", fmt.Sprintf("%.4f", float64(len(rs.updateSpace))/sec)),
+		zap.String("save-flow", fmt.Sprintf("%.4f", float64(len(rs.updateFlow))/sec)),
+		zap.String("skip", fmt.Sprintf("%.4f", float64(inactiveCount)/sec)))
 }

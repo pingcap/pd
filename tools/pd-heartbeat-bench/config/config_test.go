@@ -69,9 +69,18 @@ wake-ratio=0.5
 	require.Zero(t, c.ReportRatio)
 }
 func TestValidateWorkloads(t *testing.T) {
-	for _, p := range []WorkloadOptions{{WakeRate: math.Inf(1)}, {HotReadRatio: math.NaN()}, {PeerRate: -1}, {ReportRatio: 1.1}} {
+	for _, p := range []WorkloadOptions{{WakeRate: math.Inf(1)}, {WakeRate: 1e20}, {LeaderRate: 1e20}, {PeerRate: 1e20}, {HotReadRatio: math.NaN()}, {PeerRate: -1}, {ReportRatio: 1.1}} {
 		require.Error(t, p.Validate(4))
 	}
 	// Metadata updates may wake dormant regions and are independent of active population.
 	require.NoError(t, (WorkloadOptions{ReportRatio: 0.1, EpochUpdateRatio: 0.5, WakeRate: 100}).Validate(4))
+}
+
+func TestRoundDurationBounds(t *testing.T) {
+	cfg := NewConfig()
+	require.NoError(t, cfg.Parse(nil))
+	cfg.Round = int(math.MaxInt64 / int64(time.Minute))
+	require.NoError(t, cfg.Validate())
+	cfg.Round++
+	require.Error(t, cfg.Validate())
 }

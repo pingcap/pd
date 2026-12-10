@@ -192,6 +192,63 @@ func prepare(ctx context.Context, cfg *config.Config, cli pdpb.PDClient, h *pdpb
 	return end - uint64(count) + 1, version, nil
 }
 
+// inventoryReady checks fresh IDs and epochs in bounded pages. Region count
+// alone cannot distinguish a previous run with the same ranges.
+func inventoryReady(ctx context.Context, cli pdpb.PDClient, h *pdpb.RequestHeader, firstID, version uint64, count, replica int) (bool, error) {
+	var key []byte
+	seen := 0
+	for {
+		cctx, cancel := context.WithTimeout(ctx, requestTimeout)
+		resp, err := cli.BatchScanRegions(cctx, &pdpb.BatchScanRegionsRequest{Header: h, Ranges: []*pdpb.KeyRange{{StartKey: key}}, Limit: 4096})
+		cancel()
+		if err = responseError(resp.GetHeader(), err); err != nil {
+			return false, err
+		}
+		if len(resp.GetRegions()) == 0 {
+			return false, nil
+		}
+		for _, r := range resp.GetRegions() {
+			meta := r.GetRegion()
+			if seen >= count || meta.GetId() != firstID+uint64(seen)*uint64(replica+1) || meta.GetRegionEpoch().GetVersion() != version {
+				return false, nil
+			}
+			seen++
+			key = meta.GetEndKey()
+		}
+		if len(key) == 0 {
+			return seen == count, nil
+		}
+	}
+}
+
+func waitForInventory(ctx context.Context, cli pdpb.PDClient, h *pdpb.RequestHeader, firstID, version uint64, cfg *config.Config, sent <-chan struct{}, ready chan<- struct{}) error {
+	select {
+	case <-sent:
+	case <-ctx.Done():
+		return nil
+	}
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		ok, err := inventoryReady(ctx, cli, h, firstID, version, cfg.RegionCount, cfg.Replica)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		if ok {
+			close(ready)
+			return nil
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			return nil
+		}
+	}
+}
+
 func run(ctx context.Context, cfg *config.Config) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -216,8 +273,14 @@ func run(ctx context.Context, cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
-	httpCli := pdHttp.NewClient("tools-heartbeat-bench", []string{cfg.PDAddr}, pdHttp.WithTLSConfig(tlsConfig))
-	defer httpCli.Close()
+	var httpCli pdHttp.Client
+	if cfg.DeleteOperators {
+		httpCli = pdHttp.NewClient("tools-heartbeat-bench", []string{cfg.PDAddr}, pdHttp.WithTLSConfig(tlsConfig))
+		if httpCli == nil {
+			return errors.New("initialize operator HTTP client")
+		}
+		defer httpCli.Close()
+	}
 	opts := config.NewOptions(cfg)
 	m := metrics.New(prometheus.DefaultRegisterer)
 	ids := make(chan uint64, 4096)
@@ -337,9 +400,17 @@ func run(ctx context.Context, cfg *config.Config) error {
 	world := newWorkload(cfg, h, firstID, version, ids, m, time.Time{})
 	// Model allocation can take seconds at scale; preload starts afterwards.
 	world.start = time.Now().Truncate(time.Second)
+	initialSent, ready := make(chan struct{}), make(chan struct{})
+	group.Go(func() error {
+		err := waitForInventory(ctx, cli, h, firstID, version, cfg, initialSent, ready)
+		if err != nil {
+			m.Errors.Add(1)
+		}
+		return err
+	})
 	group.Go(func() error {
 		defer cancel()
-		err := drive(ctx, world, opts, httpCli, pulls, stores, controls)
+		err := drive(ctx, world, opts, initialSent, ready, pulls, stores, controls)
 		if err != nil {
 			m.Errors.Add(1)
 		}
@@ -350,16 +421,7 @@ func run(ctx context.Context, cfg *config.Config) error {
 		group.Go(func() error {
 			ticker := time.NewTicker(30 * time.Second)
 			defer ticker.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return nil
-				case <-ticker.C:
-					if e := httpCli.DeleteOperators(ctx); e != nil {
-						return e
-					}
-				}
-			}
+			return deleteOperators(ctx, httpCli, ticker.C)
 		})
 	}
 	err = group.Wait()
@@ -413,110 +475,159 @@ func reportStore(ctx context.Context, cli pdpb.PDClient, h *pdpb.RequestHeader, 
 	}
 }
 
-func drive(ctx context.Context, w *workload, opts *config.Options, httpCli pdHttp.Client, pulls <-chan heartbeatPull, stores <-chan storePull, controls <-chan *pdpb.RegionHeartbeatResponse) error {
+func deleteOperators(ctx context.Context, cli pdHttp.Client, ticks <-chan time.Time) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticks:
+			if err := cli.DeleteOperators(ctx); err != nil {
+				if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+					return nil
+				}
+				return err
+			}
+		}
+	}
+}
+
+type runStage uint8
+
+const (
+	preloading runStage = iota
+	measuring
+	draining
+)
+
+type runProgress struct {
+	stage       runStage
+	started     time.Time
+	phase       int
+	phaseEnd    time.Time
+	drainStart  time.Time
+	transitions []int
+}
+
+func (p *runProgress) begin(w *workload, opts *config.Options, now time.Time) {
+	p.stage, p.started = measuring, now
+	if len(w.cfg.Phases) > 0 {
+		phase := w.cfg.Phases[0]
+		w.setProfile(phase.WorkloadOptions, phase.WakeRatio, true)
+		opts.SetWorkload(phase.WorkloadOptions)
+		p.phaseEnd = now.Add(phase.Duration.Duration)
+	}
+	w.metrics.Phase.Set(0)
+	log.Info("preload complete; measured workload started", zap.Int("regions", len(w.regions)))
+}
+
+func (p *runProgress) advance(w *workload, opts *config.Options, now time.Time) {
+	if p.stage != measuring {
+		return
+	}
+	duration := w.cfg.Duration.Duration
+	if duration == 0 && w.cfg.Round > 0 && len(w.cfg.Phases) == 0 {
+		duration = time.Duration(w.cfg.Round) * time.Minute
+	}
+	done := duration > 0 && now.Sub(p.started) >= duration
+	if !done && len(w.cfg.Phases) > 0 && !now.Before(p.phaseEnd) {
+		p.phase++
+		done = p.phase == len(w.cfg.Phases)
+		if !done {
+			phase := w.cfg.Phases[p.phase]
+			w.setProfile(phase.WorkloadOptions, phase.WakeRatio, true)
+			opts.SetWorkload(phase.WorkloadOptions)
+			p.phaseEnd = p.phaseEnd.Add(phase.Duration.Duration)
+			w.metrics.Phase.Set(float64(p.phase))
+			log.Info("workload phase started", zap.Int("phase", p.phase))
+		}
+	} else if !done && len(w.cfg.Phases) == 0 {
+		if profile := opts.Snapshot(); profile != w.profile {
+			w.setProfile(profile, 0, true)
+		}
+	}
+	if done {
+		p.stage, p.drainStart = draining, time.Now()
+		for i := range w.regions {
+			if w.regions[i].transitioning() {
+				p.transitions = append(p.transitions, i)
+			}
+		}
+		w.metrics.Phase.Set(-2)
+		log.Info("measured workload ended; finishing transitions and sends", zap.Int("transitions", len(p.transitions)), zap.Int("queued", w.queued))
+	}
+}
+
+func (p *runProgress) drained(w *workload) bool {
+	remaining := p.transitions[:0]
+	for _, i := range p.transitions {
+		if w.regions[i].transitioning() {
+			remaining = append(remaining, i)
+		}
+	}
+	p.transitions = remaining
+	return len(remaining) == 0 && w.queued == 0 && w.metrics.InFlight.Load() == 0
+}
+
+func drive(ctx context.Context, w *workload, opts *config.Options, initialSent chan<- struct{}, ready <-chan struct{}, pulls <-chan heartbeatPull, stores <-chan storePull, controls <-chan *pdpb.RegionHeartbeatResponse) error {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	w.metrics.Phase.Set(-1)
-	measuredAt := int64(-1)
-	phase := 0
-	phaseEnd := int64(0)
-	drainingAt := int64(-1)
+	progress := runProgress{}
 	lastSent := uint64(0)
 	lastLog := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-ready:
+			// Catch up preload without injecting measured events. The elapsed-time
+			// origin is sampled only after the readiness scan has completed.
+			if err := w.step(ctx, int64(time.Since(w.start)/time.Second), preloading); err != nil {
+				return err
+			}
+			progress.begin(w, opts, time.Now())
+			ready = nil
 		case pull := <-pulls:
 			w.stores[pull.store].waiter = pull.reply
 			w.dispatch(pull.store)
 		case pull := <-stores:
 			pull.reply <- w.storeHeartbeat(pull.store)
 		case resp := <-controls:
-			if drainingAt < 0 {
+			if progress.stage != draining || w.continuesJoint(resp) {
 				if err := w.control(resp); err != nil {
 					return err
 				}
 			}
-		case now := <-ticker.C:
-			tick := int64(now.Sub(w.start) / time.Second)
-			if drainingAt >= 0 {
-				w.now = tick
-				w.metrics.Queued.Set(float64(w.queued))
-				if w.queued == 0 && w.metrics.InFlight.Load() == 0 {
-					return nil
-				}
-				if tick-drainingAt >= 30 {
-					return errors.New("heartbeat backlog did not drain within 30 seconds")
-				}
-				continue
-			}
+		case <-ticker.C:
+			tick := int64(time.Since(w.start) / time.Second)
 			for w.now < tick {
-				if err := w.step(ctx, w.now+1, measuredAt >= 0); err != nil {
+				if err := w.step(ctx, w.now+1, progress.stage); err != nil {
 					if ctx.Err() != nil {
 						return nil
 					}
 					return err
 				}
-				if measuredAt < 0 {
-					continue
-				}
-
-				duration := w.cfg.Duration.Duration
-				if duration == 0 && w.cfg.Round > 0 && len(w.cfg.Phases) == 0 {
-					duration = time.Duration(w.cfg.Round) * time.Minute
-				}
-				done := duration > 0 && time.Duration(w.now-measuredAt)*time.Second >= duration
-				if !done && len(w.cfg.Phases) > 0 && w.now >= phaseEnd {
-					phase++
-					done = phase == len(w.cfg.Phases)
-					if !done {
-						p := w.cfg.Phases[phase]
-						w.setProfile(p.WorkloadOptions, p.WakeRatio, true)
-						opts.SetWorkload(p.WorkloadOptions)
-						phaseEnd += int64(p.Duration.Duration / time.Second)
-						w.metrics.Phase.Set(float64(phase))
-						log.Info("workload phase started", zap.Int("phase", phase))
-					}
-				} else if !done && len(w.cfg.Phases) == 0 {
-					if p := opts.Snapshot(); p != w.profile {
-						w.setProfile(p, 0, true)
-					}
-				}
-				if done {
-					drainingAt = w.now
-					w.metrics.Phase.Set(-2)
-					log.Info("measured workload ended; draining heartbeats", zap.Int("queued", w.queued))
-					break
-				}
+				progress.advance(w, opts, w.start.Add(time.Duration(w.now)*time.Second))
 			}
 			w.metrics.SimulationLag.Set(max(0, time.Since(w.start).Seconds()-float64(w.now)))
 			w.metrics.Queued.Set(float64(w.queued))
-			if measuredAt < 0 && w.metrics.InitialSent.Load() == uint64(len(w.regions)) {
-				cctx, cancel := context.WithTimeout(ctx, requestTimeout)
-				stats, err := httpCli.GetRegionStatusByKeyRange(cctx, &pdHttp.KeyRange{}, true)
-				cancel()
-				if err != nil {
-					return err
+			if progress.stage == draining {
+				if progress.drained(w) {
+					return nil
 				}
-				if stats.Count != len(w.regions) {
-					continue
+				if time.Since(progress.drainStart) >= 30*time.Second {
+					return errors.New("heartbeat transitions and backlog did not drain within 30 seconds")
 				}
-				measuredAt = w.now
-				if len(w.cfg.Phases) > 0 {
-					p := w.cfg.Phases[0]
-					w.setProfile(p.WorkloadOptions, p.WakeRatio, true)
-					opts.SetWorkload(p.WorkloadOptions)
-					phaseEnd = w.now + int64(p.Duration.Duration/time.Second)
-				}
-				w.metrics.Phase.Set(0)
-				log.Info("preload complete; measured workload started", zap.Int("regions", len(w.regions)), zap.Int64("tick", w.now))
 			}
+			if initialSent != nil && w.metrics.InitialSent.Load() == uint64(len(w.regions)) {
+				close(initialSent)
+				initialSent = nil
+			}
+			now := time.Now()
 			if now.Sub(lastLog) >= 10*time.Second {
 				sent := w.metrics.Sent.Load()
 				log.Info("heartbeat workload", zap.Float64("sent-per-second", float64(sent-lastSent)/now.Sub(lastLog).Seconds()), zap.Int("queued", w.queued), zap.Uint64("coalesced", w.metrics.Coalesced.Load()))
-				lastSent = sent
-				lastLog = now
+				lastSent, lastLog = sent, now
 			}
 		}
 	}

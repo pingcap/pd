@@ -32,9 +32,9 @@ bin/pd-heartbeat-bench --pd-endpoints 127.0.0.1:2379 \
 This creates 10 stores and 10,000 logical regions, with three replicas per region.
 By default all regions report every 60 seconds, no hot traffic or synthetic
 changes are injected, and PD's scheduling commands are executed. Initialization
-reports every region once over 60 seconds and waits for PD's region count before
-starting the two-minute measurement. Allow up to 30 seconds to drain sends at
-the end. Logs mark the start and end of measurement.
+reports every region once over 60 seconds and verifies that PD has this run's
+region IDs and epochs before starting the two-minute measurement. Allow up to
+30 seconds to finish accepted transitions and drain sends at the end. Logs mark the start and end of measurement.
 
 For 100 stores and two million regions, the template runs one steady workload
 with 10% background active regions and 90% idle regions:
@@ -73,7 +73,8 @@ use `region-count = 1000000` in TOML, not `--region-count`.
 Ratios are in `[0, 1]`; event rates are non-negative and may be fractional. The active,
 hot-read and hot-write sets can overlap, so their ratios do not add up to a total.
 Hot regions, temporary wakes and unfinished operations can keep additional
-regions awake. Rates count **event attempts, not heartbeats or guaranteed unique
+regions awake. Rates must not exceed `2^53`, the exact integer range used for event budgets.
+Rates count **event attempts, not heartbeats or guaranteed unique
 regions**. Busy regions or ineligible topologies can prevent a change. PD's own
 commands are additional to injected changes when `execute-operators = true`;
 setting `leader-rate = 0` and `peer-rate = 0` only disables injected changes.
@@ -177,7 +178,10 @@ rather than replaying stale terms. Reuse assumes the same mock store population.
 With at least three regions, initial ranges include default APIv2 keyspace
 boundaries so PD need not split the inventory during initialization.
 
-Flow is integrated over the actual reporting interval. This compact profile
+Flow is integrated over its sampling interval, independently of metadata
+updates. Samples shorter than PD's minimum hot-region interval (three seconds)
+remain accumulated; immediate metadata reports carry a zero-length flow interval
+until the sample is ready. This compact profile
 derives keys at 64 bytes/key and queries at 128 bytes/query. Logical read traffic
 is leader-local; write bytes are attributed to all replicas. Read-peer reports
 apply a reporting floor and bounded selection; their three rankings agree because
@@ -189,6 +193,10 @@ PD's transfer-leader, ChangePeer and ChangePeerV2 responses use the same state
 transitions as injected changes, with epoch checks and immutable metadata. Joint
 entry can retain a demoting leader; joint exit waits for leadership to move.
 Commands for a region undergoing an injected peer move wait for it to finish.
+At the end, new events and periodic reports stop while accepted snapshots,
+injected moves and joint-state exits finish. New PD operator steps are ignored
+during drain, except leadership transfers and joint exits needed to finish an
+accepted joint transition; this does not wait for all PD operators to disappear.
 With `execute-operators = false`, PD operators can remain outstanding; configure
 PD scheduling consistently across runs.
 

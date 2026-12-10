@@ -4,7 +4,7 @@ store-count = 100
 region-count = 2000000
 replica = 3
 
-# Measure for 5 minutes AFTER preload (at least 60 seconds); then drain sends.
+# Measure for 5 minutes AFTER preload (at least 60 seconds); then finish accepted transitions and sends.
 duration = "5m"
 
 # 10% of ALL regions stay awake and report every 60s; 90% refresh every 300s.
