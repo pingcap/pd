@@ -93,9 +93,9 @@ func (checker *prepareChecker) checkCollected(c *core.BasicCluster, afterReset b
 	return true
 }
 
-func areStoreRegionsCollected(c *core.BasicCluster, factor float64, includeRemoving bool) bool {
+func areStoreRegionsCollected(c *core.BasicCluster, factor float64, afterReset bool) bool {
 	for _, store := range c.GetStores() {
-		if store.IsRemoved() || (!includeRemoving && !store.IsUp()) {
+		if store.IsRemoved() || (!afterReset && !store.IsUp()) {
 			continue
 		}
 		storeID := store.GetID()
@@ -103,7 +103,7 @@ func areStoreRegionsCollected(c *core.BasicCluster, factor float64, includeRemov
 		// Unavailable stores can retain obsolete counts while their peers are
 		// removed. Full scheduling readiness uses their current membership;
 		// the original store-preparation threshold still uses reported counts.
-		useReportedCount := !store.IsRemoving() && (!includeRemoving || !store.IsDisconnected())
+		useReportedCount := !store.IsRemoving() && (!afterReset || !store.IsDisconnected())
 		if float64(collected) < float64(c.GetStoreRegionCount(storeID))*factor ||
 			(useReportedCount && float64(collected) < float64(store.GetStoreStats().GetRegionCount())*factor) {
 			return false

@@ -169,7 +169,7 @@ func (c *Controller) PatrolRegions() {
 
 			// Check priority regions and pending processed regions first.
 			measure(c.metrics.patrolPhaseHistograms[phaseCheckPriority], func() {
-				c.opController.RunIfPrepared(c.checkPriorityRegions)
+				c.checkPriorityRegions()
 			})
 
 			measure(c.metrics.patrolPhaseHistograms[phaseCheckPending], func() {
@@ -177,7 +177,7 @@ func (c *Controller) PatrolRegions() {
 			})
 
 			measure(c.metrics.patrolPhaseHistograms[phaseDispatchSplitScatter], func() {
-				c.dispatchSplitScatterRegions()
+				c.splitScatter.dispatchSplitScatterRegions()
 			})
 			failpoint.InjectCall("afterSplitScatterDispatch")
 
@@ -213,10 +213,6 @@ func (c *Controller) PatrolRegions() {
 			return
 		}
 	}
-}
-
-func (c *Controller) dispatchSplitScatterRegions() {
-	c.opController.RunIfPrepared(c.splitScatter.dispatchSplitScatterRegions)
 }
 
 func (c *Controller) updateTickerIfNeeded(ticker *time.Ticker) {
@@ -281,25 +277,25 @@ func (c *Controller) checkPendingProcessedRegions() {
 // checkPriorityRegions checks priority regions
 func (c *Controller) checkPriorityRegions() {
 	items := c.GetPriorityRegions()
-	removes := make([]uint64, 0)
 	priorityListGauge.Set(float64(len(items)))
 	for _, id := range items {
-		region := c.cluster.GetRegion(id)
-		if region == nil {
-			removes = append(removes, id)
-			continue
+		if !c.opController.RunIfPrepared(func() {
+			region := c.cluster.GetRegion(id)
+			if region == nil {
+				c.RemovePriorityRegions(id)
+				return
+			}
+			ops := c.CheckRegion(region)
+			// Priority checks do not schedule merges.
+			if len(ops) == 0 || ops[0].HasRelatedMergeRegion() {
+				return
+			}
+			if !c.opController.ExceedStoreLimit(ops...) {
+				c.opController.AddWaitingOperator(ops...)
+			}
+		}) {
+			return
 		}
-		ops := c.CheckRegion(region)
-		// it should skip if region needs to merge
-		if len(ops) == 0 || ops[0].HasRelatedMergeRegion() {
-			continue
-		}
-		if !c.opController.ExceedStoreLimit(ops...) {
-			c.opController.AddWaitingOperator(ops...)
-		}
-	}
-	for _, v := range removes {
-		c.RemovePriorityRegions(v)
 	}
 }
 
