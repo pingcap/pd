@@ -21,7 +21,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
+	"github.com/tikv/pd/pkg/balancer"
+	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 )
 
@@ -95,4 +98,39 @@ func TestServiceRegistryEntry(t *testing.T) {
 	endpoints, err = Discover(client, "test_service")
 	re.NoError(err)
 	re.Empty(endpoints)
+}
+
+func TestTSOServiceDiscovery(t *testing.T) {
+	re := require.New(t)
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	t.Cleanup(clean)
+	put := func(addr string) {
+		entry := &ServiceRegistryEntry{ServiceAddr: addr}
+		value, err := entry.Serialize()
+		re.NoError(err)
+		_, err = client.Put(t.Context(), keypath.RegistryPath(constant.TSOServiceName, addr), value)
+		re.NoError(err)
+	}
+
+	// Load an existing registration, then observe updates through the same
+	// address set used by the keyspace-group allocator.
+	put("http://tso-1")
+	nodes := balancer.NewRoundRobin[string]()
+	d := NewTSOServiceDiscovery(t.Context(), client, nodes)
+	t.Cleanup(d.Close)
+	testutil.Eventually(re, d.HasTSOService)
+	re.Equal([]string{"http://tso-1"}, d.GetTSOServiceAddrs())
+	re.Equal("http://tso-1", nodes.Next())
+
+	put("http://tso-2")
+	testutil.Eventually(re, func() bool { return len(d.GetTSOServiceAddrs()) == 2 })
+	re.ElementsMatch([]string{"http://tso-1", "http://tso-2"}, nodes.GetAll())
+	_, err := client.Delete(t.Context(), keypath.RegistryPath(constant.TSOServiceName, "http://tso-1"))
+	re.NoError(err)
+	testutil.Eventually(re, func() bool { return nodes.Len() == 1 })
+	re.Equal([]string{"http://tso-2"}, d.GetTSOServiceAddrs())
+	_, err = client.Delete(t.Context(), keypath.RegistryPath(constant.TSOServiceName, "http://tso-2"))
+	re.NoError(err)
+	testutil.Eventually(re, func() bool { return !d.HasTSOService() })
+	re.Empty(nodes.Next())
 }
