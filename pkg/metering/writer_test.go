@@ -576,3 +576,54 @@ func TestMeteringDataReadWriteWithRetry(t *testing.T) {
 
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/metering/mockWriteError"))
 }
+
+func TestFlushSkipsCategoryMinuteAlreadyWritten(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	writer, reader := newLocalWriter(ctx, re, t.TempDir())
+	defer writer.Stop()
+
+	category := "columnar-sync"
+	collector := newMockCollector(category)
+	other := newMockCollector("storage-size")
+	writer.RegisterCollector(collector)
+	writer.RegisterCollector(other)
+
+	ts := time.Now().Truncate(time.Minute).Add(time.Minute).Unix()
+	collector.Collect(map[string]any{"id": 1, "value": "first"})
+	other.Collect(map[string]any{"id": 9, "value": "other"})
+	writer.FlushCategory(ctx, category, ts)
+	re.Empty(collector.getCollectedData())
+	re.Len(collector.getFlushedData(), 1)
+
+	// The minute loop reaches the same timestamp while this category already
+	// has an object. Its new batch stays pending. Another category still flushes.
+	collector.Collect(map[string]any{"id": 2, "value": "second"})
+	writer.flushMeteringData(ctx, ts)
+	re.Len(collector.getCollectedData(), 1)
+	re.Len(collector.getFlushedData(), 1)
+	re.Empty(other.getCollectedData())
+	re.Len(readMeteringData(ctx, re, reader, category, ts), 1)
+
+	writer.flushMeteringData(ctx, ts+60)
+	re.Empty(collector.getCollectedData())
+	re.Len(collector.getFlushedData(), 2)
+	re.Len(readMeteringData(ctx, re, reader, category, ts+60), 1)
+}
+
+func TestEmptyFlushDoesNotReserveTheMinute(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	writer, _ := newLocalWriter(ctx, re, t.TempDir())
+	defer writer.Stop()
+
+	collector := newMockCollector("columnar-sync")
+	writer.RegisterCollector(collector)
+	ts := time.Now().Truncate(time.Minute).Add(time.Minute).Unix()
+	writer.FlushCategory(ctx, "columnar-sync", ts)
+
+	collector.Collect(map[string]any{"id": 1, "value": "later"})
+	writer.flushMeteringData(ctx, ts)
+	re.Empty(collector.getCollectedData())
+	re.Len(collector.getFlushedData(), 1)
+}

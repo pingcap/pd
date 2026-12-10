@@ -163,7 +163,9 @@ func finishColumnarSyncTerm(writer *metering.Writer) {
 	// an empty accepted set, so it cannot tell which snapshots this term
 	// already counted. Write them now. The SDK accepts only a minute boundary.
 	// Use the next minute so this write does not replace the file for the
-	// current minute.
+	// current minute. The writer remembers that category minute. The periodic
+	// loop will not aggregate this category there again, so a new term's batch
+	// stays pending until the following minute.
 	writer.FlushCategory(context.Background(), columnarSyncCollectorCategory, columnarSyncFlushTimestamp(time.Now()))
 	collector.clearTerm()
 }
