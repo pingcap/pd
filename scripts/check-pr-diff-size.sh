@@ -44,6 +44,7 @@ def numstat_entries(data, from_file):
             path, substitutions = re.subn(r"\{[^{}]* => ([^{}]*)\}", r"\1", path)
             if not substitutions:
                 path = path.rsplit(" => ", 1)[-1]
+            path = re.sub(r"/{2,}", "/", path)
         elif not path:
             # NUL-delimited renames and copies carry a source and destination record.
             next(records)

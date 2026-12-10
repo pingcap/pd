@@ -75,6 +75,14 @@ class PRDiffSizePreflightTest(unittest.TestCase):
             contains=("WARNING: Growing oversized test files", "cluster_test.go", "+250/-10, 1820 lines"),
         )
 
+    def test_growing_oversized_test_file_moved_to_parent_directory(self):
+        self.check_diff_size(
+            "150\t0\tdir/{sub => }/file_test.go\n",
+            line_counts="1750\tdir/file_test.go\n",
+            warnings=1,
+            contains=("WARNING: Growing oversized test files", "- 'dir/file_test.go' (+150/-0, 1750 lines)"),
+        )
+
     def test_net_deletion_on_oversized_test_file_does_not_warn(self):
         self.check_diff_size(
             "250\t400\tcluster_test.go\n",
