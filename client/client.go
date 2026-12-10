@@ -165,15 +165,14 @@ type serviceModeKeeper struct {
 	serviceMode              pdpb.ServiceMode
 	tsoClient                *tso.Cli
 	tsoSvcDiscovery          sd.ServiceDiscovery
-	routerClient             *router.Cli
+	routerClient             atomic.Pointer[router.Cli]
 	resourceManagerDiscovery atomic.Pointer[sd.ResourceManagerDiscovery]
 	msDiscovery              sd.ServiceDiscovery
 }
 
 func (k *serviceModeKeeper) close() {
 	k.Lock()
-	routerClient := k.routerClient
-	k.routerClient = nil
+	routerClient := k.routerClient.Swap(nil)
 	k.Unlock()
 	// Close routerClient outside the keeper lock (matching disableRouterClient)
 	// so waiting on dispatcher exit cannot deadlock with setServiceMode, while
@@ -703,9 +702,7 @@ func (c *client) GetMinTS(ctx context.Context) (physical int64, logical int64, e
 }
 
 func (c *client) getRouterClient() *router.Cli {
-	c.inner.RLock()
-	defer c.inner.RUnlock()
-	return c.inner.routerClient
+	return c.inner.getRouterClient()
 }
 
 // GetRegionFromMember implements the RPCClient interface.

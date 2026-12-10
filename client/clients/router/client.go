@@ -188,6 +188,9 @@ type Cli struct {
 	option *opt.Option
 
 	svcDiscovery sd.ServiceDiscovery
+	// leaderMu serializes leaderURL updates so SyncLeaderURL cannot overwrite a
+	// newer leader URL with a stale read.
+	leaderMu sync.Mutex
 	// leaderURL is the URL of the router leader.
 	leaderURL atomic.Value
 	// conCtxMgr is used to store the context of the router stream connection(s).
@@ -215,6 +218,8 @@ type Cli struct {
 }
 
 // NewClient returns a new router client.
+// Callers own forwarding leader-switch and member-change notifications from
+// svcDiscovery / msDiscovery via SyncLeaderURL and ScheduleUpdateConnection.
 func NewClient(
 	ctx context.Context,
 	svcDiscovery sd.ServiceDiscovery,
@@ -251,11 +256,6 @@ func NewClient(
 		),
 	}
 	c.leaderURL.Store(svcDiscovery.GetServingURL())
-	c.svcDiscovery.ExecAndAddLeaderSwitchedCallback(c.updateLeaderURL)
-	c.svcDiscovery.AddMembersChangedCallback(c.scheduleUpdateConnection)
-	if c.msDiscovery != nil {
-		c.msDiscovery.AddMembersChangedCallback(c.scheduleUpdateConnection)
-	}
 
 	c.wg.Add(2)
 	go c.connectionDaemon()
@@ -374,13 +374,19 @@ func (c *Cli) getLeaderURL() string {
 	return url.(string)
 }
 
-func (c *Cli) updateLeaderURL(url string) error {
+// SyncLeaderURL refreshes the cached leader URL from svcDiscovery under
+// leaderMu and schedules a connection refresh if the leader changed.
+func (c *Cli) SyncLeaderURL() error {
+	c.leaderMu.Lock()
+	url := c.svcDiscovery.GetServingURL()
 	oldURL := c.getLeaderURL()
 	if oldURL == url {
+		c.leaderMu.Unlock()
 		return nil
 	}
 	c.leaderURL.Store(url)
-	c.scheduleUpdateConnection()
+	c.leaderMu.Unlock()
+	c.ScheduleUpdateConnection()
 
 	log.Info("[router] switch the router leader serving url",
 		zap.String("old-url", oldURL), zap.String("new-url", url))
@@ -541,8 +547,8 @@ func (c *Cli) clearUnsupported(url string) bool {
 	return hadURL
 }
 
-// scheduleUpdateConnection is used to schedule an update to the connection(s).
-func (c *Cli) scheduleUpdateConnection() {
+// ScheduleUpdateConnection is used to schedule an update to the connection(s).
+func (c *Cli) ScheduleUpdateConnection() {
 	select {
 	case c.updateConnectionCh <- struct{}{}:
 	default:
