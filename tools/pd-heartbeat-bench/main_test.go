@@ -351,9 +351,9 @@ func TestTimedPhasesDurationCapAndDrain(t *testing.T) {
 	w.start = time.Now().Add(-time.Minute)
 	w.cfg.Duration = typeutil.NewDuration(2 * time.Second)
 	w.cfg.Phases = []config.Phase{
-		{Duration: typeutil.NewDuration(time.Second), WorkloadOptions: config.WorkloadOptions{ReportRatio: 0.1}},
-		{Duration: typeutil.NewDuration(time.Second), WorkloadOptions: config.WorkloadOptions{ReportRatio: 0.2}, WakeRatio: 1},
-		{Duration: typeutil.NewDuration(time.Hour), WorkloadOptions: config.WorkloadOptions{ReportRatio: 0.9}},
+		{Duration: typeutil.NewDuration(time.Second), ReportRatio: 0.1},
+		{Duration: typeutil.NewDuration(time.Second), ReportRatio: 0.2, WakeRatio: 1},
+		{Duration: typeutil.NewDuration(time.Hour), ReportRatio: 0.9},
 	}
 	opts := config.NewOptions(w.cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -361,9 +361,7 @@ func TestTimedPhasesDurationCapAndDrain(t *testing.T) {
 	pulls := make(chan heartbeatPull, 4)
 	workers := &sync.WaitGroup{}
 	for id := uint64(1); id <= 4; id++ {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
+		workers.Go(func() {
 			reply := make(chan *heartbeat, 1)
 			for {
 				select {
@@ -382,7 +380,7 @@ func TestTimedPhasesDurationCapAndDrain(t *testing.T) {
 					return
 				}
 			}
-		}()
+		})
 	}
 	err := drive(ctx, w, opts, readyPD{count: 2}, pulls, make(chan storePull), make(chan *pdpb.RegionHeartbeatResponse))
 	require.NoError(t, err)
