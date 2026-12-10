@@ -45,7 +45,7 @@ const (
 // stays private until every range succeeds; a failed attempt cancels and joins
 // the producer and workers before discarding the partial result.
 func (i *enabledKeyspaceIndex) load(ctx context.Context, onPage func([]enabledKeyspace)) (entries map[uint32]enabledKeyspace, revision int64, err error) {
-	concurrency := i.getLoadConcurrency()
+	concurrency := i.loadConcurrency
 	var diagnostics *gcConfigLoadDiagnostics
 	if kerneltype.IsNextGen() {
 		diagnostics = &gcConfigLoadDiagnostics{}

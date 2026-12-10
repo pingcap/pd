@@ -36,12 +36,12 @@ import (
 // can interfere with the fake clock's deterministic worker scheduling.
 func newGCWarmupSchedulerTest(t *testing.T) *gcStateWarmup {
 	t.Helper()
-	m := NewGCStateManager(endpoint.GCStateProvider{}, config.PDServerConfig{GCStateCacheWarmupConcurrency: 4}, nil, nil, nil, 0)
+	m := NewGCStateManager(endpoint.GCStateProvider{}, config.PDServerConfig{}, nil, nil, nil, 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	generation := &gcStateGeneration{ctx: ctx, cancel: cancel, done: make(chan struct{}), flights: make(map[uint32]*gcStateLoadFlight)}
 	m.activeGeneration.Store(generation)
-	w := newGCStateWarmup(m, generation, nil)
+	w := newGCStateWarmup(m, generation, nil, 4)
 	w.nullPending = false
 	w.recordScopeResult(constant.NullKeyspaceID, w.scopes[constant.NullKeyspaceID], nil, time.Now())
 	return w

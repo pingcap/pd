@@ -212,11 +212,8 @@ const (
 
 	// DefaultMinResolvedTSPersistenceInterval is the default value of min resolved ts persistent interval.
 	DefaultMinResolvedTSPersistenceInterval = time.Second
-	// DefaultGCKeyspaceIndexLoadConcurrency is the default metadata scan concurrency.
-	DefaultGCKeyspaceIndexLoadConcurrency = 4
-	maxGCKeyspaceIndexLoadConcurrency     = 16
 	// DefaultGCStateCacheWarmupConcurrency is the default GC state warmup concurrency.
-	DefaultGCStateCacheWarmupConcurrency = 4
+	DefaultGCStateCacheWarmupConcurrency = 0
 	maxGCStateCacheWarmupConcurrency     = 16
 
 	defaultEnableGRPCGateway   = true
@@ -535,16 +532,12 @@ type PDServerConfig struct {
 	GCTunerThreshold float64 `toml:"gc-tuner-threshold" json:"gc-tuner-threshold"`
 	// BlockSafePointV1 is used to control gc safe point v1 and service safe point v1 can not be updated.
 	BlockSafePointV1 bool `toml:"block-safe-point-v1" json:"block-safe-point-v1,string"`
-	// GCKeyspaceIndexLoadConcurrency limits metadata scans in each full-load attempt.
-	GCKeyspaceIndexLoadConcurrency int `toml:"gc-keyspace-index-load-concurrency" json:"gc-keyspace-index-load-concurrency"`
-	// GCStateCacheWarmupConcurrency limits GC state reads in each initial warmup campaign.
+	// GCStateCacheWarmupConcurrency limits metadata scans and safe point warmup reads independently.
+	// Zero disables both and allows only incremental GC state subscriptions on NextGen.
 	GCStateCacheWarmupConcurrency int `toml:"gc-state-cache-warmup-concurrency" json:"gc-state-cache-warmup-concurrency"`
 }
 
 func (c *PDServerConfig) adjust(meta *configutil.ConfigMetaData) error {
-	if !meta.IsDefined("gc-keyspace-index-load-concurrency") {
-		configutil.AdjustInt(&c.GCKeyspaceIndexLoadConcurrency, DefaultGCKeyspaceIndexLoadConcurrency)
-	}
 	if !meta.IsDefined("gc-state-cache-warmup-concurrency") {
 		configutil.AdjustInt(&c.GCStateCacheWarmupConcurrency, DefaultGCStateCacheWarmupConcurrency)
 	}
@@ -621,7 +614,7 @@ func (c *PDServerConfig) Clone() *PDServerConfig {
 
 // Validate is used to validate if some pd-server configurations are right.
 func (c *PDServerConfig) Validate() error {
-	if err := c.validateGCConcurrency(); err != nil {
+	if err := c.validateGCStateCacheWarmupConcurrency(); err != nil {
 		return err
 	}
 	switch c.DashboardAddress {
@@ -652,12 +645,9 @@ func (c *PDServerConfig) Validate() error {
 	return nil
 }
 
-func (c *PDServerConfig) validateGCConcurrency() error {
-	if c.GCKeyspaceIndexLoadConcurrency < 1 || c.GCKeyspaceIndexLoadConcurrency > maxGCKeyspaceIndexLoadConcurrency {
-		return errors.Errorf("gc-keyspace-index-load-concurrency must be between 1 and %d", maxGCKeyspaceIndexLoadConcurrency)
-	}
-	if c.GCStateCacheWarmupConcurrency < 1 || c.GCStateCacheWarmupConcurrency > maxGCStateCacheWarmupConcurrency {
-		return errors.Errorf("gc-state-cache-warmup-concurrency must be between 1 and %d", maxGCStateCacheWarmupConcurrency)
+func (c *PDServerConfig) validateGCStateCacheWarmupConcurrency() error {
+	if c.GCStateCacheWarmupConcurrency < 0 || c.GCStateCacheWarmupConcurrency > maxGCStateCacheWarmupConcurrency {
+		return errors.Errorf("gc-state-cache-warmup-concurrency must be between 0 and %d", maxGCStateCacheWarmupConcurrency)
 	}
 	return nil
 }

@@ -20,6 +20,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -781,37 +782,34 @@ dashboard-address = "foo"
 }
 
 func TestGCConcurrencyConfig(t *testing.T) {
+	const name = "gc-state-cache-warmup-concurrency"
 	cfg := NewConfig()
 	require.NoError(t, cfg.Adjust(nil, false))
-	require.Equal(t, 4, cfg.PDServerCfg.GCKeyspaceIndexLoadConcurrency)
-	require.Equal(t, 4, cfg.PDServerCfg.GCStateCacheWarmupConcurrency)
-	for _, name := range []string{"gc-keyspace-index-load-concurrency", "gc-state-cache-warmup-concurrency"} {
-		for _, value := range []int{-1, 0, 1, 2, 4, 16, 17, 128, math.MaxInt} {
-			t.Run(fmt.Sprintf("%s/%d", name, value), func(t *testing.T) {
-				cfg := NewConfig()
-				meta, err := toml.Decode(fmt.Sprintf("[pd-server]\n%s = %d\n", name, value), cfg)
-				require.NoError(t, err)
-				err = cfg.Adjust(&meta, false)
-				if value < 1 || value > 16 {
-					require.ErrorContains(t, err, name)
-					return
-				}
-				require.NoError(t, err)
-				data, err := json.Marshal(cfg.PDServerCfg)
-				require.NoError(t, err)
-				var fields map[string]any
-				require.NoError(t, json.Unmarshal(data, &fields))
-				require.Equal(t, float64(value), fields[name])
-			})
-		}
+	require.Zero(t, cfg.PDServerCfg.GCStateCacheWarmupConcurrency)
+	for _, value := range []int{-1, 0, 1, 2, 4, 16, 17, 128, math.MaxInt} {
+		t.Run(strconv.Itoa(value), func(t *testing.T) {
+			cfg := NewConfig()
+			meta, err := toml.Decode(fmt.Sprintf("[pd-server]\n%s = %d\n", name, value), cfg)
+			require.NoError(t, err)
+			err = cfg.Adjust(&meta, false)
+			if value < 0 || value > 16 {
+				require.ErrorContains(t, err, name)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, value, cfg.PDServerCfg.GCStateCacheWarmupConcurrency)
+		})
 	}
 }
 
 func TestGCConcurrencyConfigReload(t *testing.T) {
+	const name = "gc-state-cache-warmup-concurrency"
 	for _, values := range []map[string]int{
 		{},
-		{"gc-keyspace-index-load-concurrency": 1, "gc-state-cache-warmup-concurrency": 2},
-		{"gc-keyspace-index-load-concurrency": 16, "gc-state-cache-warmup-concurrency": 16},
+		{name: 0},
+		{name: 2},
+		{name: 4},
+		{name: 16},
 	} {
 		store := storage.NewStorageWithMemoryBackend()
 		require.NoError(t, store.SaveConfig(map[string]any{"pd-server": values}))
@@ -822,31 +820,24 @@ func TestGCConcurrencyConfigReload(t *testing.T) {
 		require.NoError(t, err)
 		var fields map[string]any
 		require.NoError(t, json.Unmarshal(data, &fields))
-		for _, name := range []string{"gc-keyspace-index-load-concurrency", "gc-state-cache-warmup-concurrency"} {
-			want := 4
-			if value, ok := values[name]; ok {
-				want = value
-			}
-			require.Equal(t, float64(want), fields[name])
-		}
+		require.Equal(t, float64(values[name]), fields[name])
 	}
 }
 
 func TestGCConcurrencyConfigReloadRejectsInvalid(t *testing.T) {
-	for _, name := range []string{"gc-keyspace-index-load-concurrency", "gc-state-cache-warmup-concurrency"} {
-		for _, value := range []int{-1, 0, 17, 128, math.MaxInt} {
-			t.Run(fmt.Sprintf("%s/%d", name, value), func(t *testing.T) {
-				store := storage.NewStorageWithMemoryBackend()
-				require.NoError(t, store.SaveConfig(map[string]any{
-					"pd-server": map[string]int{name: value},
-				}))
-				opt, err := newTestScheduleOption()
-				require.NoError(t, err)
-				previous := opt.GetPDServerConfig().Clone()
-				require.ErrorContains(t, opt.Reload(store), name)
-				require.Equal(t, previous, opt.GetPDServerConfig())
-			})
-		}
+	const name = "gc-state-cache-warmup-concurrency"
+	for _, value := range []int{-1, 17, 128, math.MaxInt} {
+		t.Run(strconv.Itoa(value), func(t *testing.T) {
+			store := storage.NewStorageWithMemoryBackend()
+			require.NoError(t, store.SaveConfig(map[string]any{
+				"pd-server": map[string]int{name: value},
+			}))
+			opt, err := newTestScheduleOption()
+			require.NoError(t, err)
+			previous := opt.GetPDServerConfig().Clone()
+			require.ErrorContains(t, opt.Reload(store), name)
+			require.Equal(t, previous, opt.GetPDServerConfig())
+		})
 	}
 }
 
