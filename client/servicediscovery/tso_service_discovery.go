@@ -208,7 +208,9 @@ func (c *tsoServiceDiscovery) Init() error {
 	log.Info("initializing tso service discovery",
 		zap.Int("max-retry-times", c.option.MaxRetryTimes),
 		zap.Duration("retry-interval", initRetryInterval))
-	if err := retry.Retry(c.ctx, c.option.MaxRetryTimes, initRetryInterval, c.updateMember); err != nil {
+	if err := retry.Retry(c.ctx, c.option.MaxRetryTimes, initRetryInterval, func() error {
+		return c.updateMember(c.ctx)
+	}); err != nil {
 		log.Error("failed to update member. initialization failed.", zap.Error(err))
 		c.cancel()
 		return err
@@ -258,7 +260,7 @@ func (c *tsoServiceDiscovery) startCheckMemberLoop() {
 		// Make sure MaxRetryTimes * initRetryInterval is far less than memberUpdateInterval,
 		// so that we can speed up the process of tso service discovery when failover happens on the
 		// tso service side and also ensures it won't call updateMember too frequently during normal time.
-		if err := c.updateMemberWithBackoff(c.getPrimaryURL(), initRetryInterval, c.option.MaxRetryTimes); err != nil {
+		if err := c.updateMemberWithBackoff(ctx, c.getPrimaryURL(), initRetryInterval, c.option.MaxRetryTimes); err != nil {
 			log.Error("[tso] failed to update member", errs.ZapError(err))
 		}
 	}
@@ -352,12 +354,19 @@ func (c *tsoServiceDiscovery) ScheduleCheckMemberChanged() {
 // CheckMemberChanged Immediately check if there is any membership change among the primary/secondaries in
 // a primary/secondary configured cluster.
 func (c *tsoServiceDiscovery) CheckMemberChanged() error {
+	return c.refreshMembers(c.ctx)
+}
+
+func (c *tsoServiceDiscovery) refreshMembers(ctx context.Context) error {
 	// Read the primary before any query so that a switch made by others meanwhile is noticed.
 	oldPrimaryURL := c.getPrimaryURL()
-	if err := c.serviceDiscovery.CheckMemberChanged(); err != nil {
+	if err := CheckMemberChangedWithContext(ctx, c.serviceDiscovery); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		log.Warn("[tso] failed to check member changed", errs.ZapError(err))
 	}
-	if err := c.updateMemberWithBackoff(oldPrimaryURL, checkMemberMaxRetryInterval, checkMemberMaxRetryTimes); err != nil {
+	if err := c.updateMemberWithBackoff(ctx, oldPrimaryURL, checkMemberMaxRetryInterval, checkMemberMaxRetryTimes); err != nil {
 		log.Error("[tso] failed to update member", errs.ZapError(err))
 		return err
 	}
@@ -374,10 +383,13 @@ func (c *tsoServiceDiscovery) CheckMemberChanged() error {
 // 80ms, 160ms, 320ms and then 500ms each, so the retries start about 20ms, 60ms, 140ms,
 // 300ms and 620ms after the first attempt, plus the time each attempt takes.
 func (c *tsoServiceDiscovery) updateMemberWithBackoff(
-	oldPrimaryURL string, maxInterval time.Duration, maxRetryTimes int,
+	ctx context.Context, oldPrimaryURL string, maxInterval time.Duration, maxRetryTimes int,
 ) error {
-	return execWithBackoff(c.ctx, maxInterval, maxRetryTimes, func() error {
-		err := c.updateMember()
+	return execWithBackoff(ctx, maxInterval, maxRetryTimes, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := c.updateMember(ctx)
 		// Another caller, such as the background check loop, may find the new primary while
 		// the servers queried here still miss it, so stop once the primary has switched.
 		if err != nil && !strings.EqualFold(c.getPrimaryURL(), oldPrimaryURL) {
@@ -499,10 +511,10 @@ func (c *tsoServiceDiscovery) hasKeyspaceGroupIDConfig() (uint32, bool) {
 // This is to support backward compatibility for keyspaces that have not been assigned
 // to any keyspace group yet (they should still use the default group 0).
 // If the keyspace meta has tso_keyspace_group_id configured as 0, fallback to group 0 is allowed.
-func (c *tsoServiceDiscovery) checkAndHandleFallbackInMicroserviceMode(keyspaceID uint32) error {
+func (c *tsoServiceDiscovery) checkAndHandleFallbackInMicroserviceMode(ctx context.Context, keyspaceID uint32) error {
 	srvDiscovery := c.serviceDiscovery.(*serviceDiscovery)
 	clusterInfo, err := srvDiscovery.getClusterInfo(
-		c.ctx, c.serviceDiscovery.GetServingURL(), srvDiscovery.option.Timeout)
+		ctx, c.serviceDiscovery.GetServingURL(), srvDiscovery.option.Timeout)
 	if err != nil {
 		log.Warn("[tso] failed to get cluster info to check service mode",
 			zap.Uint32("keyspace-id", keyspaceID),
@@ -533,10 +545,10 @@ func (c *tsoServiceDiscovery) checkAndHandleFallbackInMicroserviceMode(keyspaceI
 	return nil
 }
 
-func (c *tsoServiceDiscovery) updateMember() error {
+func (c *tsoServiceDiscovery) updateMember(ctx context.Context) error {
 	// The keyspace membership or the primary serving URL of the keyspace group, to which this
 	// keyspace belongs, might have been changed. We need to query tso servers to get the latest info.
-	tsoServerURL, err := c.getTSOServer(c.serviceDiscovery)
+	tsoServerURL, err := c.getTSOServer(ctx, c.serviceDiscovery)
 	if err != nil {
 		log.Error("[tso] failed to get tso server", errs.ZapError(err))
 		return err
@@ -548,7 +560,7 @@ func (c *tsoServiceDiscovery) updateMember() error {
 		}
 	})
 
-	err = c.updateMemberInner(tsoServerURL)
+	err = c.updateMemberInner(ctx, tsoServerURL)
 	// the url is not one of the group members, so it can't get the primary URL but can get the keyspace meta info.
 	// If met errNoPrimaryURL error, it should try to get primary url from the member url.
 	if errors.ErrorEqual(err, errNoPrimaryURL) {
@@ -557,19 +569,19 @@ func (c *tsoServiceDiscovery) updateMember() error {
 			return err
 		}
 		url := urls[rand.IntN(len(urls))]
-		err = c.updateMemberInner(url)
+		err = c.updateMemberInner(ctx, url)
 	}
 	return err
 }
 
-func (c *tsoServiceDiscovery) updateMemberInner(tsoServerURL string) error {
+func (c *tsoServiceDiscovery) updateMemberInner(ctx context.Context, tsoServerURL string) error {
 	keyspaceID := c.GetKeyspaceID()
 	var keyspaceGroup *tsopb.KeyspaceGroup
 	var modRevision uint64
 	var err error
 	curModRevision := c.keyspaceGroupSD.getModRevision()
 	if len(tsoServerURL) > 0 {
-		keyspaceGroup, modRevision, err = c.findGroupByKeyspaceID(keyspaceID, tsoServerURL, UpdateMemberTimeout, c.keyspaceGroupSD.getModRevision())
+		keyspaceGroup, modRevision, err = c.findGroupByKeyspaceID(ctx, keyspaceID, tsoServerURL, UpdateMemberTimeout, c.keyspaceGroupSD.getModRevision())
 		if err != nil {
 			log.Error("[tso] failed to find the keyspace group",
 				zap.Uint32("keyspace-id-in-request", keyspaceID),
@@ -585,7 +597,7 @@ func (c *tsoServiceDiscovery) updateMemberInner(tsoServerURL string) error {
 		// legacy default group even if all microservice endpoints are unavailable.
 		// checkAndHandleFallbackInMicroserviceMode inspects this and returns error when fallback
 		// is forbidden.
-		if err := c.checkAndHandleFallbackInMicroserviceMode(keyspaceID); err != nil {
+		if err := c.checkAndHandleFallbackInMicroserviceMode(ctx, keyspaceID); err != nil {
 			return err
 		}
 
@@ -608,7 +620,7 @@ func (c *tsoServiceDiscovery) updateMemberInner(tsoServerURL string) error {
 			}
 		})
 
-		urls, err := c.discoverWithLegacyPath()
+		urls, err := c.discoverWithLegacyPath(ctx)
 		if err != nil {
 			return err
 		}
@@ -626,6 +638,9 @@ func (c *tsoServiceDiscovery) updateMemberInner(tsoServerURL string) error {
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	oldGroupID := c.GetKeyspaceGroupID()
 	if oldGroupID != keyspaceGroup.Id {
 		log.Info("[tso] the keyspace group changed",
@@ -689,7 +704,7 @@ func (c *tsoServiceDiscovery) updateMemberInner(tsoServerURL string) error {
 // Query the keyspace group info from the tso server by the keyspace ID. The server side will return
 // the info of the keyspace group to which this keyspace belongs.
 func (c *tsoServiceDiscovery) findGroupByKeyspaceID(
-	keyspaceID uint32, tsoSrvURL string, timeout time.Duration, modRevision uint64,
+	ctx context.Context, keyspaceID uint32, tsoSrvURL string, timeout time.Duration, modRevision uint64,
 ) (*tsopb.KeyspaceGroup, uint64, error) {
 	failpoint.Inject("unexpectedCallOfFindGroupByKeyspaceID", func(val failpoint.Value) {
 		keyspaceToCheck, ok := val.(int)
@@ -697,7 +712,7 @@ func (c *tsoServiceDiscovery) findGroupByKeyspaceID(
 			panic("findGroupByKeyspaceID is called unexpectedly")
 		}
 	})
-	ctx, cancel := context.WithTimeout(c.ctx, timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	cc, err := c.GetOrCreateGRPCConn(tsoSrvURL)
@@ -748,12 +763,12 @@ func (c *tsoServiceDiscovery) findGroupByKeyspaceID(
 	return resp.KeyspaceGroup, resp.GetModRevision(), nil
 }
 
-func (c *tsoServiceDiscovery) getTSOServer(sd ServiceDiscovery) (string, error) {
+func (c *tsoServiceDiscovery) getTSOServer(ctx context.Context, sd ServiceDiscovery) (string, error) {
 	var (
 		urls []string
 		err  error
 	)
-	urls, err = sd.(*serviceDiscovery).discoverMicroservice(tsoService)
+	urls, err = sd.(*serviceDiscovery).discoverMicroservice(ctx, tsoService)
 	if err != nil {
 		return "", err
 	}
@@ -790,8 +805,8 @@ func (c *tsoServiceDiscovery) getTSOServer(sd ServiceDiscovery) (string, error) 
 	return tsoServerURL, nil
 }
 
-func (c *tsoServiceDiscovery) discoverWithLegacyPath() ([]string, error) {
-	resp, err := c.metacli.Get(c.ctx, []byte(c.defaultDiscoveryKey))
+func (c *tsoServiceDiscovery) discoverWithLegacyPath(ctx context.Context) ([]string, error) {
+	resp, err := c.metacli.Get(ctx, []byte(c.defaultDiscoveryKey))
 	if err != nil {
 		log.Error("[tso] failed to get the keyspace serving endpoint",
 			zap.String("discovery-key", c.defaultDiscoveryKey), errs.ZapError(err))

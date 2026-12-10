@@ -76,7 +76,7 @@ type Client interface {
 // Cli is the implementation of the TSO client.
 type Cli struct {
 	ctx    context.Context
-	cancel context.CancelFunc
+	cancel context.CancelCauseFunc
 	wg     sync.WaitGroup
 	option *opt.Option
 
@@ -102,7 +102,7 @@ func NewClient(
 	ctx context.Context, option *opt.Option,
 	svcDiscovery sd.ServiceDiscovery, factory tsoStreamBuilderFactory,
 ) *Cli {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancelCause(ctx)
 	c := &Cli{
 		ctx:                     ctx,
 		cancel:                  cancel,
@@ -155,18 +155,28 @@ func (c *Cli) Setup() {
 	c.tryCreateTSODispatcher()
 }
 
-// Close closes the TSO client
+// CancelForReplacement stops the old TSO client with a retryable error.
+// The caller must still Close the client to wait for cleanup.
+func (c *Cli) CancelForReplacement() {
+	if c != nil {
+		c.cancel(errs.ErrClientTSOStreamClosed)
+	}
+}
+
+// Close closes the TSO client.
 func (c *Cli) Close() {
 	if c == nil {
 		return
 	}
 	log.Info("[tso] closing tso client")
 
-	c.cancel()
+	c.cancel(nil)
 	c.wg.Wait()
 
 	log.Info("[tso] close tso client")
-	c.getDispatcher().close()
+	if dispatcher := c.getDispatcher(); dispatcher != nil {
+		dispatcher.close()
+	}
 	log.Info("[tso] tso client is closed")
 }
 
@@ -613,7 +623,18 @@ func (c *Cli) tryCreateTSODispatcher() {
 // A non-nil error means the caller must complete the request. A nil error means
 // push or the dispatcher owns completion, including cancellation and shutdown.
 func (c *Cli) DispatchRequest(request *Request) (bool, error) {
-	if c.getDispatcher() == nil {
+	if err := request.requestCtx.Err(); err != nil {
+		return false, err
+	}
+	if err := tsoClientContextError(request.clientCtx); err != nil {
+		return err == errs.ErrClientTSOStreamClosed, err
+	}
+	if err := tsoClientContextError(c.ctx); err != nil {
+		return err == errs.ErrClientTSOStreamClosed, err
+	}
+
+	dispatcher := c.getDispatcher()
+	if dispatcher == nil {
 		err := errs.ErrClientGetTSO.FastGenByArgs("tso dispatcher is not ready")
 		log.Warn("[tso] dispatch tso request error", errs.ZapError(err))
 		c.svcDiscovery.ScheduleCheckMemberChanged()
@@ -622,22 +643,10 @@ func (c *Cli) DispatchRequest(request *Request) (bool, error) {
 	}
 
 	defer trace.StartRegion(request.requestCtx, "pdclient.tsoReqEnqueue").End()
-	select {
-	case <-request.requestCtx.Done():
-		// Caller cancelled the request, no need to retry.
-		return false, request.requestCtx.Err()
-	case <-request.clientCtx.Done():
-		// Client is closed, no need to retry.
-		return false, request.clientCtx.Err()
-	case <-c.ctx.Done():
-		// tsoClient is closed due to the service mode switch, which is retryable.
-		return true, c.ctx.Err()
-	default:
-		// This failpoint will increase the possibility that the request is sent to a closed dispatcher.
-		failpoint.Inject("delayDispatchTSORequest", func() {
-			time.Sleep(time.Second)
-		})
-		c.getDispatcher().push(request)
-	}
+	// This failpoint will increase the possibility that the request is sent to a closed dispatcher.
+	failpoint.Inject("delayDispatchTSORequest", func() {
+		time.Sleep(time.Second)
+	})
+	dispatcher.push(request)
 	return false, nil
 }

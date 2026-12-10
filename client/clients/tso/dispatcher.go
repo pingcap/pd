@@ -118,8 +118,7 @@ func newTSODispatcher(
 }
 
 func (td *tsoDispatcher) revokePendingRequests() {
-	// Use the context error on shutdown, including TSO client replacement.
-	err := td.ctx.Err()
+	err := tsoClientContextError(td.ctx)
 	if err == nil {
 		err = errs.ErrClosing
 	}
@@ -146,10 +145,10 @@ func (td *tsoDispatcher) push(request *Request) {
 		request.TryDone(request.requestCtx.Err())
 		return
 	case <-request.clientCtx.Done():
-		request.TryDone(request.clientCtx.Err())
+		request.TryDone(tsoClientContextError(request.clientCtx))
 		return
 	case <-td.ctx.Done():
-		request.TryDone(errors.WithStack(td.ctx.Err()))
+		request.TryDone(errors.WithStack(tsoClientContextError(td.ctx)))
 		return
 	case td.tsoRequestCh <- request:
 	}
@@ -409,7 +408,9 @@ func (td *tsoDispatcher) handleProcessRequestError(
 	case errs.IsLeaderChange(err):
 		// If the leader changed, we better call `CheckMemberChanged` blockingly to
 		// ensure the next round of TSO requests can be sent to the new leader.
-		if err := bo.Exec(ctx, svcDiscovery.CheckMemberChanged); err != nil {
+		if err := bo.Exec(ctx, func() error {
+			return sd.CheckMemberChangedWithContext(ctx, svcDiscovery)
+		}); err != nil && ctx.Err() == nil {
 			log.Error("[tso] check member changed error after the leader changed", zap.Error(err))
 		}
 	default:
@@ -510,7 +511,7 @@ func tsoRequestFinisher(physical, firstLogical int64, streamID string) batch.Fin
 		requestCtx := tsoReq.requestCtx
 		tsoReq.physical, tsoReq.logical = physical, firstLogical+int64(idx)
 		tsoReq.streamID = streamID
-		tsoReq.TryDone(err)
+		tsoReq.TryDone(tsoReq.completionError(err))
 		trace.StartRegion(requestCtx, "pdclient.tsoReqDequeue").End()
 	}
 }

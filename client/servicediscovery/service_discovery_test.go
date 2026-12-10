@@ -37,8 +37,10 @@ import (
 	"google.golang.org/grpc/metadata"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/meta_storagepb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
+	"github.com/tikv/pd/client/clients/metastorage"
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/opt"
 	"github.com/tikv/pd/client/pkg/utils/grpcutil"
@@ -150,6 +152,40 @@ func TestServiceClientGetClientConnReturnsNilAfterClose(t *testing.T) {
 	re.NotNil(client.GetClientConn())
 	re.NoError(conn.Close())
 	re.Nil(client.GetClientConn())
+}
+
+func TestServiceAPIClientConcurrentCooldown(t *testing.T) {
+	conn, err := grpc.NewClient("passthrough:///follower", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+
+	follower := newPDServiceClient("http://follower:2379", "http://leader:2379", conn, false)
+	pdErr := &pdpb.Error{Type: pdpb.ErrorType_REGION_NOT_FOUND}
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		client := newPDServiceAPIClient(follower, regionAPIErrorFn).(*serviceAPIClient)
+		for range 100 {
+			re.True(client.Available())
+
+			var retry bool
+			go func() {
+				retry = client.NeedRetry(pdErr, nil)
+			}()
+			client.markAsAvailable()
+			synctest.Wait()
+			re.True(retry)
+			re.False(client.Available())
+
+			synctest.Sleep(10 * time.Second)
+			re.True(client.NeedRetry(pdErr, nil))
+			client.markAsAvailable()
+			re.False(client.Available())
+
+			synctest.Sleep(time.Nanosecond)
+			client.markAsAvailable()
+			re.True(client.Available())
+		}
+	})
 }
 
 func (suite *serviceClientTestSuite) SetupSuite() {
@@ -433,6 +469,83 @@ func TestUpdateURLs(t *testing.T) {
 	re.Equal(getURLs([]*pdpb.Member{members[3]}), cli.GetServiceURLs())
 }
 
+func TestUpdateServiceClientRefreshesFollowerForwarding(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	discovery := NewDefaultServiceDiscovery(ctx, cancel, nil, nil).(*serviceDiscovery)
+	discovery.option.EnableForwarding = true
+	t.Cleanup(cancel)
+	t.Cleanup(discovery.Close)
+
+	const (
+		leaderAURL  = "http://pd-a:2379"
+		leaderBURL  = "http://pd-b:2379"
+		followerURL = "http://pd-c:2379"
+	)
+	members := []*pdpb.Member{
+		{MemberId: 1, ClientUrls: []string{leaderAURL}},
+		{MemberId: 2, ClientUrls: []string{leaderBURL}},
+		{MemberId: 3, ClientUrls: []string{followerURL}},
+	}
+	var missingClient *serviceClient
+	re.Same(ctx, missingClient.BuildGRPCTargetContext(ctx, true))
+	re.Same(ctx, newServiceClient(followerURL, nil, nil, false).BuildGRPCTargetContext(ctx, true))
+	re.Same(ctx, newServiceClient(followerURL, discovery.getLeaderURL, nil, false).BuildGRPCTargetContext(ctx, true))
+
+	checkHealth := func(_ context.Context, method string, _, reply any, conn *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
+		re.Equal(healthpb.Health_Check_FullMethodName, method)
+		resp := reply.(*healthpb.HealthCheckResponse)
+		resp.Status = healthpb.HealthCheckResponse_NOT_SERVING
+		if conn.Target() == followerURL {
+			resp.Status = healthpb.HealthCheckResponse_SERVING
+		}
+		return nil
+	}
+	for _, member := range members {
+		addr := member.GetClientUrls()[0]
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithUnaryInterceptor(checkHealth))
+		re.NoError(err)
+		discovery.clientConns.Store(addr, conn)
+	}
+
+	re.NoError(discovery.updateServiceClient(members, members[0]))
+	old, ok := discovery.followers.Load(followerURL)
+	re.True(ok)
+	oldFollower := old.(*serviceClient)
+	followerConn := oldFollower.GetClientConn()
+	re.NotNil(followerConn)
+	assertForwardedHost := func(client ServiceClient, want string) {
+		t.Helper()
+		re.NotNil(client)
+		re.Same(followerConn, client.GetClientConn())
+		forwardCtx := client.BuildGRPCTargetContext(ctx, true)
+		re.Equal(want, grpcutil.GetForwardedHost(forwardCtx, metadata.FromOutgoingContext))
+	}
+	assertForwardedHost(oldFollower, leaderAURL)
+	oldFollower.networkFailure.Store(true)
+
+	re.NoError(discovery.updateServiceClient(members, members[1]))
+	re.Equal(leaderBURL, discovery.GetServingURL())
+	current, ok := discovery.followers.Load(followerURL)
+	re.True(ok)
+	re.Same(oldFollower, current)
+	re.False(oldFollower.Available())
+
+	discovery.checkLeaderHealth(ctx)
+	discovery.checkFollowerHealth(ctx)
+	for _, client := range discovery.GetAllServiceClients() {
+		re.Equal(client.GetURL() == followerURL, client.Available(), client.GetURL())
+	}
+	assertForwardedHost(oldFollower, leaderBURL)
+	for _, client := range []ServiceClient{discovery.GetServiceClientByKind(UniversalAPIKind), discovery.GetServiceClient()} {
+		assertForwardedHost(client, leaderBURL)
+		re.Same(oldFollower, client.(*serviceBalancerNode).ServiceClient)
+	}
+
+	re.False(discovery.updateFollowers(members, members[1].GetMemberId()))
+}
+
 func TestGRPCDialOption(t *testing.T) {
 	re := require.New(t)
 	start := time.Now()
@@ -464,4 +577,58 @@ func TestExecWithBackoffLimitsCalls(t *testing.T) {
 		re.Error(err)
 		re.Equal(max(maxRetryTimes, 1), calls)
 	}
+}
+
+type blockingMetaStorage struct {
+	metastorage.Client
+	started chan struct{}
+}
+
+func (m *blockingMetaStorage) Get(ctx context.Context, _ []byte, _ ...opt.MetaStorageOption) (*meta_storagepb.GetResponse, error) {
+	m.started <- struct{}{}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestTSOMembershipRefreshCanceledWithDispatcher(t *testing.T) {
+	discoveryCtx, closeDiscovery := context.WithCancel(t.Context())
+	defer closeDiscovery()
+	base := NewDefaultServiceDiscovery(discoveryCtx, closeDiscovery, nil, nil).(*serviceDiscovery)
+	const pdURL = "http://localhost:2379"
+	conn, err := grpc.NewClient("passthrough:///pd", grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithUnaryInterceptor(func(_ context.Context, method string, _, reply any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
+			if method != "/pdpb.PD/GetClusterInfo" {
+				return errors.New("unexpected PD method")
+			}
+			reply.(*pdpb.GetClusterInfoResponse).ServiceModes = []pdpb.ServiceMode{pdpb.ServiceMode_PD_SVC_MODE}
+			return nil
+		}))
+	require.NoError(t, err)
+	t.Cleanup(base.Close)
+	base.clientConns.Store(pdURL, conn)
+	base.leader.Store(&serviceClient{url: pdURL, conn: conn})
+
+	storage := &blockingMetaStorage{started: make(chan struct{}, 1)}
+	discovery := NewTSOServiceDiscovery(discoveryCtx, storage, base, 0, nil, nil, opt.NewOption())
+	t.Cleanup(discovery.Close)
+	dispatcherCtx, closeDispatcher := context.WithCancel(discoveryCtx)
+	defer closeDispatcher()
+	finished := make(chan error, 1)
+	go func() {
+		finished <- CheckMemberChangedWithContext(dispatcherCtx, discovery)
+	}()
+
+	select {
+	case <-storage.started:
+	case <-time.After(time.Second):
+		t.Fatal("TSO discovery did not start the metadata lookup")
+	}
+	closeDispatcher()
+	select {
+	case err := <-finished:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("metadata lookup did not stop with the old dispatcher")
+	}
+	require.NoError(t, discoveryCtx.Err())
 }
