@@ -300,6 +300,28 @@ func TestColumnarSyncTermEndClearsWatermarkAndNextTermBaselines(t *testing.T) {
 	re.Equal(uint64(11), recordBytes(t, collector.Aggregate(), "ks_7"))
 }
 
+func TestColumnarSyncForgetStoreDropsWatermarkAndKeepsPending(t *testing.T) {
+	re := require.New(t)
+	collector := newColumnarSyncCollector(enabledNamer(7))
+	writer := registerCollector(collector)
+	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 1000)))
+	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 1100)))
+	HandleColumnarSyncReport(writer, 2, 10, columnarReport(columnarStat(7, 50)))
+	re.Equal(uint64(100), collector.pendingBytes(7))
+
+	forgetColumnarSyncStore(writer, 1)
+	_, ok := collector.watermarkBytes(1, 10, 7)
+	re.False(ok)
+	re.Equal(uint64(50), mustWatermark(t, collector, 2, 10, 7))
+	re.Equal(uint64(100), collector.pendingBytes(7))
+
+	// The same ID is a new store. This report only sets a baseline.
+	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 5000)))
+	re.Equal(uint64(100), recordBytes(t, collector.Aggregate(), "ks_7"))
+	re.Equal(uint64(5000), mustWatermark(t, collector, 1, 10, 7))
+	re.Equal(uint64(50), mustWatermark(t, collector, 2, 10, 7))
+}
+
 func TestColumnarSyncReusesCollectorAcrossCampaigns(t *testing.T) {
 	re := require.New(t)
 	writer := &metering.Writer{}

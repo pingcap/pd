@@ -243,6 +243,27 @@ func (c *columnarSyncCollector) deleteStoreLocked(storeID uint64) {
 	}
 }
 
+// forgetColumnarSyncStore drops one store's watermark when its record is
+// deleted. Pending deltas already calculated stay. A later heartbeat for the
+// same ID starts a new baseline.
+func forgetColumnarSyncStore(writer *metering.Writer, storeID uint64) {
+	if writer == nil {
+		return
+	}
+	collector, ok := writer.GetCollectors()[columnarSyncCollectorCategory].(*columnarSyncCollector)
+	if !ok || collector == nil {
+		return
+	}
+	collector.forgetStore(storeID)
+}
+
+func (c *columnarSyncCollector) forgetStore(storeID uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.deleteStoreLocked(storeID)
+	delete(c.tracked, storeID)
+}
+
 func (c *columnarSyncCollector) stopAccepting() {
 	c.mu.Lock()
 	defer c.mu.Unlock()

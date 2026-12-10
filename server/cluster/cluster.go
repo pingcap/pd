@@ -2511,6 +2511,9 @@ func (c *RaftCluster) deleteStore(store *core.StoreInfo) error {
 	schedulers.DeleteStoreMetrics(storeIDStr)
 	scatter.DeleteStoreMetrics(storeIDStr)
 	storeTriggerNetworkSlowEvict.DeleteLabelValues(storeIDStr)
+	// The store record is gone. Drop its columnar watermark and generation.
+	// Pending deltas already taken from earlier heartbeats stay.
+	forgetColumnarSyncStore(c.meteringWriter, store.GetID())
 	if fn := c.onStoreBuried.Load(); fn != nil {
 		(*fn)(storeIDStr)
 	}
