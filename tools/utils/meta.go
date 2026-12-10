@@ -51,7 +51,7 @@ func BootstrapCluster(ctx context.Context, cli pdpb.PDClient, header *pdpb.Reque
 
 	store := &metapb.Store{
 		Id:      1,
-		Address: fmt.Sprintf("mock://tikv-1:%d", 2),
+		Address: "mock://tikv-1:1",
 		Version: version,
 	}
 	region := &metapb.Region{
@@ -96,13 +96,16 @@ func PutStores(ctx context.Context, cli pdpb.PDClient, header *pdpb.RequestHeade
 				select {
 				case <-heartbeatTicker.C:
 					cctx, cancel := context.WithCancel(ctx)
-					defer cancel()
-					_, _ = cli.StoreHeartbeat(cctx, &pdpb.StoreHeartbeatRequest{
+					_, err := cli.StoreHeartbeat(cctx, &pdpb.StoreHeartbeatRequest{
 						Header: header,
 						Stats: &pdpb.StoreStats{
 							StoreId: storeID,
 						},
 					})
+					cancel()
+					if err != nil {
+						log.Error("failed to send store heartbeat", zap.Uint64("store-id", storeID), zap.Error(err))
+					}
 				case <-ctx.Done():
 					return
 				}

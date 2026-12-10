@@ -1,14 +1,17 @@
-round = 0
-
+# One steady workload: 100 stores, 2 million logical regions, 3 copies per region.
+# Start with the smaller quick-start example in README.md to check connectivity.
 store-count = 100
-hot-store-count = 10
 region-count = 2000000
-
 replica = 3
 
-leader-update-ratio = 0.06
-epoch-update-ratio = 0.04
-space-update-ratio = 0.15
-flow-update-ratio = 0.35
+# Measure for 5 minutes AFTER preload (at least 60 seconds); then finish accepted transitions and sends.
+duration = "5m"
 
-sample = false
+# 10% of ALL regions stay awake and report every 60s; 90% refresh every 300s.
+# Hot regions, wakes and unfinished operations can keep extra regions awake.
+report-ratio = 0.1
+
+# Defaults: 256MiB and 2,560,000 keys per region, 20TiB capacity per store,
+# random-seed = 1, execute-operators = true. PD scheduling commands are applied;
+# no synthetic changes or hot traffic are injected unless configured.
+# See README.md for event rates, hotspots, wake bursts and timed phases.
