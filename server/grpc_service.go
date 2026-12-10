@@ -260,13 +260,14 @@ func (s *GrpcServer) GetClusterInfo(context.Context, *pdpb.GetClusterInfoRequest
 
 	var tsoServiceAddrs []string
 	svcModes := make([]pdpb.ServiceMode, 0)
-	if s.IsServiceIndependent(constant.TSOServiceName) {
+	primary := s.getServicePrimary(constant.TSOServiceName)
+	if s.isTSOServiceIndependent(primary) {
 		svcModes = append(svcModes, pdpb.ServiceMode_API_SVC_MODE)
 		tsoServiceAddrs = s.getTSOServiceDiscovery().GetTSOServiceAddrs()
 		if len(tsoServiceAddrs) == 0 {
 			// Registration loss does not invalidate a live primary lease.
-			if primary, ok := s.servicePrimaryMap.Load(constant.TSOServiceName); ok {
-				tsoServiceAddrs = []string{primary.(string)}
+			if primary != nil {
+				tsoServiceAddrs = []string{primary.addr}
 			}
 		}
 	} else {

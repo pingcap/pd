@@ -245,8 +245,7 @@ type Server struct {
 
 	registry                         *registry.ServiceRegistry
 	isKeyspaceGroupEnabled           bool
-	servicePrimaryMap                sync.Map /* Store as map[string]string */
-	embeddedTSOPrimary               atomic.Bool
+	servicePrimaryMap                sync.Map /* Store as map[string]*servicePrimary */
 	tsoPrimaryWatcher                *etcdutil.LoopWatcher
 	schedulingPrimaryWatcher         *etcdutil.LoopWatcher
 	resourceManagerPrimaryWatcher    *etcdutil.LoopWatcher
@@ -1789,20 +1788,24 @@ func (s *Server) GetRaftCluster() *cluster.RaftCluster {
 func (s *Server) IsServiceIndependent(name string) bool {
 	if !s.IsClosed() {
 		if name == mcs.TSOServiceName {
-			if s.tsoAllocator != nil && s.tsoAllocator.GetMember().IsServing() {
-				return false
-			}
-			if _, ok := s.servicePrimaryMap.Load(name); ok {
-				return !s.embeddedTSOPrimary.Load()
-			}
-			dynamic := s.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled()
-			return (s.isKeyspaceGroupEnabled && !dynamic) || (dynamic && s.getTSOServiceDiscovery().HasTSOService())
+			return s.isTSOServiceIndependent(s.getServicePrimary(name))
 		}
 		if s.isKeyspaceGroupEnabled {
 			return s.cluster.IsServiceIndependent(name)
 		}
 	}
 	return false
+}
+
+func (s *Server) isTSOServiceIndependent(primary *servicePrimary) bool {
+	if s.tsoAllocator != nil && s.tsoAllocator.GetMember().IsServing() {
+		return false
+	}
+	if primary != nil {
+		return !primary.embedded
+	}
+	dynamic := s.IsTSOFallbackEnabled()
+	return (s.isKeyspaceGroupEnabled && !dynamic) || (dynamic && s.getTSOServiceDiscovery().HasTSOService())
 }
 
 // DirectlyGetRaftCluster returns raft cluster directly.
@@ -2504,14 +2507,27 @@ func (s *Server) UnmarkPitrRestoreMode(ctx context.Context) error {
 	return err
 }
 
+// servicePrimary is an immutable observation of one elected service provider.
+type servicePrimary struct {
+	addr     string
+	embedded bool
+}
+
+func (s *Server) getServicePrimary(serviceName string) *servicePrimary {
+	if v, ok := s.servicePrimaryMap.Load(serviceName); ok {
+		return v.(*servicePrimary)
+	}
+	return nil
+}
+
 // GetServicePrimaryAddr returns the primary address for a given service.
 // Note: This function will only return primary address without judging if it's alive.
 func (s *Server) GetServicePrimaryAddr(ctx context.Context, serviceName string) (string, bool) {
 	ticker := time.NewTicker(retryIntervalGetServicePrimary)
 	defer ticker.Stop()
 	for range maxRetryTimesGetServicePrimary {
-		if v, ok := s.servicePrimaryMap.Load(serviceName); ok {
-			return v.(string), true
+		if primary := s.getServicePrimary(serviceName); primary != nil {
+			return primary.addr, true
 		}
 		// The watcher may have missed the PUT of a new TSO primary (e.g. an etcd watch gap),
 		// so reload from etcd instead of waiting for a watch event that may never come.
@@ -2533,7 +2549,7 @@ func (s *Server) GetServicePrimaryAddr(ctx context.Context, serviceName string) 
 // SetServicePrimaryAddr sets the primary address directly.
 // Note: This function is only used for test.
 func (s *Server) SetServicePrimaryAddr(serviceName, addr string) {
-	s.servicePrimaryMap.Store(serviceName, addr)
+	s.servicePrimaryMap.Store(serviceName, &servicePrimary{addr: addr})
 }
 
 // DeleteServicePrimaryAddr deletes the primary address directly.
@@ -2579,25 +2595,21 @@ func (s *Server) initServicePrimaryWatcher(serviceName string, primaryKey string
 		listenUrls := primary.GetListenUrls()
 		if len(listenUrls) > 0 {
 			// listenUrls[0] is the primary service endpoint of the keyspace group
-			s.servicePrimaryMap.Store(serviceName, listenUrls[0])
-			if serviceName == mcs.TSOServiceName {
-				s.embeddedTSOPrimary.Store(strings.HasPrefix(primary.GetName(), embeddedTSONamePrefix))
-			}
+			s.servicePrimaryMap.Store(serviceName, &servicePrimary{
+				addr:     listenUrls[0],
+				embedded: serviceName == mcs.TSOServiceName && strings.HasPrefix(primary.GetName(), embeddedTSONamePrefix),
+			})
 			log.Info("update service primary", zap.String("service-name", serviceName), zap.String("primary", listenUrls[0]))
 		}
 		return nil
 	}
 	deleteFn := func(*mvccpb.KeyValue) error {
 		var oldPrimary string
-		v, ok := s.servicePrimaryMap.Load(serviceName)
-		if ok {
-			oldPrimary = v.(string)
+		if primary := s.getServicePrimary(serviceName); primary != nil {
+			oldPrimary = primary.addr
 		}
 		log.Info("delete service primary", zap.String("service-name", serviceName), zap.String("old-primary", oldPrimary))
 		s.servicePrimaryMap.Delete(serviceName)
-		if serviceName == mcs.TSOServiceName {
-			s.embeddedTSOPrimary.Store(false)
-		}
 		return nil
 	}
 	name := fmt.Sprintf("%s-primary-watcher", serviceName)

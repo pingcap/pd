@@ -857,14 +857,83 @@ func (suite *CommonTestSuite) TestBootstrapDefaultKeyspaceGroup() {
 // When the TSO server is stopped, the PD should resume providing the TSO service if `EnableTSODynamicSwitching` is enabled.
 // If `EnableTSODynamicSwitching` is disabled, the PD should not provide TSO service after the TSO server is stopped.
 func TestTSOServiceSwitch(t *testing.T) {
-	runTSOServiceSwitch(t, true)
+	runTSOServiceSwitch(t, true, true)
 }
 
 func TestMonolithicTSOServiceSwitch(t *testing.T) {
-	runTSOServiceSwitch(t, false)
+	for _, fallback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fallback=%t", fallback), func(t *testing.T) {
+			runTSOServiceSwitch(t, false, fallback)
+		})
+	}
 }
 
-func runTSOServiceSwitch(t *testing.T, apiMode bool) {
+func TestTSORegistrationWaitsForStartup(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	tc, err := tests.NewTestCluster(ctx, 1, func(cfg *config.Config, _ string) {
+		cfg.Microservice.EnableTSODynamicSwitching = true
+	})
+	re.NoError(err)
+	defer tc.Destroy()
+	re.NoError(tc.RunInitialServers())
+	pdServer := tc.GetServer(tc.WaitLeader())
+	embedded := pdServer.GetServer().GetTSOAllocator()
+	testutil.Eventually(re, func() bool { return embedded.GetMember().IsServing() })
+
+	cfg := tso.NewConfig()
+	cfg.BackendEndpoints = pdServer.GetAddr()
+	cfg.ListenAddr = tempurl.Alloc()
+	cfg.Name = cfg.ListenAddr
+	cfg, err = tso.GenerateConfig(cfg)
+	re.NoError(err)
+	service := tso.CreateServer(ctx, cfg)
+	reached, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	service.AddStartCallback(func() {
+		close(reached)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	})
+	var runErr error
+	go func() {
+		runErr = service.Run()
+		close(done)
+	}()
+	defer func() {
+		unblock()
+		<-done
+		service.Close()
+	}()
+	select {
+	case <-reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("TSO startup callback was not reached")
+	}
+	registration, err := pdServer.GetServer().GetClient().Get(ctx,
+		keypath.RegistryPath(mcs.TSOServiceName, service.GetAddr()))
+	re.NoError(err)
+	re.Empty(registration.Kvs, "an unfinished startup must not make PD yield")
+	before, err := embedded.GenerateTSO(ctx, 1)
+	re.NoError(err)
+	unblock()
+	<-done
+	re.NoError(runErr)
+	testutil.Eventually(re, func() bool {
+		allocator, err := service.GetTSOAllocator(0)
+		return err == nil && allocator.GetMember().IsServing()
+	})
+	allocator, err := service.GetTSOAllocator(0)
+	re.NoError(err)
+	after, err := allocator.GenerateTSO(ctx, 1)
+	re.NoError(err)
+	re.Positive(tsoutil.CompareTimestamp(&after, &before))
+}
+
+func runTSOServiceSwitch(t *testing.T, apiMode, fallback bool) {
 	re := require.New(t)
 	re.NoError(failpoint.Enable("github.com/tikv/pd/client/servicediscovery/fastUpdateServiceMode", `return(true)`))
 	ctx := t.Context()
@@ -877,7 +946,7 @@ func runTSOServiceSwitch(t *testing.T, apiMode bool) {
 	}
 	tc, err := newCluster(ctx, 1,
 		func(conf *config.Config, _ string) {
-			conf.Microservice.EnableTSODynamicSwitching = apiMode
+			conf.Microservice.EnableTSODynamicSwitching = fallback
 			conf.Keyspace.WaitRegionSplit = false
 		},
 	)
@@ -969,14 +1038,8 @@ func runTSOServiceSwitch(t *testing.T, apiMode bool) {
 	tsoCluster, err := tests.NewTestTSOCluster(ctx, 1, pdLeader.GetAddr())
 	re.NoError(err)
 	t.Cleanup(tsoCluster.Destroy)
-	if !apiMode {
-		// Enable live switching on an ordinary PD that started with the default
-		// disabled setting, while the independent service already exists.
-		re.True(embedded.GetMember().IsServing())
-		cfg := pdLeader.GetServer().GetMicroserviceConfig().Clone()
-		cfg.EnableTSODynamicSwitching = true
-		re.NoError(pdLeader.GetServer().SetMicroserviceConfig(*cfg))
-	}
+	// Ordinary PD starts with fallback disabled; that must not prevent an
+	// independent TSO service from taking over.
 	tsoPrimary := tsoCluster.WaitForDefaultPrimaryServing(re)
 	releaseSource()
 	re.NoError(failpoint.Disable(sourceHook))
@@ -1030,17 +1093,11 @@ func runTSOServiceSwitch(t *testing.T, apiMode bool) {
 
 	// Wait for the configuration change to take effect
 	time.Sleep(300 * time.Millisecond)
-	if apiMode {
-		// Fixed independent mode must not fall back to embedded TSO.
-		for range 10 {
-			err = checkTSOMonotonic(ctx, pdClient, &globalLastTS, 1)
-			re.Error(err, "TSO service should not be available")
-			time.Sleep(10 * time.Millisecond)
-		}
-	} else {
-		// Ordinary PD keeps serving without independent TSO when switching is disabled.
-		utils.WaitForTSOServiceAvailable(ctx, re, pdClient)
-		re.NoError(checkTSOMonotonic(ctx, pdClient, &globalLastTS, 10))
+	// Disabling fallback applies to ordinary PD as well as API mode.
+	for range 10 {
+		err = checkTSOMonotonic(ctx, pdClient, &globalLastTS, 1)
+		re.Error(err, "TSO service should not be available")
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	// Now enable TSO switching

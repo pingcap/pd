@@ -33,6 +33,11 @@ import (
 
 const embeddedTSONamePrefix = "pd/embedded-tso/"
 
+// IsTSOFallbackEnabled reports whether independent TSO may fall back to PD.
+func (s *Server) IsTSOFallbackEnabled() bool {
+	return s.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled()
+}
+
 // Embedded TSO participates in the independent service's election in every PD mode.
 // Discovery determines preference; only the shared primary lease grants the
 // right to initialize a window and issue timestamps.
@@ -48,9 +53,10 @@ func (s *Server) newEmbeddedTSOAllocator(storage endpoint.TSOStorage) *tso.Alloc
 			return false
 		}
 		dynamic := s.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled()
-		if !dynamic {
-			return !s.IsKeyspaceGroupEnabled()
+		if !dynamic && s.IsKeyspaceGroupEnabled() {
+			return false
 		}
+		// Independent TSO may take over even when fallback is disabled.
 		return !s.getTSOServiceDiscovery().HasTSOService()
 	})
 	return tso.NewAllocator(s.ctx, 0, p, storage, s)

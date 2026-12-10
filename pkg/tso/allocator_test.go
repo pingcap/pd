@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/tsopb"
 
 	"github.com/tikv/pd/pkg/election"
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/member"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
@@ -59,6 +60,55 @@ func TestIneligibleAllocatorWatchesPrimary(t *testing.T) {
 	testutil.Eventually(re, func() bool { return follower.GetPrimaryID() == primary.ID() })
 	re.Equal(primary.GetServingUrls(), follower.GetServingUrls())
 	re.False(follower.IsServing())
+}
+
+type embeddedTestConfig struct {
+	TestServiceConfig
+	fallback bool
+}
+
+func (c *embeddedTestConfig) IsTSOFallbackEnabled() bool { return c.fallback }
+
+func TestEmbeddedTSOFallbackPolicy(t *testing.T) {
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	t.Cleanup(clean)
+	for i, step := range []struct {
+		name     string
+		embedded bool
+		fallback bool
+		allowed  bool
+	}{
+		{"ordinary PD bootstrap", true, false, true},
+		{"independent takeover", false, false, true},
+		{"new PD without fallback", true, false, false},
+		{"new PD with fallback", true, true, true},
+		{"PD leader replacement", true, false, true},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			re := require.New(t)
+			p := member.NewParticipant(client, keypath.MsParam{ServiceName: constant.TSOServiceName})
+			p.InitInfo(&tsopb.Participant{Id: uint64(i + 1), Name: step.name}, "test TSO")
+			cfg := TestServiceConfig{TSOSaveInterval: time.Minute, TSOUpdatePhysicalInterval: time.Hour}
+			var allocatorConfig Config = &cfg
+			if step.embedded {
+				allocatorConfig = &embeddedTestConfig{TestServiceConfig: cfg, fallback: step.fallback}
+			}
+			a := NewAllocator(t.Context(), 0, p, &staleUpdateStorage{}, allocatorConfig)
+			t.Cleanup(a.Close)
+			re.Equal(step.allowed, a.canCampaign())
+			re.NoError(p.Campaign(t.Context(), 10))
+			t.Cleanup(p.Resign)
+			err := a.preparePrimary(t.Context())
+			if !step.allowed {
+				re.ErrorIs(err, errs.ErrCheckCampaign)
+				return
+			}
+			re.NoError(err)
+			p.Resign()
+			re.ErrorIs(a.preparePrimary(t.Context()), errs.ErrCheckCampaign,
+				"a withdrawn lease must not change the persisted provider")
+		})
+	}
 }
 
 type staleUpdateElection struct {

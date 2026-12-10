@@ -45,6 +45,12 @@ func ExpectedPrimaryPath(p *MsParam) string {
 	return fmt.Sprintf(msExpectedPrimaryPathFormat, ClusterID(), p.ServiceName)
 }
 
+// TSOPrimaryModePath retains independent TSO selection across primary leases.
+// It is absent before independent TSO is used and after an enabled fallback to PD.
+func TSOPrimaryModePath() string {
+	return ElectionPath(&MsParam{ServiceName: constant.TSOServiceName}) + "-mode"
+}
+
 // MemberLeaderPriorityPath returns the member leader priority path.
 func MemberLeaderPriorityPath(id uint64) string {
 	return fmt.Sprintf(memberLeaderPriorityPathFormat, ClusterID(), id)
