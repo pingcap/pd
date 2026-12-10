@@ -44,8 +44,8 @@ func TestColumnarSyncFirstReportIsBaselineAndLaterReportsAddDelta(t *testing.T) 
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 1000), columnarStat(9, 500)))
 	HandleColumnarSyncReport(writer, 2, 10, columnarReport(columnarStat(7, 20)))
 	re.Empty(collector.Aggregate())
-	re.Equal(uint64(1000), mustWatermark(t, collector, 1, 10, 7))
-	re.Equal(uint64(20), mustWatermark(t, collector, 2, 10, 7))
+	re.Equal(uint64(1000), mustWatermark(t, collector, 1, 7))
+	re.Equal(uint64(20), mustWatermark(t, collector, 2, 7))
 
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 1100), columnarStat(9, 500)))
 	HandleColumnarSyncReport(writer, 2, 10, columnarReport(columnarStat(7, 70)))
@@ -57,9 +57,9 @@ func TestColumnarSyncFirstReportIsBaselineAndLaterReportsAddDelta(t *testing.T) 
 	records := collector.Aggregate()
 	re.Equal(uint64(150), recordBytes(t, records, "ks_seven"))
 	re.Zero(recordBytesOrZero(records, "ks_nine"))
-	re.Equal(uint64(1100), mustWatermark(t, collector, 1, 10, 7))
-	re.Equal(uint64(500), mustWatermark(t, collector, 1, 10, 9))
-	re.Equal(uint64(70), mustWatermark(t, collector, 2, 10, 7))
+	re.Equal(uint64(1100), mustWatermark(t, collector, 1, 7))
+	re.Equal(uint64(500), mustWatermark(t, collector, 1, 9))
+	re.Equal(uint64(70), mustWatermark(t, collector, 2, 7))
 }
 
 func TestColumnarSyncNewKeyspaceAfterBaselineIsFullyCounted(t *testing.T) {
@@ -69,7 +69,7 @@ func TestColumnarSyncNewKeyspaceAfterBaselineIsFullyCounted(t *testing.T) {
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 1000)))
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 1000), columnarStat(9, 40)))
 	re.Equal(uint64(40), recordBytes(t, collector.Aggregate(), "ks_9"))
-	re.Equal(uint64(40), mustWatermark(t, collector, 1, 10, 9))
+	re.Equal(uint64(40), mustWatermark(t, collector, 1, 9))
 }
 
 func TestColumnarSyncRestartAddsTheNewCounterAndDropsTheOldWatermark(t *testing.T) {
@@ -83,12 +83,11 @@ func TestColumnarSyncRestartAddsTheNewCounterAndDropsTheOldWatermark(t *testing.
 	// A smaller start time is still a new generation.
 	HandleColumnarSyncReport(writer, 1, 4, columnarReport(columnarStat(7, 50)))
 	re.Equal(uint64(50), recordBytes(t, collector.Aggregate(), "ks_7"))
-	_, oldExists := collector.watermarkBytes(1, 10, 7)
-	re.False(oldExists)
-	re.Equal(uint64(50), mustWatermark(t, collector, 1, 4, 7))
+	re.Equal(uint64(50), mustWatermark(t, collector, 1, 7))
+	re.Equal(uint32(4), mustTracked(t, collector, 1))
 	// Another store is left alone.
 	HandleColumnarSyncReport(writer, 2, 10, columnarReport(columnarStat(7, 5)))
-	re.Equal(uint64(5), mustWatermark(t, collector, 2, 10, 7))
+	re.Equal(uint64(5), mustWatermark(t, collector, 2, 7))
 }
 
 func TestColumnarSyncEmptyTermTreatsRestartAsBaseline(t *testing.T) {
@@ -98,7 +97,7 @@ func TestColumnarSyncEmptyTermTreatsRestartAsBaseline(t *testing.T) {
 	// No previous generation in this term, so the whole total is only a watermark.
 	HandleColumnarSyncReport(writer, 1, 99, columnarReport(columnarStat(7, 800)))
 	re.Empty(collector.Aggregate())
-	re.Equal(uint64(800), mustWatermark(t, collector, 1, 99, 7))
+	re.Equal(uint64(800), mustWatermark(t, collector, 1, 7))
 }
 
 func TestColumnarSyncInvalidReportDoesNotChangeWatermark(t *testing.T) {
@@ -113,12 +112,12 @@ func TestColumnarSyncInvalidReportDoesNotChangeWatermark(t *testing.T) {
 	HandleColumnarSyncReport(writer, 1, 10, &pdpb.ColumnarSyncReport{Stats: []*pdpb.ColumnarSyncStat{nil}})
 
 	re.Equal(before+3, testutil.ToFloat64(columnarSyncRejectedTotal.WithLabelValues("invalid")))
-	_, ok := collector.watermarkBytes(1, 10, 7)
+	_, ok := collector.watermarkBytes(1, 7)
 	re.False(ok)
 	re.Empty(collector.Aggregate())
 	HandleColumnarSyncReport(nil, 1, 10, columnarReport(columnarStat(7, 10)))
 	HandleColumnarSyncReport(&metering.Writer{}, 1, 10, columnarReport(columnarStat(7, 10)))
-	_, ok = collector.watermarkBytes(1, 10, 7)
+	_, ok = collector.watermarkBytes(1, 7)
 	re.False(ok)
 }
 
@@ -137,7 +136,7 @@ func TestColumnarSyncDuplicateKeyspaceKeepsTheLargerValue(t *testing.T) {
 
 	re.Equal(before+2, testutil.ToFloat64(columnarSyncDuplicateKeyspaceTotal))
 	re.Equal(uint64(70), recordBytes(t, collector.Aggregate(), "ks_7"))
-	re.Equal(uint64(80), mustWatermark(t, collector, 1, 10, 7))
+	re.Equal(uint64(80), mustWatermark(t, collector, 1, 7))
 }
 
 func TestColumnarSyncDropsDisabledMissingAndKeyspaceZero(t *testing.T) {
@@ -187,7 +186,7 @@ func TestColumnarSyncDropsDisabledMissingAndKeyspaceZero(t *testing.T) {
 	namer.names[4] = "ks_back"
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(4, 10)))
 	re.Equal(uint64(2), recordBytes(t, collector.Aggregate(), "ks_back"))
-	re.Equal(uint64(10), mustWatermark(t, collector, 1, 10, 4))
+	re.Equal(uint64(10), mustWatermark(t, collector, 1, 4))
 }
 
 func TestColumnarSyncLargeDeltaIsRecorded(t *testing.T) {
@@ -197,7 +196,7 @@ func TestColumnarSyncLargeDeltaIsRecorded(t *testing.T) {
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 10)))
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 10+columnarSyncLargeDelta)))
 	re.Equal(columnarSyncLargeDelta, recordBytes(t, collector.Aggregate(), "ks_7"))
-	re.Equal(10+columnarSyncLargeDelta, mustWatermark(t, collector, 1, 10, 7))
+	re.Equal(10+columnarSyncLargeDelta, mustWatermark(t, collector, 1, 7))
 }
 
 func TestColumnarSyncNameFailurePutsBytesBack(t *testing.T) {
@@ -239,14 +238,14 @@ func TestColumnarSyncNameFailurePutsBytesBack(t *testing.T) {
 
 	re.Empty(<-done)
 	re.Equal(uint64(130), collector.pendingBytes(7))
-	re.Equal(uint64(1130), mustWatermark(t, collector, 1, 10, 7))
+	re.Equal(uint64(1130), mustWatermark(t, collector, 1, 7))
 
 	namer.onName = nil
 	namer.nameErrs = nil
 	namer.names[7] = "ks_seven"
 	re.Equal(uint64(130), recordBytes(t, collector.Aggregate(), "ks_seven"))
 	re.Zero(collector.pendingBytes(7))
-	re.Equal(uint64(1130), mustWatermark(t, collector, 1, 10, 7))
+	re.Equal(uint64(1130), mustWatermark(t, collector, 1, 7))
 }
 
 func TestColumnarSyncStorageErrorPutsBytesBack(t *testing.T) {
@@ -287,7 +286,7 @@ func TestColumnarSyncTermEndClearsWatermarkAndNextTermBaselines(t *testing.T) {
 
 	finishColumnarSyncTerm(writer)
 	re.Zero(collector.pendingBytes(7))
-	_, ok := collector.watermarkBytes(1, 10, 7)
+	_, ok := collector.watermarkBytes(1, 7)
 	re.False(ok)
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 999)))
 	re.Zero(collector.pendingBytes(7))
@@ -310,16 +309,16 @@ func TestColumnarSyncForgetStoreDropsWatermarkAndKeepsPending(t *testing.T) {
 	re.Equal(uint64(100), collector.pendingBytes(7))
 
 	forgetColumnarSyncStore(writer, 1)
-	_, ok := collector.watermarkBytes(1, 10, 7)
+	_, ok := collector.watermarkBytes(1, 7)
 	re.False(ok)
-	re.Equal(uint64(50), mustWatermark(t, collector, 2, 10, 7))
+	re.Equal(uint64(50), mustWatermark(t, collector, 2, 7))
 	re.Equal(uint64(100), collector.pendingBytes(7))
 
 	// The same ID is a new store. This report only sets a baseline.
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 5000)))
 	re.Equal(uint64(100), recordBytes(t, collector.Aggregate(), "ks_7"))
-	re.Equal(uint64(5000), mustWatermark(t, collector, 1, 10, 7))
-	re.Equal(uint64(50), mustWatermark(t, collector, 2, 10, 7))
+	re.Equal(uint64(5000), mustWatermark(t, collector, 1, 7))
+	re.Equal(uint64(50), mustWatermark(t, collector, 2, 7))
 }
 
 func TestColumnarSyncReusesCollectorAcrossCampaigns(t *testing.T) {
@@ -334,7 +333,7 @@ func TestColumnarSyncReusesCollectorAcrossCampaigns(t *testing.T) {
 	second := writer.GetCollectors()[columnarSyncCollectorCategory].(*columnarSyncCollector)
 	re.Same(first, second)
 	re.Zero(second.pendingBytes(7))
-	_, ok := second.watermarkBytes(1, 10, 7)
+	_, ok := second.watermarkBytes(1, 7)
 	re.False(ok)
 
 	// Replacing the category is the loss the registration path avoids.
@@ -424,11 +423,20 @@ func columnarStat(id uint32, bytes uint64) *pdpb.ColumnarSyncStat {
 	return &pdpb.ColumnarSyncStat{KeyspaceId: id, ColumnWriteBytes: bytes}
 }
 
-func mustWatermark(t *testing.T, collector *columnarSyncCollector, storeID uint64, startTime, keyspaceID uint32) uint64 {
+func mustWatermark(t *testing.T, collector *columnarSyncCollector, storeID uint64, keyspaceID uint32) uint64 {
 	t.Helper()
-	bytes, ok := collector.watermarkBytes(storeID, startTime, keyspaceID)
+	bytes, ok := collector.watermarkBytes(storeID, keyspaceID)
 	require.True(t, ok)
 	return bytes
+}
+
+func mustTracked(t *testing.T, collector *columnarSyncCollector, storeID uint64) uint32 {
+	t.Helper()
+	collector.mu.Lock()
+	defer collector.mu.Unlock()
+	start, ok := collector.tracked[storeID]
+	require.True(t, ok)
+	return start
 }
 
 func recordBytesOrZero(records []map[string]any, name string) uint64 {

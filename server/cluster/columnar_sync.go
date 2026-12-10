@@ -57,22 +57,32 @@ func keyspaceNamerFrom(manager *keyspace.Manager) keyspaceNamer {
 	return manager
 }
 
+// columnarSyncWatermarkKey is one store's cumulative total for one keyspace.
+// A store keeps a single generation, so the start time is not part of the key.
 type columnarSyncWatermarkKey struct {
 	storeID    uint64
-	startTime  uint32
 	keyspaceID uint32
 }
 
 // columnarSyncCollector turns per-store cumulative totals into per-minute deltas.
-// The watermark is what this term has already seen. Aggregate takes pending and
-// leaves the watermark. Leadership loss flushes pending and then clears both.
+// Aggregate takes pending and leaves the watermark. Leadership loss flushes
+// pending and then clears the term.
 type columnarSyncCollector struct {
-	mu         sync.Mutex
-	accepting  bool
-	keyspaces  keyspaceNamer
-	pending    map[uint32]uint64
-	watermark  map[columnarSyncWatermarkKey]uint64
-	tracked    map[uint64]uint32
+	// mu guards accepting, pending, watermark, and tracked.
+	mu sync.Mutex
+	// accepting is false after this term stops, until the next term begins.
+	// Heartbeats and put-back both observe it.
+	accepting bool
+	// keyspaces resolves names outside mu. Nil means there is no keyspace manager.
+	keyspaces keyspaceNamer
+	// pending holds deltas not yet written, summed by keyspace across stores.
+	pending map[uint32]uint64
+	// watermark is the cumulative total already seen for one store and keyspace.
+	watermark map[columnarSyncWatermarkKey]uint64
+	// tracked is the start time of the generation this term bills for a store.
+	// A missing store has not been seen. A different start time is a new process.
+	tracked map[uint64]uint32
+	// warnNoName logs the missing keyspace manager once.
 	warnNoName sync.Once
 }
 
@@ -192,7 +202,7 @@ func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, stats m
 	if !tracked {
 		// First time this term sees the store. Record the baseline only.
 		for id, bytes := range stats {
-			c.watermark[columnarSyncWatermarkKey{storeID, startTime, id}] = bytes
+			c.watermark[columnarSyncWatermarkKey{storeID, id}] = bytes
 		}
 		c.tracked[storeID] = startTime
 		return
@@ -207,7 +217,7 @@ func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, stats m
 		return
 	}
 	for id, bytes := range stats {
-		key := columnarSyncWatermarkKey{storeID, startTime, id}
+		key := columnarSyncWatermarkKey{storeID, id}
 		prev, ok := c.watermark[key]
 		if !ok {
 			c.addDeltaLocked(storeID, startTime, id, bytes)
@@ -231,8 +241,7 @@ func (c *columnarSyncCollector) addDeltaLocked(storeID uint64, startTime, keyspa
 	if delta > 0 {
 		c.pending[keyspaceID] += delta
 	}
-	key := columnarSyncWatermarkKey{storeID, startTime, keyspaceID}
-	c.watermark[key] += delta
+	c.watermark[columnarSyncWatermarkKey{storeID, keyspaceID}] += delta
 }
 
 func (c *columnarSyncCollector) deleteStoreLocked(storeID uint64) {
@@ -386,9 +395,9 @@ func (c *columnarSyncCollector) pendingBytes(id uint32) uint64 {
 	return c.pending[id]
 }
 
-func (c *columnarSyncCollector) watermarkBytes(storeID uint64, startTime, keyspaceID uint32) (uint64, bool) {
+func (c *columnarSyncCollector) watermarkBytes(storeID uint64, keyspaceID uint32) (uint64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	bytes, ok := c.watermark[columnarSyncWatermarkKey{storeID, startTime, keyspaceID}]
+	bytes, ok := c.watermark[columnarSyncWatermarkKey{storeID, keyspaceID}]
 	return bytes, ok
 }
