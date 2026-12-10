@@ -225,6 +225,9 @@ type mockCompatibilityPDServer struct {
 
 	queryRegionSupported atomic.Bool
 
+	queryRegionHook func(stream pdpb.PD_QueryRegionServer, req *pdpb.QueryRegionRequest) (*pdpb.QueryRegionResponse, error)
+	unaryErr        error
+
 	getRegionCount        atomic.Int32
 	getPrevRegionCount    atomic.Int32
 	getRegionByIDCount    atomic.Int32
@@ -336,16 +339,34 @@ func (s *mockCompatibilityPDServer) unaryRegionResponse(needBuckets bool) *pdpb.
 
 func (s *mockCompatibilityPDServer) GetRegion(_ context.Context, req *pdpb.GetRegionRequest) (*pdpb.GetRegionResponse, error) {
 	s.getRegionCount.Add(1)
+	s.mu.RLock()
+	err := s.unaryErr
+	s.mu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
 	return s.unaryRegionResponse(req.GetNeedBuckets()), nil
 }
 
 func (s *mockCompatibilityPDServer) GetPrevRegion(_ context.Context, req *pdpb.GetRegionRequest) (*pdpb.GetRegionResponse, error) {
 	s.getPrevRegionCount.Add(1)
+	s.mu.RLock()
+	err := s.unaryErr
+	s.mu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
 	return s.unaryRegionResponse(req.GetNeedBuckets()), nil
 }
 
 func (s *mockCompatibilityPDServer) GetRegionByID(_ context.Context, req *pdpb.GetRegionByIDRequest) (*pdpb.GetRegionResponse, error) {
 	s.getRegionByIDCount.Add(1)
+	s.mu.RLock()
+	err := s.unaryErr
+	s.mu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
 	return s.unaryRegionResponse(req.GetNeedBuckets()), nil
 }
 
@@ -365,6 +386,21 @@ func (s *mockCompatibilityPDServer) QueryRegion(stream pdpb.PD_QueryRegionServer
 			return err
 		}
 		s.queryRegionFrameCount.Add(1)
+		s.mu.RLock()
+		hook := s.queryRegionHook
+		s.mu.RUnlock()
+		if hook != nil {
+			resp, hookErr := hook(stream, req)
+			if hookErr != nil {
+				return hookErr
+			}
+			if resp != nil {
+				if err := stream.Send(resp); err != nil {
+					return err
+				}
+				continue
+			}
+		}
 		regionResp := &pdpb.RegionResponse{
 			Region: s.region,
 			Leader: s.peer,
@@ -763,5 +799,204 @@ func TestQueryRegionUpgradeAndRollbackRecovery(t *testing.T) {
 		}
 		re.Equal(unaryAfterRecovery, srv.getRegionCount.Load())
 		re.Greater(srv.queryRegionFrameCount.Load(), framesBefore)
+	})
+}
+
+type legacyRegionCmdFailMetrics struct {
+	getRegion     uint64
+	getPrevRegion uint64
+	getRegionByID uint64
+}
+
+func snapshotLegacyRegionCmdFailMetrics(re *require.Assertions) legacyRegionCmdFailMetrics {
+	count := func(obs prometheus.Observer) uint64 {
+		m := &dto.Metric{}
+		re.NoError(obs.(prometheus.Metric).Write(m))
+		return m.GetHistogram().GetSampleCount()
+	}
+	return legacyRegionCmdFailMetrics{
+		getRegion:     count(metrics.CmdFailedDurationGetRegion),
+		getPrevRegion: count(metrics.CmdFailedDurationGetPrevRegion),
+		getRegionByID: count(metrics.CmdFailedDurationGetRegionByID),
+	}
+}
+
+func TestQueryRegionRecordsLegacyCmdFailedMetrics(t *testing.T) {
+	type regionCall struct {
+		name  string
+		call  func(context.Context, Client) (*router.Region, error)
+		delta func(before, after legacyRegionCmdFailMetrics) legacyRegionCmdFailMetrics
+	}
+	calls := []regionCall{
+		{
+			name: "GetRegion",
+			call: func(ctx context.Context, c Client) (*router.Region, error) {
+				return c.GetRegion(ctx, []byte("b"))
+			},
+			delta: func(before, _ legacyRegionCmdFailMetrics) legacyRegionCmdFailMetrics {
+				before.getRegion++
+				return before
+			},
+		},
+		{
+			name: "GetPrevRegion",
+			call: func(ctx context.Context, c Client) (*router.Region, error) {
+				return c.GetPrevRegion(ctx, []byte("m"))
+			},
+			delta: func(before, _ legacyRegionCmdFailMetrics) legacyRegionCmdFailMetrics {
+				before.getPrevRegion++
+				return before
+			},
+		},
+		{
+			name: "GetRegionByID",
+			call: func(ctx context.Context, c Client) (*router.Region, error) {
+				return c.GetRegionByID(ctx, 2)
+			},
+			delta: func(before, _ legacyRegionCmdFailMetrics) legacyRegionCmdFailMetrics {
+				before.getRegionByID++
+				return before
+			},
+		},
+	}
+
+	t.Run("stream transport error", func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+		servers, _ := startMockCompatibilityPDCluster(t, true)
+		srv := servers[0]
+		srv.mu.Lock()
+		srv.queryRegionHook = func(pdpb.PD_QueryRegionServer, *pdpb.QueryRegionRequest) (*pdpb.QueryRegionResponse, error) {
+			return nil, status.Error(codes.Unavailable, "stream unavailable")
+		}
+		srv.mu.Unlock()
+
+		cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv.url}, SecurityOption{})
+		re.NoError(err)
+		t.Cleanup(cli.Close)
+
+		for _, tc := range calls {
+			before := snapshotLegacyRegionCmdFailMetrics(re)
+			_, callErr := tc.call(ctx, cli)
+			re.Error(callErr, tc.name)
+			after := snapshotLegacyRegionCmdFailMetrics(re)
+			re.Equal(tc.delta(before, after), after, tc.name)
+		}
+		re.Zero(srv.getRegionCount.Load())
+		re.Zero(srv.getPrevRegionCount.Load())
+		re.Zero(srv.getRegionByIDCount.Load())
+	})
+
+	t.Run("stream response header error", func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+		servers, _ := startMockCompatibilityPDCluster(t, true)
+		srv := servers[0]
+		srv.mu.Lock()
+		srv.queryRegionHook = func(pdpb.PD_QueryRegionServer, *pdpb.QueryRegionRequest) (*pdpb.QueryRegionResponse, error) {
+			return &pdpb.QueryRegionResponse{
+				Header: &pdpb.ResponseHeader{
+					ClusterId: srv.clusterID,
+					Error: &pdpb.Error{
+						Type:    pdpb.ErrorType_NOT_BOOTSTRAPPED,
+						Message: "cluster is not bootstrapped",
+					},
+				},
+			}, nil
+		}
+		srv.mu.Unlock()
+
+		cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv.url}, SecurityOption{})
+		re.NoError(err)
+		t.Cleanup(cli.Close)
+
+		for _, tc := range calls {
+			before := snapshotLegacyRegionCmdFailMetrics(re)
+			_, callErr := tc.call(ctx, cli)
+			re.Error(callErr, tc.name)
+			after := snapshotLegacyRegionCmdFailMetrics(re)
+			re.Equal(tc.delta(before, after), after, tc.name)
+		}
+	})
+
+	t.Run("caller context deadline exceeded", func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+		servers, _ := startMockCompatibilityPDCluster(t, true)
+		srv := servers[0]
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		srv.mu.Lock()
+		srv.queryRegionHook = func(stream pdpb.PD_QueryRegionServer, _ *pdpb.QueryRegionRequest) (*pdpb.QueryRegionResponse, error) {
+			select {
+			case <-release:
+			case <-stream.Context().Done():
+				return nil, stream.Context().Err()
+			}
+			return nil, nil
+		}
+		srv.mu.Unlock()
+
+		cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv.url}, SecurityOption{})
+		re.NoError(err)
+		t.Cleanup(cli.Close)
+
+		for _, tc := range calls {
+			before := snapshotLegacyRegionCmdFailMetrics(re)
+			reqCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+			_, callErr := tc.call(reqCtx, cli)
+			cancel()
+			re.ErrorIs(callErr, context.DeadlineExceeded, tc.name)
+			after := snapshotLegacyRegionCmdFailMetrics(re)
+			re.Equal(tc.delta(before, after), after, tc.name)
+		}
+	})
+
+	t.Run("success and unimplemented fallback", func(t *testing.T) {
+		re := require.New(t)
+		ctx := t.Context()
+		servers, _ := startMockCompatibilityPDCluster(t, true)
+		srv := servers[0]
+
+		cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv.url}, SecurityOption{})
+		re.NoError(err)
+		t.Cleanup(cli.Close)
+
+		// Successful QueryRegion calls must not increment failure metrics.
+		for _, tc := range calls {
+			before := snapshotLegacyRegionCmdFailMetrics(re)
+			r, callErr := tc.call(ctx, cli)
+			re.NoError(callErr, tc.name)
+			re.Equal(uint64(2), r.Meta.GetId(), tc.name)
+			re.Equal(before, snapshotLegacyRegionCmdFailMetrics(re), tc.name)
+		}
+
+		// Unimplemented fallback to unary: success records 0 failures, unary failure records exactly 1.
+		srv.queryRegionSupported.Store(false)
+		srv.mu.Lock()
+		srv.queryRegionHook = func(pdpb.PD_QueryRegionServer, *pdpb.QueryRegionRequest) (*pdpb.QueryRegionResponse, error) {
+			return nil, status.Error(codes.Unimplemented, "unknown method QueryRegion for service pdpb.PD")
+		}
+		srv.mu.Unlock()
+
+		for _, tc := range calls {
+			before := snapshotLegacyRegionCmdFailMetrics(re)
+			r, callErr := tc.call(ctx, cli)
+			re.NoError(callErr, tc.name)
+			re.Equal(uint64(2), r.Meta.GetId(), tc.name)
+			re.Equal(before, snapshotLegacyRegionCmdFailMetrics(re), tc.name)
+		}
+
+		srv.mu.Lock()
+		srv.unaryErr = status.Error(codes.Internal, "unary failure")
+		srv.mu.Unlock()
+
+		for _, tc := range calls {
+			before := snapshotLegacyRegionCmdFailMetrics(re)
+			_, callErr := tc.call(ctx, cli)
+			re.Error(callErr, tc.name)
+			after := snapshotLegacyRegionCmdFailMetrics(re)
+			re.Equal(tc.delta(before, after), after, tc.name)
+		}
 	})
 }

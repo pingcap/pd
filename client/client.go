@@ -763,6 +763,9 @@ func (c *client) GetRegion(ctx context.Context, key []byte, opts ...opt.GetRegio
 	if routerClient := c.getRouterClient(); routerClient != nil {
 		region, err := routerClient.GetRegionWithOp(ctx, key, option)
 		if !errs.IsUnimplemented(err) {
+			if err != nil {
+				metrics.CmdFailedDurationGetRegion.Observe(time.Since(start).Seconds())
+			}
 			return region, err
 		}
 	}
@@ -816,6 +819,9 @@ func (c *client) GetPrevRegion(ctx context.Context, key []byte, opts ...opt.GetR
 	if routerClient := c.getRouterClient(); routerClient != nil {
 		region, err := routerClient.GetPrevRegionWithOp(ctx, key, option)
 		if !errs.IsUnimplemented(err) {
+			if err != nil {
+				metrics.CmdFailedDurationGetPrevRegion.Observe(time.Since(start).Seconds())
+			}
 			return region, err
 		}
 	}
@@ -868,6 +874,9 @@ func (c *client) GetRegionByID(ctx context.Context, regionID uint64, opts ...opt
 	if routerClient := c.getRouterClient(); routerClient != nil {
 		region, err := routerClient.GetRegionByIDWithOp(ctx, regionID, option)
 		if !errs.IsUnimplemented(err) {
+			if err != nil {
+				metrics.CmdFailedDurationGetRegionByID.Observe(time.Since(start).Seconds())
+			}
 			return region, err
 		}
 	}
