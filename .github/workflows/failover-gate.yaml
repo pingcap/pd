@@ -24,11 +24,26 @@ jobs:
         with:
           path: candidate
           ref: ${{ github.sha }}
+          fetch-depth: 2
           persist-credentials: false
+      - name: Select the measured baseline
+        id: baseline
+        env:
+          GATE_EVENT: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MANUAL_BASELINE_REF: ${{ inputs.baseline_ref }}
+        run: |
+          if [[ "$GATE_EVENT" == pull_request ]]; then
+            test "$(git -C candidate rev-parse HEAD^2)" = "$PR_HEAD_SHA"
+            baseline_ref=$(git -C candidate rev-parse HEAD^1)
+          else
+            baseline_ref="$MANUAL_BASELINE_REF"
+          fi
+          printf 'ref=%s\n' "$baseline_ref" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           path: baseline
-          ref: ${{ github.event.pull_request.base.sha || inputs.baseline_ref }}
+          ref: ${{ steps.baseline.outputs.ref }}
           persist-credentials: false
       - uses: actions/setup-go@v6
         with:

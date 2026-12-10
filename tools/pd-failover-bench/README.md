@@ -93,7 +93,9 @@ Another CI system can run the same `make bench-failover` target and archive
 ## PR performance gate
 
 The separate `PD Failover Performance Gate` workflow compares the PR merge
-commit with its pinned base commit in one `ubuntu-24.04` job. Manual dispatch
+commit with its actual first parent in one `ubuntu-24.04` job. It verifies that
+the second parent is the expected PR head, so a moving base branch cannot mix
+unrelated changes into the comparison. Manual dispatch
 compares the selected workflow revision with `baseline_ref` (default `master`).
 It builds the same measurement source against each revision's own PD client and
 server, so client recovery changes are included in the comparison.
