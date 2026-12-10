@@ -24,6 +24,9 @@ import sys
 import tempfile
 
 
+ENABLED = {"1", "t", "T", "true", "True", "TRUE"}
+
+
 def failpoint_dirs(root):
     if not os.path.exists(os.path.join(root, ".git")):
         return []
@@ -64,19 +67,24 @@ def test_flags(args):
     for defaults_only, arguments in ((True, [a or b or c for a, b, c in tokens]), (False, args)):
         arguments = iter(arguments)
         binary_args = False
+        verbose_output = False
         for arg in arguments:
             if arg == "--":
                 break
-            if arg in ("-args", "--args"):
+            if not binary_args and arg in ("-args", "--args"):
                 if defaults_only:
                     break
                 binary_args = True
+                # The test binary cannot enable verbose output in the go command.
+                verbose_output = flags.get("v") in ENABLED | {"test2json"} or flags.get("json") in ENABLED
                 continue
             if arg.startswith("-"):
                 name, equals, value = arg.lstrip("-").partition("=")
                 name = name[5:] if name.startswith("test.") else name
                 if binary_args and (not arg.startswith(("-test.", "--test."))
                                     or name not in ("v", "run", "list", "bench", "fuzz")):
+                    continue
+                if binary_args and name == "v" and not verbose_output:
                     continue
                 if not equals:
                     value = next(arguments, "") if name in value_flags and not defaults_only else "true"
@@ -109,15 +117,14 @@ def run_depth(pattern):
 
 
 def matched_tests(output, flags):
-    enabled = {"1", "t", "T", "true", "True", "TRUE"}
-    if "run" not in flags or flags.get("c") in enabled or any(flags.get(f) for f in ("list", "bench", "fuzz")):
+    if "run" not in flags or flags.get("c") in ENABLED or any(flags.get(f) for f in ("list", "bench", "fuzz")):
         return True
     # Parent tests run to discover subtests. Count events that reach at least
     # the shallowest branch of the pattern.
     depth = run_depth(flags["run"])
-    if flags.get("json") in enabled:
+    if flags.get("json") in ENABLED:
         event = re.compile(rb'^\{.*"Action"\s*:\s*"run".*"Test"\s*:\s*"((?:\\.|[^"\\])+)"')
-    elif flags.get("v") in enabled | {"test2json"}:
+    elif flags.get("v") in ENABLED | {"test2json"}:
         event = re.compile(rb'^\x16?=== RUN\s+(\S+)')
     else:
         warning = b"testing: warning: no tests to run"

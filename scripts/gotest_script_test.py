@@ -84,6 +84,7 @@ class GotestScriptTest(unittest.TestCase):
             ("some packages match", ".", ["./empty", "./sample", "-run", match], 0),
             ("verbose subtest", ".", ["./sample", "-v", "-run", nested + "^Leaf$"], 0),
             ("binary verbosity override", ".", ["./sample", "-v", "-run", "TestSample", "-args", "-test.v=false"], 0),
+            ("binary verbosity without go test -v", ".", ["./sample", "-run", "TestSample", "-args", "-test.v=true"], 0),
             ("verbose missing subtest", ".", ["./sample", "-v", "-run", nested + miss], 1),
             ("verbose grouped subtest", ".", ["./sample", "-v", "-run", grouped], 0),
             ("verbose grouped missing subtest", ".", ["./sample", "-v", "-run", grouped + "/" + miss], 1),

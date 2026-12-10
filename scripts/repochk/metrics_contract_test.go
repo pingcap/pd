@@ -34,6 +34,13 @@ func TestPrometheusMetricsContractSnippets(t *testing.T) {
 		{"unregistered assignment", `var count p.Gauge`, `func f() { count = p.NewGauge(p.GaugeOpts{Namespace: "pd", Name: "count"}) }`, "count must be passed to MustRegister or Register"},
 		{"default registerer", metric, `func init() { p.DefaultRegisterer.MustRegister(count) }`, ""},
 		{"wrapped registerer", metric, `func f() error { reg := p.WrapRegistererWith(nil, p.DefaultRegisterer); return reg.Register(count) }`, ""},
+		{"checked register error", metric, `func init() { if err := p.Register(count); err != nil { panic(err) } }`, ""},
+		{"assigned registerer wrapper", metric, `func init() { var reg = p.DefaultRegisterer; reg = p.WrapRegistererWithPrefix("test_", reg); reg.MustRegister(count) }`, ""},
+		{"non_default_registerer", metric, `func initReg(reg p.Registerer) { reg.MustRegister(count) }`, "count must be passed to MustRegister or Register"},
+		{"discarded_register_error", metric, `func init() { p.DefaultRegisterer.Register(count) }`, "Register error discarded"},
+		{"blank register error", metric, `func init() { _ = p.Register(count) }`, "Register error discarded"},
+		{"unrelated_register", metric, `type other struct{}; func (other) Register(any) {}; func init() { var o other; o.Register(count) }`, "count must be passed to MustRegister or Register"},
+		{"replaced registerer", metric, `func init() { reg := p.DefaultRegisterer; reg = p.NewRegistry(); reg.MustRegister(count) }`, "count must be passed to MustRegister or Register"},
 	}
 	const imports = "package sample\nimport p \"" + prometheusImportPath + "\"\n"
 	for _, tt := range tests {

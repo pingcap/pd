@@ -108,9 +108,16 @@ func prometheusViolations(fset *token.FileSet, files []*ast.File) []string {
 	constructed, registered := make(map[token.Pos]string), make(map[token.Pos]bool)
 	var options []*ast.CompositeLit
 	var labelLists []ast.Expr
+	var violations []string
+	report := func(pos token.Pos, problem string) {
+		violations = append(violations, fmt.Sprintf("%s: %s", fset.Position(pos), problem))
+	}
 
 	for _, file := range files {
 		alias := prometheusAlias(file)
+		defaultRegisterers := make(map[token.Pos]bool)
+		discarded := make(map[ast.Expr]bool)
+		var assignedDefaults []bool
 		selector := func(expr ast.Expr) string {
 			if sel, ok := ast.Unparen(expr).(*ast.SelectorExpr); ok && alias != "" {
 				if id, ok := sel.X.(*ast.Ident); ok && id.Name == alias && id.Obj == nil {
@@ -118,6 +125,21 @@ func prometheusViolations(fset *token.FileSet, files []*ast.File) []string {
 				}
 			}
 			return ""
+		}
+		var isDefaultRegisterer func(ast.Expr) bool
+		isDefaultRegisterer = func(expr ast.Expr) bool {
+			switch expr := ast.Unparen(expr).(type) {
+			case *ast.Ident:
+				return defaultRegisterers[binding(expr)]
+			case *ast.SelectorExpr:
+				return selector(expr) == "DefaultRegisterer"
+			case *ast.CallExpr:
+				switch selector(expr.Fun) {
+				case "WrapRegistererWith", "WrapRegistererWithPrefix":
+					return len(expr.Args) == 2 && isDefaultRegisterer(expr.Args[1])
+				}
+			}
+			return false
 		}
 		track := func(target ast.Expr, value ast.Expr) {
 			id, ok := ast.Unparen(target).(*ast.Ident)
@@ -144,35 +166,70 @@ func prometheusViolations(fset *token.FileSet, files []*ast.File) []string {
 						if i >= len(spec.Names) {
 							break
 						}
-						values[spec.Names[i].Pos()] = value
-						track(spec.Names[i], value)
+						id := spec.Names[i]
+						values[id.Pos()] = value
+						track(id, value)
+						if id.Name == "_" {
+							discarded[ast.Unparen(value)] = true
+						}
+						if alias != "" && node.Tok == token.VAR && id.Obj != nil && globals[id.Name] != id.Pos() {
+							defaultRegisterers[id.Pos()] = isDefaultRegisterer(value)
+						}
 					}
 				}
 			case *ast.AssignStmt:
-				if len(node.Lhs) != len(node.Rhs) {
-					break
-				}
-				for i, value := range node.Rhs {
-					switch node.Tok {
-					case token.DEFINE:
-						values[node.Lhs[i].Pos()] = value
-					case token.ASSIGN:
-						track(node.Lhs[i], value)
+				// Resolve the right-hand side before updating any registerer bindings.
+				assignedDefaults = assignedDefaults[:0]
+				if len(node.Lhs) == len(node.Rhs) {
+					for i, value := range node.Rhs {
+						target := node.Lhs[i]
+						if id, ok := ast.Unparen(target).(*ast.Ident); ok && id.Name == "_" {
+							discarded[ast.Unparen(value)] = true
+						}
+						switch node.Tok {
+						case token.DEFINE:
+							values[target.Pos()] = value
+						case token.ASSIGN:
+							track(target, value)
+						}
+						if alias != "" {
+							assignedDefaults = append(assignedDefaults, isDefaultRegisterer(value))
+						}
 					}
 				}
+				if alias != "" {
+					for i, target := range node.Lhs {
+						if id, ok := ast.Unparen(target).(*ast.Ident); ok {
+							if pos := binding(id); pos.IsValid() && pos != globals[id.Name] {
+								defaultRegisterers[pos] = i < len(assignedDefaults) && assignedDefaults[i]
+							}
+						}
+					}
+				}
+			case *ast.ExprStmt:
+				discarded[ast.Unparen(node.X)] = true
+			case *ast.GoStmt:
+				discarded[node.Call] = true
+			case *ast.DeferStmt:
+				discarded[node.Call] = true
 			case *ast.CallExpr:
 				sel, ok := ast.Unparen(node.Fun).(*ast.SelectorExpr)
 				if !ok {
 					break
 				}
-				if sel.Sel.Name == "MustRegister" || sel.Sel.Name == "Register" {
+				name := selector(sel)
+				if (sel.Sel.Name == "MustRegister" || sel.Sel.Name == "Register") &&
+					(name != "" || isDefaultRegisterer(sel.X)) {
 					for _, arg := range node.Args {
 						if id, ok := ast.Unparen(arg).(*ast.Ident); ok {
 							registered[binding(id)] = true
 						}
 					}
+					if sel.Sel.Name == "Register" && discarded[node] {
+						report(node.Pos(), "Register error discarded. Use MustRegister or handle the error")
+					}
 				}
-				if name := selector(sel); metricConstructor.MatchString(name) && strings.HasSuffix(name, "Vec") && len(node.Args) > 1 {
+				if metricConstructor.MatchString(name) && strings.HasSuffix(name, "Vec") && len(node.Args) > 1 {
 					labelLists = append(labelLists, node.Args[1])
 				}
 			case *ast.CompositeLit:
@@ -190,10 +247,6 @@ func prometheusViolations(fset *token.FileSet, files []*ast.File) []string {
 			}
 		}
 		return ast.Unparen(expr)
-	}
-	var violations []string
-	report := func(pos token.Pos, problem string) {
-		violations = append(violations, fmt.Sprintf("%s: %s", fset.Position(pos), problem))
 	}
 	checkLabels := func(expr ast.Expr) {
 		if labels, ok := resolve(expr).(*ast.CompositeLit); ok {
