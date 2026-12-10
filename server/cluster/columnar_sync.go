@@ -80,7 +80,7 @@ type columnarSyncCollector struct {
 	// watermark is the cumulative total already seen for one store and keyspace.
 	watermark map[columnarSyncWatermarkKey]uint64
 	// tracked is the start time of the generation this PD leader term bills for a store.
-	// A missing store has not been seen. A different start time is a new process.
+	// A missing store has not been seen. Only a larger start time is a new process.
 	tracked map[uint64]uint32
 	// term identifies this PD leader term's collected state. Aggregate copies it
 	// with pending. putBack restores bytes only when the term is unchanged.
@@ -223,8 +223,19 @@ func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, stats m
 		c.tracked[storeID] = startTime
 		return
 	}
-	if prevStart != startTime {
-		// The tikv instance restarted. Drop the old generation and bill each new total.
+	if startTime < prevStart {
+		// A delayed report from an older process. Ignore it so its totals are
+		// not billed again. A TiKV wall-clock step backward is temporarily
+		// accepted as the same case: those reports are dropped until start_time
+		// exceeds the newest value seen this PD leader term.
+		log.Warn("ignore columnar sync report from an older store generation",
+			zap.Uint64("store-id", storeID),
+			zap.Uint32("start-time", startTime),
+			zap.Uint32("tracked-start-time", prevStart))
+		return
+	}
+	if startTime > prevStart {
+		// The TiKV process restarted. Drop the old generation and bill each new total.
 		c.deleteStoreLocked(storeID)
 		for keyspaceID, bytes := range stats {
 			c.addDeltaLocked(storeID, startTime, keyspaceID, bytes)

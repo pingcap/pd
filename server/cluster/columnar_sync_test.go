@@ -81,14 +81,29 @@ func TestColumnarSyncRestartAddsTheNewCounterAndDropsTheOldWatermark(t *testing.
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 1100)))
 	re.Equal(uint64(100), recordBytes(t, collector.Aggregate(), "ks_7"))
 
-	// A smaller start time is still a new generation.
-	HandleColumnarSyncReport(writer, 1, 4, columnarReport(columnarStat(7, 50)))
+	HandleColumnarSyncReport(writer, 1, 20, columnarReport(columnarStat(7, 50)))
 	re.Equal(uint64(50), recordBytes(t, collector.Aggregate(), "ks_7"))
 	re.Equal(uint64(50), mustWatermark(t, collector, 1, 7))
-	re.Equal(uint32(4), mustTracked(t, collector, 1))
+	re.Equal(uint32(20), mustTracked(t, collector, 1))
 	// Another store is left alone.
 	HandleColumnarSyncReport(writer, 2, 10, columnarReport(columnarStat(7, 5)))
 	re.Equal(uint64(5), mustWatermark(t, collector, 2, 7))
+}
+
+func TestColumnarSyncOlderStartTimeDoesNotRebill(t *testing.T) {
+	re := require.New(t)
+	collector := newColumnarSyncCollector(enabledNamer(7))
+	writer := registerCollector(collector)
+
+	HandleColumnarSyncReport(writer, 1, 100, columnarReport(columnarStat(7, 1000)))
+	HandleColumnarSyncReport(writer, 1, 200, columnarReport(columnarStat(7, 10)))
+	// The first generation arrives again after the restart.
+	HandleColumnarSyncReport(writer, 1, 100, columnarReport(columnarStat(7, 1000)))
+	HandleColumnarSyncReport(writer, 1, 200, columnarReport(columnarStat(7, 20)))
+
+	re.Equal(uint64(20), recordBytes(t, collector.Aggregate(), "ks_7"))
+	re.Equal(uint64(20), mustWatermark(t, collector, 1, 7))
+	re.Equal(uint32(200), mustTracked(t, collector, 1))
 }
 
 func TestColumnarSyncEmptyTermTreatsRestartAsBaseline(t *testing.T) {
