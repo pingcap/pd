@@ -17,6 +17,7 @@ package placement
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -40,7 +41,7 @@ import (
 	"github.com/tikv/pd/pkg/utils/testutil"
 )
 
-func newTestManager(t *testing.T, enableWitness bool) (endpoint.RuleStorage, *RuleManager) {
+func newTestManager(t testing.TB, enableWitness bool) (endpoint.RuleStorage, *RuleManager) {
 	re := require.New(t)
 	store := endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil)
 	var err error
@@ -560,6 +561,15 @@ func TestGetLeaderRuleConstraints(t *testing.T) {
 		GroupID: DefaultGroupID, ID: "follower", Role: Follower, Count: 1,
 		LabelConstraints: []LabelConstraint{{Key: "zone", Op: In, Values: []string{"z3"}}},
 	}))
+	// With witness support disabled, fitting treats a witness rule as an ordinary voter rule,
+	// so its stores can hold leaders. Once enabled, its peers are witnesses and never lead.
+	witness := []LabelConstraint{{Key: "zone", Op: In, Values: []string{"z5"}}}
+	re.NoError(manager.SetRule(&Rule{
+		GroupID: DefaultGroupID, ID: "witness", Role: Voter, Count: 1, IsWitness: true,
+		LabelConstraints: witness,
+	}))
+	re.ElementsMatch([][]LabelConstraint{voters, witness}, manager.GetLeaderRuleConstraints())
+	manager.conf.SetEnableWitness(true)
 	re.Equal([][]LabelConstraint{voters}, manager.GetLeaderRuleConstraints())
 
 	// A ranged pool splits the key space, so the default rule applies to several ranges; it is
@@ -570,6 +580,28 @@ func TestGetLeaderRuleConstraints(t *testing.T) {
 		LabelConstraints: pool,
 	}))
 	re.ElementsMatch([][]LabelConstraint{voters, pool}, manager.GetLeaderRuleConstraints())
+}
+
+// BenchmarkGetLeaderRuleConstraints walks many distinct per-range Voter rules, as on clusters
+// with per-table placement rules; deduplicating them must stay linear in the rule count.
+func BenchmarkGetLeaderRuleConstraints(b *testing.B) {
+	re := require.New(b)
+	_, manager := newTestManager(b, false)
+	re.NoError(manager.SetRuleGroup(&RuleGroup{ID: "tables", Index: 100, Override: true}))
+	const count = 20000
+	rules := make([]*Rule, 0, count)
+	for i := range count {
+		rules = append(rules, &Rule{
+			GroupID: "tables", ID: fmt.Sprintf("table-%05d", i), Role: Voter, Count: 3,
+			StartKeyHex: fmt.Sprintf("%08x", i*2+1), EndKeyHex: fmt.Sprintf("%08x", i*2+2),
+			LabelConstraints: []LabelConstraint{{Key: "zone", Op: In, Values: []string{fmt.Sprintf("z%d", i)}}},
+		})
+	}
+	re.NoError(manager.SetRules(rules))
+	re.Len(manager.GetLeaderRuleConstraints(), count+1)
+	for b.Loop() {
+		manager.GetLeaderRuleConstraints()
+	}
 }
 
 func TestGroupConfig(t *testing.T) {
