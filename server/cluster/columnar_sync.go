@@ -82,6 +82,9 @@ type columnarSyncCollector struct {
 	// tracked is the start time of the generation this PD leader term bills for a store.
 	// A missing store has not been seen. A different start time is a new process.
 	tracked map[uint64]uint32
+	// term identifies this PD leader term's collected state. Aggregate copies it
+	// with pending. putBack restores bytes only when the term is unchanged.
+	term uint64
 	// warnNoName logs the missing keyspace manager once.
 	warnNoName sync.Once
 }
@@ -93,10 +96,12 @@ func newColumnarSyncCollector(keyspaces keyspaceNamer) *columnarSyncCollector {
 	return collector
 }
 
-// resetCollectedStat replaces pending, watermark, and tracked with empty maps.
+// resetCollectedStat replaces pending, watermark, and tracked with empty maps
+// and advances term, so an in-flight Aggregate cannot put those bytes back.
 // The caller must already hold mu. newColumnarSyncCollector is the exception:
 // it calls this before the collector is shared.
 func (c *columnarSyncCollector) resetCollectedStat() {
+	c.term++
 	c.pending = make(map[uint32]uint64)
 	c.watermark = make(map[columnarSyncWatermarkKey]uint64)
 	c.tracked = make(map[uint64]uint32)
@@ -144,7 +149,9 @@ func finishColumnarSyncTerm(writer *metering.Writer) {
 	// The metering writer flushes once a minute. This PD leader term can end
 	// between flushes, and clearTerm drops pending. The next PD leader term
 	// only records a baseline, so it cannot bill these deltas. Write them now.
-	writer.FlushCategory(context.Background(), columnarSyncCollectorCategory, time.Now().Unix())
+	// The SDK accepts only a minute boundary. Use the next minute so this
+	// write does not replace the file for the current minute.
+	writer.FlushCategory(context.Background(), columnarSyncCollectorCategory, columnarSyncFlushTimestamp(time.Now()))
 	collector.clearTerm()
 }
 
@@ -312,7 +319,7 @@ func (c *columnarSyncCollector) Aggregate() []map[string]any {
 	c.mu.Lock()
 	pending := c.pending
 	c.pending = make(map[uint32]uint64)
-	accepting := c.accepting
+	term := c.term
 	c.mu.Unlock()
 
 	if len(pending) == 0 {
@@ -322,7 +329,7 @@ func (c *columnarSyncCollector) Aggregate() []map[string]any {
 		c.warnNoName.Do(func() {
 			log.Warn("columnar sync collector has no keyspace manager, bytes stay pending")
 		})
-		c.putBack(pending, accepting)
+		c.putBack(pending, term)
 		return nil
 	}
 
@@ -338,19 +345,18 @@ func (c *columnarSyncCollector) Aggregate() []map[string]any {
 			records = append(records, record)
 		}
 	}
-	c.putBack(putBack, accepting)
+	c.putBack(putBack, term)
 	return records
 }
 
-func (c *columnarSyncCollector) putBack(bytesByKeyspace map[uint32]uint64, accepting bool) {
+func (c *columnarSyncCollector) putBack(bytesByKeyspace map[uint32]uint64, term uint64) {
 	if len(bytesByKeyspace) == 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// The PD leader term ended while names were resolving. Do not restore
-	// deltas that this PD leader term already decided to drop.
-	if !accepting || !c.accepting {
+	// A new PD leader term has replaced the maps these bytes came from.
+	if c.term != term {
 		return
 	}
 	for keyspaceID, bytes := range bytesByKeyspace {
@@ -406,6 +412,12 @@ func (c *columnarSyncCollector) pendingBytes(keyspaceID uint32) uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.pending[keyspaceID]
+}
+
+// columnarSyncFlushTimestamp is the next minute boundary. The metering SDK
+// rejects a timestamp that is not divisible by 60.
+func columnarSyncFlushTimestamp(now time.Time) int64 {
+	return now.Truncate(time.Minute).Add(time.Minute).Unix()
 }
 
 func (c *columnarSyncCollector) watermarkBytes(storeID uint64, keyspaceID uint32) (uint64, bool) {

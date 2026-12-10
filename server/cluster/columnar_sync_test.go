@@ -18,6 +18,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/pingcap/metering_sdk/common"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -297,6 +298,46 @@ func TestColumnarSyncTermEndClearsWatermarkAndNextTermBaselines(t *testing.T) {
 	re.Empty(collector.Aggregate())
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 1010)))
 	re.Equal(uint64(11), recordBytes(t, collector.Aggregate(), "ks_7"))
+}
+
+func TestColumnarSyncFlushTimestampIsTheNextMinute(t *testing.T) {
+	re := require.New(t)
+	now := time.Unix(1_700_000_001, 0)
+	got := columnarSyncFlushTimestamp(now)
+	re.Zero(got % 60)
+	re.Equal(now.Truncate(time.Minute).Add(time.Minute).Unix(), got)
+	re.Equal(int64(1_700_000_100), columnarSyncFlushTimestamp(time.Unix(1_700_000_040, 0)))
+}
+
+func TestColumnarSyncPutBackDoesNotCrossPDLeaderTerm(t *testing.T) {
+	re := require.New(t)
+	namer := &fakeKeyspaceNamer{
+		states:   map[uint32]keyspacepb.KeyspaceState{7: keyspacepb.KeyspaceState_ENABLED},
+		nameErrs: map[uint32]error{7: errors.New("storage unavailable")},
+	}
+	collector := newColumnarSyncCollector(namer)
+	writer := registerCollector(collector)
+	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 1000)))
+	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 1100)))
+	re.Equal(uint64(100), collector.pendingBytes(7))
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	namer.onName = func(uint32) {
+		close(entered)
+		<-release
+	}
+	done := make(chan []map[string]any, 1)
+	go func() {
+		done <- collector.Aggregate()
+	}()
+	<-entered
+	collector.clearTerm()
+	collector.beginTerm()
+	close(release)
+
+	re.Empty(<-done)
+	re.Zero(collector.pendingBytes(7))
 }
 
 func TestColumnarSyncForgetStoreDropsWatermarkAndKeepsPending(t *testing.T) {
