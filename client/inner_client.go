@@ -121,7 +121,7 @@ func (c *innerClient) enableRouterClient() {
 		return
 	}
 	// Create a new router client first before acquiring the lock.
-	routerClient := router.NewClient(c.ctx, c.serviceDiscovery, c.msDiscovery, c.option)
+	routerClient := router.NewClientWithoutCallbacks(c.ctx, c.serviceDiscovery, c.msDiscovery, c.option)
 	c.Lock()
 	// Double check if the router client has been enabled.
 	if c.routerClient.Load() != nil {
@@ -132,9 +132,9 @@ func (c *innerClient) enableRouterClient() {
 	}
 	c.routerClient.Store(routerClient)
 	c.Unlock()
-	// Sync the latest leader URL after publishing routerClient in case a leader
-	// switch raced with NewClient before onPDLeaderChanged could see it.
-	_ = routerClient.SyncLeaderURL()
+	// Trigger a refresh after publishing routerClient in case a leader switch
+	// or member change raced with NewClientWithoutCallbacks before callbacks saw it.
+	routerClient.ScheduleUpdateConnection()
 }
 
 func (c *innerClient) disableRouterClient() {
@@ -261,7 +261,7 @@ func (c *innerClient) scheduleUpdateTokenConnection(string) error {
 // CheckMemberChanged -> switchLeader).
 func (c *innerClient) onPDLeaderChanged(string) error {
 	if rc := c.getRouterClient(); rc != nil {
-		_ = rc.SyncLeaderURL()
+		rc.ScheduleUpdateConnection()
 	}
 	rmDiscovery := c.resourceManagerDiscovery.Load()
 	if rmDiscovery != nil && rmDiscovery.GetConn() != nil {

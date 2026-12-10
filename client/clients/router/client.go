@@ -188,10 +188,8 @@ type Cli struct {
 	option *opt.Option
 
 	svcDiscovery sd.ServiceDiscovery
-	// leaderMu serializes leaderURL updates so SyncLeaderURL cannot overwrite a
-	// newer leader URL with a stale read.
-	leaderMu sync.Mutex
-	// leaderURL is the URL of the router leader.
+	// leaderURL is the cached URL of the router leader (used when svcDiscovery
+	// has no serving URL, e.g. unit tests with a mock discovery).
 	leaderURL atomic.Value
 	// conCtxMgr is used to store the context of the router stream connection(s).
 	conCtxMgr *cctx.Manager[pdpb.PD_QueryRegionClient]
@@ -217,14 +215,35 @@ type Cli struct {
 	unsupportedPDURLs atomic.Pointer[map[string]time.Time]
 }
 
-// NewClient returns a new router client.
-// Callers own forwarding leader-switch and member-change notifications from
-// svcDiscovery / msDiscovery via SyncLeaderURL and ScheduleUpdateConnection.
+// NewClient returns a new router client that subscribes to leader-switch and
+// member-change callbacks on svcDiscovery / msDiscovery.
 func NewClient(
 	ctx context.Context,
 	svcDiscovery sd.ServiceDiscovery,
 	msDiscovery sd.ServiceDiscovery,
 	option *opt.Option,
+) *Cli {
+	return newRouterClient(ctx, svcDiscovery, msDiscovery, option, true)
+}
+
+// NewClientWithoutCallbacks returns a new router client without registering
+// callbacks on svcDiscovery / msDiscovery. Callers own forwarding discovery
+// updates via ScheduleUpdateConnection.
+func NewClientWithoutCallbacks(
+	ctx context.Context,
+	svcDiscovery sd.ServiceDiscovery,
+	msDiscovery sd.ServiceDiscovery,
+	option *opt.Option,
+) *Cli {
+	return newRouterClient(ctx, svcDiscovery, msDiscovery, option, false)
+}
+
+func newRouterClient(
+	ctx context.Context,
+	svcDiscovery sd.ServiceDiscovery,
+	msDiscovery sd.ServiceDiscovery,
+	option *opt.Option,
+	registerCallbacks bool,
 ) *Cli {
 	ctx, cancel := context.WithCancel(ctx)
 	c := &Cli{
@@ -256,6 +275,13 @@ func NewClient(
 		),
 	}
 	c.leaderURL.Store(svcDiscovery.GetServingURL())
+	if registerCallbacks {
+		c.svcDiscovery.ExecAndAddLeaderSwitchedCallback(c.updateLeaderURL)
+		c.svcDiscovery.AddMembersChangedCallback(c.ScheduleUpdateConnection)
+		if c.msDiscovery != nil {
+			c.msDiscovery.AddMembersChangedCallback(c.ScheduleUpdateConnection)
+		}
+	}
 
 	c.wg.Add(2)
 	go c.connectionDaemon()
@@ -367,6 +393,11 @@ func (c *Cli) Close() {
 }
 
 func (c *Cli) getLeaderURL() string {
+	if c.svcDiscovery != nil {
+		if url := c.svcDiscovery.GetServingURL(); len(url) > 0 {
+			return url
+		}
+	}
 	url := c.leaderURL.Load()
 	if url == nil {
 		return ""
@@ -374,22 +405,16 @@ func (c *Cli) getLeaderURL() string {
 	return url.(string)
 }
 
-// SyncLeaderURL refreshes the cached leader URL from svcDiscovery under
-// leaderMu and schedules a connection refresh if the leader changed.
-func (c *Cli) SyncLeaderURL() error {
-	c.leaderMu.Lock()
-	url := c.svcDiscovery.GetServingURL()
-	oldURL := c.getLeaderURL()
-	if oldURL == url {
-		c.leaderMu.Unlock()
+func (c *Cli) updateLeaderURL(url string) error {
+	oldURL := c.leaderURL.Load()
+	if oldURL != nil && oldURL.(string) == url {
 		return nil
 	}
 	c.leaderURL.Store(url)
-	c.leaderMu.Unlock()
 	c.ScheduleUpdateConnection()
 
 	log.Info("[router] switch the router leader serving url",
-		zap.String("old-url", oldURL), zap.String("new-url", url))
+		zap.Any("old-url", oldURL), zap.String("new-url", url))
 	return nil
 }
 

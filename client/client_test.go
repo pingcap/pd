@@ -781,18 +781,25 @@ func TestRouterClientCallbackForwardingOnToggle(t *testing.T) {
 		return callErr == nil && r.Meta.GetId() == 2 && srv0.queryRegionFrameCount.Load() >= 1
 	}, 2*time.Second, 10*time.Millisecond)
 
-	// Toggle EnableRouterClient repeatedly without leaking discovery callbacks.
-	for i := range 20 {
-		re.NoError(cli.UpdateOption(opt.EnableRouterClient, i%2 == 1))
-		time.Sleep(5 * time.Millisecond)
+	// Toggle EnableRouterClient repeatedly, waiting for each transition so
+	// EnableRouterClientCh coalescing cannot mask actual destroy/recreate cycles.
+	for range 10 {
+		prev := cli.(*client).getRouterClient()
+		re.NotNil(prev)
+		re.NoError(cli.UpdateOption(opt.EnableRouterClient, false))
+		re.Eventually(func() bool {
+			return cli.(*client).getRouterClient() == nil
+		}, time.Second, 5*time.Millisecond)
+
+		re.NoError(cli.UpdateOption(opt.EnableRouterClient, true))
+		re.Eventually(func() bool {
+			cur := cli.(*client).getRouterClient()
+			return cur != nil && cur != prev
+		}, time.Second, 5*time.Millisecond)
 	}
-	re.NoError(cli.UpdateOption(opt.EnableRouterClient, true))
-	re.Eventually(func() bool {
-		return cli.(*client).getRouterClient() != nil
-	}, time.Second, 10*time.Millisecond)
 
 	// Switch leader after toggles and verify innerClient callback forwarding
-	// drives SyncLeaderURL on the newly recreated router client.
+	// drives connection updates on the newly recreated router client.
 	setLeader(1)
 	re.NoError(cli.GetServiceDiscovery().CheckMemberChanged())
 	re.Eventually(func() bool {
