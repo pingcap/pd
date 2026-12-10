@@ -1177,9 +1177,9 @@ func (c *RaftCluster) Stop() {
 	}
 
 	c.wg.Wait()
-	// Heartbeats already fail once this member resigns. Publish the deltas
-	// calculated for this term, then drop the watermark so the next term
-	// starts from an empty baseline.
+	// Heartbeats already fail once this member resigns. Drop this term's
+	// pending deltas and watermark. The unflushed tail is not published;
+	// that small loss is accepted. The next term starts from an empty baseline.
 	finishColumnarSyncTerm(meteringWriter)
 	log.Info("raft cluster is stopped")
 }

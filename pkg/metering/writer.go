@@ -205,115 +205,97 @@ func (mw *Writer) flushMeteringData(ctx context.Context, ts int64) {
 	}
 
 	for category, collector := range collectors {
-		mw.flushCollector(ctx, ts, category, collector)
-	}
-}
-
-// FlushCategory aggregates one category and writes it once.
-// Leadership loss uses this for columnar-sync so that term's pending deltas
-// are published before its watermark is cleared. The minute loop is unchanged.
-func (mw *Writer) FlushCategory(ctx context.Context, category string, ts int64) {
-	if mw == nil {
-		return
-	}
-	collector := mw.GetCollectors()[category]
-	if collector == nil {
-		return
-	}
-	mw.flushCollector(ctx, ts, category, collector)
-}
-
-func (mw *Writer) flushCollector(ctx context.Context, ts int64, category string, collector Collector) {
-	records := collector.Aggregate()
-	if len(records) == 0 {
-		return
-	}
-	// This should never happen in the real world, it's used to avoid panic during testing.
-	if mw.inner == nil {
-		return
-	}
-	meteringData := &common.MeteringData{
-		SelfID:    mw.id,
-		Timestamp: ts,
-		Category:  category,
-		Data:      records,
-	}
-	recordCount := len(records)
-	start := time.Now()
-	baseLogFields := []zap.Field{
-		zap.String("self-id", mw.id),
-		zap.Int64("timestamp", ts),
-		zap.String("category", category),
-		zap.Int("record-count", recordCount),
-	}
-	var (
-		err       error
-		attempt   int
-		wait      time.Duration
-		baseDelay = writeRetryBaseDelay
-	)
-retryLoop:
-	for {
-		attempt++
-		writeCtx, cancel := context.WithTimeout(ctx, flushTimeout)
-		// Inject mock write error for testing, value is the count to encounter error.
-		failpoint.Inject("mockWriteError", func(val failpoint.Value) {
-			baseDelay = time.Millisecond
-			if val.(int) >= attempt {
-				cancel()
-			}
-		})
-		// Ensure the context is valid before writing.
-		if writeCtx.Err() != nil {
-			err = writeCtx.Err()
-		} else {
-			// TODO: write with pagination if needed.
-			err = mw.inner.Write(writeCtx, meteringData)
+		records := collector.Aggregate()
+		if len(records) == 0 {
+			continue
 		}
-		cancel()
-		if err == nil {
-			break
+		// This should never happen in the real world, it's used to avoid panic during testing.
+		if mw.inner == nil {
+			continue
 		}
-		log.Warn("failed to write metering data to underlying storage, will retry",
-			append(baseLogFields,
-				zap.Int("attempt", attempt),
-				zap.Int("max-attempts", writeMaxAttempts),
-				zap.Duration("last-wait", wait),
-				zap.Error(err))...)
-		if attempt >= writeMaxAttempts {
-			break
+		meteringData := &common.MeteringData{
+			SelfID:    mw.id,
+			Timestamp: ts,
+			Category:  category,
+			Data:      records,
 		}
-		// Check whether the upper context is done.
-		if ctx.Err() != nil {
-			break
+		recordCount := len(records)
+		start := time.Now()
+		baseLogFields := []zap.Field{
+			zap.String("self-id", mw.id),
+			zap.Int64("timestamp", ts),
+			zap.String("category", category),
+			zap.Int("record-count", recordCount),
 		}
-		// Calculate the wait time for the next retry.
-		wait = time.Duration(
-			math.Min(
-				// The wait time is the base delay multiplied by 2^(attempt-1).
-				float64(baseDelay<<uint(attempt-1)),
-				// The maximum wait time is 10 times the base delay.
-				float64(10*baseDelay),
-			),
+		var (
+			err       error
+			attempt   int
+			wait      time.Duration
+			baseDelay = writeRetryBaseDelay
 		)
-		select {
-		case <-time.After(wait):
-		case <-ctx.Done():
-			err = ctx.Err()
-			break retryLoop
+	retryLoop:
+		for {
+			attempt++
+			writeCtx, cancel := context.WithTimeout(ctx, flushTimeout)
+			// Inject mock write error for testing, value is the count to encounter error.
+			failpoint.Inject("mockWriteError", func(val failpoint.Value) {
+				baseDelay = time.Millisecond
+				if val.(int) >= attempt {
+					cancel()
+				}
+			})
+			// Ensure the context is valid before writing.
+			if writeCtx.Err() != nil {
+				err = writeCtx.Err()
+			} else {
+				// TODO: write with pagination if needed.
+				err = mw.inner.Write(writeCtx, meteringData)
+			}
+			cancel()
+			if err == nil {
+				break
+			}
+			log.Warn("failed to write metering data to underlying storage, will retry",
+				append(baseLogFields,
+					zap.Int("attempt", attempt),
+					zap.Int("max-attempts", writeMaxAttempts),
+					zap.Duration("last-wait", wait),
+					zap.Error(err))...)
+			if attempt >= writeMaxAttempts {
+				break
+			}
+			// Check whether the upper context is done.
+			if ctx.Err() != nil {
+				break
+			}
+			// Calculate the wait time for the next retry.
+			wait = time.Duration(
+				math.Min(
+					// The wait time is the base delay multiplied by 2^(attempt-1).
+					float64(baseDelay<<uint(attempt-1)),
+					// The maximum wait time is 10 times the base delay.
+					float64(10*baseDelay),
+				),
+			)
+			select {
+			case <-time.After(wait):
+			case <-ctx.Done():
+				err = ctx.Err()
+				break retryLoop
+			}
 		}
-	}
-	cost := time.Since(start)
-	logFields := slices.Concat(baseLogFields, []zap.Field{
-		zap.Int("attempts", attempt),
-		zap.Duration("cost", cost),
-	})
-	if err != nil {
-		log.Error("failed to write metering data to underlying storage",
-			append(logFields, zap.Error(err))...)
-	} else {
-		log.Info("successfully wrote metering data to underlying storage",
-			logFields...)
+		cost := time.Since(start)
+		logFields := slices.Concat(baseLogFields, []zap.Field{
+			zap.Int("attempts", attempt),
+			zap.Duration("cost", cost),
+		})
+		if err != nil {
+			log.Error("failed to write metering data to underlying storage",
+				append(logFields, zap.Error(err))...)
+		} else {
+			log.Info("successfully wrote metering data to underlying storage",
+				logFields...)
+		}
 	}
 }
 

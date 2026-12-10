@@ -18,7 +18,6 @@ import (
 	"errors"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/pingcap/metering_sdk/common"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -300,6 +299,7 @@ func TestColumnarSyncTermEndClearsWatermarkAndNextTermBaselines(t *testing.T) {
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 140)))
 	re.Equal(uint64(40), collector.pendingBytes(7))
 
+	// The 40 bytes still pending have not been flushed. Step-down discards them.
 	finishColumnarSyncTerm(writer)
 	re.Zero(collector.pendingBytes(7))
 	_, ok := collector.watermarkBytes(1, 7)
@@ -313,15 +313,6 @@ func TestColumnarSyncTermEndClearsWatermarkAndNextTermBaselines(t *testing.T) {
 	re.Empty(collector.Aggregate())
 	HandleColumnarSyncReport(writer, 1, 10, columnarReport(columnarStat(7, 1010)))
 	re.Equal(uint64(11), recordBytes(t, collector.Aggregate(), "ks_7"))
-}
-
-func TestColumnarSyncFlushTimestampIsTheNextMinute(t *testing.T) {
-	re := require.New(t)
-	now := time.Unix(1_700_000_001, 0)
-	got := columnarSyncFlushTimestamp(now)
-	re.Zero(got % 60)
-	re.Equal(now.Truncate(time.Minute).Add(time.Minute).Unix(), got)
-	re.Equal(int64(1_700_000_100), columnarSyncFlushTimestamp(time.Unix(1_700_000_040, 0)))
 }
 
 func TestColumnarSyncPutBackDoesNotCrossPDLeaderTerm(t *testing.T) {

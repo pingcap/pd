@@ -15,9 +15,7 @@
 package cluster
 
 import (
-	"context"
 	"sync"
-	"time"
 
 	"go.uber.org/zap"
 
@@ -65,8 +63,8 @@ type columnarSyncWatermarkKey struct {
 }
 
 // columnarSyncCollector turns per-store cumulative totals into per-minute deltas.
-// Aggregate takes pending and leaves the watermark. Leadership loss flushes
-// pending and then clears that PD leader term's state.
+// Aggregate takes pending and leaves the watermark. Leadership loss drops any
+// pending deltas that have not been flushed and clears that PD leader term's state.
 type columnarSyncCollector struct {
 	// mu guards accepting, pending, watermark, and tracked.
 	mu sync.Mutex
@@ -134,9 +132,15 @@ func ensureColumnarSyncCollector(writer *metering.Writer, keyspaces keyspaceName
 	writer.RegisterCollector(newColumnarSyncCollector(keyspaces))
 }
 
-// finishColumnarSyncTerm publishes this PD leader term's pending deltas and
-// drops the watermark. The collector object stays registered. A follower's
-// minute loop then aggregates an empty pending map.
+// finishColumnarSyncTerm drops this PD leader term's pending deltas and watermark.
+// The collector object stays registered. A follower's minute loop then aggregates
+// an empty pending map.
+//
+// Deltas still sitting in pending are discarded. The metering writer flushes once
+// a minute, so a term that ends between flushes loses at most that interval. The
+// next PD leader term only records a baseline and cannot bill them. This small
+// loss is accepted. Publishing the tail on step-down would reuse the next minute's
+// object key, and a later flush of that same key is rejected.
 func finishColumnarSyncTerm(writer *metering.Writer) {
 	if writer == nil {
 		return
@@ -146,12 +150,6 @@ func finishColumnarSyncTerm(writer *metering.Writer) {
 		return
 	}
 	collector.stopAccepting()
-	// The metering writer flushes once a minute. This PD leader term can end
-	// between flushes, and clearTerm drops pending. The next PD leader term
-	// only records a baseline, so it cannot bill these deltas. Write them now.
-	// The SDK accepts only a minute boundary. Use the next minute so this
-	// write does not replace the file for the current minute.
-	writer.FlushCategory(context.Background(), columnarSyncCollectorCategory, columnarSyncFlushTimestamp(time.Now()))
 	collector.clearTerm()
 }
 
@@ -423,12 +421,6 @@ func (c *columnarSyncCollector) pendingBytes(keyspaceID uint32) uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.pending[keyspaceID]
-}
-
-// columnarSyncFlushTimestamp is the next minute boundary. The metering SDK
-// rejects a timestamp that is not divisible by 60.
-func columnarSyncFlushTimestamp(now time.Time) int64 {
-	return now.Truncate(time.Minute).Add(time.Minute).Unix()
 }
 
 func (c *columnarSyncCollector) watermarkBytes(storeID uint64, keyspaceID uint32) (uint64, bool) {
