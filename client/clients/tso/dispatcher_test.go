@@ -297,6 +297,58 @@ func (s *testTSODispatcherSuite) TestPublishedStreamWakesEmptyRecovery() {
 	s.re.Positive(physical)
 }
 
+func TestPublishedStreamDuringFailedRecovery(t *testing.T) {
+	for _, remove := range []bool{false, true} {
+		t.Run(fmt.Sprintf("removed=%t", remove), func(t *testing.T) {
+			re := require.New(t)
+			ctx := t.Context()
+			option := opt.NewOption()
+			option.Timeout = 100 * time.Millisecond
+			provider := newMockTSOServiceProvider(option, nil)
+			var attempts atomic.Int32
+			var published *tsoStream
+			provider.createStream = func(context.Context) *tsoStream {
+				if attempts.Add(1) == 1 {
+					streamCtx, streamCancel := context.WithCancel(ctx)
+					published = newTSOStream(streamCtx, mockStreamURL, newMockTSOStreamImpl(streamCtx, resultModeGenerated))
+					provider.conCtxMgr.Store(streamCtx, streamCancel, mockStreamURL, published)
+					if remove {
+						provider.conCtxMgr.Release(mockStreamURL)
+					}
+					// The dispatcher starts its timeout before calling recovery. Keep
+					// recovery blocked until that timeout has expired.
+					<-time.After(2 * option.Timeout)
+				}
+				return nil
+			}
+			dispatcher := newTSODispatcher(ctx, provider)
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go dispatcher.handleDispatcher(&wg)
+			defer func() {
+				dispatcher.close()
+				wg.Wait()
+				if published != nil {
+					published.WaitForClosed()
+				}
+			}()
+			req := &Request{
+				requestCtx: ctx, clientCtx: ctx, done: make(chan error, 1),
+				start: time.Now(), pool: new(sync.Pool),
+			}
+			dispatcher.push(req)
+			physical, _, err := req.waitTimeout(5 * time.Second)
+			if remove {
+				re.True(errs.ErrClientCreateTSOStream.Equal(err), "%v", err)
+			} else {
+				re.NoError(err, "the stream published during recovery must take precedence over the expired retry-wait timeout")
+				re.Positive(physical)
+			}
+			re.Equal(int32(1), attempts.Load(), "a removed publication must not trigger another recovery after timeout")
+		})
+	}
+}
+
 func (s *testTSODispatcherSuite) TestDispatchRequestCancellationAfterEnqueue() {
 	for _, target := range []string{"request", "client", "tso-client"} {
 		s.Run(target, func() {
