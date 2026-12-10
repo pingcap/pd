@@ -15,15 +15,24 @@
 package schedulers
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/docker/go-units"
 	"github.com/stretchr/testify/require"
 
+	"github.com/pingcap/kvproto/pkg/metapb"
+
+	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
+	"github.com/tikv/pd/pkg/schedule/affinity"
 	"github.com/tikv/pd/pkg/schedule/operator"
+	"github.com/tikv/pd/pkg/schedule/placement"
+	"github.com/tikv/pd/pkg/statistics"
 	"github.com/tikv/pd/pkg/statistics/utils"
 	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/utils/operatorutil"
 	"github.com/tikv/pd/pkg/versioninfo"
 )
@@ -139,6 +148,271 @@ func TestHotWriteRegionScheduleWithRevertRegionsDimFirst(t *testing.T) {
 	operatorutil.CheckTransferPeer(re, ops[1], operator.OpHotRegion, 5, 2)
 	re.True(hb.searchRevertRegions[writePeer])
 	clearPendingInfluence(hb)
+}
+
+func TestHotRegionRevertAffinity(t *testing.T) {
+	for _, testCase := range []struct {
+		name     string
+		resource resourceType
+		buckets  bool
+		expired  bool
+	}{
+		{name: "move-peer", resource: writePeer},
+		{name: "transfer-leader", resource: readLeader},
+		{name: "split-buckets", resource: writePeer, buckets: true},
+		{name: "expired-group", resource: writePeer, expired: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			re := require.New(t)
+			cancel, _, tc, oc := prepareSchedulersTest()
+			defer cancel()
+			hb := newHotScheduler(oc, initHotRegionScheduleConfig())
+			hb.types = []resourceType{testCase.resource}
+			hb.conf.setRankFormulaVersion("v2")
+			hb.conf.setHistorySampleDuration(0)
+			hb.conf.setSrcToleranceRatio(0)
+			hb.conf.setDstToleranceRatio(0)
+			hb.conf.WritePeerPriorities = []string{utils.BytePriority, utils.KeyPriority}
+			hb.conf.ReadPriorities = []string{utils.BytePriority, utils.KeyPriority}
+			hb.searchRevertRegions[testCase.resource] = true
+			tc.SetClusterVersion(versioninfo.MinSupportedVersion(versioninfo.Version4_0))
+			// Loads from TestHotWriteRegionScheduleWithRevertRegionsDimFirst: Region 6 goes from
+			// store 2 to 5, and reverting Region 7, which the group covers, from 5 to 2 improves it.
+			rwTy, updateStats, checkTransfer := utils.Write, tc.UpdateStorageWrittenStats, operatorutil.CheckTransferPeer
+			regions := []testRegionInfo{
+				{6, []uint64{3, 2, 4}, 3 * units.MiB, 1.8 * units.MiB, 0},
+				{7, []uint64{1, 4, 5}, 0.1 * units.MiB, 2 * units.MiB, 0},
+			}
+			if testCase.resource == readLeader {
+				rwTy, updateStats, checkTransfer = utils.Read, tc.UpdateStorageReadStats, operatorutil.CheckTransferLeader
+				regions[0].peers, regions[1].peers = []uint64{2, 1, 5}, []uint64{5, 4, 2}
+			}
+			for id := uint64(1); id <= 5; id++ {
+				tc.AddRegionStore(id, 20)
+				updateStats(id, 15*units.MiB*utils.StoreHeartBeatReportInterval, 15*units.MiB*utils.StoreHeartBeatReportInterval)
+			}
+			updateStats(2, 20*units.MiB*utils.StoreHeartBeatReportInterval, 14*units.MiB*utils.StoreHeartBeatReportInterval)
+			updateStats(5, 10*units.MiB*utils.StoreHeartBeatReportInterval, 16*units.MiB*utils.StoreHeartBeatReportInterval)
+			addRegionInfo(tc, rwTy, regions)
+			revertRegion := tc.GetRegion(7)
+			if testCase.buckets {
+				// An oversized revert Region with buckets gets a USEKEY split instead of a move.
+				tc.SetRegionBucketEnabled(true)
+				revertRegion = revertRegion.Clone(core.SetApproximateSize(1024))
+				re.True(revertRegion.UpdateBuckets(&metapb.Buckets{
+					RegionId: 7, PeriodInMs: 1000,
+					Keys: [][]byte{revertRegion.GetStartKey(), fmt.Appendf(nil, "%20d5", 7), revertRegion.GetEndKey()},
+				}, revertRegion.GetBuckets()))
+				tc.PutRegion(revertRegion)
+			}
+			mgr := tc.GetAffinityManager()
+			re.NoError(mgr.CreateAffinityGroups([]affinity.GroupKeyRanges{{
+				GroupID: "hot-revert", KeyRanges: []keyutil.KeyRange{{StartKey: revertRegion.GetStartKey(), EndKey: revertRegion.GetEndKey()}},
+			}}))
+			_, err := mgr.UpdateAffinityGroupPeers("hot-revert", regions[1].peers[0], regions[1].peers)
+			re.NoError(err)
+			if testCase.expired {
+				// An expired group allows regular scheduling, so the revert is kept.
+				mgr.ExpireAffinityGroup("hot-revert")
+			}
+			ops, _ := hb.Schedule(tc, false)
+			if testCase.expired {
+				re.Len(ops, 2)
+				re.Equal(uint64(7), ops[1].RegionID())
+				checkTransfer(re, ops[1], operator.OpHotRegion, 5, 2)
+			} else {
+				re.Len(ops, 1)
+			}
+			re.Equal(uint64(6), ops[0].RegionID())
+			checkTransfer(re, ops[0], operator.OpHotRegion, 2, 5)
+		})
+	}
+}
+
+func TestHotWriteRegionScheduleWithRevertRegionsAndPlacementRulesV2(t *testing.T) {
+	for _, testCase := range []struct {
+		name                  string
+		revertTargetMatchesB  bool
+		historyRejectsRevert  bool
+		locationLabelsOnly    bool
+		expectedOperatorCount int
+	}{
+		{name: "valid revert", revertTargetMatchesB: true, expectedOperatorCount: 2},
+		{name: "invalid revert", expectedOperatorCount: 1},
+		{name: "revert rejected by scoped history", revertTargetMatchesB: true, historyRejectsRevert: true, expectedOperatorCount: 1},
+		{name: "revert rejected by location labels", locationLabelsOnly: true, expectedOperatorCount: 1},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			re := require.New(t)
+			cancel, _, tc, oc := prepareSchedulersTest()
+			defer cancel()
+			tc.SetEnablePlacementRules(true)
+			sche, err := CreateScheduler(writeType, oc, storage.NewStorageWithMemoryBackend(), nil, nil)
+			re.NoError(err)
+			hb := sche.(*hotScheduler)
+			hb.types = []resourceType{writePeer}
+			hb.conf.setRankFormulaVersion("v2")
+			hb.conf.WritePeerPriorities = []string{utils.BytePriority, utils.KeyPriority}
+			// Retain one complete history sample so both current and historical
+			// placement-scoped safeguards are active without waiting in the test.
+			historyInterval := hb.conf.getHistorySampleInterval()
+			hb.conf.setHistorySampleDuration(historyInterval)
+			hb.updateHistoryLoadConfig(historyInterval, historyInterval)
+			tc.SetClusterVersion(versioninfo.MinSupportedVersion(versioninfo.Version4_0))
+
+			storeLabels := map[uint64]map[string]string{
+				1: {"b": "yes"},
+				2: {"a": "yes"},
+				3: {"b": "yes"},
+				4: {"a": "yes"},
+				5: {"a": "yes", "b": "yes"},
+			}
+			if testCase.locationLabelsOnly {
+				storeLabels = map[uint64]map[string]string{
+					1: {"zone": "a"},
+					2: {"zone": "a"},
+					3: {"zone": "b"},
+					4: {"zone": "b"},
+					5: {"zone": "c"},
+				}
+			} else if testCase.revertTargetMatchesB {
+				storeLabels[2]["b"] = "yes"
+			}
+			for id, labels := range storeLabels {
+				tc.AddLabelsStore(id, 20, labels)
+			}
+			tc.SetStoreBusy(4, true)
+			if testCase.locationLabelsOnly {
+				re.NoError(tc.SetRule(&placement.Rule{
+					GroupID: placement.DefaultGroupID, ID: placement.DefaultRuleID,
+					Role: placement.Voter, Count: 3, LocationLabels: []string{"zone"},
+				}))
+				re.False(getPlacementLoadState(tc, "v2").enabled)
+			} else {
+				re.NoError(tc.SetRule(&placement.Rule{
+					GroupID: placement.DefaultGroupID, ID: placement.DefaultRuleID,
+					Role: placement.Voter, Count: 1,
+					LabelConstraints: []placement.LabelConstraint{{Key: "a", Op: placement.In, Values: []string{"yes"}}},
+				}))
+				re.NoError(tc.SetRule(&placement.Rule{
+					GroupID: placement.DefaultGroupID, ID: "voter-b",
+					Role: placement.Voter, Count: 2,
+					LabelConstraints: []placement.LabelConstraint{{Key: "b", Op: placement.In, Values: []string{"yes"}}},
+				}))
+			}
+
+			storeLoads := map[uint64]statistics.Loads{
+				1: {utils.ByteDim: 15 * units.MiB, utils.KeyDim: 15 * units.MiB},
+				2: {utils.ByteDim: 20 * units.MiB, utils.KeyDim: 14 * units.MiB},
+				3: {utils.ByteDim: 15 * units.MiB, utils.KeyDim: 15 * units.MiB},
+				4: {utils.ByteDim: 15 * units.MiB, utils.KeyDim: 15 * units.MiB},
+				5: {utils.ByteDim: 10 * units.MiB, utils.KeyDim: 16 * units.MiB},
+			}
+			for id, loads := range storeLoads {
+				tc.UpdateStorageWrittenStats(
+					id,
+					uint64(loads[utils.ByteDim]*utils.StoreHeartBeatReportInterval),
+					uint64(loads[utils.KeyDim]*utils.StoreHeartBeatReportInterval),
+				)
+				historyLoads := loads
+				if testCase.historyRejectsRevert {
+					// The main move still passes by byte load, while the revert
+					// source and target no longer straddle their scoped key history.
+					historyLoads[utils.KeyDim] = 15 * units.MiB
+				}
+				hb.stHistoryLoads.Add(id, utils.Write, constant.RegionKind, historyLoads)
+			}
+			addRegionInfo(tc, utils.Write, []testRegionInfo{
+				{6, []uint64{3, 2, 1}, 3 * units.MiB, 1.8 * units.MiB, 0},
+				{7, []uint64{1, 4, 5}, 0.1 * units.MiB, 2 * units.MiB, 0},
+			})
+			if testCase.locationLabelsOnly {
+				revertFit := tc.GetRuleManager().FitRegion(tc.GetBasicCluster(), tc.GetRegion(7))
+				re.True(revertFit.IsSatisfied())
+				re.False(revertFit.Replace(5, tc.GetStore(2)))
+			}
+			mainRegion := tc.GetRegion(6)
+			sourcePeers := append(mainRegion.GetPeers()[:0:0], mainRegion.GetStorePeer(2))
+			for _, item := range tc.ExpiredWriteItems(mainRegion.Clone(core.SetPeers(sourcePeers))) {
+				tc.Update(item, utils.Write)
+			}
+
+			ops, _ := hb.Schedule(tc, false)
+			re.Len(ops, 1)
+			re.True(hb.searchRevertRegions[writePeer])
+			clearPendingInfluence(hb)
+
+			ops, _ = hb.Schedule(tc, false)
+			re.Len(ops, testCase.expectedOperatorCount)
+			operatorutil.CheckTransferPeer(re, ops[0], operator.OpHotRegion, 2, 5)
+			if testCase.expectedOperatorCount == 2 {
+				operatorutil.CheckTransferPeer(re, ops[1], operator.OpHotRegion, 5, 2)
+			}
+			re.True(hb.searchRevertRegions[writePeer])
+			clearPendingInfluence(hb)
+		})
+	}
+}
+
+func TestHotWriteRegionScheduleWithRevertRegionsInSamePlacementScope(t *testing.T) {
+	re := require.New(t)
+	cancel, _, tc, oc := prepareSchedulersTest()
+	defer cancel()
+	tc.SetEnablePlacementRules(true)
+	sche, err := CreateScheduler(writeType, oc, storage.NewStorageWithMemoryBackend(), nil, nil)
+	re.NoError(err)
+	hb := sche.(*hotScheduler)
+	hb.types = []resourceType{writePeer}
+	hb.conf.setRankFormulaVersion("v2")
+	hb.conf.setHistorySampleDuration(0)
+	hb.conf.WritePeerPriorities = []string{utils.BytePriority, utils.KeyPriority}
+	tc.SetClusterVersion(versioninfo.MinSupportedVersion(versioninfo.Version4_0))
+
+	for id := uint64(1); id <= 6; id++ {
+		pool := "target"
+		if id == 6 {
+			pool = "other"
+		}
+		tc.AddLabelsStore(id, 20, map[string]string{"pool": pool})
+	}
+	// Leave store 5 as the only legal destination for the main Region.
+	tc.SetStoreBusy(1, true)
+	tc.SetStoreBusy(6, true)
+	re.NoError(tc.SetRule(&placement.Rule{
+		GroupID: placement.DefaultGroupID,
+		ID:      placement.DefaultRuleID,
+		Role:    placement.Voter,
+		Count:   3,
+		LabelConstraints: []placement.LabelConstraint{
+			{Key: "pool", Op: placement.In, Values: []string{"target"}},
+		},
+	}))
+
+	storeLoads := map[uint64]statistics.Loads{
+		1: {utils.ByteDim: 15 * units.MiB},
+		2: {utils.ByteDim: 20 * units.MiB, utils.KeyDim: 14 * units.MiB},
+		3: {utils.ByteDim: 15 * units.MiB},
+		4: {utils.ByteDim: 15 * units.MiB},
+		5: {utils.ByteDim: 10 * units.MiB, utils.KeyDim: 16 * units.MiB},
+		6: {utils.ByteDim: 15 * units.MiB, utils.KeyDim: 6 * units.MiB},
+	}
+	for id, loads := range storeLoads {
+		tc.UpdateStorageWrittenStats(
+			id,
+			uint64(loads[utils.ByteDim]*utils.StoreHeartBeatReportInterval),
+			uint64(loads[utils.KeyDim]*utils.StoreHeartBeatReportInterval),
+		)
+	}
+	addRegionInfo(tc, utils.Write, []testRegionInfo{
+		{6, []uint64{3, 2, 4}, 3 * units.MiB, 1.8 * units.MiB, 0},
+		{7, []uint64{1, 4, 5}, 0.1 * units.MiB, 2 * units.MiB, 0},
+	})
+
+	hb.searchRevertRegions[writePeer] = true
+	ops, _ := hb.Schedule(tc, false)
+	re.Len(ops, 2)
+	operatorutil.CheckTransferPeer(re, ops[0], operator.OpHotRegion, 2, 5)
+	operatorutil.CheckTransferPeer(re, ops[1], operator.OpHotRegion, 5, 2)
 }
 
 func TestHotWriteRegionScheduleWithRevertRegionsDimFirstOnly(t *testing.T) {
