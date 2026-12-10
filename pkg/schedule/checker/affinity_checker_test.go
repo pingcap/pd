@@ -26,6 +26,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
@@ -42,6 +43,7 @@ import (
 	scheconfig "github.com/tikv/pd/pkg/schedule/config"
 	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/filter"
+	"github.com/tikv/pd/pkg/schedule/hbstream"
 	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
@@ -78,11 +80,6 @@ func createAffinityGroupForTest(manager *affinity.Manager, group *affinity.Group
 		return err
 	}
 	return nil
-}
-
-// deleteAffinityGroupForTest is a test helper that deletes an affinity group.
-func deleteAffinityGroupForTest(manager *affinity.Manager, groupID string, force bool) error {
-	return manager.DeleteAffinityGroups([]string{groupID}, force)
 }
 
 func addAffinityTestRegion(tc *mockcluster.Cluster, regionID, leaderStoreID uint64, followers ...uint64) {
@@ -256,582 +253,404 @@ func TestAffinityCheckerPatrolSnapshotAfterPriorityRangeChange(t *testing.T) {
 	})
 }
 
-func TestAffinityCheckerTransferLeader(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
+func newAffinityCheckerTest(t *testing.T, stores uint64) (*mockcluster.Cluster, *AffinityChecker) {
+	t.Helper()
 	opt := newAffinityTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 10)
-	tc.AddRegionStore(2, 10)
-	tc.AddRegionStore(3, 10)
-	addAffinityTestRegion(tc, 1, 1, 2, 3) // Leader on store 1
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	// Create affinity group with leader on store 2
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 2,
-		VoterStoreIDs: []uint64{1, 2, 3},
+	cluster := mockcluster.NewCluster(t.Context(), opt)
+	for id := uint64(1); id <= stores; id++ {
+		cluster.AddRegionStore(id, 10)
 	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// Check should create transfer leader operator
-	ops := checker.Check(tc.GetRegion(1))
-	re.NotNil(ops)
-	re.Len(ops, 1)
-	re.Equal("affinity-move-region", ops[0].Desc())
-	re.Equal(operator.OpAffinity, ops[0].Kind()&operator.OpAffinity)
-	re.Equal(operator.OpAffinity, ops[0].SchedulerKind()) // Not OpLeader
+	return cluster, newTestAffinityChecker(t.Context(), cluster, opt)
 }
 
-func TestAffinityCheckerMovePeer(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 10)
-	tc.AddRegionStore(2, 10)
-	tc.AddRegionStore(3, 10)
-	tc.AddRegionStore(4, 10)
-	addAffinityTestRegion(tc, 1, 1, 2, 4) // Peers on 1, 2, 4
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	// Create affinity group expecting peers on 1, 2, 3
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// Check should create move peer operator (from 4 to 3)
-	ops := checker.Check(tc.GetRegion(1))
-	re.NotNil(ops)
-	re.Len(ops, 1)
-	re.Equal("affinity-move-region", ops[0].Desc())
-	re.Equal(operator.OpAffinity, ops[0].Kind()&operator.OpAffinity)
-	re.Equal(operator.OpAffinity, ops[0].SchedulerKind()) // Not OpRegion
+func requireAffinityTestGroup(t *testing.T, cluster *mockcluster.Cluster, id string, leader uint64, voters []uint64, ranges ...keyutil.KeyRange) {
+	t.Helper()
+	require.NoError(t, createAffinityGroupForTest(cluster.GetAffinityManager(),
+		&affinity.Group{ID: id, LeaderStoreID: leader, VoterStoreIDs: voters}, ranges...))
 }
 
-func TestAffinityCheckerPaused(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 10)
-	tc.AddRegionStore(2, 10)
-	tc.AddRegionStore(3, 10)
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	// Create affinity group with leader on store 2
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 2,
-		VoterStoreIDs: []uint64{1, 2, 3},
+func TestAffinityCheckerGates(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		regionOptions []core.RegionCreateOption
+		run           func(*testing.T, *mockcluster.Cluster, *AffinityChecker, *core.RegionInfo)
+	}{
+		{name: "pause and resume", run: func(t *testing.T, _ *mockcluster.Cluster, checker *AffinityChecker, region *core.RegionInfo) {
+			checker.PauseOrResume(60)
+			require.Nil(t, checker.Check(region))
+			checker.PauseOrResume(0)
+			requireAffinityMove(t, checker.Check(region))
+		}},
+		{name: "multiple groups", run: func(t *testing.T, cluster *mockcluster.Cluster, checker *AffinityChecker, _ *core.RegionInfo) {
+			cluster.PutRegion(cluster.GetRegion(1).Clone(withAffinityTestRange("", "m")))
+			region := cluster.MockRegionInfo(2, 2, []uint64{3, 4}, nil, nil)
+			cluster.PutRegion(region.Clone(withAffinityTestRange("m", "")))
+			requireAffinityTestGroup(t, cluster, "test_group", 2, []uint64{1, 2, 3}, affinityTestRange("", "m"))
+			requireAffinityTestGroup(t, cluster, "other", 2, []uint64{2, 3, 4}, affinityTestRange("m", ""))
+			requireAffinityMove(t, checker.Check(cluster.GetRegion(1)))
+			require.Nil(t, checker.Check(cluster.GetRegion(2)))
+		}},
+		{name: "outside group", run: func(t *testing.T, cluster *mockcluster.Cluster, checker *AffinityChecker, region *core.RegionInfo) {
+			require.False(t, checker.hasAffinityGroups())
+			requireAffinityTestGroup(t, cluster, "test_group", 2, []uint64{1, 2, 3}, affinityTestRange("z", ""))
+			require.True(t, checker.hasAffinityGroups())
+			require.Nil(t, checker.Check(region))
+		}},
+		{name: "concurrent group deletion", run: func(t *testing.T, cluster *mockcluster.Cluster, checker *AffinityChecker, region *core.RegionInfo) {
+			require.NotNil(t, checker.Check(region))
+			barrier := &getStoreBarrierCluster{CheckerCluster: cluster, entered: make(chan struct{}), release: make(chan struct{})}
+			checker.cluster = barrier
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				checker.Check(region)
+			}()
+			select {
+			case <-barrier.entered:
+			case <-time.After(3 * time.Second):
+				close(barrier.release)
+				<-done
+				t.Fatal("checker did not reach store lookup")
+			}
+			err := cluster.GetAffinityManager().DeleteAffinityGroups([]string{"test_group"}, true)
+			close(barrier.release)
+			<-done
+			require.NoError(t, err)
+			require.Nil(t, checker.Check(region))
+		}},
+		{name: "no leader", regionOptions: []core.RegionCreateOption{core.WithLeader(nil)}},
+		{name: "unhealthy", regionOptions: []core.RegionCreateOption{func(region *core.RegionInfo) {
+			core.WithDownPeers([]*pdpb.PeerStats{{Peer: region.GetStorePeer(2)}})(region)
+		}}},
+		{name: "group unavailable", run: func(t *testing.T, cluster *mockcluster.Cluster, checker *AffinityChecker, region *core.RegionInfo) {
+			cluster.SetStoreEvictLeader(2, true)
+			state := waitAffinityAvailability(t, cluster.GetAffinityManager(), false)
+			require.Equal(t, affinity.PhasePending, state.Phase)
+			require.Nil(t, checker.Check(region))
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.name == "group unavailable" {
+				enableFastAffinityAvailabilityCheck(t)
+			}
+			cluster, checker := newAffinityCheckerTest(t, 4)
+			addAffinityTestRegion(cluster, 1, 1, 2, 3)
+			region := cluster.GetRegion(1).Clone(tt.regionOptions...)
+			cluster.PutRegion(region)
+			if tt.name != "multiple groups" && tt.name != "outside group" {
+				requireAffinityTestGroup(t, cluster, "test_group", 2, []uint64{1, 2, 3}, affinityTestRange("", ""))
+			}
+			if tt.run != nil {
+				tt.run(t, cluster, checker, region)
+			} else {
+				require.Nil(t, checker.Check(region))
+			}
+		})
 	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
 
-	// Pause the checker (pause for 60 seconds)
-	checker.PauseOrResume(60)
-
-	// Check should return nil when paused
-	ops := checker.Check(tc.GetRegion(1))
-	re.Nil(ops)
-
-	// Resume the checker (pause for 0 seconds)
-	checker.PauseOrResume(0)
-
-	// Now should create operator
-	ops = checker.Check(tc.GetRegion(1))
-	re.NotNil(ops)
-	re.Len(ops, 1)
-	re.Equal("affinity-move-region", ops[0].Desc())
+	t.Run("target layout", checkAffinityTargetLayouts)
+	t.Run("leader transfer restrictions", checkAffinityLeaderTransferRestrictions)
 }
 
-// TestAffinityCheckerGroupState tests the full flow:
-// Manager detects unhealthy store -> invalidates group -> checker skips operators -> store recovers -> checker creates operators
-func TestAffinityCheckerGroupState(t *testing.T) {
-	synctest.Test(t, verifyAffinityCheckerGroupState)
-}
-
-func verifyAffinityCheckerGroupState(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	const scanIntervalHook = "github.com/tikv/pd/pkg/schedule/affinity/changeAvailabilityCheckInterval"
-	re.NoError(failpoint.Enable(scanIntervalHook, "return(true)"))
-	tc := mockcluster.NewCluster(ctx, opt)
-	re.NoError(failpoint.Disable(scanIntervalHook))
-
-	tc.AddRegionStore(1, 10)
-	tc.AddRegionStore(2, 10)
-	tc.AddRegionStore(3, 10)
-	tc.AddRegionStore(4, 10)
-	addAffinityTestRegion(tc, 100, 4, 2, 3)
-	addAffinityTestRegion(tc, 200, 1, 2, 3)
-
-	affinityManager := tc.GetAffinityManager()
-	affinityChecker := newTestAffinityChecker(ctx, tc, opt)
-
-	// Create affinity group with expected leader on store 2
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 2,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// Verify group is in effect initially
-	groupInfo := affinityManager.GetAffinityGroupState("test_group")
-	re.NotNil(groupInfo)
-	re.True(groupInfo.AffinitySchedulingAllowed)
-	re.Equal(affinity.PhasePreparing, groupInfo.Phase)
-
-	// Wait for a store scan to restore the healthy group before simulating later degradation.
-	affinityManager.DegradeAffinityGroup("test_group")
-	synctest.Sleep(100 * time.Millisecond)
-	synctest.Wait()
-	re.True(affinityManager.GetAffinityGroupState("test_group").AffinitySchedulingAllowed)
-
-	// For cases where the Region and Group voter store IDs do not fully overlap.
-	// Checker should create operator for move peer (4 -> 1) and leader transfer (4 -> 2)
-	ops := affinityChecker.Check(tc.GetRegion(100))
-	re.NotNil(ops)
-	re.Len(ops, 1)
-	re.Equal("affinity-move-region", ops[0].Desc())
-	// Simulate health check invalidating the group
-	affinityManager.DegradeAffinityGroup("test_group")
-	// Checker should NOT create operator when group is degraded
-	ops = affinityChecker.Check(tc.GetRegion(100))
-	re.Nil(ops, "Checker should not create operator for degraded group")
-	// Simulate health check restoring the group
-	affinityManager.RestoreAffinityGroup("test_group")
-	// Checker should create operator again after group is restored
-	ops = affinityChecker.Check(tc.GetRegion(100))
-	re.NotNil(ops, "Checker should create operator for restored group")
-	re.Len(ops, 1)
-	re.Equal("affinity-move-region", ops[0].Desc())
-
-	// For cases where the Region and Group voter store IDs exactly match.
-	ops = affinityChecker.Check(tc.GetRegion(200))
-	re.NotNil(ops)
-	re.Len(ops, 1)
-	re.Equal("affinity-move-region", ops[0].Desc())
-	// Simulate health check invalidating the group
-	affinityManager.DegradeAffinityGroup("test_group")
-	// If the voter store IDs remain unchanged, a valid Region will cause the Group to restore.
-	ops = affinityChecker.Check(tc.GetRegion(200))
-	re.True(affinityManager.GetAffinityGroupState("test_group").AffinitySchedulingAllowed)
-	re.Equal(uint64(1), affinityManager.GetAffinityGroupState("test_group").LeaderStoreID)
-	re.Nil(ops, "Checker should not create operator for same peers")
-}
-
-// TestAffinityAvailabilityCheckWithOfflineStore tests that groups are invalidated when stores go offline.
-func TestAffinityAvailabilityCheckWithOfflineStore(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/affinity/changeAvailabilityCheckInterval", "return(true)"))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/affinity/changeAvailabilityCheckInterval"))
-	}()
-
-	opt := newAffinityTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-
-	tc.AddRegionStore(1, 10)
-	tc.AddRegionStore(2, 10)
-	tc.AddRegionStore(3, 10)
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-
-	affinityManager := tc.GetAffinityManager()
-
-	// Create affinity group
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// Verify group is in effect
-	groupInfo := affinityManager.GetAffinityGroupState("test_group")
-	re.NotNil(groupInfo)
-	re.True(groupInfo.AffinitySchedulingAllowed)
-	re.Equal(affinity.PhasePreparing, groupInfo.Phase)
-
-	// Set store 2 offline (this triggers IsRemoving())
-	tc.SetStoreOffline(2)
-
-	// Wait for health check to run
-	testutil.Eventually(re, func() bool {
-		groupInfo = affinityManager.GetAffinityGroupState("test_group")
-		return groupInfo != nil && !groupInfo.AffinitySchedulingAllowed
+func waitAffinityAvailability(t *testing.T, manager *affinity.Manager, allowed bool) *affinity.GroupState {
+	t.Helper()
+	var state *affinity.GroupState
+	testutil.Eventually(require.New(t), func() bool {
+		state = manager.GetAffinityGroupState("test_group")
+		return state != nil && state.AffinitySchedulingAllowed == allowed
 	})
-
-	// Group should be invalidated because store 2 is removing
-	re.NotNil(groupInfo)
-	re.False(groupInfo.AffinitySchedulingAllowed, "Group should be invalidated when store is removing")
-	re.Equal(affinity.PhasePending, groupInfo.Phase)
+	require.NotNil(t, state)
+	require.Equal(t, allowed, state.AffinitySchedulingAllowed)
+	return state
 }
 
-// TestAffinityAvailabilityCheckWithUnhealthyStores tests behavior when stores go unhealthy.
-func TestAffinityAvailabilityCheckWithUnhealthyStores(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		re := require.New(t)
-		ctx := t.Context()
+func TestAffinityAvailabilityCheck(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		check func(*testing.T, *mockcluster.Cluster, *AffinityChecker)
+	}{
+		{"offline", func(t *testing.T, cluster *mockcluster.Cluster, _ *AffinityChecker) {
+			cluster.SetStoreOffline(2)
+			state := waitAffinityAvailability(t, cluster.GetAffinityManager(), false)
+			require.Equal(t, affinity.PhasePending, state.Phase)
+		}},
+		{"unhealthy", func(t *testing.T, cluster *mockcluster.Cluster, _ *AffinityChecker) {
+			manager := cluster.GetAffinityManager()
+			cluster.SetStoreDisconnect(2)
+			cluster.SetStoreDisconnect(3)
+			require.Equal(t, affinity.PhasePending, waitAffinityAvailability(t, manager, false).Phase)
+			cluster.SetStoreUp(2)
+			cluster.SetStoreUp(3)
+			require.Equal(t, affinity.PhasePreparing, waitAffinityAvailability(t, manager, true).Phase)
 
-		re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/affinity/changeAvailabilityCheckInterval", "return(true)"))
-		defer func() {
-			re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/affinity/changeAvailabilityCheckInterval"))
-		}()
+			cluster.SetStoreDown(3)
+			require.Equal(t, affinity.PhasePending, waitAffinityAvailability(t, manager, false).Phase)
+			cluster.SetStoreUp(3)
+			synctest.Sleep(2 * time.Second)
+			state := manager.GetAffinityGroupState("test_group")
+			require.NotNil(t, state)
+			require.True(t, state.RegularSchedulingAllowed)
+			require.Equal(t, affinity.PhasePending, state.Phase)
 
-		opt := newAffinityTestOptions()
-		tc := mockcluster.NewCluster(ctx, opt)
+			testutil.Eventually(require.New(t), func() bool {
+				region := cluster.GetRegion(1)
+				manager.ObserveAvailableRegion(region, manager.GetAffinityGroupState("test_group"))
+				_, aligned := manager.GetAndCacheRegionAffinityGroupState(region)
+				return aligned
+			})
+			state = manager.GetAffinityGroupState("test_group")
+			require.NotNil(t, state)
+			require.True(t, state.AffinitySchedulingAllowed)
+			require.Equal(t, affinity.PhaseStable, state.Phase)
+		}},
+		{"degraded and restored", func(t *testing.T, cluster *mockcluster.Cluster, checker *AffinityChecker) {
+			addAffinityTestRegion(cluster, 100, 4, 2, 3)
+			region := cluster.GetRegion(100)
+			manager := cluster.GetAffinityManager()
+			manager.DegradeAffinityGroup("test_group")
+			synctest.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+			require.True(t, manager.GetAffinityGroupState("test_group").AffinitySchedulingAllowed)
 
-		tc.AddRegionStore(1, 10)
-		tc.AddRegionStore(2, 10)
-		tc.AddRegionStore(3, 10)
-		addAffinityTestRegion(tc, 1, 1, 2, 3)
+			requireAffinityMove(t, checker.Check(region))
+			manager.DegradeAffinityGroup("test_group")
+			require.Nil(t, checker.Check(region))
+			manager.RestoreAffinityGroup("test_group")
+			requireAffinityMove(t, checker.Check(region))
+		}},
+		{"recovery with same voters", func(t *testing.T, cluster *mockcluster.Cluster, checker *AffinityChecker) {
+			region := cluster.GetRegion(1)
+			manager := cluster.GetAffinityManager()
+			// Establish the store availability snapshot before asking the
+			// checker to learn a new leader from the existing voters.
+			synctest.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+			requireAffinityMove(t, checker.Check(region))
+			manager.DegradeAffinityGroup("test_group")
+			require.Nil(t, checker.Check(region))
+			state := manager.GetAffinityGroupState("test_group")
+			require.True(t, state.AffinitySchedulingAllowed)
+			require.Equal(t, uint64(1), state.LeaderStoreID)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				enableFastAffinityAvailabilityCheck(t)
+				cluster, checker := newAffinityCheckerTest(t, 4)
+				leader := uint64(1)
+				if tt.name == "degraded and restored" || tt.name == "recovery with same voters" {
+					leader = 2
+				}
+				addAffinityTestRegion(cluster, 1, 1, 2, 3)
+				requireAffinityTestGroup(t, cluster, "test_group", leader, []uint64{1, 2, 3}, affinityTestRange("", ""))
+				state := cluster.GetAffinityManager().GetAffinityGroupState("test_group")
+				require.NotNil(t, state)
+				require.True(t, state.AffinitySchedulingAllowed)
+				require.Equal(t, affinity.PhasePreparing, state.Phase)
+				tt.check(t, cluster, checker)
+			})
+		})
+	}
+}
 
-		affinityManager := tc.GetAffinityManager()
+func TestAffinityMergeCheck(t *testing.T) {
+	down := func(r *core.RegionInfo) *core.RegionInfo {
+		return r.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: r.GetStorePeer(2)}}))
+	}
+	otherLeader := func(r *core.RegionInfo) *core.RegionInfo {
+		return r.Clone(core.WithLeader(r.GetStorePeer(2)))
+	}
+	extraLearner := func(r *core.RegionInfo) *core.RegionInfo {
+		return r.Clone(core.WithAddPeer(&metapb.Peer{Id: 104, StoreId: 4, Role: metapb.PeerRole_Learner}))
+	}
+	b, c := hex.EncodeToString(testutil.TxnKeyspaceKey([]byte("b"))),
+		hex.EncodeToString(testutil.TxnKeyspaceKey([]byte("c")))
+	for _, tt := range []struct {
+		name                                                   string
+		size, neighborSize                                     int64
+		affinityMax                                            int
+		configure                                              func(*testing.T, *mockcluster.Cluster)
+		source, neighbor                                       func(*core.RegionInfo) *core.RegionInfo
+		noNeighbor, differentGroups, bothDirections, fromCheck bool
+		rejections                                             prometheus.Counter
+		wantMove, wantMerge                                    bool
+	}{
+		{name: "same group", wantMerge: true},
+		{name: "through checker", fromCheck: true, size: 5, neighborSize: 5, wantMerge: true},
+		{name: "no neighbor", noNeighbor: true},
+		{name: "different groups", differentGroups: true},
+		{name: "oversized source", size: 70, affinityMax: 60},
+		{name: "oversized result", size: 45, neighborSize: 25, affinityMax: 60},
+		{name: "stricter affinity limit", size: 15, neighborSize: 6},
+		{name: "affinity size zero", configure: func(_ *testing.T, cluster *mockcluster.Cluster) {
+			cluster.SetMaxAffinityMergeRegionSize(0)
+		}},
+		{name: "global size zero", configure: func(_ *testing.T, cluster *mockcluster.Cluster) {
+			cluster.SetMaxMergeRegionSize(0)
+		}},
+		{name: "merge limit zero", configure: func(_ *testing.T, cluster *mockcluster.Cluster) {
+			cluster.SetMergeScheduleLimit(0)
+		}},
+		{name: "neighbor not aligned", neighbor: otherLeader},
+		{name: "source not aligned", source: otherLeader, fromCheck: true, size: 5, neighborSize: 5, wantMove: true},
+		{name: "unhealthy source", source: down, fromCheck: true, size: 5, neighborSize: 5, rejections: affinityCheckerUnhealthyRegionCounter},
+		{name: "unhealthy neighbor", neighbor: down},
+		{name: "both directions", bothDirections: true, wantMerge: true},
+		{name: "peer store mismatch", neighbor: extraLearner, rejections: affinityMergeCheckerAdjAbnormalPeerStoreCounter},
+		{name: "abnormal replica", neighbor: extraLearner, rejections: affinityMergeCheckerAdjAbnormalReplicaCounter,
+			configure: func(_ *testing.T, cluster *mockcluster.Cluster) {
+				cluster.AddRegionStore(4, 100)
+				cluster.SetMaxReplicasWithLabel(true, 3)
+			}},
+		{name: "placement split key", configure: func(t *testing.T, cluster *mockcluster.Cluster) {
+			cluster.SetMaxReplicasWithLabel(true, 3)
+			require.NoError(t, cluster.GetRuleManager().SetRule(&placement.Rule{
+				GroupID: "test", ID: "test_rule", Role: placement.Voter, Count: 3, StartKeyHex: b, EndKeyHex: c,
+			}))
+		}},
+		{name: "labeler split key", configure: func(t *testing.T, cluster *mockcluster.Cluster) {
+			require.NoError(t, cluster.GetRegionLabeler().SetLabelRule(&labeler.LabelRule{
+				ID: "test_rule", Labels: []labeler.RegionLabel{{Key: "test", Value: "value"}},
+				RuleType: labeler.KeyRange, Data: labeler.MakeKeyRanges(b, c),
+			}))
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			re := require.New(t)
+			cluster, checker := newAffinityCheckerTest(t, 3)
+			cluster.SetMaxAffinityMergeRegionSize(20)
+			cluster.SetMaxMergeRegionSize(54)
+			cluster.SetMergeScheduleLimit(1)
+			if tt.affinityMax != 0 {
+				cluster.SetMaxAffinityMergeRegionSize(tt.affinityMax)
+			}
+			if tt.configure != nil {
+				tt.configure(t, cluster)
+			}
+			put := func(id uint64, start, end string, size int64, change func(*core.RegionInfo) *core.RegionInfo) *core.RegionInfo {
+				if size == 0 {
+					size = 10
+				}
+				return putAffinityMergeRegion(cluster, id, start, end, size, change)
+			}
+			source := put(1, "a", "b", tt.size, tt.source)
+			if !tt.noNeighbor {
+				put(2, "b", "c", tt.neighborSize, tt.neighbor)
+			}
+			if tt.bothDirections {
+				put(3, "0", "a", 5, nil)
+			}
 
-		group := &affinity.Group{
-			ID:            "test_group",
-			LeaderStoreID: 1,
-			VoterStoreIDs: []uint64{1, 2, 3},
+			manager := cluster.GetAffinityManager()
+			groupRange := affinityTestRange("", "")
+			if tt.differentGroups {
+				groupRange = affinityTestRange("a", "b")
+				requireAffinityTestGroup(t, cluster, "other", 1, []uint64{1, 2, 3}, affinityTestRange("b", "c"))
+			}
+			requireAffinityTestGroup(t, cluster, "test_group", 1, []uint64{1, 2, 3}, groupRange)
+			state, _ := manager.GetRegionAffinityGroupState(source)
+			re.NotNil(state)
+			var before float64
+			if tt.rejections != nil {
+				before = promtestutil.ToFloat64(tt.rejections)
+			}
+			var ops []*operator.Operator
+			if tt.fromCheck {
+				ops = checker.Check(source)
+			} else {
+				ops = checker.mergeCheck(source, state)
+			}
+			if tt.wantMove {
+				requireAffinityMove(t, ops)
+				return
+			}
+			if !tt.wantMerge {
+				re.Nil(ops)
+				if tt.rejections != nil {
+					re.Equal(1.0, promtestutil.ToFloat64(tt.rejections)-before)
+				}
+				return
+			}
+			re.Len(ops, 2)
+			re.Contains(ops[0].Desc(), "merge")
+			re.Zero(ops[0].Kind() & operator.OpMerge)
+			for _, op := range ops {
+				re.Equal(operator.OpAffinity, op.Kind()&operator.OpAffinity)
+				re.Equal(operator.OpAffinity, op.SchedulerKind())
+			}
+			switch tt.name {
+			case "same group":
+				// The source can hold a stale target while its neighbor has already aligned.
+				_, err := manager.UpdateAffinityGroupPeers("test_group", 2, []uint64{1, 2, 3})
+				re.NoError(err)
+				neighbor := otherLeader(cluster.GetRegion(2))
+				cluster.PutRegion(neighbor)
+				_, aligned := manager.GetRegionAffinityGroupState(neighbor)
+				re.True(aligned)
+				re.Empty(checker.mergeCheck(source, state))
+			case "both directions":
+				re.Equal(uint64(3), ops[0].GetRelatedMergeRegion())
+			}
+		})
+	}
+
+	t.Run("keyspace metadata", func(t *testing.T) {
+		const modeFlag = "github.com/tikv/pd/pkg/versioninfo/kerneltype/mockNextGenBuildFlag"
+		for _, mode := range []struct{ name, value string }{
+			{"classic", "return(false)"}, {"nextgen", "return(true)"},
+		} {
+			t.Run(mode.name, func(t *testing.T) {
+				require.NoError(t, failpoint.Enable(modeFlag, mode.value))
+				t.Cleanup(func() { require.NoError(t, failpoint.Disable(modeFlag)) })
+				require.Equal(t, mode.name == "nextgen", kerneltype.IsNextGen())
+				checkAffinityMergeKeyspaceMetadata(t)
+			})
 		}
-		err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-		re.NoError(err)
-
-		// Set stores 2 and 3 disconnect
-		tc.SetStoreUp(1)
-		tc.SetStoreDisconnect(2)
-		tc.SetStoreDisconnect(3)
-
-		// Wait for health check
-		var groupInfo *affinity.GroupState
-		testutil.Eventually(re, func() bool {
-			groupInfo = affinityManager.GetAffinityGroupState("test_group")
-			return groupInfo != nil && !groupInfo.AffinitySchedulingAllowed
-		})
-
-		// Group should be invalidated
-		re.NotNil(groupInfo)
-		re.False(groupInfo.AffinitySchedulingAllowed, "Group should be invalidated when stores are disconnected")
-		re.Equal(affinity.PhasePending, groupInfo.Phase)
-
-		// Recover store 2 and 3
-		tc.SetStoreUp(1)
-		tc.SetStoreUp(2)
-		tc.SetStoreUp(3)
-
-		// Wait for health check to mark group as available again
-		testutil.Eventually(re, func() bool {
-			groupInfo = affinityManager.GetAffinityGroupState("test_group")
-			// Check that the group is no longer invalidated (Phase should not be Pending)
-			return groupInfo != nil && groupInfo.AffinitySchedulingAllowed
-		})
-
-		// Now group should be restored
-		re.NotNil(groupInfo)
-		re.True(groupInfo.AffinitySchedulingAllowed, "Group should be restored when all stores are healthy")
-		re.Equal(affinity.PhasePreparing, groupInfo.Phase)
-
-		// Set stores 3 down
-		tc.SetStoreUp(1)
-		tc.SetStoreUp(2)
-		tc.SetStoreDown(3)
-
-		// Wait for health check
-		testutil.Eventually(re, func() bool {
-			groupInfo = affinityManager.GetAffinityGroupState("test_group")
-			return groupInfo != nil && !groupInfo.AffinitySchedulingAllowed
-		})
-
-		// Group should still be invalidated
-		re.NotNil(groupInfo)
-		re.False(groupInfo.AffinitySchedulingAllowed, "Group should remain invalidated while any store is unhealthy")
-		re.Equal(affinity.PhasePending, groupInfo.Phase)
-
-		// Recover store 3
-		tc.SetStoreUp(1)
-		tc.SetStoreUp(2)
-		tc.SetStoreUp(3)
-
-		// Wait for health check
-		synctest.Sleep(2 * time.Second)
-
-		// Group should still be invalidated
-		groupInfo = affinityManager.GetAffinityGroupState("test_group")
-		re.NotNil(groupInfo)
-		re.True(groupInfo.RegularSchedulingAllowed, "Group should remain invalidated while any store is unhealthy")
-		re.Equal(affinity.PhasePending, groupInfo.Phase)
-
-		// Manually observe region to enable affinity scheduling
-		testutil.Eventually(re, func() bool {
-			region := tc.GetRegion(1)
-			groupInfo = affinityManager.GetAffinityGroupState("test_group")
-			affinityManager.ObserveAvailableRegion(region, groupInfo)
-			_, isAffinity := affinityManager.GetAndCacheRegionAffinityGroupState(region)
-			return isAffinity
-		})
-
-		// Now group should be restored
-		groupInfo = affinityManager.GetAffinityGroupState("test_group")
-		re.NotNil(groupInfo)
-		re.True(groupInfo.AffinitySchedulingAllowed, "Group should be restored when all stores are healthy")
-		re.Equal(affinity.PhaseStable, groupInfo.Phase)
 	})
+	t.Run("operator controller", checkAffinityMergeOperatorSuccess)
 }
 
-// TestAffinityCheckerMultipleGroups tests checker with multiple affinity groups.
-func TestAffinityCheckerMultipleGroups(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 10)
-	tc.AddRegionStore(2, 10)
-	tc.AddRegionStore(3, 10)
-	tc.AddRegionStore(4, 10)
-
-	// Region 1 belongs to group1
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-	// Region 2 belongs to group2
-	addAffinityTestRegion(tc, 2, 2, 3, 4)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	// Create two different affinity groups
-	group1 := &affinity.Group{
-		ID:            "group1",
-		LeaderStoreID: 2, // Need to transfer leader from 1 to 2
-		VoterStoreIDs: []uint64{1, 2, 3},
+func putAffinityMergeRegion(cluster *mockcluster.Cluster, id uint64, start, end string, size int64, change func(*core.RegionInfo) *core.RegionInfo) *core.RegionInfo {
+	region := cluster.AddLeaderRegion(id, 1, 2, 3).Clone(withAffinityTestRange(start, end),
+		core.SetApproximateSize(size), core.SetApproximateKeys(size*10000))
+	if change != nil {
+		region = change(region)
 	}
-	group2 := &affinity.Group{
-		ID:            "group2",
-		LeaderStoreID: 2,
-		VoterStoreIDs: []uint64{2, 3, 4},
-	}
-	err := createAffinityGroupForTest(affinityManager, group1, affinityTestRange("", "m"))
-	re.NoError(err)
-	err = createAffinityGroupForTest(affinityManager, group2, affinityTestRange("m", ""))
-	re.NoError(err)
-
-	// Manually set region metadata to have the right key ranges
-	region1 := tc.GetRegion(1).Clone(
-		withAffinityTestRange("", "m"),
-	)
-	region2 := tc.GetRegion(2).Clone(
-		withAffinityTestRange("m", ""),
-	)
-	tc.PutRegion(region1)
-	tc.PutRegion(region2)
-
-	// Check region 1 should create transfer leader operator
-	ops1 := checker.Check(tc.GetRegion(1))
-	re.NotNil(ops1)
-	re.Len(ops1, 1)
-	re.Equal("affinity-move-region", ops1[0].Desc())
-
-	// Check region 2 should return nil (already aligned)
-	ops2 := checker.Check(tc.GetRegion(2))
-	re.Nil(ops2)
+	cluster.PutRegion(region)
+	return region
 }
 
-// TestAffinityCheckerRegionWithoutGroup tests that checker ignores regions not in any group.
-func TestAffinityCheckerRegionWithoutGroup(t *testing.T) {
+func checkAffinityMergeOperatorSuccess(t *testing.T) {
 	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 10)
-	tc.AddRegionStore(2, 10)
-	tc.AddRegionStore(3, 10)
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-	re.False(checker.hasAffinityGroups())
-
-	// Create an affinity group with a key range that doesn't include region 1
-	// Region 1 has default key range, so use ["z", "") to exclude it
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 2,
-		VoterStoreIDs: []uint64{1, 2, 3},
+	cluster, checker := newAffinityCheckerTest(t, 3)
+	cluster.SetMaxAffinityMergeRegionSize(30)
+	for i, start := range []string{"a", "b", "c"} {
+		putAffinityMergeRegion(cluster, uint64(i+1), start, []string{"b", "c", "d"}[i], 10, nil)
 	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("z", ""))
-	re.NoError(err)
-	re.True(checker.hasAffinityGroups())
-
-	// Check should return nil because region 1 is not in the group's key range
-	ops := checker.Check(tc.GetRegion(1))
-	re.Nil(ops)
-}
-
-// TestAffinityCheckerConcurrentGroupDeletion tests checker behavior during group deletion.
-func TestAffinityCheckerConcurrentGroupDeletion(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 10)
-	tc.AddRegionStore(2, 10)
-	tc.AddRegionStore(3, 10)
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	// Create affinity group
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 2,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// Verify checker can create operator
-	ops := checker.Check(tc.GetRegion(1))
-	re.NotNil(ops)
-
-	// Delete the group (force=true to ensure deletion)
-	err = deleteAffinityGroupForTest(affinityManager, "test_group", true)
-	re.NoError(err)
-
-	// Check should now return nil (group no longer exists)
-	ops = checker.Check(tc.GetRegion(1))
-	re.Nil(ops)
-}
-
-// TestAffinityMergeCheckBasic tests basic merge functionality for affinity regions.
-func TestAffinityMergeCheckBasic(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	opt.SetMaxAffinityMergeRegionSize(20) // Small size to trigger merge
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 100)
-	tc.AddRegionStore(2, 100)
-	tc.AddRegionStore(3, 100)
-
-	// Create two small adjacent regions in the same group
-	addAffinityTestRegion(tc, 1, 1, 2, 3) // Small region
-	addAffinityTestRegion(tc, 2, 1, 2, 3) // Adjacent small region
-	region1 := tc.GetRegion(1)
-	region2 := tc.GetRegion(2)
-
-	// Set regions to be small
-	region1 = region1.Clone(core.SetApproximateSize(10), core.SetApproximateKeys(10))
-	region2 = region2.Clone(core.SetApproximateSize(10), core.SetApproximateKeys(10))
-
-	// Make them adjacent
-	region1 = region1.Clone(withAffinityTestRange("a", "b"))
-	region2 = region2.Clone(withAffinityTestRange("b", "c"))
-
-	tc.PutRegion(region1)
-	tc.PutRegion(region2)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	// Create affinity group
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// MergeCheck should create merge operator
-	groupState, _ := affinityManager.GetRegionAffinityGroupState(region1)
-	re.NotNil(groupState)
-	ops := checker.mergeCheck(region1, groupState)
-	re.NotNil(ops)
-	re.Len(ops, 2) // Merge operation creates 2 operators
-	re.Contains(ops[0].Desc(), "merge")
-	re.Zero(ops[0].Kind() & operator.OpMerge) // Not merge operator
-	re.Equal(operator.OpAffinity, ops[0].Kind()&operator.OpAffinity)
-	re.Equal(operator.OpAffinity, ops[0].SchedulerKind())
-	re.Equal(operator.OpAffinity, ops[1].Kind()&operator.OpAffinity)
-	re.Equal(operator.OpAffinity, ops[1].SchedulerKind())
-
-	// The source check can hold the old target while the neighbor has aligned to the new one.
-	_, err = affinityManager.UpdateAffinityGroupPeers(group.ID, 2, group.VoterStoreIDs)
-	re.NoError(err)
-	region2 = region2.Clone(core.WithLeader(region2.GetStorePeer(2)))
-	tc.PutRegion(region2)
-	_, aligned := affinityManager.GetRegionAffinityGroupState(region2)
-	re.True(aligned)
-	re.Empty(checker.mergeCheck(region1, groupState))
-}
-
-// TestAffinityCheckerMergePath ensures affinity merge path is triggered from Check when region is already in affinity.
-func TestAffinityCheckerMergePath(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 100)
-	tc.AddRegionStore(2, 100)
-	tc.AddRegionStore(3, 100)
-
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-	addAffinityTestRegion(tc, 2, 1, 2, 3)
-	region1 := tc.GetRegion(1).Clone(
-		core.SetApproximateSize(5),
-		core.SetApproximateKeys(5),
-		withAffinityTestRange("a", "b"),
-	)
-	region2 := tc.GetRegion(2).Clone(
-		core.SetApproximateSize(5),
-		core.SetApproximateKeys(5),
-		withAffinityTestRange("b", "c"),
-	)
-	tc.PutRegion(region1)
-	tc.PutRegion(region2)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// Regions match affinity config, so Check should go to MergeCheck path.
-	ops := checker.Check(region1)
-	re.NotNil(ops)
+	requireAffinityTestGroup(t, cluster, "test_group", 1, []uint64{1, 2, 3}, affinityTestRange("", ""))
+	source, target, neighbor := cluster.GetRegion(1), cluster.GetRegion(2), cluster.GetRegion(3)
+	ops := checker.Check(source)
 	re.Len(ops, 2)
-	re.Contains(ops[0].Desc(), "merge")
+
+	stream := hbstream.NewTestHeartbeatStreams(t.Context(), cluster, false)
+	t.Cleanup(stream.Close)
+	controller := operator.NewController(t.Context(), cluster.GetBasicCluster(), cluster.GetSharedConfig(), stream)
+	controller.SetSuccessCallbacks(checker.RecordOpSuccess)
+	re.True(controller.AddOperator(ops...))
+
+	// A passive merge completes when its region replaces the source range.
+	merged := target.Clone(core.WithStartKey(source.GetStartKey()), core.WithIncVersion(),
+		core.SetApproximateSize(20), core.SetApproximateKeys(20))
+	cluster.PutRegion(merged)
+	re.False(checker.recentMergeCache.Exists(source.GetID()))
+	re.False(checker.recentMergeCache.Exists(target.GetID()))
+	re.Len(checker.Check(merged), 2)
+	controller.Dispatch(merged, operator.DispatchFromHeartBeat, func(uint64) {})
+	re.Equal(operator.SUCCESS, ops[1].Status())
+	re.True(checker.recentMergeCache.Exists(source.GetID()))
+	re.True(checker.recentMergeCache.Exists(target.GetID()))
+	re.Nil(checker.Check(merged))
+	re.Nil(checker.Check(neighbor))
 }
 
 type affinityBoundaryCluster struct {
@@ -846,7 +665,7 @@ func (c *affinityBoundaryCluster) GetKeyspaceBoundaryIDs(_, txn *keyspace.IDRang
 	return nil, nil, true
 }
 
-func TestAffinityMergeRespectsKeyspaceMetadata(t *testing.T) {
+func checkAffinityMergeKeyspaceMetadata(t *testing.T) {
 	re := require.New(t)
 	opt := newAffinityTestOptions()
 	opt.SetMaxAffinityMergeRegionSize(20)
@@ -896,560 +715,7 @@ func TestAffinityMergeRespectsKeyspaceMetadata(t *testing.T) {
 	re.Equal("affinity-merge-region", ops[0].Desc())
 }
 
-// TestAffinityMergeCheckNoTarget tests merge when no valid target exists.
-func TestAffinityMergeCheckNoTarget(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 100)
-	tc.AddRegionStore(2, 100)
-	tc.AddRegionStore(3, 100)
-
-	// Create a small region with no adjacent regions
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-	region1 := tc.GetRegion(1)
-	region1 = region1.Clone(core.SetApproximateSize(10), core.SetApproximateKeys(10))
-	tc.PutRegion(region1)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// MergeCheck should return nil (no adjacent regions)
-	groupState, _ := affinityManager.GetRegionAffinityGroupState(region1)
-	re.NotNil(groupState)
-	ops := checker.mergeCheck(region1, groupState)
-	re.Nil(ops)
-}
-
-// TestAffinityMergeCheckDifferentGroups tests that regions in different groups don't merge.
-func TestAffinityMergeCheckDifferentGroups(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 100)
-	tc.AddRegionStore(2, 100)
-	tc.AddRegionStore(3, 100)
-
-	// Create two small adjacent regions
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-	addAffinityTestRegion(tc, 2, 1, 2, 3)
-	region1 := tc.GetRegion(1)
-	region2 := tc.GetRegion(2)
-
-	region1 = region1.Clone(
-		core.SetApproximateSize(10),
-		core.SetApproximateKeys(10),
-		withAffinityTestRange("a", "b"),
-	)
-	region2 = region2.Clone(
-		core.SetApproximateSize(10),
-		core.SetApproximateKeys(10),
-		withAffinityTestRange("b", "c"),
-	)
-
-	tc.PutRegion(region1)
-	tc.PutRegion(region2)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	// Create two different affinity groups
-	group1 := &affinity.Group{
-		ID:            "group1",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	group2 := &affinity.Group{
-		ID:            "group2",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group1, affinityTestRange("a", "b"))
-	re.NoError(err)
-	err = createAffinityGroupForTest(affinityManager, group2, affinityTestRange("b", "c"))
-	re.NoError(err)
-
-	// MergeCheck should return nil (different groups)
-	groupState, _ := affinityManager.GetRegionAffinityGroupState(region1)
-	re.NotNil(groupState)
-	ops := checker.mergeCheck(region1, groupState)
-	re.Nil(ops)
-}
-
-// TestAffinityMergeCheckRegionTooLarge tests that large regions don't merge.
-func TestAffinityMergeCheckRegionTooLarge(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	opt.SetMaxAffinityMergeRegionSize(60)
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 100)
-	tc.AddRegionStore(2, 100)
-	tc.AddRegionStore(3, 100)
-
-	// Create one small and one large adjacent region
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-	addAffinityTestRegion(tc, 2, 1, 2, 3)
-	region1 := tc.GetRegion(1)
-	region2 := tc.GetRegion(2)
-
-	region1 = region1.Clone(
-		core.SetApproximateSize(70), // Too large to merge under 60 MB limit
-		core.SetApproximateKeys(700000),
-		withAffinityTestRange("a", "b"),
-	)
-	region2 = region2.Clone(
-		core.SetApproximateSize(10),
-		core.SetApproximateKeys(10),
-		withAffinityTestRange("b", "c"),
-	)
-
-	tc.PutRegion(region1)
-	tc.PutRegion(region2)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// MergeCheck should return nil (region1 is too large)
-	groupState, _ := affinityManager.GetRegionAffinityGroupState(region1)
-	re.NotNil(groupState)
-	ops := checker.mergeCheck(region1, groupState)
-	re.Nil(ops)
-}
-
-// TestAffinityMergeCheckAdjacentNotAffinity tests that non-affinity adjacent regions don't merge.
-func TestAffinityMergeCheckAdjacentNotAffinity(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	opt.SetMaxAffinityMergeRegionSize(20)
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 100)
-	tc.AddRegionStore(2, 100)
-	tc.AddRegionStore(3, 100)
-
-	// Create two small adjacent regions
-	addAffinityTestRegion(tc, 1, 1, 2, 3) // This one is affinity-compliant
-	addAffinityTestRegion(tc, 2, 2, 1, 3) // This one has wrong leader (leader on store 2 instead of 1)
-	region1 := tc.GetRegion(1)
-	region2 := tc.GetRegion(2)
-
-	region1 = region1.Clone(
-		core.SetApproximateSize(10),
-		core.SetApproximateKeys(10),
-		withAffinityTestRange("a", "b"),
-	)
-	region2 = region2.Clone(
-		core.SetApproximateSize(10),
-		core.SetApproximateKeys(10),
-		withAffinityTestRange("b", "c"),
-	)
-
-	tc.PutRegion(region1)
-	tc.PutRegion(region2)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1, // Expect leader on store 1
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// MergeCheck should return nil (region2 is not affinity-compliant due to wrong leader)
-	groupState, _ := affinityManager.GetRegionAffinityGroupState(region1)
-	re.NotNil(groupState)
-	ops := checker.mergeCheck(region1, groupState)
-	re.Nil(ops)
-}
-
-// TestAffinityMergeCheckNotAffinityRegion tests that non-affinity regions don't merge.
-func TestAffinityMergeCheckNotAffinityRegion(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	opt.SetMaxAffinityMergeRegionSize(20)
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 100)
-	tc.AddRegionStore(2, 100)
-	tc.AddRegionStore(3, 100)
-
-	// Create a small region with wrong leader (not matching affinity requirement)
-	addAffinityTestRegion(tc, 1, 2, 1, 3) // Leader on store 2, but group expects leader on store 1
-	region1 := tc.GetRegion(1)
-	region1 = region1.Clone(core.SetApproximateSize(10), core.SetApproximateKeys(10))
-	tc.PutRegion(region1)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1, // Expect leader on store 1
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// MergeCheck should return nil (region doesn't satisfy affinity requirements)
-	groupState, _ := affinityManager.GetRegionAffinityGroupState(region1)
-	re.NotNil(groupState)
-	ops := checker.mergeCheck(region1, groupState)
-	re.Nil(ops)
-}
-
-// TestAffinityMergeCheckUnhealthyRegion tests that unhealthy regions don't merge.
-func TestAffinityMergeCheckUnhealthyRegion(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	opt.SetMaxAffinityMergeRegionSize(20)
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 100)
-	tc.AddRegionStore(2, 100)
-	tc.AddRegionStore(3, 100)
-
-	// Create a small region with down peer
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-	region1 := tc.GetRegion(1)
-
-	// Get peer on store 2 to mark as down
-	var peerOnStore2 *pdpb.PeerStats
-	for _, peer := range region1.GetMeta().Peers {
-		if peer.GetStoreId() == 2 {
-			peerOnStore2 = &pdpb.PeerStats{Peer: peer}
-			break
-		}
-	}
-
-	region1 = region1.Clone(
-		core.SetApproximateSize(10),
-		core.SetApproximateKeys(10),
-		core.WithDownPeers([]*pdpb.PeerStats{peerOnStore2}), // Mark peer as down
-	)
-	tc.PutRegion(region1)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// MergeCheck should return nil (region is unhealthy)
-	groupState, _ := affinityManager.GetRegionAffinityGroupState(region1)
-	re.NotNil(groupState)
-	ops := checker.mergeCheck(region1, groupState)
-	re.Nil(ops)
-}
-
-// TestAffinityMergeCheckBothDirections tests that merge can happen in both directions when one-way merge is disabled.
-func TestAffinityMergeCheckBothDirections(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	opt.SetMaxAffinityMergeRegionSize(20)
-	// One-way merge is disabled by default
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 100)
-	tc.AddRegionStore(2, 100)
-	tc.AddRegionStore(3, 100)
-
-	// Create three small adjacent regions
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-	addAffinityTestRegion(tc, 2, 1, 2, 3)
-	addAffinityTestRegion(tc, 3, 1, 2, 3)
-
-	region1 := tc.GetRegion(1).Clone(
-		core.SetApproximateSize(10),
-		core.SetApproximateKeys(10),
-		withAffinityTestRange("a", "b"),
-	)
-	region2 := tc.GetRegion(2).Clone(
-		core.SetApproximateSize(10),
-		core.SetApproximateKeys(10),
-		withAffinityTestRange("b", "c"),
-	)
-	region3 := tc.GetRegion(3).Clone(
-		core.SetApproximateSize(10),
-		core.SetApproximateKeys(10),
-		withAffinityTestRange("c", "d"),
-	)
-
-	tc.PutRegion(region1)
-	tc.PutRegion(region2)
-	tc.PutRegion(region3)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// MergeCheck on region2 can merge with either prev (region1) or next (region3)
-	// When one-way merge is disabled, it should prefer next but can also merge with prev
-	groupState, _ := affinityManager.GetRegionAffinityGroupState(region2)
-	re.NotNil(groupState)
-	ops := checker.mergeCheck(region2, groupState)
-	re.NotNil(ops) // Should merge with one of the adjacent regions
-}
-
-// TestAffinityMergeCheckTargetTooBig tests that merging regions whose combined size exceeds the max limit is disallowed.
-func TestAffinityMergeCheckTargetTooBig(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	opt.SetMaxAffinityMergeRegionSize(60)
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 100)
-	tc.AddRegionStore(2, 100)
-	tc.AddRegionStore(3, 100)
-
-	// Create two adjacent regions whose total size exceeds the limit
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-	addAffinityTestRegion(tc, 2, 1, 2, 3)
-	region1 := tc.GetRegion(1).Clone(
-		core.SetApproximateSize(45), // Source fits under 60 MB limit
-		core.SetApproximateKeys(450000),
-		withAffinityTestRange("a", "b"),
-	)
-	region2 := tc.GetRegion(2).Clone(
-		core.SetApproximateSize(25), // Total: 70 > 60
-		core.SetApproximateKeys(250000),
-		withAffinityTestRange("b", "c"),
-	)
-
-	tc.PutRegion(region1)
-	tc.PutRegion(region2)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// MergeCheck should return nil because the combined size (70) exceeds the limit (60)
-	groupState, _ := affinityManager.GetRegionAffinityGroupState(region1)
-	re.NotNil(groupState)
-	ops := checker.mergeCheck(region1, groupState)
-	re.Nil(ops, "Merged size exceeds MaxAffinityMergeRegionSize")
-}
-
-// TestAffinityMergeCheckRespectsAffinityLimit verifies that affinity merge uses its own limit
-// even if the global max merge size is larger.
-func TestAffinityMergeCheckRespectsAffinityLimit(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	opt.SetMaxAffinityMergeRegionSize(20) // Smaller than the default MaxMergeRegionSize (54)
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 100)
-	tc.AddRegionStore(2, 100)
-	tc.AddRegionStore(3, 100)
-
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-	addAffinityTestRegion(tc, 2, 1, 2, 3)
-	region1 := tc.GetRegion(1).Clone(
-		core.SetApproximateSize(15),
-		core.SetApproximateKeys(150000),
-		withAffinityTestRange("a", "b"),
-	)
-	region2 := tc.GetRegion(2).Clone(
-		core.SetApproximateSize(6), // Total size: 21, allowed by global limit 54
-		core.SetApproximateKeys(60000),
-		withAffinityTestRange("b", "c"),
-	)
-
-	tc.PutRegion(region1)
-	tc.PutRegion(region2)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	groupState, _ := affinityManager.GetRegionAffinityGroupState(region1)
-	re.NotNil(groupState)
-	ops := checker.mergeCheck(region1, groupState)
-	re.Nil(ops, "Merge should be blocked by the stricter affinity merge limit")
-}
-
-func TestAffinityMergeCheckDisabledByZeroConfig(t *testing.T) {
-	ctx := t.Context()
-
-	cases := []struct {
-		name              string
-		affinityMergeSize uint64
-		globalMergeSize   uint64
-		mergeLimit        int
-		wantMerge         bool
-	}{
-		{name: "enabled", affinityMergeSize: 20, globalMergeSize: 54, mergeLimit: 1, wantMerge: true},
-		{name: "affinity-size-zero", affinityMergeSize: 0, globalMergeSize: 54, mergeLimit: 1},
-		{name: "global-size-zero", affinityMergeSize: 20, globalMergeSize: 0, mergeLimit: 1},
-		{name: "merge-limit-zero", affinityMergeSize: 20, globalMergeSize: 54, mergeLimit: 0},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			re := require.New(t)
-
-			opt := newAffinityTestOptions()
-			opt.SetMaxAffinityMergeRegionSize(tc.affinityMergeSize)
-			opt.SetMaxMergeRegionSize(tc.globalMergeSize)
-			cluster := mockcluster.NewCluster(ctx, opt)
-			cluster.SetMergeScheduleLimit(tc.mergeLimit)
-			cluster.AddRegionStore(1, 100)
-			cluster.AddRegionStore(2, 100)
-			cluster.AddRegionStore(3, 100)
-
-			addAffinityTestRegion(cluster, 1, 1, 2, 3)
-			addAffinityTestRegion(cluster, 2, 1, 2, 3)
-			region1 := cluster.GetRegion(1).Clone(
-				core.SetApproximateSize(10),
-				core.SetApproximateKeys(10),
-				withAffinityTestRange("a", "b"),
-			)
-			region2 := cluster.GetRegion(2).Clone(
-				core.SetApproximateSize(5),
-				core.SetApproximateKeys(5),
-				withAffinityTestRange("b", "c"),
-			)
-			cluster.PutRegion(region1)
-			cluster.PutRegion(region2)
-
-			affinityManager := cluster.GetAffinityManager()
-			checker := newTestAffinityChecker(ctx, cluster, opt)
-			group := &affinity.Group{
-				ID:            "test_group",
-				LeaderStoreID: 1,
-				VoterStoreIDs: []uint64{1, 2, 3},
-			}
-			err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-			re.NoError(err)
-
-			groupState, _ := affinityManager.GetRegionAffinityGroupState(region1)
-			re.NotNil(groupState)
-			ops := checker.mergeCheck(region1, groupState)
-			if tc.wantMerge {
-				re.Len(ops, 2)
-			} else {
-				re.Nil(ops)
-			}
-		})
-	}
-}
-
-// TestAffinityMergeCheckAdjacentUnhealthy tests that merging is blocked if the adjacent region is unhealthy.
-func TestAffinityMergeCheckAdjacentUnhealthy(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	opt.SetMaxAffinityMergeRegionSize(20)
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 100)
-	tc.AddRegionStore(2, 100)
-	tc.AddRegionStore(3, 100)
-
-	// Create two adjacent regions
-	addAffinityTestRegion(tc, 1, 1, 2, 3) // Region 1 (Source)
-	addAffinityTestRegion(tc, 2, 1, 2, 3) // Region 2 (Target, Unhealthy)
-	region1 := tc.GetRegion(1).Clone(
-		core.SetApproximateSize(10),
-		core.SetApproximateKeys(10),
-		withAffinityTestRange("a", "b"),
-	)
-	region2 := tc.GetRegion(2).Clone(
-		core.SetApproximateSize(10),
-		core.SetApproximateKeys(10),
-		withAffinityTestRange("b", "c"),
-	)
-
-	// Get peer on store 2 of region 2 to mark as down
-	var peerOnStore2 *pdpb.PeerStats
-	for _, peer := range region2.GetMeta().Peers {
-		if peer.GetStoreId() == 2 {
-			peerOnStore2 = &pdpb.PeerStats{Peer: peer}
-			break
-		}
-	}
-	region2 = region2.Clone(
-		core.WithDownPeers([]*pdpb.PeerStats{peerOnStore2}), // Mark target peer as down
-	)
-
-	tc.PutRegion(region1)
-	tc.PutRegion(region2)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// MergeCheck should return nil (Adjacent region is unhealthy)
-	groupState, _ := affinityManager.GetRegionAffinityGroupState(region1)
-	re.NotNil(groupState)
-	ops := checker.mergeCheck(region1, groupState)
-	re.Nil(ops, "Should not merge into an unhealthy adjacent region")
-}
-
-func TestAffinityCheckerTargetLayout(t *testing.T) {
+func checkAffinityTargetLayouts(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		peers  []uint64
@@ -1487,145 +753,35 @@ func TestAffinityCheckerTargetLayout(t *testing.T) {
 			require.Len(t, ops, 1)
 			require.Equal(t, "affinity-move-region", ops[0].Desc())
 			require.Equal(t, operator.OpAffinity|tc.kind, ops[0].Kind())
+			require.Equal(t, operator.OpAffinity, ops[0].SchedulerKind())
 		})
 	}
 }
 
-// TestAffinityCheckerRegionNoLeader tests region without leader.
-func TestAffinityCheckerRegionNoLeader(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 10)
-	tc.AddRegionStore(2, 10)
-	tc.AddRegionStore(3, 10)
-
-	// Create a region and manually remove the leader
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-	region := tc.GetRegion(1)
-	// Clone with no leader
-	region = region.Clone(core.WithLeader(nil))
-	tc.PutRegion(region)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 2,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// Should return nil because region has no leader
-	ops := checker.Check(region)
-	re.Nil(ops)
-}
-
-// TestAffinityCheckerUnhealthyRegion tests that regions with down peers are skipped.
-func TestAffinityCheckerUnhealthyRegion(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 10)
-	tc.AddRegionStore(2, 10)
-	tc.AddRegionStore(3, 10)
-
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-	region := tc.GetRegion(1)
-	var peerOnStore2 *pdpb.PeerStats
-	for _, peer := range region.GetMeta().Peers {
-		if peer.GetStoreId() == 2 {
-			peerOnStore2 = &pdpb.PeerStats{Peer: peer}
-			break
-		}
-	}
-	region = region.Clone(core.WithDownPeers([]*pdpb.PeerStats{peerOnStore2}))
-	tc.PutRegion(region)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	ops := checker.Check(region)
-	re.Nil(ops, "Unhealthy region should be skipped")
-}
-
-// TestAffinityCheckerPreserveLearners tests that existing learner peers are preserved.
 func TestAffinityCheckerPreserveLearners(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.SetMaxReplicasWithLabel(true, 3) // Enable placement rules with 3 replicas
-	tc.AddRegionStore(1, 10)
-	tc.AddRegionStore(2, 10)
-	tc.AddRegionStore(3, 10)
-	tc.AddRegionStore(4, 10)
-	tc.AddRegionStore(5, 10)
-
-	// Add placement rule for learner
-	err := tc.GetRuleManager().SetRule(&placement.Rule{
-		GroupID: placement.DefaultGroupID,
-		ID:      "learner",
-		Role:    placement.Learner,
-		Count:   1,
-	})
-	re.NoError(err)
-
-	// Create region with voters on [1, 2, 3] and learner on [4]
-	// Leader on store 1
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-	region := tc.GetRegion(1)
-
-	// Add a learner peer on store 4
-	learnerPeer := &metapb.Peer{
-		Id:      4, // Add peer ID
-		StoreId: 4,
-		Role:    metapb.PeerRole_Learner,
+	for _, tt := range []struct {
+		name                           string
+		lastVoter, leader, targetVoter uint64
+		learners                       []uint64
+	}{
+		{"transfer leader", 3, 2, 3, []uint64{4}},
+		{"replace voter", 4, 1, 3, []uint64{5}},
+		{"move with multiple learners", 3, 2, 6, []uint64{4, 5}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cluster, checker := newAffinityCheckerTest(t, 6)
+			cluster.SetMaxReplicasWithLabel(true, 3)
+			rule := newLearnerRule()
+			rule.Count = len(tt.learners)
+			require.NoError(t, cluster.GetRuleManager().SetRule(rule))
+			addAffinityTestRegion(cluster, 1, 1, 2, tt.lastVoter)
+			region := putLearners(cluster, 1, tt.learners...)
+			requireAffinityTestGroup(t, cluster, "test_group", tt.leader, []uint64{1, 2, tt.targetVoter}, affinityTestRange("", ""))
+			op := requireAffinityMove(t, checker.Check(region))
+			require.Positive(t, op.Len())
+			verifyLearnersPreserved(require.New(t), op, tt.learners)
+		})
 	}
-	newPeers := append(region.GetMeta().GetPeers(), learnerPeer)
-	region = region.Clone(core.SetPeers(newPeers))
-	tc.PutRegion(region)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	// Affinity group expects voters on [1, 2, 3] with leader on 2
-	// This should only transfer leader, not touch the learner on store 4
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 2,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err = createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	ops := checker.Check(region)
-	re.NotNil(ops)
-	re.Len(ops, 1)
-
-	// Verify the operator preserves the learner
-	op := ops[0]
-	re.Equal("affinity-move-region", op.Desc())
-	// The operator should have steps that preserve the learner on store 4
-	re.Positive(op.Len())
-
-	// Verify that learner on store 4 is preserved (not removed)
-	verifyLearnersPreserved(re, op, []uint64{4})
 }
 
 // verifyLearnersPreserved checks that the operator does not remove or modify any learner peers.
@@ -1665,183 +821,6 @@ func verifyLearnersPreserved(re *require.Assertions, op *operator.Operator, lear
 			return false
 		}())
 	}
-}
-
-// TestAffinityCheckerPreserveLearnersWithPeerChange tests learner preservation when peers change.
-func TestAffinityCheckerPreserveLearnersWithPeerChange(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.SetMaxReplicasWithLabel(true, 3) // Enable placement rules with 3 replicas
-	tc.AddRegionStore(1, 10)
-	tc.AddRegionStore(2, 10)
-	tc.AddRegionStore(3, 10)
-	tc.AddRegionStore(4, 10)
-	tc.AddRegionStore(5, 10)
-
-	// Add placement rule for learner
-	err := tc.GetRuleManager().SetRule(&placement.Rule{
-		GroupID: placement.DefaultGroupID,
-		ID:      "learner",
-		Role:    placement.Learner,
-		Count:   1,
-	})
-	re.NoError(err)
-
-	// Create region with voters on [1, 2, 4] and learner on [5]
-	// Leader on store 1
-	addAffinityTestRegion(tc, 1, 1, 2, 4)
-	region := tc.GetRegion(1)
-
-	// Add a learner peer on store 5
-	learnerPeer := &metapb.Peer{
-		Id:      5, // Add peer ID
-		StoreId: 5,
-		Role:    metapb.PeerRole_Learner,
-	}
-	newPeers := append(region.GetMeta().GetPeers(), learnerPeer)
-	region = region.Clone(core.SetPeers(newPeers))
-	tc.PutRegion(region)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	// Affinity group expects voters on [1, 2, 3] with leader on 1
-	// This should replace voter 4 with 3, and preserve learner on store 5
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err = createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	ops := checker.Check(region)
-	re.NotNil(ops)
-	re.Len(ops, 1)
-
-	// Verify the operator preserves the learner while changing voters
-	op := ops[0]
-	re.Equal("affinity-move-region", op.Desc())
-	re.Positive(op.Len())
-
-	// Verify that learner on store 5 is preserved (not removed)
-	verifyLearnersPreserved(re, op, []uint64{5})
-}
-
-// TestAffinityCheckerMultipleLearners tests preserving multiple learner peers.
-func TestAffinityCheckerMultipleLearners(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.SetMaxReplicasWithLabel(true, 3) // Enable placement rules with 3 replicas
-	tc.AddRegionStore(1, 10)
-	tc.AddRegionStore(2, 10)
-	tc.AddRegionStore(3, 10)
-	tc.AddRegionStore(4, 10)
-	tc.AddRegionStore(5, 10)
-	tc.AddRegionStore(6, 10)
-
-	// Add placement rule for 2 learners
-	err := tc.GetRuleManager().SetRule(&placement.Rule{
-		GroupID: placement.DefaultGroupID,
-		ID:      "learner",
-		Role:    placement.Learner,
-		Count:   2,
-	})
-	re.NoError(err)
-
-	// Create region with voters on [1, 2, 3] and learners on [4, 5]
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-	region := tc.GetRegion(1)
-
-	// Add two learner peers
-	learner1 := &metapb.Peer{
-		Id:      4, // Add peer ID
-		StoreId: 4,
-		Role:    metapb.PeerRole_Learner,
-	}
-	learner2 := &metapb.Peer{
-		Id:      5, // Add peer ID
-		StoreId: 5,
-		Role:    metapb.PeerRole_Learner,
-	}
-	newPeers := append(region.GetMeta().GetPeers(), learner1, learner2)
-	region = region.Clone(core.SetPeers(newPeers))
-	tc.PutRegion(region)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	// Affinity group expects voters on [1, 2, 6] with leader on 2
-	// This should replace voter 3 with 6, transfer leader to 2, and preserve both learners on [4, 5]
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 2,
-		VoterStoreIDs: []uint64{1, 2, 6},
-	}
-	err = createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	ops := checker.Check(region)
-	re.NotNil(ops)
-	re.Len(ops, 1)
-
-	op := ops[0]
-	re.Equal("affinity-move-region", op.Desc())
-	re.Positive(op.Len())
-
-	// Verify that both learners on stores 4 and 5 are preserved (not removed)
-	verifyLearnersPreserved(re, op, []uint64{4, 5})
-}
-
-// TestAffinityCheckerGroupScheduleDisallowed verifies group state that forbids affinity scheduling is respected.
-func TestAffinityCheckerGroupScheduleDisallowed(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/affinity/changeAvailabilityCheckInterval", "return(true)"))
-	defer func() {
-		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/affinity/changeAvailabilityCheckInterval"))
-	}()
-
-	opt := newAffinityTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 10)
-	tc.AddRegionStore(2, 10)
-	tc.AddRegionStore(3, 10)
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 2,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	tc.SetStoreEvictLeader(2, true)
-
-	// Wait for availability checker to mark the group as not schedulable.
-	var groupState *affinity.GroupState
-	testutil.Eventually(re, func() bool {
-		groupState = affinityManager.GetAffinityGroupState("test_group")
-		return groupState != nil && !groupState.AffinitySchedulingAllowed
-	})
-
-	re.NotNil(groupState)
-	re.False(groupState.AffinitySchedulingAllowed)
-	re.Equal(affinity.PhasePending, groupState.Phase)
-
-	ops := checker.Check(tc.GetRegion(1))
-	re.Nil(ops, "Affinity scheduling should be blocked when group is not allowed")
 }
 
 // TestAffinityCheckerNormalizeGroupWhenPlacementRuleMismatch verifies that when the affinity group peers
@@ -1930,7 +909,7 @@ func TestAffinityCheckerLearnsVotersWithoutSpecialUse(t *testing.T) {
 	}
 }
 
-func TestAffinityCheckerLeaderTransferRestrictions(t *testing.T) {
+func checkAffinityLeaderTransferRestrictions(t *testing.T) {
 	for _, condition := range []string{"grant-leader", "evict-leader", "reject-leader"} {
 		t.Run(condition, func(t *testing.T) {
 			f := newAffinityBalanceTest(t, 3)
@@ -2096,362 +1075,88 @@ func TestAffinityStrictCheckDivergesFromIsRegionReplicated(t *testing.T) {
 	re.False(checker.isRegionPlacementRuleSatisfiedWithBestLocation(region, true))
 }
 
-// TestAffinityMergeCheckPeerStoreMismatch tests that merge is rejected when peer stores don't match.
-func TestAffinityMergeCheckPeerStoreMismatch(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	opt.SetMaxAffinityMergeRegionSize(20)
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 100)
-	tc.AddRegionStore(2, 100)
-	tc.AddRegionStore(3, 100)
-
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-	addAffinityTestRegion(tc, 2, 1, 2, 3)
-	region1 := tc.GetRegion(1).Clone(
-		core.SetApproximateSize(10),
-		core.SetApproximateKeys(10),
-		withAffinityTestRange("a", "b"),
-	)
-	region2 := tc.GetRegion(2).Clone(
-		core.SetApproximateSize(10),
-		core.SetApproximateKeys(10),
-		withAffinityTestRange("b", "c"),
-		// The learner on an unknown store leaves the affinity voters aligned.
-		core.WithAddPeer(&metapb.Peer{Id: 104, StoreId: 4, Role: metapb.PeerRole_Learner}),
-	)
-
-	tc.PutRegion(region1)
-	tc.PutRegion(region2)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// MergeCheck should return nil because peer stores don't match
-	groupState, _ := affinityManager.GetRegionAffinityGroupState(region1)
-	re.NotNil(groupState)
-	rejections := promtestutil.ToFloat64(affinityMergeCheckerAdjAbnormalPeerStoreCounter)
-	ops := checker.mergeCheck(region1, groupState)
-	re.Nil(ops, "Should not merge when peer stores don't match")
-	re.Equal(1.0, promtestutil.ToFloat64(affinityMergeCheckerAdjAbnormalPeerStoreCounter)-rejections)
-}
-
-// TestAffinityMergeCheckAdjacentAbnormalReplica tests that merge is rejected when adjacent region has abnormal replica count.
-func TestAffinityMergeCheckAdjacentAbnormalReplica(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	opt.SetMaxAffinityMergeRegionSize(20)
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.SetMaxReplicasWithLabel(true, 3) // Require 3 replicas
-	tc.AddRegionStore(1, 100)
-	tc.AddRegionStore(2, 100)
-	tc.AddRegionStore(3, 100)
-	tc.AddRegionStore(4, 100)
-
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-	addAffinityTestRegion(tc, 2, 1, 2, 3)
-	region1 := tc.GetRegion(1).Clone(
-		core.SetApproximateSize(10),
-		core.SetApproximateKeys(10),
-		withAffinityTestRange("a", "b"),
-	)
-	region2 := tc.GetRegion(2).Clone(
-		core.SetApproximateSize(10),
-		core.SetApproximateKeys(10),
-		withAffinityTestRange("b", "c"),
-		// The extra learner violates placement without changing the affinity voters.
-		core.WithAddPeer(&metapb.Peer{Id: 104, StoreId: 4, Role: metapb.PeerRole_Learner}),
-	)
-
-	tc.PutRegion(region1)
-	tc.PutRegion(region2)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// MergeCheck should return nil because adjacent region has abnormal replica count
-	groupState, _ := affinityManager.GetRegionAffinityGroupState(region1)
-	re.NotNil(groupState)
-	rejections := promtestutil.ToFloat64(affinityMergeCheckerAdjAbnormalReplicaCounter)
-	ops := checker.mergeCheck(region1, groupState)
-	re.Nil(ops, "Should not merge when adjacent region has abnormal replica count")
-	re.Equal(1.0, promtestutil.ToFloat64(affinityMergeCheckerAdjAbnormalReplicaCounter)-rejections)
-}
-
-// TestAffinityMergeCheckPlacementSplitKeys tests that merge is rejected when placement rules require split.
-func TestAffinityMergeCheckPlacementSplitKeys(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	opt.SetMaxAffinityMergeRegionSize(20)
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.SetMaxReplicasWithLabel(true, 3)
-	tc.AddRegionStore(1, 100)
-	tc.AddRegionStore(2, 100)
-	tc.AddRegionStore(3, 100)
-
-	// Create two small adjacent regions
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-	addAffinityTestRegion(tc, 2, 1, 2, 3)
-	region1 := tc.GetRegion(1).Clone(
-		core.SetApproximateSize(10),
-		core.SetApproximateKeys(10),
-		withAffinityTestRange("a", "b"),
-	)
-	region2 := tc.GetRegion(2).Clone(
-		core.SetApproximateSize(10),
-		core.SetApproximateKeys(10),
-		withAffinityTestRange("b", "c"),
-	)
-
-	tc.PutRegion(region1)
-	tc.PutRegion(region2)
-
-	// Add a placement rule that requires split at key "b" (between the two regions)
-	err := tc.GetRuleManager().SetRule(&placement.Rule{
-		GroupID:     "test",
-		ID:          "test_rule",
-		Role:        placement.Voter,
-		Count:       3,
-		StartKeyHex: hex.EncodeToString(testutil.TxnKeyspaceKey([]byte("b"))),
-		EndKeyHex:   hex.EncodeToString(testutil.TxnKeyspaceKey([]byte("c"))),
-	})
-	re.NoError(err)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err = createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// MergeCheck should return nil because placement rules require split at key "b"
-	groupState, _ := affinityManager.GetRegionAffinityGroupState(region1)
-	re.NotNil(groupState)
-	ops := checker.mergeCheck(region1, groupState)
-	re.Nil(ops, "Should not merge when placement rules require split")
-}
-
-// TestAffinityMergeCheckLabelerSplitKeys tests that merge is rejected when region labeler requires split.
-func TestAffinityMergeCheckLabelerSplitKeys(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	opt.SetMaxAffinityMergeRegionSize(20)
-	tc := mockcluster.NewCluster(ctx, opt)
-	tc.AddRegionStore(1, 100)
-	tc.AddRegionStore(2, 100)
-	tc.AddRegionStore(3, 100)
-
-	// Create two small adjacent regions
-	addAffinityTestRegion(tc, 1, 1, 2, 3)
-	addAffinityTestRegion(tc, 2, 1, 2, 3)
-	region1 := tc.GetRegion(1).Clone(
-		core.SetApproximateSize(10),
-		core.SetApproximateKeys(10),
-		withAffinityTestRange("a", "b"),
-	)
-	region2 := tc.GetRegion(2).Clone(
-		core.SetApproximateSize(10),
-		core.SetApproximateKeys(10),
-		withAffinityTestRange("b", "c"),
-	)
-
-	tc.PutRegion(region1)
-	tc.PutRegion(region2)
-
-	// Add a region label rule that requires split at key "b"
-	regionLabeler := tc.GetRegionLabeler()
-	err := regionLabeler.SetLabelRule(&labeler.LabelRule{
-		ID:       "test_rule",
-		Labels:   []labeler.RegionLabel{{Key: "test", Value: "value"}},
-		RuleType: labeler.KeyRange,
-		Data: labeler.MakeKeyRanges(
-			hex.EncodeToString(testutil.TxnKeyspaceKey([]byte("b"))),
-			hex.EncodeToString(testutil.TxnKeyspaceKey([]byte("c"))),
-		),
-	})
-	re.NoError(err)
-
-	affinityManager := tc.GetAffinityManager()
-	checker := newTestAffinityChecker(ctx, tc, opt)
-
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err = createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// MergeCheck should return nil because region labeler requires split at key "b"
-	groupState, _ := affinityManager.GetRegionAffinityGroupState(region1)
-	re.NotNil(groupState)
-	ops := checker.mergeCheck(region1, groupState)
-	re.Nil(ops, "Should not merge when region labeler requires split")
-}
-
 func TestCloneRegionWithPeerStores(t *testing.T) {
+	for _, tt := range []struct {
+		name             string
+		leader           uint64
+		voters           []uint64
+		invalid, witness bool
+	}{
+		{name: "too few voters", leader: 1, voters: []uint64{1, 2}, invalid: true},
+		{name: "too many voters", leader: 1, voters: []uint64{1, 2, 3, 4}, invalid: true},
+		{name: "missing leader", leader: 4, voters: []uint64{1, 2, 3}, invalid: true},
+		{name: "reordered voters", leader: 3, voters: []uint64{3, 2, 1}},
+		{name: "new voter", leader: 2, voters: []uint64{4, 1, 2}},
+		{name: "all new voters", leader: 4, voters: []uint64{4, 5, 6}},
+		{name: "retained witness", leader: 4, voters: []uint64{4, 2, 5}, witness: true},
+		{name: "removed witness", leader: 4, voters: []uint64{4, 5, 3}, witness: true},
+		{name: "removed witness with retained leader", leader: 1, voters: []uint64{1, 4, 5}, witness: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			re := require.New(t)
+			_, cluster, _ := newLearnerConflictController(t)
+			region := cluster.GetRegion(1)
+			if tt.witness {
+				cluster.SetEnablePlacementRules(false)
+				cluster.AddRegionStore(10, 10)
+				region = cluster.AddRegionWithLearner(1, 1, []uint64{2, 3}, []uint64{10})
+				region = region.Clone(core.WithWitness(region.GetStorePeer(2).GetId()))
+			}
+			target := cloneRegionWithReplacePeerStores(region, tt.leader, tt.voters...)
+			if tt.invalid {
+				re.Nil(target)
+				return
+			}
+			re.NotNil(target)
+			re.Equal(tt.leader, target.GetLeader().GetStoreId())
+			re.Same(target.GetStorePeer(tt.leader), target.GetLeader())
+			re.False(target.GetLeader().GetIsWitness())
+			re.Equal(region.GetLearners(), target.GetLearners())
+			storeIDsEq(re, slices.Clone(tt.voters), target.GetVoters())
+			if tt.witness {
+				checkWitnessCloneMove(t, cluster, region, target, tt.voters)
+			}
+		})
+	}
+}
+
+func checkWitnessCloneMove(t *testing.T, cluster *mockcluster.Cluster, region, target *core.RegionInfo, voters []uint64) {
+	t.Helper()
 	re := require.New(t)
-	ctx := t.Context()
-
-	opt := newAffinityTestOptions()
-	tc := mockcluster.NewCluster(ctx, opt)
-
-	tc.AddRegionStore(1, 1)
-	tc.AddRegionStore(2, 1)
-	tc.AddRegionStore(3, 1)
-
-	// Current: voters on [1, 2, 3], leader on 1
-	tc.AddLeaderRegion(100, 1, 2, 3)
-	region := tc.GetRegion(100)
-
-	// failure: voters on [1, 2], leader on 1
-	re.Nil(cloneRegionWithReplacePeerStores(region, 1, 1, 2))
-
-	// failure: voters on [1, 2, 3, 4], leader on 1
-	re.Nil(cloneRegionWithReplacePeerStores(region, 1, 1, 2, 3, 4))
-
-	// failure: voters on [1, 2, 3], leader on 4
-	re.Nil(cloneRegionWithReplacePeerStores(region, 4, 1, 2, 3))
-
-	// success: voters on [3, 2, 1], leader on 3
-	targetRegion := cloneRegionWithReplacePeerStores(region, 3, 3, 2, 1)
-	re.NotNil(targetRegion)
-	re.Equal(uint64(3), targetRegion.GetLeader().GetStoreId())
-	storeIDsEq(re, []uint64{3, 2, 1}, targetRegion.GetVoters())
-
-	// success: voters on [4, 1, 2], leader on 2
-	targetRegion = cloneRegionWithReplacePeerStores(region, 2, 4, 1, 2)
-	re.NotNil(targetRegion)
-	re.Equal(uint64(2), targetRegion.GetLeader().GetStoreId())
-	storeIDsEq(re, []uint64{4, 1, 2}, targetRegion.GetVoters())
-
-	// success: voters on [4, 5, 6], leader on 4
-	targetRegion = cloneRegionWithReplacePeerStores(region, 4, 4, 5, 6)
-	re.NotNil(targetRegion)
-	re.Equal(uint64(4), targetRegion.GetLeader().GetStoreId())
-	storeIDsEq(re, []uint64{4, 5, 6}, targetRegion.GetVoters())
+	roles := map[uint64]placement.PeerRoleType{10: placement.Learner}
+	for _, store := range voters {
+		roles[store] = placement.Voter
+		peer := target.GetStoreVoter(store)
+		re.Equal(metapb.PeerRole_Voter, peer.GetRole())
+		if old := region.GetStoreVoter(store); old != nil {
+			re.Equal(old, peer)
+		} else {
+			re.False(peer.GetIsWitness(), "new voter on store %d", store)
+		}
+	}
+	roles[target.GetLeader().GetStoreId()] = placement.Leader
+	op, err := operator.CreateMoveRegionOperator("test", cluster, region, operator.OpAffinity, roles)
+	re.NoError(err)
+	cluster.PutRegion(region)
+	moved := applyLearnerOperator(t, cluster, op)
+	for _, peer := range target.GetPeers() {
+		actual := moved.GetStorePeer(peer.GetStoreId())
+		re.NotNil(actual)
+		re.Equal(peer.GetRole(), actual.GetRole())
+		re.Equal(peer.GetIsWitness(), actual.GetIsWitness())
+	}
+	re.True(region.GetStorePeer(2).GetIsWitness())
+	re.Equal(uint64(1), region.GetLeader().GetStoreId())
 }
 
 func storeIDsEq(re *require.Assertions, expectedStoreIDs []uint64, peers []*metapb.Peer) {
-	storeIDs := make([]uint64, len(expectedStoreIDs))
+	storeIDs := make([]uint64, len(peers))
 	for i, peer := range peers {
 		storeIDs[i] = peer.GetStoreId()
 	}
 	slices.Sort(storeIDs)
 	slices.Sort(expectedStoreIDs)
 	re.True(slices.Equal(expectedStoreIDs, storeIDs))
-}
-
-// TestAffinityMergeCheckWithOperatorController tests the merge cache callback mechanism:
-// This test verifies that when merge operators complete, the RecordMergeOpSuccess callback
-// properly caches merged region IDs to prevent cascading merges.
-//
-// Note: We cannot simulate actual operator completion in unit tests because merge operators
-// require TiKV to execute the merge. Instead, we test the callback directly to verify the
-// cache mechanism works correctly.
-func TestAffinityMergeCheckWithOperatorController(t *testing.T) {
-	re := require.New(t)
-
-	opt := newAffinityTestOptions()
-	opt.SetMaxAffinityMergeRegionSize(30)
-	tc := mockcluster.NewCluster(t.Context(), opt)
-	tc.AddRegionStore(1, 100)
-	tc.AddRegionStore(2, 100)
-	tc.AddRegionStore(3, 100)
-
-	// Create affinity checker and set up callback
-	affinityChecker := newTestAffinityChecker(t.Context(), tc, opt)
-
-	// Create THREE small adjacent regions
-	regions := make([]*core.RegionInfo, 3)
-	keys := []string{"a", "b", "c", "d"}
-	for i := range 3 {
-		regionID := uint64(i + 1)
-		addAffinityTestRegion(tc, regionID, 1, 2, 3)
-		regions[i] = tc.GetRegion(regionID).Clone(
-			core.SetApproximateSize(10),
-			core.SetApproximateKeys(10),
-			withAffinityTestRange(keys[i], keys[i+1]),
-		)
-		tc.PutRegion(regions[i])
-	}
-	region1, region2, region3 := regions[0], regions[1], regions[2]
-
-	// Create affinity group
-	affinityManager := tc.GetAffinityManager()
-	group := &affinity.Group{
-		ID:            "test_group",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	err := createAffinityGroupForTest(affinityManager, group, affinityTestRange("", ""))
-	re.NoError(err)
-
-	// Phase 1: Create merge operators for region1 + region2
-	ops1 := affinityChecker.Check(region1)
-	re.NotNil(ops1, "Should create merge operators for small adjacent regions")
-	re.Len(ops1, 2, "Merge operation creates 2 operators")
-
-	// Simulate merge completion: region1 and region2 merge into region1 (ID=1)
-	mergedRegion12 := region1.Clone(
-		core.WithEndKey(region2.GetEndKey()), // Now ends at "c"
-		core.WithIncVersion(),
-		core.SetApproximateSize(20),
-		core.SetApproximateKeys(20),
-	)
-	tc.PutRegion(mergedRegion12)
-
-	// BEFORE callback: verify cache is empty and mergedRegion12 CAN merge with region3
-	re.False(affinityChecker.recentMergeCache.Exists(region1.GetID()),
-		"Region1 should NOT be in cache before callback")
-	re.False(affinityChecker.recentMergeCache.Exists(region2.GetID()),
-		"Region2 should NOT be in cache before callback")
-	ops2 := affinityChecker.Check(mergedRegion12)
-	re.NotNil(ops2, "Should create merge operators BEFORE callback fires")
-	re.Len(ops2, 2, "Should create operators to merge with region3")
-
-	// Phase 2: Manually invoke the callback to simulate first merge completion (region1+region2)
-	for _, op := range ops1 {
-		affinityChecker.RecordOpSuccess(op)
-	}
-	re.True(affinityChecker.recentMergeCache.Exists(region1.GetID()),
-		"Region1 should be cached after callback")
-	re.True(affinityChecker.recentMergeCache.Exists(region2.GetID()),
-		"Region2 should be cached after callback")
-
-	// Phase 3: AFTER callback: verify subsequent merge is skipped due to cache
-	ops := affinityChecker.Check(mergedRegion12)
-	re.Nil(ops, "Should skip merge because region1 is in cache")
-	ops = affinityChecker.Check(region3)
-	re.Nil(ops, "Should skip merge because adjacent region (mergedRegion12) is in cache")
 }
 
 // Unschedulable target stores cannot receive affinity operators.
@@ -2594,8 +1299,10 @@ func TestAffinityCheckConvergesDifferentLeadersOnSameVoters(t *testing.T) {
 	f.PutRegion(f.GetRegion(2).Clone(core.WithLeader(f.GetRegion(2).GetStoreVoter(2))))
 	group := f.affinityManager.GetAffinityGroupState(id)
 	region := f.GetRegion(1)
-	fit := f.ruleManager.FitRegion(f.Cluster, region)
-	re.Equal(affinityPlacementReady, f.checkRegionPlacement(region, fit))
+	current, aligned := f.affinityManager.GetRegionAffinityGroupState(region)
+	re.Equal(group, current)
+	re.True(aligned)
+	re.Equal(affinityPlacementReady, f.checkRegionPlacement(region, f.ruleManager.FitRegion(f.Cluster, region)))
 	ops := f.Check(f.GetRegion(2))
 	re.Len(ops, 1)
 	step, ok := ops[0].Step(0).(operator.TransferLeader)
@@ -2608,58 +1315,6 @@ func TestAffinityCheckConvergesDifferentLeadersOnSameVoters(t *testing.T) {
 		re.True(aligned)
 	}
 	re.True(group.MatchesTarget(f.affinityManager.GetAffinityGroupState(id)))
-}
-
-func TestCloneRegionWithPeerStoresPreservesWitness(t *testing.T) {
-	for _, tt := range []struct {
-		name   string
-		voters []uint64 // First voter is the target leader.
-	}{
-		{"retained-witness", []uint64{4, 2, 5}},
-		{"removed-witness", []uint64{4, 5, 3}},
-		{"removed-witness-retained-leader", []uint64{1, 4, 5}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			re := require.New(t)
-			_, tc, _ := newLearnerConflictController(t)
-			tc.SetEnablePlacementRules(false)
-			tc.AddRegionStore(10, 10)
-			region := tc.AddRegionWithLearner(1, 1, []uint64{2, 3}, []uint64{10})
-			region = region.Clone(core.WithWitness(region.GetStorePeer(2).GetId()))
-			roles := map[uint64]placement.PeerRoleType{10: placement.Learner}
-			for _, storeID := range tt.voters {
-				roles[storeID] = placement.Voter
-			}
-			roles[tt.voters[0]] = placement.Leader
-			target := cloneRegionWithReplacePeerStores(region, tt.voters[0], tt.voters...)
-			re.NotNil(target)
-			re.Same(target.GetStorePeer(tt.voters[0]), target.GetLeader())
-			re.False(target.GetLeader().GetIsWitness())
-			re.Equal(region.GetLearners(), target.GetLearners())
-			storeIDsEq(re, slices.Clone(tt.voters), target.GetVoters())
-			for _, storeID := range tt.voters {
-				peer := target.GetStoreVoter(storeID)
-				re.Equal(metapb.PeerRole_Voter, peer.GetRole())
-				if old := region.GetStoreVoter(storeID); old != nil {
-					re.Equal(old, peer)
-				} else {
-					re.False(peer.GetIsWitness(), "new voter on store %d", storeID)
-				}
-			}
-			op, err := operator.CreateMoveRegionOperator("test", tc, region, operator.OpAffinity, roles)
-			re.NoError(err)
-			tc.PutRegion(region)
-			moved := applyLearnerOperator(t, tc, op)
-			for _, peer := range target.GetPeers() {
-				actual := moved.GetStorePeer(peer.GetStoreId())
-				re.NotNil(actual)
-				re.Equal(peer.GetRole(), actual.GetRole())
-				re.Equal(peer.GetIsWitness(), actual.GetIsWitness())
-			}
-			re.True(region.GetStorePeer(2).GetIsWitness())
-			re.Equal(uint64(1), region.GetLeader().GetStoreId())
-		})
-	}
 }
 
 // Hard isolation rejects the layout even when its improvement is busy, and

@@ -15,7 +15,6 @@
 package affinity
 
 import (
-	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -33,12 +32,12 @@ import (
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/errs"
-	"github.com/tikv/pd/pkg/mock/mockconfig"
-	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keyutil"
 	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
+	serverconfig "github.com/tikv/pd/server/config"
 )
 
 func (m *Manager) applyStoreConditions(unavailableStores map[uint64]storeCondition) bool {
@@ -48,292 +47,49 @@ func (m *Manager) applyStoreConditions(unavailableStores map[uint64]storeConditi
 	return m.applyStoreScan(unavailableStores, generation)
 }
 
-func TestStoreCondition(t *testing.T) {
-	re := require.New(t)
-	re.Equal(groupDegraded, storeLeaderEvicted.groupAvailability())
-	re.Equal(groupDegraded, storeBusy.groupAvailability())
-	re.Equal(groupDegraded, storeDisconnected.groupAvailability())
-	re.Equal(groupDegraded, storeLowSpace.groupAvailability())
-	re.Equal(groupExpired, storeDown.groupAvailability())
-	re.Equal(groupExpired, storeRemoving.groupAvailability())
-	re.Equal(groupExpired, storeRemoved.groupAvailability())
-
-	re.True(storeLeaderEvicted.affectsLeaderOnly())
-	re.True(storeBusy.affectsLeaderOnly())
-	re.False(storeDisconnected.affectsLeaderOnly())
-	re.False(storeDown.affectsLeaderOnly())
-}
-
 func TestCollectUnavailableStores(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	memoryStorage := storage.NewStorageWithMemoryBackend()
-	storeInfos := core.NewStoresInfo()
-	conf := mockconfig.NewTestOptions()
+	test := newTargetTest(t)
+	conf := test.conf.(*serverconfig.PersistOptions)
 	conf.SetLabelProperty("reject-leader", "reject", "leader")
-	regionLabeler, err := labeler.NewRegionLabeler(ctx, memoryStorage, time.Second*5)
-	re.NoError(err)
-	manager, err := NewManager(ctx, memoryStorage, storeInfos, conf, regionLabeler)
-	re.NoError(err)
-
-	stores := make([]*core.StoreInfo, 15)
-	for i := range stores {
-		stores[i] = core.NewStoreInfo(&metapb.Store{
-			Id:        uint64(i),
-			Address:   fmt.Sprintf("s%d", i),
-			State:     metapb.StoreState_Up,
-			NodeState: metapb.NodeState_Serving,
-		}, core.SetLastHeartbeatTS(time.Now()))
-	}
-	// stores[0]: storeAvailable
-	// stores[1..5]: storeEvicted
-	stores[1] = stores[1].Clone(core.PauseLeaderTransfer(constant.In))
-	stores[2] = stores[2].Clone(core.SetStoreLabels([]*metapb.StoreLabel{{Key: "reject", Value: "leader"}}))
-	stores[3] = stores[3].Clone(core.SlowStoreEvicted())
-	stores[4] = stores[4].Clone(core.StoppingStoreEvicted())
-	stores[5] = stores[5].Clone(core.SlowTrendEvicted())
-	// stores[6]: storeBusy
-	busy := core.SetStoreStats(&pdpb.StoreStats{IsBusy: true})
-	stores[6] = stores[6].Clone(busy)
-	// stores[7]: storeDisconnected
 	disconnected := core.SetLastHeartbeatTS(time.Now().Add(-2 * time.Minute))
-	stores[7] = stores[7].Clone(disconnected)
-	// stores[8]: a healthy Preparing store is available.
-	stores[8] = stores[8].Clone(core.SetNodeState(metapb.NodeState_Preparing))
-	// stores[9]: storeDown
-	stores[9] = stores[9].Clone(core.SetLastHeartbeatTS(time.Now().Add(-2 * time.Hour)))
-	// stores[10]: storeRemoving
-	stores[10] = stores[10].Clone(core.SetStoreState(metapb.StoreState_Offline, false))
-	// stores[11]: storeRemoved
-	stores[11] = stores[11].Clone(core.SetStoreState(metapb.StoreState_Tombstone))
-	// stores[12..14]: the most severe degraded condition wins.
-	stores[12] = stores[12].Clone(core.StoppingStoreEvicted(), busy)
-	stores[13] = stores[13].Clone(core.StoppingStoreEvicted(), busy, disconnected)
-	stores[14] = stores[14].Clone(core.StoppingStoreEvicted(), disconnected, core.SetStoreStats(&pdpb.StoreStats{
-		Capacity: 100, Available: 1, IsBusy: true,
-	}))
-
-	for _, store := range stores {
-		storeInfos.PutStore(store)
+	busy := core.SetNewStoreStats(&pdpb.StoreStats{IsBusy: true})
+	for _, tc := range []struct {
+		name    string
+		want    storeCondition
+		options []core.StoreCreateOption
+	}{
+		{"healthy", storeAvailable, nil},
+		{"paused", storeLeaderEvicted, []core.StoreCreateOption{core.PauseLeaderTransfer(constant.In)}},
+		{"label", storeLeaderEvicted, []core.StoreCreateOption{core.SetStoreLabels([]*metapb.StoreLabel{{Key: "reject", Value: "leader"}})}},
+		{"slow", storeLeaderEvicted, []core.StoreCreateOption{core.SlowStoreEvicted()}},
+		{"stopping", storeLeaderEvicted, []core.StoreCreateOption{core.StoppingStoreEvicted()}},
+		{"slow trend", storeLeaderEvicted, []core.StoreCreateOption{core.SlowTrendEvicted()}},
+		{"busy", storeBusy, []core.StoreCreateOption{busy}},
+		{"disconnected", storeDisconnected, []core.StoreCreateOption{disconnected}},
+		{"preparing", storeAvailable, []core.StoreCreateOption{core.SetNodeState(metapb.NodeState_Preparing)}},
+		{"down", storeDown, []core.StoreCreateOption{core.SetLastHeartbeatTS(time.Now().Add(-2 * time.Hour))}},
+		{"removing", storeRemoving, []core.StoreCreateOption{core.SetStoreState(metapb.StoreState_Offline, false)}},
+		{"removed", storeRemoved, []core.StoreCreateOption{core.SetStoreState(metapb.StoreState_Tombstone)}},
+		{"busy and evicted", storeBusy, []core.StoreCreateOption{core.StoppingStoreEvicted(), busy}},
+		{"disconnected and busy", storeDisconnected, []core.StoreCreateOption{core.StoppingStoreEvicted(), busy, disconnected}},
+		{"low space and disconnected", storeLowSpace, []core.StoreCreateOption{core.StoppingStoreEvicted(), disconnected,
+			core.SetNewStoreStats(&pdpb.StoreStats{Capacity: 100, Available: 1, IsBusy: true})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stores := test.storeSetInformer.(*core.StoresInfo)
+			store := core.NewStoreInfo(&metapb.Store{Id: 1, NodeState: metapb.NodeState_Serving}, core.SetLastHeartbeatTS(time.Now()))
+			stores.PutStore(store.Clone(tc.options...))
+			want := map[uint64]storeCondition{}
+			if tc.want != storeAvailable {
+				want[1] = tc.want
+			}
+			require.Equal(t, want, test.collectUnavailableStores())
+		})
 	}
-
-	actual := manager.collectUnavailableStores()
-	expected := map[uint64]storeCondition{
-		1:  storeLeaderEvicted,
-		2:  storeLeaderEvicted,
-		3:  storeLeaderEvicted,
-		4:  storeLeaderEvicted,
-		5:  storeLeaderEvicted,
-		6:  storeBusy,
-		7:  storeDisconnected,
-		9:  storeDown,
-		10: storeRemoving,
-		11: storeRemoved,
-		12: storeBusy,
-		13: storeDisconnected,
-		14: storeLowSpace,
-	}
-	re.Equal(expected, actual)
 }
-
 func TestObserveAvailableRegion(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	store := storage.NewStorageWithMemoryBackend()
-	storeInfos := core.NewStoresInfo()
-	store1 := core.NewStoreInfo(&metapb.Store{Id: 1, Address: "s1", NodeState: metapb.NodeState_Preparing})
-	store2 := core.NewStoreInfo(&metapb.Store{Id: 2, Address: "s2", NodeState: metapb.NodeState_Serving})
-	for _, s := range []*core.StoreInfo{store1, store2} {
-		storeInfos.PutStore(s.Clone(core.SetLastHeartbeatTS(time.Now())))
-	}
-	conf := mockconfig.NewTestOptions()
-
-	// Create region labeler
-	regionLabeler, err := labeler.NewRegionLabeler(ctx, store, time.Second*5)
-	re.NoError(err)
-
-	manager, err := NewManager(ctx, store, storeInfos, conf, regionLabeler)
-	re.NoError(err)
-
-	group := &Group{ID: "g", LeaderStoreID: 0, VoterStoreIDs: nil}
-	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: group.ID}}))
-	manager.checkGroupsAvailability()
-
-	// First observation initializes the group on the healthy Preparing store.
-	region1 := core.NewRegionInfo(
-		&metapb.Region{
-			Id:       10,
-			StartKey: []byte(""),
-			EndKey:   []byte("a"),
-			Peers:    []*metapb.Peer{{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter}},
-		},
-		&metapb.Peer{Id: 11, StoreId: 1, Role: metapb.PeerRole_Voter},
-	)
-	manager.ObserveAvailableRegion(region1, manager.GetAffinityGroupState("g"))
-	state := manager.GetAffinityGroupState("g")
-	re.NotNil(state)
-	re.True(state.AffinitySchedulingAllowed)
-	re.Equal(uint64(1), state.LeaderStoreID)
-	re.ElementsMatch([]uint64{1}, state.VoterStoreIDs)
-
-	// Second observation with different layout should not overwrite.
-	region2 := core.NewRegionInfo(
-		&metapb.Region{
-			Id:       20,
-			StartKey: []byte("a"),
-			EndKey:   []byte("b"),
-			Peers:    []*metapb.Peer{{Id: 21, StoreId: 2, Role: metapb.PeerRole_Voter}},
-		},
-		&metapb.Peer{Id: 21, StoreId: 2, Role: metapb.PeerRole_Voter},
-	)
-	manager.ObserveAvailableRegion(region2, manager.GetAffinityGroupState("g"))
-	state = manager.GetAffinityGroupState("g")
-	re.NotNil(state)
-	re.True(state.AffinitySchedulingAllowed)
-	re.Equal(uint64(1), state.LeaderStoreID)
-	re.ElementsMatch([]uint64{1}, state.VoterStoreIDs)
-
-	// A degraded group must not change voterStoreIDs.
-	manager.DegradeAffinityGroup("g")
-	state = manager.GetAffinityGroupState("g")
-	re.NotNil(state)
-	re.False(state.AffinitySchedulingAllowed)
-	re.False(state.RegularSchedulingAllowed)
-
-	manager.ObserveAvailableRegion(region2, state) // region2 changes voter store IDs
-	state = manager.GetAffinityGroupState("g")
-	re.NotNil(state)
-	re.False(state.AffinitySchedulingAllowed)
-	re.False(state.RegularSchedulingAllowed)
-
-	manager.ObserveAvailableRegion(region1, state) // region1 does not change voter store IDs
-	state = manager.GetAffinityGroupState("g")
-	re.NotNil(state)
-	re.True(state.AffinitySchedulingAllowed)
-
-	// An expired group can change voterStoreIDs.
-	manager.ExpireAffinityGroup("g")
-	state = manager.GetAffinityGroupState("g")
-	re.NotNil(state)
-	re.False(state.AffinitySchedulingAllowed)
-	re.True(state.RegularSchedulingAllowed)
-
-	manager.ObserveAvailableRegion(region2, state) // region2 changes voter store IDs
-	state = manager.GetAffinityGroupState("g")
-	re.NotNil(state)
-	re.True(state.AffinitySchedulingAllowed)
-}
-
-func TestRangeConflictPreservesTarget(t *testing.T) {
-	re := require.New(t)
-	store, stores := storage.NewStorageWithMemoryBackend(), core.NewStoresInfo()
-	for id := uint64(1); id <= 4; id++ {
-		stores.PutStore(core.NewStoreInfo(&metapb.Store{Id: id}, core.SetLastHeartbeatTS(time.Now())))
-	}
-	manager := newTestAffinityManager(t, store, stores)
-	overlap := testKeyRanges("b", "c")
-	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{
-		{GroupID: "a", KeyRanges: testKeyRanges("a", "d")},
-		{GroupID: "b"},
-	}))
-	oldVoters, newVoters := []uint64{1, 2, 3}, []uint64{2, 3, 4}
-	beforeConflict, err := manager.UpdateAffinityGroupPeers("a", 1, oldVoters)
-	re.NoError(err)
-
-	rule := MakeLabelRule(GroupKeyRanges{GroupID: "b", KeyRanges: overlap})
-	re.NoError(manager.regionLabeler.SetLabelRule(rule))
-	manager.SyncKeyRangesBatch([]LabelRuleChange{NewLabelRuleChange(rule.ID, rule)})
-	manager.ReconcileRangeConflicts()
-	conflicted := manager.GetAffinityGroupState("a")
-
-	check := func(want Group) *GroupState {
-		state := manager.GetAffinityGroupState("a")
-		re.Equal(want, state.Group)
-		saved, err := store.LoadAffinityGroup("a")
-		re.NoError(err)
-		expected, err := json.Marshal(want)
-		re.NoError(err)
-		re.Equal(string(expected), saved)
-		return state
-	}
-	manager.ObserveAvailableRegion(generateRegionForTest(1, newVoters, overlap[0]), conflicted)
-	re.True(check(beforeConflict.Group).rangeConflict)
-	// The Region observation above covers the current state with new voters.
-	_, err = manager.updateAffinityGroupPeersWithState("a", beforeConflict, 2, newVoters)
-	re.NoError(err)
-	re.True(check(beforeConflict.Group).rangeConflict)
-	_, err = manager.updateAffinityGroupPeersWithState("a", conflicted, 2, oldVoters)
-	re.NoError(err)
-	re.True(check(beforeConflict.Group).rangeConflict)
-	_, err = manager.UpdateAffinityGroupPeers("a", 2, newVoters)
-	re.NoError(err)
-	want := beforeConflict.Group
-	want.LeaderStoreID, want.VoterStoreIDs = 2, newVoters
-	re.True(check(want).rangeConflict)
-	re.NoError(manager.regionLabeler.DeleteLabelRule(rule.ID))
-	manager.SyncKeyRangesBatch([]LabelRuleChange{{ID: rule.ID}})
-	manager.ReconcileRangeConflicts()
-	state := check(want)
-	re.True(state.AffinitySchedulingAllowed)
-	re.False(state.RegularSchedulingAllowed)
-}
-
-func TestObserveAvailableRegionIgnoresRecreatedGroup(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-	store := storage.NewStorageWithMemoryBackend()
-	storeInfos := core.NewStoresInfo()
-	for id := uint64(1); id <= 4; id++ {
-		storeInfos.PutStore(core.NewStoreInfo(&metapb.Store{Id: id, Address: fmt.Sprintf("s%d", id)},
-			core.SetLastHeartbeatTS(time.Now())))
-	}
-	regionLabeler, err := labeler.NewRegionLabeler(ctx, store, 5*time.Second)
-	re.NoError(err)
-	manager, err := NewManager(ctx, store, storeInfos, mockconfig.NewTestOptions(), regionLabeler)
-	re.NoError(err)
-
-	const groupID = "recreated-group"
-	ranges := createGroupForTest(re, manager, groupID, 1)
-	original, err := manager.UpdateAffinityGroupPeers(groupID, 1, []uint64{1, 2, 4})
-	re.NoError(err)
-	expired, ok := manager.ExpireAffinityGroupIf(original, false)
-	re.True(ok)
-	re.True(expired.RegularSchedulingAllowed)
-
-	const adminLeaderStoreID uint64 = 2
-	voters := []uint64{1, 2, 3}
-	region := generateRegionForTest(1, voters, ranges[0])
-	re.NoError(manager.DeleteAffinityGroups([]string{groupID}, true))
-	createGroupForTest(re, manager, groupID, 1)
-	_, err = manager.UpdateAffinityGroupPeers(groupID, adminLeaderStoreID, voters)
-	re.NoError(err)
-	// Updating the ranges brings the replacement to the same version as the expired snapshot.
-	replacementRange := keyutil.KeyRange{
-		StartKey: keyForTest(nonOverlappingRange.StartKey),
-		EndKey:   keyForTest(nonOverlappingRange.EndKey),
-	}
-	re.NoError(manager.UpdateAffinityGroupKeyRanges([]GroupKeyRanges{{
-		GroupID: groupID, KeyRanges: []keyutil.KeyRange{replacementRange},
-	}}, nil))
-	replacement := manager.GetAffinityGroupState(groupID)
-	re.True(replacement.AffinitySchedulingAllowed)
-	re.Equal(expired.affinityVer, replacement.affinityVer)
-	re.NotSame(expired.groupInfoPtr, replacement.groupInfoPtr)
-
-	manager.ObserveAvailableRegion(region, expired)
-	re.Equal(adminLeaderStoreID, manager.GetAffinityGroupState(groupID).LeaderStoreID)
-	persisted, err := store.LoadAffinityGroup(groupID)
-	re.NoError(err)
-	var group Group
-	re.NoError(json.Unmarshal([]byte(persisted), &group))
-	re.Equal(adminLeaderStoreID, group.LeaderStoreID)
-}
-
-func TestObserveAvailableRegionKeepsFixedTarget(t *testing.T) {
 	for _, mcs := range []bool{false, true} {
-		t.Run(fmt.Sprintf("mcs-%t", mcs), func(t *testing.T) {
+		t.Run(fmt.Sprintf("mcs=%t", mcs), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				pd := newTargetTest(t, "g")
 				test := pd
@@ -341,462 +97,377 @@ func TestObserveAvailableRegionKeepsFixedTarget(t *testing.T) {
 					test = newTargetTestWithStorage(t, t.Context(), pd.store)
 					test.useWriter(pd.UpdateAffinityGroupTargets)
 				}
+				stores := test.storeSetInformer.(*core.StoresInfo)
+				stores.PutStore(stores.GetStore(1).Clone(core.SetNodeState(metapb.NodeState_Preparing)))
 				test.checkGroupsAvailability()
-				leaderOn1, leaderOn2 := targetRegion(1, 2), targetRegion(2, 1)
-				setPolicy := func(policy BalancePolicy) {
-					_, err := pd.UpdateAffinityGroupPolicy("g", policy)
-					pd.NoError(err)
-					if mcs {
-						test.SyncGroupFromEtcd(pd.stored("g"))
+				for _, step := range []struct {
+					policy     BalancePolicy
+					before     string
+					voters     []uint64
+					wantLeader uint64
+					wantVoters []uint64
+					allowed    bool
+				}{
+					{BalancePolicyFixed, "", []uint64{1, 2}, 1, []uint64{1, 2}, true},
+					{"", "", []uint64{2, 1}, 1, []uint64{1, 2}, true},
+					{"", "degrade", []uint64{2, 1}, 1, []uint64{1, 2}, false},
+					{"", "", []uint64{1, 2}, 1, []uint64{1, 2}, true},
+					{BalancePolicyAuto, "degrade", []uint64{3, 4}, 1, []uint64{1, 2}, false},
+					{"", "", []uint64{2, 1}, 2, []uint64{1, 2}, true},
+					{BalancePolicyFixed, "expire", []uint64{1, 3}, 1, []uint64{1, 3}, true},
+					{BalancePolicyAuto, "degrade then pin", []uint64{3, 1}, 1, []uint64{1, 3}, false},
+				} {
+					setPolicy := func(policy BalancePolicy) {
+						_, err := pd.UpdateAffinityGroupPolicy("g", policy)
+						pd.NoError(err)
+						if mcs {
+							test.SyncGroupFromEtcd(pd.stored("g"))
+						}
 					}
-				}
-				observe := func(region *core.RegionInfo) *GroupState {
-					test.ObserveAvailableRegion(region, test.GetAffinityGroupState("g"))
+					if step.policy != "" {
+						setPolicy(step.policy)
+					}
+					switch step.before {
+					case "degrade", "degrade then pin":
+						test.DegradeAffinityGroup("g")
+						test.False(test.GetAffinityGroupState("g").RegularSchedulingAllowed)
+					case "expire":
+						test.ExpireAffinityGroup("g")
+						test.True(test.GetAffinityGroupState("g").RegularSchedulingAllowed)
+					}
+					observed := test.GetAffinityGroupState("g")
+					if step.before == "degrade then pin" {
+						test.Equal(BalancePolicyAuto, observed.BalancePolicy)
+						test.Equal(step.wantLeader, observed.LeaderStoreID)
+						test.Equal(step.wantVoters, observed.VoterStoreIDs)
+						setPolicy(BalancePolicyFixed)
+						pinned := test.GetAffinityGroupState("g")
+						test.Equal(BalancePolicyFixed, pinned.BalancePolicy)
+						test.Equal(observed.affinityVer, pinned.affinityVer)
+					}
+					calls := len(test.observedWrites())
+					test.ObserveAvailableRegion(targetRegion(step.voters...), observed)
 					synctest.Wait()
+					if !step.allowed {
+						test.Len(test.observedWrites(), calls)
+					}
 					if mcs {
 						test.SyncGroupFromEtcd(pd.stored("g"))
 					}
-					return test.GetAffinityGroupState("g")
+					state := test.GetAffinityGroupState("g")
+					test.Equal(step.allowed, state.AffinitySchedulingAllowed)
+					test.Equal(step.wantLeader, state.LeaderStoreID)
+					test.Equal(step.wantVoters, state.VoterStoreIDs)
+					test.Equal(state.Group, *pd.stored("g"))
+					synctest.Sleep(time.Second)
 				}
-
-				setPolicy(BalancePolicyFixed)
-				state := observe(leaderOn1)
-				test.True(state.AffinitySchedulingAllowed)
-				test.Equal(uint64(1), state.LeaderStoreID)
-
-				test.DegradeAffinityGroup("g")
-				calls := len(test.calls)
-				state = observe(leaderOn2)
-				test.Len(test.calls, calls)
-				test.False(state.AffinitySchedulingAllowed)
-				test.Equal(uint64(1), state.LeaderStoreID)
-				state = observe(leaderOn1)
-				test.True(state.AffinitySchedulingAllowed)
-				test.Equal(uint64(1), state.LeaderStoreID)
-
-				setPolicy(BalancePolicyAuto)
-				test.DegradeAffinityGroup("g")
-				time.Sleep(time.Second)
-				state = observe(leaderOn2)
-				test.True(state.AffinitySchedulingAllowed)
-				test.Equal(uint64(2), state.LeaderStoreID)
-
-				setPolicy(BalancePolicyFixed)
-				test.ExpireAffinityGroup("g")
-				time.Sleep(time.Second)
-				state = observe(leaderOn1)
-				test.True(state.AffinitySchedulingAllowed)
-				test.Equal(uint64(1), state.LeaderStoreID)
-
-				setPolicy(BalancePolicyAuto)
-				test.DegradeAffinityGroup("g")
-				stale := test.GetAffinityGroupState("g")
-				setPolicy(BalancePolicyFixed)
-				calls = len(test.calls)
-				test.ObserveAvailableRegion(leaderOn2, stale)
-				synctest.Wait()
-				test.Len(test.calls, calls)
-				state = test.GetAffinityGroupState("g")
-				test.False(state.AffinitySchedulingAllowed)
-				test.Equal(uint64(1), state.LeaderStoreID)
 			})
 		})
 	}
+	t.Run("recreated in the same second", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			test := newTargetTest(t)
+			ranges := createGroupForTest(test.Assertions, test.Manager, "g", 1)
+			before, err := test.UpdateAffinityGroupPeers("g", 1, []uint64{1, 2, 4})
+			test.NoError(err)
+			expired, ok := test.ExpireAffinityGroupIf(before, false)
+			test.True(ok)
+			test.NoError(test.DeleteAffinityGroups([]string{"g"}, true))
+			createGroupForTest(test.Assertions, test.Manager, "g", 1)
+			after, err := test.UpdateAffinityGroupPeers("g", 2, []uint64{1, 2, 3})
+			test.NoError(err)
+			// Expiring both instances allows the observation to change the leader if its snapshot is current.
+			current, ok := test.ExpireAffinityGroupIf(after, false)
+			test.True(ok)
+			test.Equal(expired.CreateTimestamp, current.CreateTimestamp)
+			test.Equal(expired.affinityVer, current.affinityVer)
+			test.Equal(expired.modRevision, current.modRevision)
+			test.NotSame(expired.groupInfoPtr, current.groupInfoPtr)
+			region := generateRegionForTest(1, []uint64{1, 2, 3}, ranges[0])
+			test.ObserveAvailableRegion(region, expired)
+			test.Equal(current, test.GetAffinityGroupState("g"))
+			test.Equal(current.Group, *test.stored("g"))
+
+			test.ObserveAvailableRegion(region, current)
+			want := current.Group
+			want.LeaderStoreID = 1
+			state := test.GetAffinityGroupState("g")
+			test.Equal(want, state.Group)
+			test.True(state.AffinitySchedulingAllowed)
+			test.Equal(want, *test.stored("g"))
+		})
+	})
 }
 
-func TestAvailabilityCheckInvalidatesGroup(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	store := storage.NewStorageWithMemoryBackend()
-	storeInfos := core.NewStoresInfo()
-	store1 := core.NewStoreInfo(&metapb.Store{Id: 1, Address: "s1"})
-	store1 = store1.Clone(core.SetLastHeartbeatTS(time.Now()))
-	storeInfos.PutStore(store1)
-	store2 := core.NewStoreInfo(&metapb.Store{Id: 2, Address: "s2"})
-	store2 = store2.Clone(core.SetLastHeartbeatTS(time.Now()))
-	storeInfos.PutStore(store2)
-
-	conf := mockconfig.NewTestOptions()
-
-	// Create region labeler
-	regionLabeler, err := labeler.NewRegionLabeler(ctx, store, time.Second*5)
-	re.NoError(err)
-
-	manager, err := NewManager(ctx, store, storeInfos, conf, regionLabeler)
-	re.NoError(err)
-
-	group := &Group{ID: "avail", LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2}}
-	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: group.ID}}))
-	_, err = manager.UpdateAffinityGroupPeers("avail", 1, []uint64{1, 2})
-	re.NoError(err)
-	state := manager.GetAffinityGroupState("avail")
-	re.NotNil(state)
-	re.True(state.AffinitySchedulingAllowed)
-
-	storeInfos.PutStore(store2.Clone(core.SetNodeState(metapb.NodeState_Removing)))
-	manager.checkGroupsAvailability()
-
-	state2 := manager.GetAffinityGroupState("avail")
-	re.NotNil(state2)
-	re.False(state2.AffinitySchedulingAllowed)
+func TestRangeConflictPreservesTarget(t *testing.T) {
+	test := newTargetTest(t, "b")
+	test.NoError(test.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "a", KeyRanges: testKeyRanges("a", "d")}}))
+	before, err := test.UpdateAffinityGroupPeers("a", 1, []uint64{1, 2, 3})
+	test.NoError(err)
+	ranges := testKeyRanges("b", "c")
+	rule := MakeLabelRule(GroupKeyRanges{GroupID: "b", KeyRanges: ranges})
+	test.NoError(test.regionLabeler.SetLabelRule(rule))
+	test.SyncKeyRangesBatch([]LabelRuleChange{NewLabelRuleChange(rule.ID, rule)})
+	test.ReconcileRangeConflicts()
+	conflicted := test.GetAffinityGroupState("a")
+	check := func(want Group, allowed bool) {
+		t.Helper()
+		state := test.GetAffinityGroupState("a")
+		test.Equal(want, state.Group)
+		test.Equal(want, *test.stored("a"))
+		test.Equal(allowed, state.AffinitySchedulingAllowed)
+		test.Equal(!allowed, state.RegularSchedulingAllowed)
+	}
+	voters := []uint64{2, 3, 4}
+	test.ObserveAvailableRegion(generateRegionForTest(1, voters, ranges[0]), conflicted)
+	check(before.Group, false)
+	_, err = test.updateAffinityGroupPeersWithState("a", before, 2, voters)
+	test.NoError(err)
+	check(before.Group, false)
+	_, err = test.updateAffinityGroupPeersWithState("a", conflicted, 2, before.VoterStoreIDs)
+	test.NoError(err)
+	check(before.Group, false)
+	want := before.Group
+	want.LeaderStoreID = 2
+	want.VoterStoreIDs = []uint64{2, 3, 4}
+	after, err := test.UpdateAffinityGroupPeers("a", 2, voters)
+	test.NoError(err)
+	test.Equal(want, after.Group)
+	check(want, false)
+	test.NoError(test.regionLabeler.DeleteLabelRule(rule.ID))
+	test.SyncKeyRangesBatch([]LabelRuleChange{{ID: rule.ID}})
+	test.ReconcileRangeConflicts()
+	check(want, true)
 }
-
 func TestStoreHealthCheck(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	// Create a test storage
-	store := storage.NewStorageWithMemoryBackend()
-
-	// Create mock stores
-	storeInfos := core.NewStoresInfo()
-	store1 := core.NewStoreInfo(&metapb.Store{Id: 1, Address: "test1", NodeState: metapb.NodeState_Serving})
-	store2 := core.NewStoreInfo(&metapb.Store{Id: 2, Address: "test2", NodeState: metapb.NodeState_Serving})
-	store3 := core.NewStoreInfo(&metapb.Store{Id: 3, Address: "test3", NodeState: metapb.NodeState_Serving})
-
-	// Set store1 to be healthy
-	store1 = store1.Clone(core.SetLastHeartbeatTS(time.Now()))
-	storeInfos.PutStore(store1)
-
-	// Set store2 to be healthy
-	store2 = store2.Clone(core.SetLastHeartbeatTS(time.Now()))
-	storeInfos.PutStore(store2)
-
-	store3 = store3.Clone(core.SetLastHeartbeatTS(time.Now()), core.StoppingStoreEvicted())
-	storeInfos.PutStore(store3)
-
-	conf := mockconfig.NewTestOptions()
-
-	// Create region labeler
-	regionLabeler, err := labeler.NewRegionLabeler(ctx, store, time.Second*5)
-	re.NoError(err)
-
-	// Create affinity manager
-	manager, err := NewManager(ctx, store, storeInfos, conf, regionLabeler)
-	re.NoError(err)
-
-	// Create a test affinity group with healthy stores
-	group1 := &Group{
-		ID:            "group1",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2},
+	for _, tc := range []struct {
+		name    string
+		change  core.StoreCreateOption
+		expires bool
+	}{
+		{"disconnected", core.SetLastHeartbeatTS(time.Now().Add(-2 * time.Minute)), false},
+		{"down", core.SetLastHeartbeatTS(time.Now().Add(-2 * time.Hour)), true},
+		{"removing", core.SetNodeState(metapb.NodeState_Removing), true},
+		{"tombstone", core.SetStoreState(metapb.StoreState_Tombstone), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newTargetTest(t, "healthy", "affected")
+			stores := test.storeSetInformer.(*core.StoresInfo)
+			follower := stores.GetStore(3).Clone(core.StoppingStoreEvicted())
+			stores.PutStore(follower)
+			for _, id := range []string{"healthy", "affected"} {
+				voters := []uint64{1, 2}
+				if id == "affected" {
+					voters = []uint64{1, 3}
+				}
+				_, err := test.UpdateAffinityGroupPeers(id, 1, voters)
+				test.NoError(err)
+				state := test.GetAffinityGroupState(id)
+				test.Equal(uint64(1), state.LeaderStoreID)
+				test.Equal(voters, state.VoterStoreIDs)
+				test.Equal(state.Group, *test.stored(id))
+				test.True(state.AffinitySchedulingAllowed)
+			}
+			stores.PutStore(follower.Clone(tc.change))
+			test.checkGroupsAvailability()
+			test.True(test.GetAffinityGroupState("healthy").AffinitySchedulingAllowed)
+			state := test.GetAffinityGroupState("affected")
+			test.False(state.AffinitySchedulingAllowed)
+			test.Equal(tc.expires, state.RegularSchedulingAllowed)
+			stores.PutStore(follower)
+			test.checkGroupsAvailability()
+			test.Equal(!tc.expires, test.GetAffinityGroupState("affected").AffinitySchedulingAllowed)
+		})
 	}
-	err = manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: group1.ID}})
-	re.NoError(err)
-	_, err = manager.UpdateAffinityGroupPeers(group1.ID, group1.LeaderStoreID, group1.VoterStoreIDs)
-	re.NoError(err)
 
-	// Create a test affinity group with store 3 as a follower.
-	group2 := &Group{
-		ID:            "group2",
-		LeaderStoreID: 2,
-		VoterStoreIDs: []uint64{2, 3},
-	}
-	err = manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: group2.ID}})
-	re.NoError(err)
-	_, err = manager.UpdateAffinityGroupPeers(group2.ID, group2.LeaderStoreID, group2.VoterStoreIDs)
-	re.NoError(err)
-
-	// Verify initial state - all groups should be in effect
-	groupInfo1 := manager.groups["group1"]
-	re.True(groupInfo1.IsAffinitySchedulingAllowed())
-	groupInfo2 := manager.groups["group2"]
-	re.True(groupInfo2.IsAffinitySchedulingAllowed())
-
-	// Disconnect store 3 after assigning it to the group.
-	storeInfos.PutStore(store3.Clone(core.SetLastHeartbeatTS(time.Now().Add(-2 * time.Minute))))
-	manager.checkGroupsAvailability()
-
-	// After health check, group1 should still be in effect (all stores healthy)
-	re.True(manager.groups["group1"].IsAffinitySchedulingAllowed())
-
-	// After health check, group2 should be invalidated (store3 is unhealthy)
-	re.False(manager.groups["group2"].IsAffinitySchedulingAllowed())
-
-	// Now make store3 healthy again
-	store3Healthy := store3.Clone(core.SetLastHeartbeatTS(time.Now()))
-	storeInfos.PutStore(store3Healthy)
-
-	// Check health again
-	manager.checkGroupsAvailability()
-
-	// Group2 should be restored to available status
-	re.True(manager.groups["group2"].IsAffinitySchedulingAllowed())
-
-	// Set store3 to be down
-	store3 = store3.Clone(core.SetLastHeartbeatTS(time.Now().Add(-2 * time.Hour)))
-	storeInfos.PutStore(store3)
-
-	// Check health again
-	manager.checkGroupsAvailability()
-
-	// After health check, group2 should be invalidated (store3 is unhealthy)
-	re.False(manager.groups["group2"].IsAffinitySchedulingAllowed())
-
-	// Now make store3 healthy again
-	store3Healthy = store3.Clone(core.SetLastHeartbeatTS(time.Now()))
-	storeInfos.PutStore(store3Healthy)
-
-	// Check health again
-	manager.checkGroupsAvailability()
-
-	// Group2 should not be restored from expired status
-	re.False(manager.groups["group2"].IsAffinitySchedulingAllowed())
-
-	// A store can recover while there are no groups to check.
-	storeInfos.PutStore(store3)
-	manager.checkGroupsAvailability()
-	generation := manager.storeConditionsGeneration
-	downStores := manager.collectUnavailableStores()
-	re.NoError(manager.DeleteAffinityGroups([]string{group1.ID, group2.ID}, false))
-	storeInfos.PutStore(store3Healthy)
-	manager.checkGroupsAvailability()
-	group2.ID = "recovered"
-	manager.SyncGroupFromEtcdWithRevision(group2, 1)
-	re.Equal(groupDegraded, getGroupForTest(re, manager, group2.ID).GetAvailability())
-	re.False(manager.applyStoreScan(downStores, generation))
-	manager.checkGroupsAvailability()
-	re.Equal(groupAvailable, getGroupForTest(re, manager, group2.ID).GetAvailability())
+	t.Run("empty generation", testStoreScanWithoutGroups)
+	t.Run("unchanged tombstone", testUnchangedTombstone)
 }
+func testUnchangedTombstone(t *testing.T) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		test := newTargetTest(t, "seed")
+		stores := test.storeSetInformer.(*core.StoresInfo)
+		stores.PutStore(stores.GetStore(2).Clone(core.SetStoreState(metapb.StoreState_Tombstone)))
+		test.checkGroupsAvailability()
+		sync := func(leader uint64, voters ...uint64) *GroupState {
+			test.SyncGroupFromEtcd(&Group{ID: "g", LeaderStoreID: leader, VoterStoreIDs: voters})
+			return test.GetAffinityGroupState("g")
+		}
+		test.True(sync(1, 1, 3).AffinitySchedulingAllowed)
+		test.False(test.applyStoreConditions(test.collectUnavailableStores()))
+		test.True(sync(3, 1, 3).AffinitySchedulingAllowed)
 
-func TestAvailabilityCheckWithUnchangedTombstone(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-	store := storage.NewStorageWithMemoryBackend()
-	storeInfos := core.NewStoresInfo()
-	now := time.Now()
-	for _, id := range []uint64{1, 3, 4} {
-		storeInfos.PutStore(core.NewStoreInfo(&metapb.Store{Id: id, NodeState: metapb.NodeState_Serving},
-			core.SetLastHeartbeatTS(now)))
-	}
-	storeInfos.PutStore(core.NewStoreInfo(&metapb.Store{Id: 2}, core.SetStoreState(metapb.StoreState_Tombstone)))
-	regionLabeler, err := labeler.NewRegionLabeler(ctx, store, 5*time.Second)
-	re.NoError(err)
-	manager, err := NewManager(ctx, store, storeInfos, mockconfig.NewTestOptions(), regionLabeler)
-	re.NoError(err)
+		for _, id := range []uint64{1, 3, 4} {
+			stores.PutStore(stores.GetStore(id).Clone(core.SetLastHeartbeatTS(time.Now().Add(2 * time.Hour))))
+		}
+		healthy := stores.GetStore(4)
+		stores.PutStore(healthy.Clone(core.SetNewStoreStats(&pdpb.StoreStats{IsBusy: true})))
+		test.checkGroupsAvailability()
+		test.Equal(storeBusy, test.unavailableStores[4])
+		initial := sync(4, 1, 4)
+		test.False(initial.AffinitySchedulingAllowed)
+		test.False(initial.RegularSchedulingAllowed)
+		window := time.Duration(defaultDegradedExpirationSeconds) * time.Second
+		time.Sleep(window / 2)
+		// A fresh degraded target gets a full window even if the scan has not changed.
+		replacement := sync(4, 3, 4)
+		test.Equal([]uint64{3, 4}, replacement.VoterStoreIDs)
+		test.False(replacement.RegularSchedulingAllowed)
+		time.Sleep(window)
+		synctest.Wait()
+		test.Equal(map[uint64]storeCondition{2: storeRemoved, 4: storeBusy}, test.unavailableStores)
+		atDeadline := test.GetAffinityGroupState("g")
+		test.False(atDeadline.AffinitySchedulingAllowed)
+		test.False(atDeadline.RegularSchedulingAllowed)
+		stores.PutStore(healthy.Clone(core.SetLastHeartbeatTS(time.Now().Add(-2 * time.Hour))))
+		test.checkGroupsAvailability()
+		test.Equal(storeDown, test.unavailableStores[4])
+		test.True(test.GetAffinityGroupState("g").RegularSchedulingAllowed)
+		stores.PutStore(healthy)
+		test.checkGroupsAvailability()
+		test.NotContains(test.unavailableStores, uint64(4))
+		test.True(test.GetAffinityGroupState("g").RegularSchedulingAllowed)
 
-	// Cache the tombstone before syncing the group under test.
-	manager.SyncGroupFromEtcd(&Group{ID: "seed"})
-	manager.checkGroupsAvailability()
-	manager.SyncGroupFromEtcd(&Group{ID: "g", LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 3}})
-	re.True(manager.GetAffinityGroupState("g").AffinitySchedulingAllowed)
-	re.Zero(getGroupForTest(re, manager, "g").degradedExpiredAt)
-	re.False(manager.applyStoreConditions(manager.collectUnavailableStores()))
-
-	manager.SyncGroupFromEtcd(&Group{ID: "g", LeaderStoreID: 3, VoterStoreIDs: []uint64{1, 3}})
-	state := manager.GetAffinityGroupState("g")
-	re.True(state.AffinitySchedulingAllowed)
-	re.Equal(uint64(3), state.LeaderStoreID)
-
-	store4 := storeInfos.GetStore(4)
-	storeInfos.PutStore(store4.Clone(core.SetLastHeartbeatTS(now.Add(-2 * time.Minute))))
-	manager.checkGroupsAvailability()
-	manager.SyncGroupFromEtcd(&Group{ID: "g", LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 4}})
-	state = manager.GetAffinityGroupState("g")
-	re.False(state.AffinitySchedulingAllowed)
-	re.False(state.RegularSchedulingAllowed)
-
-	// Shorten the current window without expiring it.
-	freshDeadline := uint64(time.Now().Unix()) + defaultDegradedExpirationSeconds
-	manager.Lock()
-	manager.groups["g"].degradedExpiredAt = freshDeadline - defaultDegradedExpirationSeconds/2
-	manager.Unlock()
-	manager.SyncGroupFromEtcd(&Group{ID: "g", LeaderStoreID: 3, VoterStoreIDs: []uint64{3, 4}})
-	groupInfo := getGroupForTest(re, manager, "g")
-	re.Equal(groupDegraded, groupInfo.GetAvailability())
-	re.GreaterOrEqual(groupInfo.degradedExpiredAt, freshDeadline)
-
-	storeInfos.PutStore(store4.Clone(core.SetLastHeartbeatTS(now.Add(-2 * time.Hour))))
-	manager.checkGroupsAvailability()
-	re.True(manager.GetAffinityGroupState("g").RegularSchedulingAllowed)
-
-	storeInfos.PutStore(store4)
-	manager.checkGroupsAvailability()
-	re.True(manager.GetAffinityGroupState("g").RegularSchedulingAllowed)
-
-	manager.SyncGroupFromEtcd(&Group{ID: "g", LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 3}})
-	state = manager.GetAffinityGroupState("g")
-	re.True(state.AffinitySchedulingAllowed)
-	re.False(state.RegularSchedulingAllowed)
-	re.Zero(getGroupForTest(re, manager, "g").degradedExpiredAt)
-
-	manager.SyncGroupFromEtcd(&Group{ID: "g", LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2}})
-	groupInfo = getGroupForTest(re, manager, "g")
-	re.Equal(groupExpired, groupInfo.GetAvailability())
-	re.Zero(groupInfo.degradedExpiredAt)
-	re.False(manager.applyStoreConditions(manager.collectUnavailableStores()))
+		test.True(sync(1, 1, 3).AffinitySchedulingAllowed)
+		test.True(sync(1, 1, 2).RegularSchedulingAllowed)
+		test.False(test.applyStoreConditions(test.collectUnavailableStores()))
+	})
 }
+func testStoreScanWithoutGroups(t *testing.T) {
+	t.Helper()
+	test := newTargetTest(t, "old")
+	stores := test.storeSetInformer.(*core.StoresInfo)
+	healthy := stores.GetStore(1)
+	stores.PutStore(healthy.Clone(core.PauseLeaderTransfer(constant.In)))
+	test.checkGroupsAvailability()
+	test.Equal(1.0, promtestutil.ToFloat64(groupCount))
+	_, err := test.UpdateAffinityGroupPeers("old", 1, []uint64{1})
+	test.ErrorContains(err, "store 1 is leader-evicted")
+	generation := test.storeConditionsGeneration
+	previous := test.collectUnavailableStores()
+	test.NoError(test.DeleteAffinityGroups([]string{"old"}, false))
+	stores.PutStore(healthy)
+	test.checkGroupsAvailability()
+	test.Zero(promtestutil.ToFloat64(groupCount))
 
-func TestAvailabilityCheckWithoutGroups(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-	store := storage.NewStorageWithMemoryBackend()
-	storeInfos := core.NewStoresInfo()
-	healthy := core.NewStoreInfo(&metapb.Store{Id: 1, NodeState: metapb.NodeState_Serving},
-		core.SetLastHeartbeatTS(time.Now()))
-	storeInfos.PutStore(healthy.Clone(core.PauseLeaderTransfer(constant.In)))
-	regionLabeler, err := labeler.NewRegionLabeler(ctx, store, 5*time.Second)
-	re.NoError(err)
-	manager, err := NewManager(ctx, store, storeInfos, mockconfig.NewTestOptions(), regionLabeler)
-	re.NoError(err)
+	test.NoError(test.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "new"}}))
+	_, err = test.UpdateAffinityGroupPeers("new", 1, []uint64{1})
+	test.NoError(err)
+	test.False(test.applyStoreScan(previous, generation))
+	test.True(test.GetAffinityGroupState("new").AffinitySchedulingAllowed)
 
-	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "old"}}))
-	manager.checkGroupsAvailability()
-	re.Equal(float64(1), promtestutil.ToFloat64(groupCount))
-	_, err = manager.UpdateAffinityGroupPeers("old", 1, []uint64{1})
-	re.ErrorContains(err, "store 1 is leader-evicted")
-
-	re.NoError(manager.DeleteAffinityGroups([]string{"old"}, false))
-	storeInfos.PutStore(healthy)
-	manager.checkGroupsAvailability()
-	re.Zero(promtestutil.ToFloat64(groupCount))
-
-	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "new"}}))
-	_, err = manager.UpdateAffinityGroupPeers("new", 1, []uint64{1})
-	re.NoError(err)
-
-	re.NoError(manager.DeleteAffinityGroups([]string{"new"}, false))
-	storeInfos.PutStore(healthy.Clone(core.SetLastHeartbeatTS(time.Now().Add(-2 * time.Hour))))
-	manager.checkGroupsAvailability()
-	manager.SyncGroupFromEtcd(&Group{ID: "synced", LeaderStoreID: 1, VoterStoreIDs: []uint64{1}})
-	state := manager.GetAffinityGroupState("synced")
-	re.NotNil(state)
-	re.False(state.AffinitySchedulingAllowed)
-	re.False(state.RegularSchedulingAllowed, "a target synced before the first store scan starts degraded")
-	manager.checkGroupsAvailability()
-	re.True(manager.GetAffinityGroupState("synced").RegularSchedulingAllowed)
-	manager.checkGroupsAvailability()
-	re.True(manager.GetAffinityGroupState("synced").RegularSchedulingAllowed)
+	test.NoError(test.DeleteAffinityGroups([]string{"new"}, false))
+	stores.PutStore(healthy.Clone(core.SetLastHeartbeatTS(time.Now().Add(-2 * time.Hour))))
+	test.checkGroupsAvailability()
+	test.SyncGroupFromEtcd(&Group{ID: "synced", LeaderStoreID: 1, VoterStoreIDs: []uint64{1}})
+	state := test.GetAffinityGroupState("synced")
+	test.False(state.AffinitySchedulingAllowed)
+	test.False(state.RegularSchedulingAllowed)
+	test.checkGroupsAvailability()
+	test.True(test.GetAffinityGroupState("synced").RegularSchedulingAllowed)
 }
 
 // TestDegradedGroupShouldExpire verifies a degraded group should move to expired even when
 // the set of unavailable stores does not change.
 func TestDegradedGroupShouldExpire(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	store := storage.NewStorageWithMemoryBackend()
-	storeInfos := core.NewStoresInfo()
-	store1 := core.NewStoreInfo(&metapb.Store{Id: 1, Address: "s1", NodeState: metapb.NodeState_Serving})
-	store1 = store1.Clone(core.SetLastHeartbeatTS(time.Now()))
-	storeInfos.PutStore(store1)
-	store2 := core.NewStoreInfo(&metapb.Store{Id: 2, Address: "s2", NodeState: metapb.NodeState_Serving})
-	store2 = store2.Clone(core.SetLastHeartbeatTS(time.Now()))
-	storeInfos.PutStore(store2)
-
-	conf := mockconfig.NewTestOptions()
-
-	regionLabeler, err := labeler.NewRegionLabeler(ctx, store, time.Second*5)
-	re.NoError(err)
-
-	manager, err := NewManager(ctx, store, storeInfos, conf, regionLabeler)
-	re.NoError(err)
-
-	// Create a healthy group first.
-	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "expire"}}))
-	_, err = manager.UpdateAffinityGroupPeers("expire", 1, []uint64{1, 2})
-	re.NoError(err)
-	manager.checkGroupsAvailability()
-	groupInfo := getGroupForTest(re, manager, "expire")
-	re.Equal(groupAvailable, groupInfo.GetAvailability())
-
-	// Make store2 unhealthy so the group becomes degraded.
-	store2Disconnected := store2.Clone(core.SetLastHeartbeatTS(time.Now().Add(-2 * time.Minute)))
-	storeInfos.PutStore(store2Disconnected)
-	manager.checkGroupsAvailability()
-	groupInfo = getGroupForTest(re, manager, "expire")
-	re.Equal(groupDegraded, groupInfo.GetAvailability())
-
-	// Force the degraded status to be considered expired.
-	manager.Lock()
-	groupInfo.degradedExpiredAt = uint64(time.Now().Add(-time.Hour).Unix())
-	manager.Unlock()
-
-	// Run availability check again without changing the unavailable store set.
-	manager.checkGroupsAvailability()
-	re.True(groupInfo.IsExpired())
+	synctest.Test(t, func(t *testing.T) {
+		test := newTargetTest(t, "g")
+		_, err := test.UpdateAffinityGroupPeers("g", 1, []uint64{1, 2})
+		test.NoError(err)
+		stores := test.storeSetInformer.(*core.StoresInfo)
+		for _, store := range stores.GetStores() {
+			stores.PutStore(store.Clone(core.SetLastHeartbeatTS(time.Now().Add(2 * time.Hour))))
+		}
+		stores.PutStore(stores.GetStore(2).Clone(core.PauseLeaderTransfer(constant.In)))
+		stores.PutStore(stores.GetStore(1).Clone(core.PauseLeaderTransfer(constant.In)))
+		test.checkGroupsAvailability()
+		wantUnavailable := map[uint64]storeCondition{1: storeLeaderEvicted, 2: storeLeaderEvicted}
+		test.Equal(wantUnavailable, test.unavailableStores)
+		degraded := test.GetAffinityGroupState("g")
+		test.False(degraded.AffinitySchedulingAllowed)
+		test.False(degraded.RegularSchedulingAllowed)
+		time.Sleep(time.Duration(defaultDegradedExpirationSeconds) * time.Second)
+		test.False(test.GetAffinityGroupState("g").RegularSchedulingAllowed)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		test.Equal(wantUnavailable, test.unavailableStores)
+		test.True(test.GetAffinityGroupState("g").RegularSchedulingAllowed)
+	})
 }
 
 // TestGroupAvailabilityPriority verifies availability picks the strongest condition
 // and respects leader-only constraints.
 func TestGroupAvailabilityPriority(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	store := storage.NewStorageWithMemoryBackend()
-	storeInfos := core.NewStoresInfo()
-	for i := uint64(1); i <= 3; i++ {
-		storeInfo := core.NewStoreInfo(&metapb.Store{Id: i, Address: "s"})
-		storeInfo = storeInfo.Clone(core.SetLastHeartbeatTS(time.Now()))
-		storeInfos.PutStore(storeInfo)
+	for _, tc := range []struct {
+		condition    storeCondition
+		availability groupAvailability
+		leaderOnly   bool
+	}{
+		{storeLeaderEvicted, groupDegraded, true},
+		{storeBusy, groupDegraded, true},
+		{storeDisconnected, groupDegraded, false},
+		{storeLowSpace, groupDegraded, false},
+		{storeDown, groupExpired, false},
+		{storeRemoving, groupExpired, false},
+		{storeRemoved, groupExpired, false},
+	} {
+		t.Run(tc.condition.String(), func(t *testing.T) {
+			require.Equal(t, tc.availability, calcGroupAvailability(map[uint64]storeCondition{1: tc.condition}, 1, []uint64{1, 2}))
+			want := tc.availability
+			if tc.leaderOnly {
+				want = groupAvailable
+			}
+			require.Equal(t, want, calcGroupAvailability(map[uint64]storeCondition{2: tc.condition}, 1, []uint64{1, 2}))
+		})
 	}
-	conf := mockconfig.NewTestOptions()
-	regionLabeler, err := labeler.NewRegionLabeler(ctx, store, time.Second*5)
-	re.NoError(err)
-	manager, err := NewManager(ctx, store, storeInfos, conf, regionLabeler)
-	re.NoError(err)
-
-	// Case 1: leader-only constraint should degrade when on leader, ignored on followers.
-	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "leader-only"}}))
-	_, err = manager.UpdateAffinityGroupPeers("leader-only", 1, []uint64{1, 2})
-	re.NoError(err)
-
-	// evict-leader on leader -> degraded
-	unavailable := map[uint64]storeCondition{1: storeLeaderEvicted}
-	re.True(manager.applyStoreConditions(unavailable))
-	groupInfo := getGroupForTest(re, manager, "leader-only")
-	re.Equal(groupDegraded, groupInfo.GetAvailability())
-
-	// evict-leader only on follower should not change availability
-	unavailable = map[uint64]storeCondition{2: storeLeaderEvicted}
-	re.True(manager.applyStoreConditions(unavailable))
-	groupInfo = getGroupForTest(re, manager, "leader-only")
-	re.Equal(groupAvailable, groupInfo.GetAvailability())
-
-	// Case 2: when multiple conditions exist, higher severity (expired) wins.
-	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "priority"}}))
-	_, err = manager.UpdateAffinityGroupPeers("priority", 1, []uint64{1, 2})
-	re.NoError(err)
-	unavailable = map[uint64]storeCondition{
-		1: storeDisconnected, // degraded
-		2: storeRemoved,      // expired
-	}
-	re.True(manager.applyStoreConditions(unavailable))
-	groupInfo = getGroupForTest(re, manager, "priority")
-	re.Equal(groupExpired, groupInfo.GetAvailability())
+	require.Equal(t, groupExpired, calcGroupAvailability(map[uint64]storeCondition{1: storeDisconnected, 2: storeRemoved}, 1, []uint64{1, 2}))
 }
-
 func TestPolicyInheritanceScope(t *testing.T) {
-	test := newTargetTest(t, "custom-source", "_tidb_ks1_t_1")
-	_, err := test.UpdateAffinityGroupPolicies([]string{"custom-source", "_tidb_ks1_t_1"}, BalancePolicyFixed)
+	t.Run("persisted policies", testPolicyInheritancePersistence)
+	test := newTargetTest(t, "custom-source", "_tidb_ks1_t_1", "_tidb_ks2_t_1")
+	sources := []string{"custom-source", "_tidb_ks1_t_1", "_tidb_ks2_t_1"}
+	if !kerneltype.IsNextGen() {
+		sources = append(sources, "_tidb_t_1")
+		test.NoError(test.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "_tidb_t_1"}}))
+	}
+	_, err := test.UpdateAffinityGroupPolicies(sources, BalancePolicyFixed)
 	test.NoError(err)
 	// Even ranges proving membership cannot authorize a custom ID.
 	lower := codec.EncodeKeyspaceBoundary(codec.TxnKeyspaceModePrefix, 1)
 	upper := codec.EncodeKeyspaceBoundary(codec.TxnKeyspaceModePrefix, 2)
+	keyspace2Upper := codec.EncodeKeyspaceBoundary(codec.TxnKeyspaceModePrefix, 3)
 	for _, pair := range [][2]string{
 		{"custom-target", "custom-source"},
 		{"custom-target", "_tidb_ks1_t_1"},
+		{"custom-target", "_tidb_ks2_t_1"},
+		{"custom-target", "_tidb_t_1"},
 		{"_tidb_ks1_t_2", "custom-source"},
 		{"_tidb_ks2_t_2", "_tidb_ks1_t_1"},
 		{"_tidb_ks1_t_2", "_tidb_ks1_t_1"},
 	} {
 		t.Run(pair[1]+"-to-"+pair[0], func(t *testing.T) {
 			re := require.New(t)
-			for _, ranges := range [][]keyutil.KeyRange{nil, {{StartKey: lower[:], EndKey: upper[:]}}} {
-				err := createAffinityGroupsSkippingExisting(t, test.Manager)([]GroupKeyRanges{{GroupID: pair[0], InheritPolicyFrom: pair[1], KeyRanges: ranges}})
-				if kerneltype.IsNextGen() && (pair[0] != "_tidb_ks1_t_2" || pair[1] != "_tidb_ks1_t_1") {
-					re.ErrorIs(err, errs.ErrAffinityGroupContent)
-					re.False(test.IsGroupExist(pair[0]))
-					val, loadErr := test.store.LoadAffinityGroup(pair[0])
-					re.NoError(loadErr)
-					re.Empty(val)
-				} else {
-					re.NoError(err)
-					re.Equal(BalancePolicyFixed, test.GetAffinityGroupState(pair[0]).BalancePolicy)
-					re.Equal(BalancePolicyFixed, test.stored(pair[0]).BalancePolicy)
-					re.NoError(test.DeleteAffinityGroups([]string{pair[0]}, true))
+			ranges := []keyutil.KeyRange{{StartKey: lower[:], EndKey: upper[:]}}
+			crossKeyspace := pair[0] == "_tidb_ks2_t_2"
+			if crossKeyspace {
+				ranges[0] = keyutil.KeyRange{StartKey: upper[:], EndKey: keyspace2Upper[:]}
+			}
+			_, err := test.CreateAffinityGroupsWithContext(t.Context(), []GroupKeyRanges{{GroupID: pair[0], InheritPolicyFrom: pair[1], KeyRanges: ranges}}, true)
+			if kerneltype.IsNextGen() && (pair[0] != "_tidb_ks1_t_2" || pair[1] != "_tidb_ks1_t_1") {
+				re.ErrorIs(err, errs.ErrAffinityGroupContent)
+				if crossKeyspace {
+					re.ErrorContains(err, "policy inheritance requires scoped TiDB groups in the same keyspace")
 				}
+				re.False(test.IsGroupExist(pair[0]))
+				val, loadErr := test.store.LoadAffinityGroup(pair[0])
+				re.NoError(loadErr)
+				re.Empty(val)
+			} else {
+				re.NoError(err)
+				re.Equal(BalancePolicyFixed, test.GetAffinityGroupState(pair[0]).BalancePolicy)
+				re.Equal(BalancePolicyFixed, test.stored(pair[0]).BalancePolicy)
+				re.NoError(test.DeleteAffinityGroups([]string{pair[0]}, true))
 			}
 		})
 	}
@@ -834,4 +505,70 @@ func TestPolicyInheritanceRejectsSameRequestSource(t *testing.T) {
 			})
 		}
 	}
+}
+
+func testPolicyInheritancePersistence(t *testing.T) {
+	t.Helper()
+	re := require.New(t)
+	ctx := t.Context()
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	defer clean()
+	store := storage.NewStorageWithEtcdBackend(client)
+	test := newTargetTestWithStorage(t, ctx, store, "_tidb_ks1_t_1", "_tidb_ks1_t_9")
+	manager := test.Manager
+
+	_, err := manager.UpdateAffinityGroupPolicy("_tidb_ks1_t_1", BalancePolicyFixed)
+	re.NoError(err)
+	// A policy that this version does not know is copied as stored.
+	future := &Group{ID: "_tidb_ks1_t_2", CreateTimestamp: 1, BalancePolicy: BalancePolicy("future")}
+	re.NoError(store.RunInTxn(ctx, func(txn kv.Txn) error { return store.SaveAffinityGroup(txn, future.ID, future) }))
+	manager.SyncGroupFromEtcd(future)
+	re.Equal(BalancePolicy("future"), manager.GetAffinityGroupState("_tidb_ks1_t_2").BalancePolicy)
+
+	// The batch spans multiple transactions.
+	_, batch := makeTestGroupBatch(130, "_tidb_ks1_t_2", true)
+	changes := append([]GroupKeyRanges{
+		{GroupID: "_tidb_ks1_t_4", KeyRanges: []keyutil.KeyRange{transactionRangeForTest(1, 1004)}, InheritPolicyFrom: "_tidb_ks1_t_1"},
+		{GroupID: "_tidb_ks1_t_5", KeyRanges: []keyutil.KeyRange{transactionRangeForTest(1, 1005)}, InheritPolicyFrom: "_tidb_ks1_t_2"},
+		{GroupID: "_tidb_ks1_t_6", KeyRanges: []keyutil.KeyRange{transactionRangeForTest(1, 1006)}, InheritPolicyFrom: "_tidb_ks1_t_3"},
+		{GroupID: "_tidb_ks1_t_7", KeyRanges: []keyutil.KeyRange{transactionRangeForTest(1, 1007)}},
+	}, batch...)
+	_, err = manager.CreateAffinityGroupsWithContext(ctx, changes, true)
+	re.NoError(err)
+	for _, change := range batch {
+		re.Equal(BalancePolicy("future"), manager.GetAffinityGroupState(change.GroupID).BalancePolicy)
+		re.Equal(BalancePolicy("future"), test.stored(change.GroupID).BalancePolicy)
+	}
+	for id, want := range map[string]BalancePolicy{
+		"_tidb_ks1_t_4": BalancePolicyFixed,
+		"_tidb_ks1_t_5": BalancePolicy("future"),
+		"_tidb_ks1_t_6": "",
+		"_tidb_ks1_t_7": "",
+	} {
+		re.Equal(want, manager.GetAffinityGroupState(id).BalancePolicy, id)
+		re.Equal(want, test.stored(id).BalancePolicy, id)
+	}
+
+	// A group that already exists keeps its policy, as a retried request finds it.
+	_, err = manager.CreateAffinityGroupsWithContext(ctx, []GroupKeyRanges{{
+		GroupID: "_tidb_ks1_t_7", KeyRanges: changes[3].KeyRanges, InheritPolicyFrom: "_tidb_ks1_t_1",
+	}}, true)
+	re.NoError(err)
+	re.Empty(manager.GetAffinityGroupState("_tidb_ks1_t_7").BalancePolicy)
+	re.Empty(test.stored("_tidb_ks1_t_7").BalancePolicy)
+
+	// The source must be a valid group ID.
+	re.ErrorIs(manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "_tidb_ks1_t_8", InheritPolicyFrom: "bad id"}}), errs.ErrInvalidGroupID)
+	re.False(manager.IsGroupExist("_tidb_ks1_t_8"))
+
+	// Inheritance reads the committed source policy from storage even after a lost policy reply.
+	test.loseNextTxnReply()
+	_, err = manager.UpdateAffinityGroupPolicy("_tidb_ks1_t_9", BalancePolicyFixed)
+	re.ErrorIs(err, errAffinityTxn)
+	re.Equal(BalancePolicyFixed, test.stored("_tidb_ks1_t_9").BalancePolicy)
+	re.Empty(manager.GetAffinityGroupState("_tidb_ks1_t_9").BalancePolicy)
+	_, err = manager.CreateAffinityGroupsWithContext(ctx, []GroupKeyRanges{{GroupID: "_tidb_ks1_t_10", InheritPolicyFrom: "_tidb_ks1_t_9", KeyRanges: []keyutil.KeyRange{transactionRangeForTest(1, 1010)}}}, true)
+	re.NoError(err)
+	re.Equal(BalancePolicyFixed, test.stored("_tidb_ks1_t_10").BalancePolicy)
+	re.Equal(BalancePolicyFixed, manager.GetAffinityGroupState("_tidb_ks1_t_10").BalancePolicy)
 }

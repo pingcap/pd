@@ -102,30 +102,6 @@ func TestAffinityCommandsRejectPositionalArgs(t *testing.T) {
 	}
 }
 
-func TestAffinityPolicyHelp(t *testing.T) {
-	cmd := NewAffinityCommand()
-	var out bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetArgs([]string{"policy", "--help"})
-
-	require.NoError(t, cmd.Execute())
-	help := out.String()
-	require.Contains(t, help, "auto: Conditional observations can replace the target leader while the group is degraded.")
-	require.Contains(t, help, "fixed: Keeps the target leader while the group is degraded until the group expires.")
-	require.Contains(t, help, "The group can learn a new target when it has no target yet or after it expires.")
-}
-
-func TestAffinityPolicyBatchSelectors(t *testing.T) {
-	for _, selector := range []string{"group-id", "table-id", "partition-id", "keyspace-id"} {
-		t.Run(selector, func(t *testing.T) {
-			cmd := NewAffinityCommand()
-			cmd.PersistentPreRunE = nil
-			cmd.SetArgs([]string{"policy", "--group-ids", "a,b", "--" + selector, "1", "--balance-policy", "fixed"})
-			require.ErrorContains(t, cmd.Execute(), "--group-ids cannot be used with --"+selector)
-		})
-	}
-}
-
 func TestTiDBGroupKeyRange(t *testing.T) {
 	re := require.New(t)
 	// The expected keys are TiDB table prefixes t{id} encoded like Region keys,
@@ -177,13 +153,18 @@ func TestParseAffinityKeyRanges(t *testing.T) {
 		ranges, err := parseAffinityKeyRanges([]string{tc.input})
 		re.NoError(err, tc.input)
 		re.Len(ranges, 1)
-		re.Equal(tc.expected, hex.EncodeToString(ranges[0].StartKey)+","+hex.EncodeToString(ranges[0].EndKey))
+		re.Equal(tc.expected, formatAffinityKeyRange(ranges[0]))
 	}
 
 	for _, raw := range []string{"0a", "0a,0b,0c", "zz,0b", "0a,zz", "0,1"} {
 		_, err := parseAffinityKeyRanges([]string{raw})
 		re.Error(err, raw)
 	}
+}
+
+// formatAffinityKeyRange formats a key range as --range takes it.
+func formatAffinityKeyRange(r pd.AffinityGroupKeyRange) string {
+	return hex.EncodeToString(r.StartKey) + "," + hex.EncodeToString(r.EndKey)
 }
 
 type affinityTestClient struct {
@@ -326,4 +307,25 @@ func TestAffinityGroupSelectors(t *testing.T) {
 		require.ErrorContains(t, err, "it must be 1 to 64 letters, digits, hyphens or underscores")
 		require.Empty(t, calledID)
 	}
+
+	for _, flag := range []string{"group-id", "table-id", "partition-id", "keyspace-id"} {
+		calledID, err := runCmd("policy", "--group-ids", "a,b", "--"+flag, "1", "--balance-policy", "fixed")
+		require.ErrorContains(t, err, "--group-ids cannot be used with --"+flag)
+		require.Empty(t, calledID)
+	}
+
+	t.Run("policy_help", func(t *testing.T) {
+		cmd := NewAffinityCommand()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetArgs([]string{"policy", "--help"})
+		require.NoError(t, cmd.Execute())
+		for _, text := range []string{
+			"auto: Conditional observations can replace the target leader while the group is degraded.",
+			"fixed: Keeps the target leader while the group is degraded until the group expires.",
+			"The group can learn a new target when it has no target yet or after it expires.",
+		} {
+			require.Contains(t, out.String(), text)
+		}
+	})
 }

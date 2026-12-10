@@ -15,7 +15,6 @@
 package affinity
 
 import (
-	"fmt"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -24,137 +23,75 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/failpoint"
-	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/core"
-	"github.com/tikv/pd/pkg/mock/mockconfig"
 	"github.com/tikv/pd/pkg/schedule/config"
 	"github.com/tikv/pd/pkg/schedule/hbstream"
-	"github.com/tikv/pd/pkg/schedule/labeler"
-	"github.com/tikv/pd/pkg/storage"
-	"github.com/tikv/pd/pkg/utils/keyutil"
 	serverconfig "github.com/tikv/pd/server/config"
 )
 
 func TestAllowSplit(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	store := storage.NewStorageWithMemoryBackend()
-	storeInfos := core.NewStoresInfo()
-	for i := uint64(1); i <= 3; i++ {
-		storeInfo := core.NewStoreInfo(&metapb.Store{Id: i, Address: fmt.Sprintf("test%d", i)})
-		storeInfo = storeInfo.Clone(core.SetLastHeartbeatTS(time.Now()))
-		storeInfos.PutStore(storeInfo)
-	}
-
-	// Enable affinity scheduling
-	conf := mockconfig.NewTestOptions()
-	cfg := conf.GetScheduleConfig().Clone()
-	cfg.AffinityScheduleLimit = 4 // Enable affinity scheduling
-	conf.SetScheduleConfig(cfg)
-
-	regionLabeler, err := labeler.NewRegionLabeler(ctx, store, time.Second*5)
-	re.NoError(err)
-
-	manager, err := NewManager(ctx, store, storeInfos, conf, regionLabeler)
-	re.NoError(err)
-
-	groupID := "g1"
-	keyRange := keyutil.KeyRange{StartKey: keyForTest([]byte("a")), EndKey: keyForTest([]byte("z"))}
-	err = manager.CreateAffinityGroups([]GroupKeyRanges{{GroupID: groupID, KeyRanges: []keyutil.KeyRange{keyRange}}})
-	re.NoError(err)
-	_, err = manager.UpdateAffinityGroupPeers(groupID, 1, []uint64{1, 2, 3})
-	re.NoError(err)
-	defer func() {
-		err := manager.DeleteAffinityGroups([]string{groupID}, true)
-		re.NoError(err)
-	}()
-
-	conf.SetMaxAffinityMergeRegionSize(10)
-
-	// Case 1: small affinity region will not be split but admin split will always be allowed
-	smallRegion := generateRegionForTest(1, []uint64{1, 2, 3}, keyutil.KeyRange{StartKey: keyForTest([]byte("b")), EndKey: keyForTest([]byte("y"))})
-	smallRegion = smallRegion.Clone(
-		core.SetApproximateSize(5),
-		core.SetApproximateKeys(int64(5*config.RegionSizeToKeysRatio)),
-	)
-	re.False(manager.AllowSplit(smallRegion, pdpb.SplitReason_SIZE))
-	re.False(manager.AllowSplit(smallRegion, pdpb.SplitReason_LOAD))
-	re.True(manager.AllowSplit(smallRegion, pdpb.SplitReason_ADMIN))
-
-	// Case 2: large affinity region will be split
-	maxSize := (int64(conf.GetMaxAffinityMergeRegionSize()) + affinityRegionSizeBufferMB) * affinityRegionSizeMultiplier
-	largeRegion := smallRegion.Clone(
-		core.SetApproximateSize(maxSize+1),
-		core.SetApproximateKeys((maxSize+1)*int64(config.RegionSizeToKeysRatio)),
-	)
-	re.True(manager.AllowSplit(largeRegion, pdpb.SplitReason_SIZE))
-	re.True(manager.AllowSplit(largeRegion, pdpb.SplitReason_LOAD))
-	re.True(manager.AllowSplit(largeRegion, pdpb.SplitReason_ADMIN))
-
-	// Case 3: small affinity region will be split when affinity is disabled
-	oldLimit := conf.GetAffinityScheduleLimit()
-	conf.SetAffinityScheduleLimit(0)
-	re.True(manager.AllowSplit(smallRegion, pdpb.SplitReason_SIZE))
-	re.True(manager.AllowSplit(smallRegion, pdpb.SplitReason_LOAD))
-	re.True(manager.AllowSplit(smallRegion, pdpb.SplitReason_ADMIN))
-	conf.SetAffinityScheduleLimit(8)
-	re.False(manager.AllowSplit(smallRegion, pdpb.SplitReason_SIZE))
-	re.False(manager.AllowSplit(smallRegion, pdpb.SplitReason_LOAD))
-	re.True(manager.AllowSplit(smallRegion, pdpb.SplitReason_ADMIN))
-	conf.SetAffinityScheduleLimit(oldLimit)
-
-	// Case 4: small affinity region will not be split after its group expires, elapsed or explicitly,
-	// because the group keeps its target
-	manager.DegradeAffinityGroup(groupID)
-	manager.Lock()
-	manager.groups[groupID].degradedExpiredAt = uint64(time.Now().Unix() - 1)
-	manager.Unlock()
-	re.False(manager.AllowSplit(smallRegion, pdpb.SplitReason_SIZE))
-	manager.ExpireAffinityGroup(groupID)
-	re.False(manager.AllowSplit(smallRegion, pdpb.SplitReason_SIZE))
-	re.False(manager.AllowSplit(smallRegion, pdpb.SplitReason_LOAD))
-	re.True(manager.AllowSplit(smallRegion, pdpb.SplitReason_ADMIN))
-
-	// Case 5: small affinity region will be split when the group target is cleared
-	manager.SyncGroupFromEtcd(&Group{ID: groupID})
-	re.True(manager.AllowSplit(smallRegion, pdpb.SplitReason_SIZE))
-	re.True(manager.AllowSplit(smallRegion, pdpb.SplitReason_LOAD))
+	synctest.Test(t, func(t *testing.T) {
+		manager, conf, region, _ := newSplitRecoveryTestManager(t)
+		for _, tc := range []struct {
+			name      string
+			size      int64
+			enabled   bool
+			prepare   func()
+			automatic bool
+		}{
+			{"small", 5, true, nil, false},
+			{"at threshold", 80, true, nil, true},
+			{"above threshold", 81, true, nil, true},
+			{"disabled", 5, false, nil, true},
+			{"enabled again", 5, true, nil, false},
+			{"degradation expired", 5, true, func() {
+				manager.DegradeAffinityGroup("g1")
+				time.Sleep(601 * time.Second)
+			}, false},
+			{"explicitly expired", 5, true, func() { manager.ExpireAffinityGroup("g1") }, false},
+			{"target cleared", 5, true, func() { manager.SyncGroupFromEtcd(&Group{ID: "g1"}) }, true},
+		} {
+			limit := uint64(0)
+			if tc.enabled {
+				limit = 4
+			}
+			conf.SetAffinityScheduleLimit(limit)
+			if tc.prepare != nil {
+				tc.prepare()
+			}
+			candidate := region.Clone(core.SetApproximateSize(tc.size), core.SetApproximateKeys(tc.size*config.RegionSizeToKeysRatio))
+			for _, reason := range []pdpb.SplitReason{pdpb.SplitReason_SIZE, pdpb.SplitReason_LOAD, pdpb.SplitReason_ADMIN} {
+				require.Equal(t, tc.automatic || reason == pdpb.SplitReason_ADMIN, manager.AllowSplit(candidate, reason), "%s: %s", tc.name, reason)
+			}
+		}
+	})
+	t.Run("disabled split bypasses the mutex", testCheckSplitWhenAffinityDisabled)
 }
 
 // newSplitRecoveryTestManager keeps target stores healthy so a group expires
 // only when a test changes its policy, rather than because of stale heartbeats.
 func newSplitRecoveryTestManager(t *testing.T) (*Manager, *serverconfig.PersistOptions, *core.RegionInfo, *hbstream.HeartbeatStreams) {
 	t.Helper()
-	re := require.New(t)
-	conf := mockconfig.NewTestOptions()
+	test := newTargetTest(t)
+	conf := test.conf.(*serverconfig.PersistOptions)
 	conf.SetAffinityScheduleLimit(4)
 	conf.SetMaxAffinityMergeRegionSize(10)
-	store := storage.NewStorageWithMemoryBackend()
-	stores := core.NewStoresInfo()
-	for id := uint64(1); id <= 3; id++ {
-		stores.PutStore(core.NewStoreInfo(&metapb.Store{Id: id}, core.SetLastHeartbeatTS(time.Now())))
-	}
-	regionLabeler, err := labeler.NewRegionLabeler(t.Context(), store, time.Second*5)
-	re.NoError(err)
-	manager, err := NewManager(t.Context(), store, stores, conf, regionLabeler)
-	re.NoError(err)
-	re.NoError(manager.CreateAffinityGroups([]GroupKeyRanges{{
-		GroupID: "g1", KeyRanges: []keyutil.KeyRange{{StartKey: keyForTest([]byte("a")), EndKey: keyForTest([]byte("z"))}},
-	}}))
-	_, err = manager.UpdateAffinityGroupPeers("g1", 1, []uint64{1, 2, 3})
-	re.NoError(err)
-	region := generateRegionForTest(1, []uint64{1, 2, 3}, keyutil.KeyRange{StartKey: keyForTest([]byte("b")), EndKey: keyForTest([]byte("y"))}).Clone(
+	test.NoError(test.CreateAffinityGroups([]GroupKeyRanges{{GroupID: "g1", KeyRanges: testKeyRanges("a", "z")}}))
+	_, err := test.UpdateAffinityGroupPeers("g1", 1, []uint64{1, 2, 3})
+	test.NoError(err)
+	region := generateRegionForTest(1, []uint64{1, 2, 3}, testKeyRanges("b", "y")[0]).Clone(
 		core.SetApproximateSize(60), core.SetApproximateKeys(1000),
 	)
+	stores := test.storeSetInformer.(*core.StoresInfo)
 	streams := hbstream.NewTestHeartbeatStreams(t.Context(), stores, false)
 	t.Cleanup(streams.Close)
-	return manager, conf, region, streams
+	return test.Manager, conf, region, streams
 }
 
-func TestCheckSplitWhenAffinityDisabled(t *testing.T) {
+func testCheckSplitWhenAffinityDisabled(t *testing.T) {
+	t.Helper()
 	for _, disabled := range []string{"scheduling", "merging"} {
 		t.Run(disabled, func(t *testing.T) {
 			re := require.New(t)
@@ -307,7 +244,9 @@ func TestSplitDenialExpiresWithUnchangedHeartbeats(t *testing.T) {
 		re.True(m.CheckSplit(nil, pdpb.SplitReason_SIZE, streams))
 		re.True(m.CheckSplit(region, pdpb.SplitReason_ADMIN, streams))
 		re.Zero(m.splitDeniedRegions.Len())
+		re.False(m.hasSplitDenials.Load())
 		re.False(m.CheckSplit(region, pdpb.SplitReason_SIZE, streams))
+		re.True(m.hasSplitDenials.Load())
 		msg, ok := streams.PopMsg().(*pdpb.RegionHeartbeatResponse)
 		re.True(ok)
 		re.NotNil(msg.GetChangeSplit())
@@ -317,12 +256,13 @@ func TestSplitDenialExpiresWithUnchangedHeartbeats(t *testing.T) {
 		// to report a low estimate during the entire validator TTL.
 		m.ExpireAffinityGroup("g1")
 		re.False(m.AllowSplit(region, pdpb.SplitReason_SIZE))
-		for range splitDeniedRegionTTL / time.Minute {
+		for range 10 {
 			time.Sleep(time.Minute)
 			m.MaybeEnableSplit(region.Clone(), streams)
 			re.Zero(streams.MsgLength(), "a heartbeat must not reset TiKV's validator TTL")
 		}
 		re.Zero(m.splitDeniedRegions.Len())
+		re.False(m.hasSplitDenials.Load())
 
 		// A normal split check can now report the oversized Region.
 		probed := region.Clone(core.SetApproximateSize(80))
