@@ -292,8 +292,8 @@ TEST_PKGS = $(filter $(shell find . -iname "*_test.go" -exec dirname {} \; | \
                      sort -u | sed -e "s/^\./github.com\/tikv\/pd/"),$(PACKAGES))
 BASIC_TEST_PKGS = $(filter-out $(PD_PKG)/tests%,$(TEST_PKGS))
 
-SUBMODULES := $(filter $(shell find . -path './.git' -prune -o -iname "go.mod" -exec dirname {} \;),\
-				$(filter-out .,$(shell find . -path './.git' -prune -o -iname "Makefile" -exec dirname {} \;)))
+SUBMODULES := $(filter $(shell find . -path './.git' -prune -o -path './.dashboard*' -prune -o -iname "go.mod" -exec dirname {} \;),\
+				$(filter-out .,$(shell find . -path './.git' -prune -o -path './.dashboard*' -prune -o -iname "Makefile" -exec dirname {} \;)))
 
 test: install-tools
 	# testing all pkgs...

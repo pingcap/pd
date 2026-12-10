@@ -41,6 +41,7 @@ class PRTemplateTest(unittest.TestCase):
 
         cases = [
             ("valid", TITLE, BODY, ""),
+            ("dot inside scope", "go.mod: upgrade dependency", BODY, ""),
             ("first dotted scope", ".github, agents: update the template", BODY, ""),
             ("later dotted scope", "pkg/errs, .agents/skills: enforce contracts", BODY, ""),
             ("wildcard at 70", "*: " + "a" * 67, BODY, ""),

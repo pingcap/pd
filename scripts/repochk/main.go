@@ -64,7 +64,7 @@ func checkRepo() error {
 var (
 	mergeMarker      = regexp.MustCompile("(?m)^(?:<{7}|>{7}) ")
 	contributorDoc   = regexp.MustCompile(`^(?:(?:AGENTS|CONTRIBUTING|README)\.md$|(?:docs|\.github|\.agents)/)`)
-	obsoleteGuidance = regexp.MustCompile(`(?i)gocheck|-check\.f|\$GOPATH/src/github\.com/pingcap`)
+	obsoleteGuidance = regexp.MustCompile(`(?i)\bgocheck\b|-check\.f|\$GOPATH/src/github\.com/pingcap`)
 )
 
 func checkTrackedFiles(root *os.Root, paths []string) error {
@@ -184,8 +184,20 @@ var (
 func markdownLinkTargets(data string) []string {
 	var prose strings.Builder
 	var fence string
+	canIndentCode := true
 	for line := range strings.SplitSeq(data, "\n") {
 		line = strings.TrimSuffix(line, "\r")
+		if strings.Trim(line, " \t") == "" {
+			canIndentCode = true
+			prose.WriteByte('\n')
+			continue
+		}
+		if fence == "" && canIndentCode &&
+			(strings.HasPrefix(line, "    ") || strings.HasPrefix(strings.TrimLeft(line, " "), "\t")) {
+			prose.WriteByte('\n')
+			continue
+		}
+		canIndentCode = false
 		if match := markdownFence.FindStringSubmatch(line); match != nil {
 			marker, info := match[1], match[2]
 			switch {

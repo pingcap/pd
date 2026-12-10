@@ -28,7 +28,9 @@ func TestMain(m *testing.M) {
 
 func TestMarkdownLinkTargets(t *testing.T) {
 	data := strings.Join([]string{
+		"\t[start-of-document example](missing.md)",
 		"[doc](../README.md#setup)",
+		"    [paragraph continuation](continuation.md)",
 		"[`option`](guide.md)",
 		"[doc][ref]",
 		"[ref]: <dir with spaces/ref.md> \"Title\"",
@@ -46,6 +48,13 @@ func TestMarkdownLinkTargets(t *testing.T) {
 		"[tilde example](missing.md)",
 		"~~~~",
 		"[doc](final.md \"Title\")",
+		"",
+		"    [indented example](missing.md)",
+		"",
+		" \t[indented continuation](missing.md)",
+		"[prose after code](after.md)",
 	}, "\n")
-	require.ElementsMatch(t, []string{"../README.md#setup", "guide.md", "dir with spaces/ref.md", "note.md", "asset(1).svg", "final.md"}, markdownLinkTargets(data))
+	require.ElementsMatch(t, []string{
+		"../README.md#setup", "continuation.md", "guide.md", "dir with spaces/ref.md", "note.md", "asset(1).svg", "final.md", "after.md",
+	}, markdownLinkTargets(data))
 }

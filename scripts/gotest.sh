@@ -15,6 +15,7 @@
 exec python3 -B - "$0" "$@" 3<&0 <<'PYTHON'
 import fcntl
 import hashlib
+import json
 import os
 import re
 import signal
@@ -48,11 +49,7 @@ def check_residue(root):
 
 def test_flags(args):
     output = subprocess.check_output(["go", "env", "-json", "GOFLAGS"]).decode("utf-8")
-    value = re.search(r'"GOFLAGS":\s*"((?:\\.|[^"\\])*)"', output)[1]
-    escapes = {"t": "\t", "r": "\r", "n": "\n", "f": "\f", "b": "\b"}
-    defaults = re.sub(r'\\(u[0-9a-f]{4}|.)', lambda m: (
-        chr(int(m[1][1:], 16)) if m[1].startswith("u") else escapes.get(m[1], m[1])
-    ), value)
+    defaults = json.loads(output)["GOFLAGS"]
     # GOFLAGS quotes group whole arguments. Value flags on the command line can also
     # consume the next argument, even if it starts with a dash.
     tokens = re.findall(r'''(?:"([^"]*)"|'([^']*)'|([^ \t\r\n]+))''', defaults)
@@ -66,12 +63,21 @@ def test_flags(args):
     """.split())
     for defaults_only, arguments in ((True, [a or b or c for a, b, c in tokens]), (False, args)):
         arguments = iter(arguments)
+        binary_args = False
         for arg in arguments:
-            if arg in ("-args", "--args", "--"):
+            if arg == "--":
                 break
+            if arg in ("-args", "--args"):
+                if defaults_only:
+                    break
+                binary_args = True
+                continue
             if arg.startswith("-"):
                 name, equals, value = arg.lstrip("-").partition("=")
                 name = name[5:] if name.startswith("test.") else name
+                if binary_args and (not arg.startswith(("-test.", "--test."))
+                                    or name not in ("v", "run", "list", "bench", "fuzz")):
+                    continue
                 if not equals:
                     value = next(arguments, "") if name in value_flags and not defaults_only else "true"
                 flags[name] = value

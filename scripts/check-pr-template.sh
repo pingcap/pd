@@ -22,7 +22,7 @@ import sys
 
 def validate(title, body):
     problems = []
-    scope = r"\.?[a-z0-9_/-]+"
+    scope = r"\.?[a-z0-9_/-][a-z0-9_./-]*"
     if len(title) > 70 or not re.fullmatch(rf"(?:\*|{scope}(?:, {scope})*): .+", title):
         problems.append("title must use the PD package prefix and be at most 70 characters")
 
