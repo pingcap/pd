@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -223,18 +224,23 @@ func TestTSODispatcherTestSuite(t *testing.T) {
 type countingServiceDiscovery struct {
 	removeCount   atomic.Int32
 	scheduleCount atomic.Int32
+	checkCount    atomic.Int32
+	serving       atomic.Value
 }
 
-func (*countingServiceDiscovery) Init() error                                        { return nil }
-func (*countingServiceDiscovery) Close()                                             {}
-func (*countingServiceDiscovery) GetClusterID() uint64                               { return 0 }
-func (*countingServiceDiscovery) GetKeyspaceID() uint32                              { return 0 }
-func (*countingServiceDiscovery) SetKeyspaceID(uint32)                               {}
-func (*countingServiceDiscovery) GetKeyspaceGroupID() uint32                         { return 0 }
-func (*countingServiceDiscovery) GetServiceURLs() []string                           { return nil }
-func (*countingServiceDiscovery) GetServingEndpointClientConn() *grpc.ClientConn     { return nil }
-func (*countingServiceDiscovery) GetClientConns() *sync.Map                          { return &sync.Map{} }
-func (*countingServiceDiscovery) GetServingURL() string                              { return "" }
+func (*countingServiceDiscovery) Init() error                                    { return nil }
+func (*countingServiceDiscovery) Close()                                         {}
+func (*countingServiceDiscovery) GetClusterID() uint64                           { return 0 }
+func (*countingServiceDiscovery) GetKeyspaceID() uint32                          { return 0 }
+func (*countingServiceDiscovery) SetKeyspaceID(uint32)                           {}
+func (*countingServiceDiscovery) GetKeyspaceGroupID() uint32                     { return 0 }
+func (*countingServiceDiscovery) GetServiceURLs() []string                       { return nil }
+func (*countingServiceDiscovery) GetServingEndpointClientConn() *grpc.ClientConn { return nil }
+func (*countingServiceDiscovery) GetClientConns() *sync.Map                      { return &sync.Map{} }
+func (s *countingServiceDiscovery) GetServingURL() string {
+	value, _ := s.serving.Load().(string)
+	return value
+}
 func (*countingServiceDiscovery) GetBackupURLs() []string                            { return nil }
 func (*countingServiceDiscovery) GetServiceClient() sd.ServiceClient                 { return nil }
 func (*countingServiceDiscovery) GetServiceClientByKind(sd.APIKind) sd.ServiceClient { return nil }
@@ -246,7 +252,10 @@ func (s *countingServiceDiscovery) RemoveClientConn(string) { s.removeCount.Add(
 func (s *countingServiceDiscovery) ScheduleCheckMemberChanged() {
 	s.scheduleCount.Add(1)
 }
-func (*countingServiceDiscovery) CheckMemberChanged() error                                      { return nil }
+func (s *countingServiceDiscovery) CheckMemberChanged() error {
+	s.checkCount.Add(1)
+	return nil
+}
 func (*countingServiceDiscovery) ExecAndAddLeaderSwitchedCallback(sd.LeaderSwitchedCallbackFunc) {}
 func (*countingServiceDiscovery) AddLeaderSwitchedCallback(sd.LeaderSwitchedCallbackFunc)        {}
 func (*countingServiceDiscovery) AddMembersChangedCallback(func())                               {}
@@ -382,27 +391,80 @@ func TestPushCancellationWithFullQueue(t *testing.T) {
 	}
 }
 
-func (s *testTSODispatcherSuite) TestHandleProcessRequestErrorRemoveConnOnCalleeMismatch() {
-	svcDiscovery := &countingServiceDiscovery{}
-	td := newTSODispatcher(context.Background(), &mockTSOServiceProvider{
-		option:       s.option,
-		conCtxMgr:    cctx.NewManager[*tsoStream](),
-		svcDiscovery: svcDiscovery,
-	})
-	defer td.close()
-	bo := retry.InitialBackoffer(time.Millisecond, time.Millisecond, time.Millisecond)
+func (s *testTSODispatcherSuite) TestHandleProcessRequestErrorDiscovery() {
+	for _, tc := range []struct {
+		name, message, streamURL, streamLeader, serving string
+		removed, checked, scheduled                     int32
+	}{
+		{"callee-mismatch", errs.MismatchCalleeIDErr, "old", "old", "old", 1, 0, 1},
+		{"unavailable", "connection unavailable", "old", "old", "old", 0, 0, 1},
+		{"http-leader", errs.NotLeaderErr, "old", "old", "http://old", 0, 1, 0},
+		{"https-leader", errs.NotLeaderErr, "old", "old", "https://old", 0, 1, 0},
+		{"new-leader", errs.NotLeaderErr, "old", "old", "http://new", 0, 0, 0},
+		{"new-primary", errs.NotPrimaryErr, "old", "old", "http://new", 0, 0, 0},
+		{"forwarded-same-leader", errs.NotLeaderErr, "http://follower", "http://old", "http://old", 0, 1, 0},
+		{"forwarded-new-leader", errs.NotLeaderErr, "http://follower", "http://old", "http://new", 0, 0, 0},
+		{"unknown-leader", errs.NotLeaderErr, "old", "old", "", 0, 1, 0},
+	} {
+		s.Run(tc.name, func() {
+			re := require.New(s.T())
+			discovery := &countingServiceDiscovery{}
+			discovery.serving.Store(tc.serving)
+			td := newTSODispatcher(context.Background(), &mockTSOServiceProvider{option: s.option, conCtxMgr: cctx.NewManager[*tsoStream](), svcDiscovery: discovery})
+			defer td.close()
+			bo := retry.InitialBackoffer(time.Millisecond, time.Millisecond, time.Millisecond)
+			re.True(td.handleProcessRequestError(context.Background(), bo, cctx.NewManager[*tsoStream](), tc.streamURL, &tsoStream{leaderURL: tc.streamLeader}, fmt.Errorf("%s", tc.message)))
+			re.Equal(tc.removed, discovery.removeCount.Load())
+			re.Equal(tc.checked, discovery.checkCount.Load())
+			re.Equal(tc.scheduled, discovery.scheduleCount.Load())
+		})
+	}
+}
 
-	ok := td.handleProcessRequestError(
-		context.Background(),
-		bo,
-		cctx.NewManager[*tsoStream](),
-		mockStreamURL,
-		fmt.Errorf("%s", errs.MismatchCalleeIDErr),
-	)
-
-	s.re.True(ok)
-	s.re.Equal(int32(1), svcDiscovery.removeCount.Load())
-	s.re.Zero(svcDiscovery.scheduleCount.Load())
+func TestCanceledStreamDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, serving string
+		scheduled     int32
+	}{
+		{"same-leader", "https://old", 1},
+		{"new-leader", "http://new", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				re := require.New(t)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				streamCtx, cancelStream := context.WithCancel(ctx)
+				cancelStream()
+				conCtxMgr := cctx.NewManager[*tsoStream]()
+				re.True(conCtxMgr.Store(streamCtx, cancelStream, "http://follower", &tsoStream{leaderURL: "http://old"}))
+				discovery := &countingServiceDiscovery{}
+				discovery.serving.Store(tc.serving)
+				// Mock reconnection does not schedule discovery, so only the canceled-stream branch can refresh it.
+				provider := &mockTSOServiceProvider{option: opt.NewOption(), conCtxMgr: conCtxMgr, svcDiscovery: discovery}
+				td := newTSODispatcher(ctx, provider)
+				var wg sync.WaitGroup
+				wg.Add(1)
+				go td.handleDispatcher(&wg)
+				defer func() {
+					td.close()
+					wg.Wait()
+				}()
+				req := &Request{requestCtx: ctx, clientCtx: ctx, done: make(chan error, 1)}
+				td.push(req)
+				synctest.Wait()
+				select {
+				case err := <-req.done:
+					re.NoError(err)
+				default:
+					t.Fatal("request did not recover after removing the canceled stream")
+				}
+				re.False(conCtxMgr.Exist("http://follower"))
+				re.Equal(tc.scheduled, discovery.scheduleCount.Load())
+				re.Zero(discovery.checkCount.Load())
+			})
+		})
+	}
 }
 
 func (s *testTSODispatcherSuite) checkIdleTokenCount(expectedTotal int) {
