@@ -1431,15 +1431,11 @@ func (r *RegionsInfo) getRootOverlapsLocked(item *regionItem) (overlaps rootRegi
 	region := item.RegionInfo
 	start, prev, next, found := r.tree.tree.GetFloorWithNeighbors(item)
 	containsStart := found && start.contain(region.GetStartKey())
-	if containsStart {
-		if prev != nil {
-			overlaps.prev = prev.RegionInfo
-		}
-	} else {
-		if found {
-			overlaps.prev = start.RegionInfo
-		}
-		start = next
+	if !containsStart {
+		prev, start = start, next
+	}
+	if prev != nil {
+		overlaps.prev = prev.RegionInfo
 	}
 	if start == nil {
 		return overlaps
