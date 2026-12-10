@@ -435,14 +435,17 @@ func (m *RuleManager) GetLeaderRuleConstraints() [][]LabelConstraint {
 	m.RLock()
 	defer m.RUnlock()
 	// Ranges share *Rule pointers, so a few distinct rules repeat across many entries.
-	var seen []*Rule
+	seen := make(map[*Rule]struct{})
 	var constraints [][]LabelConstraint
 	for _, rr := range m.ruleList.ranges {
 		for _, r := range rr.applyRules {
-			if (r.Role != Voter && r.Role != Leader) || slices.Contains(seen, r) {
+			if r.Role != Voter && r.Role != Leader {
 				continue
 			}
-			seen = append(seen, r)
+			if _, ok := seen[r]; ok {
+				continue
+			}
+			seen[r] = struct{}{}
 			constraints = append(constraints, r.LabelConstraints)
 		}
 	}
