@@ -89,3 +89,65 @@ supports manual dispatch (including forks). It builds both binaries and uploads
 JSON results and PD logs even on failure. It does not add a PR performance gate.
 Another CI system can run the same `make bench-failover` target and archive
 `artifacts/pd-failover/**/*.json` and `artifacts/pd-failover/**/*.log`.
+
+## PR performance gate
+
+The separate `PD Failover Performance Gate` workflow compares the PR merge
+commit with its pinned base commit in one `ubuntu-24.04` job. Manual dispatch
+compares the selected workflow revision with `baseline_ref` (default `master`).
+It builds the same measurement source against each revision's own PD client and
+server, so client recovery changes are included in the comparison.
+
+The gate runs 20 independent pairs, creating fresh clusters for every benchmark
+invocation. Each invocation performs one transfer and one SIGKILL switch. Pair
+order alternates between base/candidate and candidate/base. Builds finish before
+measurement begins; the versions never run concurrently.
+
+The primary metric is `max_success_gap_ms`, evaluated separately for each
+scenario. For each pair, the gate divides the candidate's gap by the baseline's
+gap. The allowed regression is **10% in the median of these paired ratios**.
+This is a client-visible outage budget for this empty-cluster workload; it is
+not a p95/p99 or per-request latency guarantee. Other latency fields remain in
+the raw reports for diagnosis.
+
+The comparison uses an exact binomial/order-statistic confidence interval for
+the paired median, with a Bonferroni adjustment for both scenarios (at least
+95% simultaneous coverage under independent, identically distributed pairs).
+The sample count is fixed before measurement; there are no retries until green.
+
+- `pass`: both intervals lie entirely at or below `1.10`.
+- `regression`: at least one interval lies entirely above `1.10`.
+- `inconclusive`: the observations do not establish either outcome.
+
+Only `pass` exits zero. Inconclusive measurements, invalid/missing results,
+revision/configuration mismatches and benchmark failures exit nonzero. A noisy
+runner can therefore block the check without establishing a product regression.
+JSON comparisons, complete request histories, runner metadata and logs are
+uploaded on failure. Pinning the OS label does not freeze the hosted image or
+eliminate host scheduling and I/O variation.
+After a successful measurement, its PD data directories are removed to bound
+disk usage across fresh clusters; JSON observations and logs remain intact.
+
+Before making this check required, validate same-version A/A comparisons on the
+chosen runner and check that a known slowdown is detected. This PR changes no
+server/client runtime code, so its first PR comparisons also provide A/A evidence.
+More samples or a dedicated runner may be needed to resolve a 10% budget. Making
+the check required for merging is a repository branch-protection/ruleset setting.
+
+To compare already-built binaries (Python 3.8 or later):
+
+```sh
+python3 tools/pd-failover-bench/gate.py \
+  --baseline-probe /path/to/base/bin/pd-failover-bench \
+  --baseline-server /path/to/base/bin/pd-server \
+  --baseline-revision BASE_COMMIT_SHA \
+  --candidate-probe /path/to/candidate/bin/pd-failover-bench \
+  --candidate-server /path/to/candidate/bin/pd-server \
+  --candidate-revision CANDIDATE_COMMIT_SHA \
+  --pairs 20 --max-regression-percent 10
+```
+
+Both probes must use identical measurement source and settings, linked against
+their respective client revisions. For an A/A comparison, supply the same probe,
+server and revision for both roles. Every invocation saves a new directory under
+`artifacts/pd-failover-gate/`; failed attempts are retained.

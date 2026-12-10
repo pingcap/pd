@@ -1,0 +1,84 @@
+name: PD Failover Performance Gate
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      baseline_ref:
+        description: Baseline branch, tag, or commit in this repository
+        required: true
+        default: master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  failover-performance-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: baseline
+          ref: ${{ github.event.pull_request.base.sha || inputs.baseline_ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: candidate/go.mod
+          cache-dependency-path: |
+            candidate/go.sum
+            candidate/client/go.sum
+            candidate/tools/go.sum
+            baseline/go.sum
+            baseline/client/go.sum
+            baseline/tools/go.sum
+      - name: Record revisions and runner environment
+        run: |
+          mkdir -p artifacts/pd-failover-gate
+          {
+            git -C baseline rev-parse HEAD
+            git -C candidate rev-parse HEAD
+            go version
+            uname -srmo
+            lscpu
+            printf 'ImageOS=%s\nImageVersion=%s\n' "$ImageOS" "$ImageVersion"
+            sha256sum candidate/tools/pd-failover-bench/*.go
+          } > artifacts/pd-failover-gate/environment.txt
+      - name: Build both versions with the same measurement source
+        run: |
+          rm -rf baseline/tools/pd-failover-bench
+          cp -R candidate/tools/pd-failover-bench baseline/tools/
+          RUN_CI=1 make -C baseline pd-server-basic
+          RUN_CI=1 make -C candidate pd-server-basic
+          (cd baseline/tools && CGO_ENABLED=0 go build -o ../bin/pd-failover-bench ./pd-failover-bench)
+          (cd candidate/tools && CGO_ENABLED=0 go build -o ../bin/pd-failover-bench ./pd-failover-bench)
+      - name: Check comparison and measurement validation
+        run: python3 -m unittest discover -s candidate/tools/pd-failover-bench -p '*_test.py' -v
+      - name: Compare paired failover performance
+        run: |
+          python3 candidate/tools/pd-failover-bench/gate.py \
+            --baseline-probe baseline/bin/pd-failover-bench \
+            --baseline-server baseline/bin/pd-server \
+            --baseline-revision "$(git -C baseline rev-parse HEAD)" \
+            --candidate-probe candidate/bin/pd-failover-bench \
+            --candidate-server candidate/bin/pd-server \
+            --candidate-revision "$(git -C candidate rev-parse HEAD)" \
+            --pairs 20 --max-regression-percent 10
+      - name: Upload comparisons, raw measurements, and PD logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pd-failover-gate-${{ github.sha }}
+          path: |
+            artifacts/pd-failover-gate/**/*.json
+            artifacts/pd-failover-gate/**/*.log
+            artifacts/pd-failover-gate/environment.txt
+          if-no-files-found: warn
