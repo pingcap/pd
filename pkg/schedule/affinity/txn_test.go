@@ -104,7 +104,7 @@ func TestNextGenTiDBGroupOperations(t *testing.T) {
 	}
 	before := snapshot()
 	for _, id := range []string{"_tidb_t_1001", "_tidb_pt_1001_p3", "_tidb_tg_100"} {
-		for _, create := range []func([]GroupKeyRanges) error{manager.CreateAffinityGroups, manager.CreateAffinityGroupsIfNotExists} {
+		for _, create := range []func([]GroupKeyRanges) error{manager.CreateAffinityGroups, createAffinityGroupsSkippingExisting(t, manager)} {
 			re.ErrorContains(create([]GroupKeyRanges{{GroupID: "new_group"}, {GroupID: id}}), "pd-ctl --keyspace-id")
 			re.False(manager.IsGroupExist("new_group"))
 		}
@@ -117,7 +117,7 @@ func TestNextGenTiDBGroupOperations(t *testing.T) {
 		op := []GroupKeyRanges{{GroupID: id}}
 		re.ErrorIs(manager.UpdateAffinityGroupKeyRanges(op, nil), errs.ErrAffinityGroupContent)
 		re.ErrorIs(manager.UpdateAffinityGroupKeyRanges(nil, op), errs.ErrAffinityGroupContent)
-		re.ErrorIs(manager.CreateAffinityGroupsIfNotExists([]GroupKeyRanges{
+		re.ErrorIs(createAffinityGroupsSkippingExisting(t, manager)([]GroupKeyRanges{
 			{GroupID: "_tidb_ks42_t_2001", InheritPolicyFrom: id},
 		}), errs.ErrAffinityGroupContent)
 		re.ErrorIs(manager.DeleteAffinityGroups([]string{id}, true), errs.ErrAffinityGroupContent)
@@ -154,7 +154,7 @@ func TestNextGenTiDBGroupOperations(t *testing.T) {
 	}
 	wrongRange := GroupKeyRanges{GroupID: "_tidb_ks42_t_1001", KeyRanges: []keyutil.KeyRange{{StartKey: []byte("a"), EndKey: []byte("b")}}}
 	before = snapshot()
-	re.Error(manager.CreateAffinityGroupsIfNotExists([]GroupKeyRanges{wrongRange}))
+	re.Error(createAffinityGroupsSkippingExisting(t, manager)([]GroupKeyRanges{wrongRange}))
 	re.Error(manager.UpdateAffinityGroupKeyRanges([]GroupKeyRanges{wrongRange}, nil))
 	re.Error(manager.UpdateAffinityGroupKeyRanges(nil, []GroupKeyRanges{wrongRange}))
 	re.Equal(before, snapshot())
@@ -992,7 +992,7 @@ func TestAffinityGroupsBatchFailure(t *testing.T) {
 				verify(want)
 				re.ErrorContains(manager.CreateAffinityGroups(probe), "overlap")
 				re.ErrorContains(manager.CreateAffinityGroups(changes), "already exists")
-				re.NoError(manager.CreateAffinityGroupsIfNotExists(changes))
+				re.NoError(createAffinityGroupsSkippingExisting(t, manager)(changes))
 				failing.remaining = 2
 				re.ErrorIs(manager.DeleteAffinityGroups(ids, true), errAffinityTxn)
 				clear(want[:limit/2])
@@ -1049,7 +1049,7 @@ func TestCreateAffinityGroupsDuplicateIDs(t *testing.T) {
 	}
 	batch = append(batch, GroupKeyRanges{GroupID: group.GroupID})
 	assertRejected := func(want int) {
-		for _, create := range []func([]GroupKeyRanges) error{manager.CreateAffinityGroups, manager.CreateAffinityGroupsIfNotExists} {
+		for _, create := range []func([]GroupKeyRanges) error{manager.CreateAffinityGroups, createAffinityGroupsSkippingExisting(t, manager)} {
 			re.ErrorIs(create(batch), errs.ErrAffinityGroupContent)
 			var ids []string
 			re.NoError(manager.storage.LoadAllAffinityGroups(func(id, _ string) { ids = append(ids, id) }))
@@ -1438,4 +1438,11 @@ func TestNewGroupOverlapWithExistingGroup(t *testing.T) {
 	// not just the groups being updated
 	re.Error(err, "Batch update should detect overlap between C's new range and D's existing range")
 	re.Contains(err.Error(), "overlap")
+}
+
+func createAffinityGroupsSkippingExisting(t *testing.T, manager *Manager) func([]GroupKeyRanges) error {
+	return func(changes []GroupKeyRanges) error {
+		_, err := manager.createGroupsWithSkipExisting(t.Context(), changes, true, false)
+		return err
+	}
 }

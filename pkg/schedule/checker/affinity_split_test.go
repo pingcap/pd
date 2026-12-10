@@ -464,21 +464,31 @@ func TestAffinitySplitPrunesDeletedGroup(t *testing.T) {
 
 func TestAffinitySplitPrunesExpiredGroup(t *testing.T) {
 	requireClassicAffinitySplit(t)
-	cluster, controller, _ := newAffinitySplitTest(t)
-	checker := controller.GetAffinityChecker()
-	region := cluster.GetRegion(1).Clone(core.SetApproximateSize(0))
-	cluster.PutRegion(region)
-	require.Empty(t, checker.Check(region))
-	require.Contains(t, checker.splitAttempts, region.GetID())
+	synctest.Test(t, func(t *testing.T) {
+		cluster, controller, _ := newAffinitySplitTest(t)
+		checker := controller.GetAffinityChecker()
+		checker.maxSplitAttempts = 1
+		region := cluster.GetRegion(1).Clone(core.SetApproximateSize(0))
+		cluster.PutRegion(region)
+		require.Empty(t, checker.Check(region))
+		require.Contains(t, checker.splitAttempts, region.GetID())
 
-	manager := cluster.GetAffinityManager()
-	manager.DegradeAffinityGroup("split")
-	checker.pruneSplitAttempts(time.Now())
-	require.Contains(t, checker.splitAttempts, region.GetID())
+		manager := cluster.GetAffinityManager()
+		manager.DegradeAffinityGroup("split")
+		checker.splitMu.Lock()
+		admitted := checker.admitSplitAttempt(time.Now())
+		checker.splitMu.Unlock()
+		require.False(t, admitted)
+		require.Contains(t, checker.splitAttempts, region.GetID())
 
-	manager.ExpireAffinityGroup("split")
-	checker.pruneSplitAttempts(time.Now())
-	require.NotContains(t, checker.splitAttempts, region.GetID())
+		manager.ExpireAffinityGroup("split")
+		time.Sleep(affinitySplitPruneInterval)
+		checker.splitMu.Lock()
+		admitted = checker.admitSplitAttempt(time.Now())
+		checker.splitMu.Unlock()
+		require.True(t, admitted)
+		require.NotContains(t, checker.splitAttempts, region.GetID())
+	})
 }
 
 func TestAffinitySplitReleasesAttemptForLeaderTransfer(t *testing.T) {
@@ -559,39 +569,12 @@ func TestAffinitySplitAttemptReadmission(t *testing.T) {
 					require.NoError(t, err)
 				}
 
-				require.Empty(t, checker.Check(first), "the queued Region gets the slot first")
-				require.NotContains(t, checker.splitAttempts, first.GetID())
-				require.Contains(t, checker.splitWaitIndex, first.GetID())
-				requireAffinitySplit(t, checker.Check(waiter))
+				requireAffinitySplit(t, checker.Check(first))
+				require.Contains(t, checker.splitAttempts, first.GetID())
+				require.Empty(t, checker.Check(waiter))
 			})
 		})
 	}
-}
-
-func TestAffinitySplitWaitQueueCapacity(t *testing.T) {
-	requireClassicAffinitySplit(t)
-	synctest.Test(t, func(t *testing.T) {
-		cluster, controller, _ := newAffinitySplitTest(t)
-		checker := controller.GetAffinityChecker()
-		checker.maxSplitAttempts = 1
-		checker.maxSplitWaitQueue = 1
-		regions := putOversizedAffinityRegions(cluster)
-		owner, first, next := regions[0], regions[1], regions[2]
-
-		split := requireAffinitySplit(t, checker.Check(owner))
-		require.Empty(t, checker.Check(first))
-		require.Empty(t, checker.Check(next))
-		require.Len(t, checker.splitWaitIndex, 1)
-		require.Contains(t, checker.splitWaitIndex, first.GetID())
-
-		require.True(t, split.Cancel())
-		time.Sleep(affinitySplitPruneInterval)
-		require.Empty(t, checker.Check(next))
-		require.Contains(t, checker.splitGranted, first.GetID())
-		require.Len(t, checker.splitWaitIndex, 1)
-		require.Contains(t, checker.splitWaitIndex, next.GetID())
-		requireAffinitySplit(t, checker.Check(first))
-	})
 }
 
 func TestAffinitySplitFallbackExpiresDespiteStoreLimit(t *testing.T) {
@@ -651,69 +634,12 @@ func TestAffinitySplitFallbackExpiresDespiteStoreLimit(t *testing.T) {
 			advanceAffinitySplitTime(cluster, affinitySplitAttemptTTL/4)
 			revisit()
 		}
-		// Refresh the pending entries within their three-minute TTL.
-		advanceAffinitySplitTime(cluster, affinitySplitAttemptTTL/4-2*time.Minute)
-		revisit()
-		advanceAffinitySplitTime(cluster, 2*time.Minute)
+		advanceAffinitySplitTime(cluster, affinitySplitAttemptTTL/4)
 
-		// The pending retry runs before the key-ordered scan, which encounters
-		// both blocked Regions again before either healthy Region.
-		require.ElementsMatch(t, []uint64{blocked[0].GetID(), blocked[1].GetID()}, controller.GetPendingProcessedRegions())
-		before = promtestutil.ToFloat64(limitWaits)
-		controller.checkPendingProcessedRegions()
-		require.Equal(t, before+float64(len(blocked)), promtestutil.ToFloat64(limitWaits))
-		for _, region := range blocked {
-			controller.tryAddOperators(region)
-			require.Nil(t, ops.GetOperator(region.GetID()))
-			require.NotContains(t, checker.splitAttempts, region.GetID())
-		}
-		require.Equal(t, before+2*float64(len(blocked)), promtestutil.ToFloat64(limitWaits))
 		for _, region := range healthy {
 			requireAffinitySplit(t, controller.CheckRegion(region))
 		}
 	})
-}
-
-func TestAffinitySplitReservationExpiry(t *testing.T) {
-	requireClassicAffinitySplit(t)
-	for _, reason := range []string{"expired", "merged", "claimed after expiry"} {
-		t.Run(reason, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				cluster, controller, _ := newAffinitySplitTest(t)
-				checker := controller.GetAffinityChecker()
-				checker.maxSplitAttempts = 1
-				regions := putOversizedAffinityRegions(cluster)
-				owner, first, next := regions[0], regions[1], regions[2]
-				requireAffinitySplit(t, checker.Check(owner))
-				require.Empty(t, checker.Check(first))
-				require.Empty(t, checker.Check(next))
-
-				advanceAffinitySplitTime(cluster, affinitySplitAttemptTTL)
-				require.Empty(t, checker.Check(owner))
-				require.Contains(t, checker.splitGranted, first.GetID(), "the first waiter gets the only slot")
-				require.Empty(t, checker.Check(next), "the later waiter cannot claim the first waiter's slot")
-
-				switch reason {
-				case "claimed after expiry":
-					advanceAffinitySplitTime(cluster, affinitySplitGrantTTL)
-					requireAffinitySplit(t, checker.Check(first))
-					require.Empty(t, checker.splitGranted)
-					require.Contains(t, checker.splitWaitIndex, next.GetID())
-					return
-				case "expired":
-					advanceAffinitySplitTime(cluster, affinitySplitGrantTTL)
-				case "merged":
-					next = next.Clone(withAffinitySplitTestRange("g", "z"), core.WithIncVersion())
-					cluster.PutRegion(next)
-					require.Nil(t, cluster.GetRegion(first.GetID()))
-					advanceAffinitySplitTime(cluster, affinitySplitPruneInterval)
-				}
-
-				requireAffinitySplit(t, checker.Check(next))
-				require.Empty(t, checker.splitGranted)
-			})
-		})
-	}
 }
 
 func TestAffinitySplitBeforeLearnerMove(t *testing.T) {

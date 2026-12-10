@@ -42,12 +42,7 @@ const (
 	// Expire idle attempts on access or under capacity pressure.
 	affinitySplitAttemptTTL    = time.Hour
 	affinitySplitPruneInterval = time.Second
-	// Leave time for a patrol to claim a reservation, and reclaim it if the
-	// Region no longer reaches split preparation.
-	affinitySplitGrantTTL = 5 * time.Minute
 )
-
-const affinityUnknownSizeWait = defaultAffinityUnknownSizeWait
 
 // affinitySplitWaitKind identifies what started the wait before a peer move.
 type affinitySplitWaitKind uint8
@@ -80,50 +75,31 @@ func (c *AffinityChecker) clearCompletedSplitAttempt(region, current *core.Regio
 		return
 	}
 
-	c.splitMu.Lock()
-	defer c.splitMu.Unlock()
-
 	regionID := region.GetID()
-	attempt, tracked := c.splitAttempts[regionID]
-	_, granted := c.splitGranted[regionID]
-	if !tracked && !granted && c.splitWaitIndex[regionID] == nil {
+	c.splitMu.Lock()
+	previous, tracked := c.splitAttempts[regionID]
+	c.splitMu.Unlock()
+	if !tracked || previous.version > epoch.GetVersion() {
 		return
 	}
 	latest := c.cluster.GetRegion(regionID)
 	if latest != nil {
 		latestEpoch := latest.GetRegionEpoch()
-		if epoch.GetVersion() < latestEpoch.GetVersion() || epoch.GetConfVer() < latestEpoch.GetConfVer() ||
-			latestEpoch.GetVersion() < attempt.version {
+		if epoch.GetVersion() < latestEpoch.GetVersion() || epoch.GetConfVer() < latestEpoch.GetConfVer() {
 			return
 		}
 		if _, aligned := c.affinityManager.GetRegionAffinityGroupState(latest); !aligned {
 			return
 		}
 	}
-	delete(c.splitAttempts, regionID)
-	c.removeSplitWaiter(regionID)
-	c.promoteSplitWaiters(time.Now())
-}
 
-// removeSplitWaiter drops any reservation or queue entry for the Region.
-// The caller holds splitMu.
-func (c *AffinityChecker) removeSplitWaiter(regionID uint64) {
-	delete(c.splitGranted, regionID)
-	if entry := c.splitWaitIndex[regionID]; entry != nil {
-		c.splitWaitQueue.Remove(entry)
-		delete(c.splitWaitIndex, regionID)
+	c.splitMu.Lock()
+	defer c.splitMu.Unlock()
+	attempt := c.splitAttempts[regionID]
+	if latest == c.cluster.GetRegion(regionID) && attempt.version == previous.version &&
+		attempt.split == previous.split && slices.Equal(attempt.voterStoreIDs, previous.voterStoreIDs) {
+		delete(c.splitAttempts, regionID)
 	}
-}
-
-// stillNeedsSplitAttempt checks whether a waiting Region still qualifies for
-// a split attempt. The caller holds splitMu.
-func (c *AffinityChecker) stillNeedsSplitAttempt(regionID uint64) bool {
-	region := c.cluster.GetRegion(regionID)
-	if region == nil {
-		return false
-	}
-	group, aligned := c.affinityManager.GetRegionAffinityGroupState(region)
-	return group != nil && group.AffinitySchedulingAllowed && !aligned && c.needsSplitAttempt(region)
 }
 
 func (c *AffinityChecker) needsSplitAttempt(region *core.RegionInfo) bool {
@@ -139,77 +115,33 @@ func isSplitOpExpired(op *operator.Operator, now time.Time) bool {
 	return op.Status() == operator.CREATED && !now.Before(op.GetCreateTime().Add(operator.OperatorExpireTime))
 }
 
-// promoteSplitWaiters reserves free slots in FIFO order. Each queue entry is
-// visited at most once. The caller holds splitMu.
-func (c *AffinityChecker) promoteSplitWaiters(now time.Time) {
-	for c.splitWaitQueue.Len() > 0 && len(c.splitAttempts)+len(c.splitGranted) < c.maxSplitAttempts {
-		regionID := c.splitWaitQueue.Front().Value.(uint64)
-		c.removeSplitWaiter(regionID)
-		if _, tracked := c.splitAttempts[regionID]; !tracked && c.stillNeedsSplitAttempt(regionID) {
-			c.splitGranted[regionID] = now.Add(affinitySplitGrantTTL)
-		}
-	}
-}
-
-// admitSplitAttempt claims a reservation or queues the Region if all slots
-// are in use and the wait queue has room. Older waiters get released slots first.
-// The caller holds splitMu.
-func (c *AffinityChecker) admitSplitAttempt(regionID uint64, now time.Time) bool {
-	if _, granted := c.splitGranted[regionID]; granted {
-		delete(c.splitGranted, regionID)
-		return true
-	}
-
-	c.promoteSplitWaiters(now)
-	if _, granted := c.splitGranted[regionID]; !granted &&
-		len(c.splitAttempts)+len(c.splitGranted) >= c.maxSplitAttempts && !now.Before(c.nextSplitPruneAt) {
-		c.pruneSplitAttempts(now)
+// admitSplitAttempt prunes at most once per interval under capacity pressure.
+func (c *AffinityChecker) admitSplitAttempt(now time.Time) bool {
+	if len(c.splitAttempts) >= c.maxSplitAttempts && !now.Before(c.nextSplitPruneAt) {
 		c.nextSplitPruneAt = now.Add(affinitySplitPruneInterval)
-		c.promoteSplitWaiters(now)
-	}
-	if _, granted := c.splitGranted[regionID]; granted || len(c.splitAttempts)+len(c.splitGranted) < c.maxSplitAttempts {
-		c.removeSplitWaiter(regionID)
-		return true
-	}
-	if c.splitWaitIndex[regionID] == nil && c.splitWaitQueue.Len() < c.maxSplitWaitQueue {
-		c.splitWaitIndex[regionID] = c.splitWaitQueue.PushBack(regionID)
-	}
-	return false
-}
-
-// pruneSplitAttempts reclaims idle or stale attempts, operators that never started, and
-// reservations that expired or are no longer needed.
-// The caller holds splitMu.
-func (c *AffinityChecker) pruneSplitAttempts(now time.Time) {
-	for id, attempt := range c.splitAttempts {
-		if !now.Before(attempt.expiresAt) {
-			delete(c.splitAttempts, id)
-			continue
-		}
-		if split := attempt.split; attempt.waitKind == affinitySplitWaitNone && split != nil {
-			status := split.Status()
-			// Even a finished split can have started between checker passes.
-			if (operator.IsEndStatus(status) || isSplitOpExpired(split, now)) && !split.HasStarted() {
+		for id, attempt := range c.splitAttempts {
+			if !now.Before(attempt.expiresAt) {
 				delete(c.splitAttempts, id)
 				continue
 			}
-		}
-		latest := c.cluster.GetRegion(id)
-		if latest == nil || latest.GetRegionEpoch().GetVersion() != attempt.version {
-			delete(c.splitAttempts, id)
-			continue
-		}
-		group, aligned := c.affinityManager.GetRegionAffinityGroupState(latest)
-		if group == nil || aligned || group.RegularSchedulingAllowed || !slices.Equal(attempt.voterStoreIDs, group.VoterStoreIDs) ||
-			(attempt.split == nil && !c.needsSplitAttempt(latest)) {
-			delete(c.splitAttempts, id)
+			if split := attempt.split; attempt.waitKind == affinitySplitWaitNone && split != nil &&
+				(operator.IsEndStatus(split.Status()) || isSplitOpExpired(split, now)) && !split.HasStarted() {
+				delete(c.splitAttempts, id)
+				continue
+			}
+			latest := c.cluster.GetRegion(id)
+			if latest == nil || latest.GetRegionEpoch().GetVersion() != attempt.version ||
+				(attempt.split == nil && !c.needsSplitAttempt(latest)) {
+				delete(c.splitAttempts, id)
+				continue
+			}
+			group, aligned := c.affinityManager.GetRegionAffinityGroupState(latest)
+			if group == nil || aligned || group.RegularSchedulingAllowed || !slices.Equal(group.VoterStoreIDs, attempt.voterStoreIDs) {
+				delete(c.splitAttempts, id)
+			}
 		}
 	}
-	for id, expiresAt := range c.splitGranted {
-		if !now.Before(expiresAt) || !c.stillNeedsSplitAttempt(id) {
-			delete(c.splitGranted, id)
-		}
-	}
+	return len(c.splitAttempts) < c.maxSplitAttempts
 }
 
 // prepareAffinityPeerMove lets NextGen moves proceed because their snapshots
@@ -218,18 +150,16 @@ func (c *AffinityChecker) pruneSplitAttempts(now time.Time) {
 // thresholds. Without joint consensus, demoting a voter also adds a peer by
 // removing and recreating it. Each child is checked after its heartbeat reports
 // it. A move can proceed after the wait times out and the cooldown has passed.
-// Attempts are scoped to a Region version and target voters. When capacity
-// is full, Regions can wait for a slot in the bounded FIFO queue.
+// Attempts are scoped to a Region version and target voters.
 func (c *AffinityChecker) prepareAffinityPeerMove(region *core.RegionInfo, group *affinity.GroupState,
 	roles map[uint64]placement.PeerRoleType) (*operator.Operator, *core.RegionInfo, bool) {
 	if kerneltype.IsNextGen() {
 		return nil, region, true
 	}
 
+	regionID := region.GetID()
 	c.splitMu.Lock()
 	defer c.splitMu.Unlock()
-
-	regionID := region.GetID()
 	latest := c.cluster.GetRegion(regionID)
 	if latest == nil {
 		return nil, nil, false
@@ -260,10 +190,6 @@ func (c *AffinityChecker) prepareAffinityPeerMove(region *core.RegionInfo, group
 	}
 	if !addsPeer {
 		delete(c.splitAttempts, regionID)
-		c.removeSplitWaiter(regionID)
-		if c.splitWaitQueue.Len() > 0 {
-			c.promoteSplitWaiters(time.Now())
-		}
 		return nil, region, true
 	}
 
@@ -316,14 +242,14 @@ func (c *AffinityChecker) prepareAffinityPeerMove(region *core.RegionInfo, group
 					attempt.waitKind = affinitySplitWaitScan
 					attempt.startedAt = startedAt
 				} else if !splitRunning {
-					// No request was sent. Release the slot before retrying through the FIFO queue.
+					// No request was sent. Release the slot before retrying.
 					delete(c.splitAttempts, regionID)
 					tracked = false
 					attempt.split = nil
 				}
 			}
 		}
-		if !tracked && !c.admitSplitAttempt(regionID, now) {
+		if !tracked && !c.admitSplitAttempt(now) {
 			return wait("split-attempt-limit")
 		}
 		switch attempt.waitKind {
@@ -345,7 +271,7 @@ func (c *AffinityChecker) prepareAffinityPeerMove(region *core.RegionInfo, group
 		waitTimeout := affinitySplitTimeout
 		if sizeUnknown {
 			// Unknown sizes use the longer limit even if a SCAN started the clock.
-			waitTimeout = affinityUnknownSizeWait
+			waitTimeout = defaultAffinityUnknownSizeWait
 		}
 		timedOut = splitWait >= waitTimeout
 		attempt.expiresAt = now.Add(affinitySplitAttemptTTL)
@@ -375,17 +301,11 @@ func (c *AffinityChecker) prepareAffinityPeerMove(region *core.RegionInfo, group
 			c.splitAttempts[regionID] = attempt
 			return op, nil, false
 		}
-	} else {
-		c.removeSplitWaiter(regionID)
-		if tracked && version >= previous.version && (previous.split == nil || version > previous.version ||
-			!slices.Equal(previous.voterStoreIDs, group.VoterStoreIDs)) {
-			// Size can change without an epoch change. Retain a pending or
-			// started SCAN for the same version and target in case the size grows again.
-			delete(c.splitAttempts, regionID)
-		}
-		if c.splitWaitQueue.Len() > 0 {
-			c.promoteSplitWaiters(time.Now())
-		}
+	} else if tracked && version >= previous.version && (previous.split == nil || version > previous.version ||
+		!slices.Equal(previous.voterStoreIDs, group.VoterStoreIDs)) {
+		// Size can change without an epoch change. Retain a pending or
+		// started SCAN for the same version and target in case the size grows again.
+		delete(c.splitAttempts, regionID)
 	}
 	// Merges can leave a positive but stale size. Reuse the merge cooldown;
 	// after a restart its cache is gone, so allow the same time for statistics.

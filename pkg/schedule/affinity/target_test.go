@@ -513,7 +513,7 @@ func TestAdminTargetRecreatesGroup(t *testing.T) {
 				test.NotContains(test.regions, region.GetID())
 				if conditionsKnown {
 					test.Equal(groupDegraded, state.groupInfoPtr.GetAvailability())
-					test.Equal(newDegradedExpiredAtFromNow(), state.groupInfoPtr.degradedExpiredAt)
+					test.Equal(uint64(time.Now().Unix())+defaultDegradedExpirationSeconds, state.groupInfoPtr.degradedExpiredAt)
 				} else {
 					test.True(state.AffinitySchedulingAllowed)
 					test.Zero(state.groupInfoPtr.degradedExpiredAt)
@@ -776,7 +776,7 @@ func TestFirstWinStoreConditions(t *testing.T) {
 		test.Equal(*loaded, degraded.Group)
 		test.False(degraded.RegularSchedulingAllowed)
 		test.False(degraded.AffinitySchedulingAllowed)
-		deadline := newDegradedExpiredAtFromNow()
+		deadline := uint64(time.Now().Unix()) + defaultDegradedExpirationSeconds
 		test.Equal(deadline, test.groups["loaded"].degradedExpiredAt)
 		time.Sleep(time.Second)
 		test.SyncGroupFromEtcdWithRevision(loaded, 3)

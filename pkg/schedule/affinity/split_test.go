@@ -190,14 +190,15 @@ func TestSplitPolicyLookupDoesNotHoldSplitMutex(t *testing.T) {
 			m, _, region, streams := newSplitRecoveryTestManager(t)
 			re.False(m.CheckSplit(region, pdpb.SplitReason_SIZE, streams))
 			re.NotNil(streams.PopMsg())
-			m.GetAndCacheRegionAffinityGroupState(region)
-
 			lookedUp := false
 			re.NoError(failpoint.EnableCall(lookupHook, func() {
+				if lookedUp {
+					return
+				}
 				lookedUp = true
 				re.True(m.splitMutex.TryLock(), "a slow label lookup must not hold splitMutex")
 				m.splitMutex.Unlock()
-				// Record a new denial using the cached policy before the lookup returns.
+				// Record a new denial before the outer lookup returns.
 				re.False(m.CheckSplit(region, pdpb.SplitReason_SIZE, streams))
 			}))
 			defer func() { re.NoError(failpoint.Disable(lookupHook)) }()

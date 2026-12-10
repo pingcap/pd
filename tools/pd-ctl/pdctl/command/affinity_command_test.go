@@ -177,7 +177,7 @@ func TestParseAffinityKeyRanges(t *testing.T) {
 		ranges, err := parseAffinityKeyRanges([]string{tc.input})
 		re.NoError(err, tc.input)
 		re.Len(ranges, 1)
-		re.Equal(tc.expected, formatAffinityKeyRange(ranges[0]))
+		re.Equal(tc.expected, hex.EncodeToString(ranges[0].StartKey)+","+hex.EncodeToString(ranges[0].EndKey))
 	}
 
 	for _, raw := range []string{"0a", "0a,0b,0c", "zz,0b", "0a,zz", "0,1"} {

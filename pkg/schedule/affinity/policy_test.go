@@ -598,7 +598,7 @@ func TestAvailabilityCheckWithUnchangedTombstone(t *testing.T) {
 	re.False(state.RegularSchedulingAllowed)
 
 	// Shorten the current window without expiring it.
-	freshDeadline := newDegradedExpiredAtFromNow()
+	freshDeadline := uint64(time.Now().Unix()) + defaultDegradedExpirationSeconds
 	manager.Lock()
 	manager.groups["g"].degradedExpiredAt = freshDeadline - defaultDegradedExpirationSeconds/2
 	manager.Unlock()
@@ -784,7 +784,7 @@ func TestPolicyInheritanceScope(t *testing.T) {
 		t.Run(pair[1]+"-to-"+pair[0], func(t *testing.T) {
 			re := require.New(t)
 			for _, ranges := range [][]keyutil.KeyRange{nil, {{StartKey: lower[:], EndKey: upper[:]}}} {
-				err := test.CreateAffinityGroupsIfNotExists([]GroupKeyRanges{{GroupID: pair[0], InheritPolicyFrom: pair[1], KeyRanges: ranges}})
+				err := createAffinityGroupsSkippingExisting(t, test.Manager)([]GroupKeyRanges{{GroupID: pair[0], InheritPolicyFrom: pair[1], KeyRanges: ranges}})
 				if kerneltype.IsNextGen() && (pair[0] != "_tidb_ks1_t_2" || pair[1] != "_tidb_ks1_t_1") {
 					re.ErrorIs(err, errs.ErrAffinityGroupContent)
 					re.False(test.IsGroupExist(pair[0]))

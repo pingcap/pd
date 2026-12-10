@@ -2457,17 +2457,24 @@ func TestAffinityMergeCheckWithOperatorController(t *testing.T) {
 // Unschedulable target stores cannot receive affinity operators.
 func TestAffinityTargetStoreConditions(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		leader  bool
-		policy  affinity.BalancePolicy
-		relearn affinityRelearnReason
+		name      string
+		leader    bool
+		policy    affinity.BalancePolicy
+		special   string
+		temporary bool
+		relearn   bool
 	}{
 		{name: "removing"},
 		{name: "down"},
-		{name: "special use", policy: affinity.BalancePolicyAuto, relearn: affinityRelearnSpecialUse},
+		{name: "special use", policy: affinity.BalancePolicyAuto, relearn: true},
 		{name: "special use", policy: affinity.BalancePolicyFixed},
 		{name: "low space"},
 		{name: "busy"},
+		{name: "busy", special: "same store", temporary: true},
+		{name: "disconnect", special: "same store", temporary: true},
+		{name: "preparing", special: "same store", temporary: true},
+		{name: "removing", special: "same store"},
+		{name: "busy", special: "another store", temporary: true},
 		{name: "store limit"},
 		{name: "store limit and snapshots"},
 		{name: "removing", leader: true},
@@ -2475,38 +2482,69 @@ func TestAffinityTargetStoreConditions(t *testing.T) {
 		{name: "reject-leader", leader: true},
 		{name: "evict-leader", leader: true},
 	} {
-		t.Run(fmt.Sprintf("%s/leader=%t/policy=%s", tc.name, tc.leader, tc.policy), func(t *testing.T) {
+		check := func(t *testing.T) {
 			re := require.New(t)
-			f := newAffinityBalanceTest(t, 4)
+			f := newAffinityBalanceTestWithFastStoreScan(t, 5)
 			ids := f.seed("100", 1, 1)
 			// Move a voter from store 3 to store 4, or the leader to store 2.
 			leader, voters, store := uint64(1), []uint64{1, 2, 4}, uint64(4)
 			if tc.leader {
 				leader, voters, store = 2, []uint64{1, 2, 3}, 2
 			}
+			if tc.special == "another store" {
+				voters = []uint64{1, 4, 5}
+			}
 			_, err := f.affinityManager.UpdateAffinityGroupPeers(ids[0], leader, voters)
 			re.NoError(err)
 			if tc.policy != "" {
 				f.policy(tc.policy, ids[0])
 			}
+			f.waitForStoreScan(ids[0])
+			// Finish the initial scan with the clock fixed for the store-condition checks.
+			synctest.Wait()
 			region, group := f.GetRegion(1), f.affinityManager.GetAffinityGroupState(ids[0])
-			op, reason := f.targetOperator(region, group)
-			re.NotNil(op)
-			re.Equal(affinityKeepTarget, reason)
+			re.Len(f.Check(region), 1)
+			if tc.special != "" {
+				specialStore := store
+				if tc.special == "another store" {
+					specialStore = 5
+				}
+				f.blockStore(specialStore, "special use")
+			}
+
+			var blocked bool
+			switch tc.name {
+			case "disconnect":
+				f.SetStoreDisconnect(store)
+				blocked = true
+			case "preparing":
+				f.PutStore(f.GetStore(store).Clone(core.SetNodeState(metapb.NodeState_Preparing)))
+				blocked = true
+			default:
+				blocked = f.blockStore(store, tc.name) == balanceTemporarilyBlocked
+			}
 			counter := affinityCheckerTargetStoreRejectedCounter
-			if f.blockStore(store, tc.name) == balanceTemporarilyBlocked {
+			if blocked {
 				counter = affinityCheckerTargetStoreBlockedCounter
 			}
+			status, specialUseOnly := f.affinityTargetStoreStatus(region, group)
+			re.Equal(tc.name == "special use", specialUseOnly)
+			if tc.temporary {
+				re.Equal(balanceTemporarilyBlocked, status)
+			}
 			before := promtestutil.ToFloat64(counter)
-			op, reason = f.targetOperator(region, group)
-			re.Equal(tc.relearn, reason)
+			ops := f.Check(region)
+			re.Equal(!tc.relearn, group.MatchesTarget(f.affinityManager.GetAffinityGroupState(group.ID)))
 			if tc.name == "store limit" {
-				re.NotNil(op)
+				re.Len(ops, 1)
 				re.Equal(before, promtestutil.ToFloat64(counter))
 				return
 			}
-			re.Nil(op)
+			re.Empty(ops)
 			re.Equal(1.0, promtestutil.ToFloat64(counter)-before)
+		}
+		t.Run(fmt.Sprintf("%s/leader=%t/policy=%s/special=%s", tc.name, tc.leader, tc.policy, tc.special), func(t *testing.T) {
+			synctest.Test(t, check)
 		})
 	}
 }
@@ -2522,7 +2560,7 @@ func TestAffinityPreparingVoterTarget(t *testing.T) {
 	re.True(group.AffinitySchedulingAllowed)
 	f.PutStore(f.GetStore(4).Clone(core.SetNodeState(metapb.NodeState_Preparing)))
 
-	re.Equal(balanceAllowed, f.balanceStoreActionStatus(4, false, false))
+	re.Equal(balanceAllowed, f.balanceStoreActionChecker()(balanceStoreAction{id: 4}))
 	status, specialUseOnly := f.affinityTargetStoreStatus(region, group)
 	re.Equal(balanceAllowed, status)
 	re.False(specialUseOnly)
@@ -2530,7 +2568,7 @@ func TestAffinityPreparingVoterTarget(t *testing.T) {
 
 	f.blockStore(4, "special use")
 	re.True(f.GetStore(4).IsPreparing())
-	re.Equal(balanceTemporarilyBlocked, f.balanceStoreActionStatus(4, false, false))
+	re.Equal(balanceTemporarilyBlocked, f.balanceStoreActionChecker()(balanceStoreAction{id: 4}))
 	status, specialUseOnly = f.affinityTargetStoreStatus(region, group)
 	re.Equal(balanceTemporarilyBlocked, status)
 	re.False(specialUseOnly)

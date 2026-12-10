@@ -87,11 +87,6 @@ type server struct {
 	*scheserver.Server
 }
 
-// AffinityGroupsResponse defines the response payload for listing affinity groups.
-type AffinityGroupsResponse struct {
-	AffinityGroups map[string]*affinity.GroupState `json:"affinity_groups"`
-}
-
 // GetCluster returns the cluster.
 func (s *server) GetCluster() sche.SchedulerCluster {
 	cluster := s.Server.GetCluster()
@@ -1706,7 +1701,7 @@ func getBasicCluster(c *gin.Context, svr *scheserver.Server) (*pdcore.BasicClust
 // @Param    ids  query  []string  false  "Optional affinity group IDs. Repeat as ids=a&ids=b." collectionFormat(multi)
 // @Param    prefix  query  string  false  "Optional group ID prefix. If ids is provided, only matching IDs with this prefix are returned."
 // @Produce  json,plain
-// @Success  200  {object}  AffinityGroupsResponse
+// @Success  200  {object}  affinity.GroupsResponse
 // @Failure  400  {string}  string  "The input is invalid."
 // @Failure  500  {string}  string  "Scheduling failed to process the request. Forwarding failures can return plain text."
 // @Failure  503  {string}  string  "The Scheduling primary or affinity manager is unavailable."
@@ -1723,7 +1718,7 @@ func getAllAffinityGroups(c *gin.Context) {
 		return
 	}
 
-	resp := AffinityGroupsResponse{
+	resp := affinity.GroupsResponse{
 		AffinityGroups: groupStates,
 	}
 	c.IndentedJSON(http.StatusOK, resp)

@@ -199,10 +199,10 @@ func (suite *affinityHandlerTestSuite) TearDownTest() {
 			return
 		}
 
-		allGroups := manager.GetAllAffinityGroupStates()
+		allGroups := manager.GetAffinityGroupStates(nil, "")
 		groupIDs := make([]string, 0, len(allGroups))
-		for _, group := range allGroups {
-			groupIDs = append(groupIDs, group.ID)
+		for id := range allGroups {
+			groupIDs = append(groupIDs, id)
 		}
 
 		if len(groupIDs) > 0 {

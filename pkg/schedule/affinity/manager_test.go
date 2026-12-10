@@ -510,7 +510,7 @@ func TestAffinityRegionCountStaleCache(t *testing.T) {
 			defer func() { re.NoError(failpoint.Disable(lookupHook)) }()
 			group, _ := manager.GetAndCacheRegionAffinityGroupState(outside.Clone(core.WithDecVersion(), core.WithDecVersion()))
 			re.Nil(group)
-			re.Same(newer, getGroupForTest(re, manager, "g").Regions[other.GetID()].region)
+			re.Same(newer, manager.regions[other.GetID()].region)
 		})
 
 		// An older range snapshot cannot evict the entry, even with a higher ConfVer.
@@ -518,11 +518,11 @@ func TestAffinityRegionCountStaleCache(t *testing.T) {
 			core.WithIncConfVer(), core.WithIncConfVer())
 		group, _ = manager.GetAndCacheRegionAffinityGroupState(stale)
 		re.Nil(group)
-		re.Same(newer, getGroupForTest(re, manager, "g").Regions[other.GetID()].region)
+		re.Same(newer, manager.regions[other.GetID()].region)
 		group, isAffinity = manager.GetAndCacheRegionAffinityGroupState(other.Clone(core.WithIncVersion()))
 		re.NotNil(group) // Same Version, older ConfVer still has the same group.
 		re.True(isAffinity)
-		re.Same(newer, getGroupForTest(re, manager, "g").Regions[other.GetID()].region)
+		re.Same(newer, manager.regions[other.GetID()].region)
 
 		cluster.PutRegion(outside)
 		group, isAffinity = manager.GetAndCacheRegionAffinityGroupState(outside)
@@ -551,7 +551,7 @@ func TestAffinityRegionCountStaleCache(t *testing.T) {
 		state, aligned := manager.GetAndCacheRegionAffinityGroupState(inside)
 		re.NotNil(state)
 		re.True(aligned)
-		re.Same(inside, getGroupForTest(re, manager, "g").Regions[regionID].region)
+		re.Same(inside, manager.regions[regionID].region)
 
 		outside := inside.Clone(core.WithIncVersion(), core.WithStartKey(keyForTest([]byte("test-g-0003"))),
 			core.WithEndKey(keyForTest([]byte("test-g-0004"))))
@@ -652,7 +652,7 @@ func TestAffinityRegionCountStaleCache(t *testing.T) {
 			state, aligned = manager.GetAndCacheRegionAffinityGroupState(reentered)
 			re.NotNil(state)
 			re.True(aligned)
-			re.Same(reentered, getGroupForTest(re, manager, "g").Regions[old.GetID()].region)
+			re.Same(reentered, manager.regions[old.GetID()].region)
 			state = manager.GetAffinityGroupState("g")
 			re.Equal(2, state.RegionCount)
 			re.Equal(2, state.AffinityRegionCount)
@@ -1665,7 +1665,7 @@ func TestCreateAffinityGroupsInheritPolicy(t *testing.T) {
 		{GroupID: "_tidb_ks1_t_6", KeyRanges: []keyutil.KeyRange{transactionRangeForTest(1, 1006)}, InheritPolicyFrom: "_tidb_ks1_t_3"},
 		{GroupID: "_tidb_ks1_t_7", KeyRanges: []keyutil.KeyRange{transactionRangeForTest(1, 1007)}},
 	}, batch...)
-	re.NoError(manager.CreateAffinityGroupsIfNotExists(changes))
+	re.NoError(createAffinityGroupsSkippingExisting(t, manager)(changes))
 	for _, change := range batch {
 		re.Equal(BalancePolicy("future"), manager.GetAffinityGroupState(change.GroupID).BalancePolicy)
 		re.Equal(BalancePolicy("future"), test.stored(change.GroupID).BalancePolicy)
@@ -1681,7 +1681,7 @@ func TestCreateAffinityGroupsInheritPolicy(t *testing.T) {
 	}
 
 	// A group that already exists keeps its policy, as a retried request finds it.
-	re.NoError(manager.CreateAffinityGroupsIfNotExists([]GroupKeyRanges{{
+	re.NoError(createAffinityGroupsSkippingExisting(t, manager)([]GroupKeyRanges{{
 		GroupID: "_tidb_ks1_t_7", KeyRanges: changes[3].KeyRanges, InheritPolicyFrom: "_tidb_ks1_t_1",
 	}}))
 	re.Empty(manager.GetAffinityGroupState("_tidb_ks1_t_7").BalancePolicy)
@@ -1697,7 +1697,7 @@ func TestCreateAffinityGroupsInheritPolicy(t *testing.T) {
 	re.ErrorIs(err, errAffinityTxn)
 	re.Equal(BalancePolicyFixed, test.stored("_tidb_ks1_t_9").BalancePolicy)
 	re.Empty(manager.GetAffinityGroupState("_tidb_ks1_t_9").BalancePolicy)
-	re.NoError(manager.CreateAffinityGroupsIfNotExists([]GroupKeyRanges{{GroupID: "_tidb_ks1_t_10", InheritPolicyFrom: "_tidb_ks1_t_9"}}))
+	re.NoError(createAffinityGroupsSkippingExisting(t, manager)([]GroupKeyRanges{{GroupID: "_tidb_ks1_t_10", InheritPolicyFrom: "_tidb_ks1_t_9"}}))
 	re.Equal(BalancePolicyFixed, test.stored("_tidb_ks1_t_10").BalancePolicy)
 	re.Equal(BalancePolicyFixed, manager.GetAffinityGroupState("_tidb_ks1_t_10").BalancePolicy)
 }
