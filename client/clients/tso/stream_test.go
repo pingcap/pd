@@ -16,6 +16,7 @@ package tso
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"math"
 	"testing"
@@ -27,7 +28,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/zap/zapcore"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
@@ -35,10 +39,96 @@ import (
 
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/metrics"
+	"github.com/tikv/pd/client/pkg/utils/grpcutil"
 	"github.com/tikv/pd/client/pkg/utils/testutil"
 )
 
 const mockStreamURL = "mock:///"
+
+type buildingTestStream struct {
+	grpc.ClientStream
+	ctx context.Context
+}
+
+func (s *buildingTestStream) RecvMsg(any) error {
+	<-s.ctx.Done()
+	return s.ctx.Err()
+}
+
+func TestTSOStreamBuild(t *testing.T) {
+	for _, factory := range []tsoStreamBuilderFactory{&PDStreamBuilderFactory{}, &MSStreamBuilderFactory{}} {
+		for _, tc := range []struct {
+			name string
+			code codes.Code
+		}{
+			{"success", codes.OK},
+			{"forwarded", codes.OK},
+			{"nil-forwarded", codes.OK},
+			{"empty-forwarded", codes.OK},
+			{"rpc-error", codes.Unavailable},
+			{"timeout", codes.DeadlineExceeded},
+			{"success-at-timeout", codes.DeadlineExceeded},
+			{"cancel", codes.Canceled},
+			{"parent-deadline", codes.DeadlineExceeded},
+		} {
+			t.Run(fmt.Sprintf("%T/%s", factory, tc.name), func(t *testing.T) {
+				var cancel context.CancelFunc
+				conn, err := grpc.NewClient(mockStreamURL, grpc.WithTransportCredentials(insecure.NewCredentials()),
+					grpc.WithStreamInterceptor(func(ctx context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn, _ string, _ grpc.Streamer, _ ...grpc.CallOption) (grpc.ClientStream, error) {
+						switch tc.name {
+						case "rpc-error":
+							return nil, status.Error(codes.Unavailable, "unavailable")
+						case "cancel":
+							cancel()
+						case "timeout", "success-at-timeout", "parent-deadline":
+							<-ctx.Done()
+						}
+						if ctx.Err() != nil && tc.name != "success-at-timeout" {
+							return nil, status.FromContextError(ctx.Err()).Err()
+						}
+						return &buildingTestStream{ctx: ctx}, nil
+					}))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, conn.Close()) })
+				synctest.Test(t, func(t *testing.T) {
+					ctx := t.Context()
+					if tc.name == "parent-deadline" {
+						var stop context.CancelFunc
+						ctx, stop = context.WithTimeout(ctx, time.Second/2)
+						defer stop()
+					}
+					ctx, cancel = context.WithCancel(ctx)
+					defer cancel()
+					switch tc.name {
+					case "forwarded":
+						ctx = grpcutil.BuildForwardContext(ctx, "http://leader")
+					case "nil-forwarded":
+						ctx = metadata.NewOutgoingContext(ctx, metadata.MD{grpcutil.ForwardMetadataKey: nil})
+					case "empty-forwarded":
+						ctx = metadata.NewOutgoingContext(ctx, metadata.MD{grpcutil.ForwardMetadataKey: {}})
+					}
+					stream, err := factory.makeBuilder(conn).build(ctx, cancel, time.Second)
+					require.Equal(t, tc.code, status.Code(err))
+					if tc.code != codes.OK {
+						require.Nil(t, stream)
+						return
+					}
+					require.NotNil(t, stream)
+					if tc.name == "forwarded" {
+						require.False(t, stream.hasNewLeader("https://leader"))
+						require.True(t, stream.hasNewLeader("http://new-leader"))
+					} else {
+						require.Equal(t, mockStreamURL, stream.leaderURL)
+					}
+					time.Sleep(2 * time.Second)
+					require.NoError(t, ctx.Err(), "construction deadlines must not cancel published streams")
+					cancel()
+					stream.WaitForClosed()
+				})
+			})
+		}
+	}
+}
 
 type requestMsg struct {
 	clusterID       uint64

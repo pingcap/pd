@@ -17,6 +17,7 @@ package tso
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,14 +28,20 @@ import (
 	"go.uber.org/goleak"
 	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/log"
 
+	"github.com/tikv/pd/client/constants"
 	"github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/opt"
 	cctx "github.com/tikv/pd/client/pkg/connectionctx"
 	"github.com/tikv/pd/client/pkg/retry"
+	"github.com/tikv/pd/client/pkg/utils/grpcutil"
 	sd "github.com/tikv/pd/client/servicediscovery"
 )
 
@@ -81,7 +88,11 @@ func (m *mockTSOServiceProvider) updateConnectionCtxs(ctx context.Context) bool 
 	if m.createStream == nil {
 		stream = newTSOStream(cctx, mockStreamURL, newMockTSOStreamImpl(ctx, resultModeGenerated))
 	} else {
-		stream = m.createStream(ctx)
+		stream = m.createStream(cctx)
+	}
+	if stream == nil {
+		cancel()
+		return false
 	}
 	return m.conCtxMgr.Store(cctx, cancel, mockStreamURL, stream)
 }
@@ -221,35 +232,63 @@ func TestTSODispatcherTestSuite(t *testing.T) {
 }
 
 type countingServiceDiscovery struct {
-	removeCount   atomic.Int32
-	scheduleCount atomic.Int32
+	removeCount      atomic.Int32
+	scheduleCount    atomic.Int32
+	checkCount       atomic.Int32
+	serving, backups atomic.Value
+	conns            map[string]*grpc.ClientConn
+	intercept        func(string, context.Context, string) error
+	onMembers        func()
 }
 
-func (*countingServiceDiscovery) Init() error                                        { return nil }
-func (*countingServiceDiscovery) Close()                                             {}
-func (*countingServiceDiscovery) GetClusterID() uint64                               { return 0 }
-func (*countingServiceDiscovery) GetKeyspaceID() uint32                              { return 0 }
-func (*countingServiceDiscovery) SetKeyspaceID(uint32)                               {}
-func (*countingServiceDiscovery) GetKeyspaceGroupID() uint32                         { return 0 }
-func (*countingServiceDiscovery) GetServiceURLs() []string                           { return nil }
-func (*countingServiceDiscovery) GetServingEndpointClientConn() *grpc.ClientConn     { return nil }
-func (*countingServiceDiscovery) GetClientConns() *sync.Map                          { return &sync.Map{} }
-func (*countingServiceDiscovery) GetServingURL() string                              { return "" }
-func (*countingServiceDiscovery) GetBackupURLs() []string                            { return nil }
+func (*countingServiceDiscovery) Init() error                { return nil }
+func (*countingServiceDiscovery) Close()                     {}
+func (*countingServiceDiscovery) GetClusterID() uint64       { return 0 }
+func (*countingServiceDiscovery) GetKeyspaceID() uint32      { return 0 }
+func (*countingServiceDiscovery) SetKeyspaceID(uint32)       {}
+func (*countingServiceDiscovery) GetKeyspaceGroupID() uint32 { return 0 }
+func (s *countingServiceDiscovery) GetServiceURLs() []string {
+	return append([]string{s.GetServingURL()}, s.GetBackupURLs()...)
+}
+
+func (*countingServiceDiscovery) GetServingEndpointClientConn() *grpc.ClientConn { return nil }
+func (*countingServiceDiscovery) GetClientConns() *sync.Map                      { return &sync.Map{} }
+func (s *countingServiceDiscovery) GetServingURL() string {
+	value, _ := s.serving.Load().(string)
+	return value
+}
+
+func (s *countingServiceDiscovery) GetBackupURLs() []string {
+	value, _ := s.backups.Load().([]string)
+	return value
+}
+
 func (*countingServiceDiscovery) GetServiceClient() sd.ServiceClient                 { return nil }
 func (*countingServiceDiscovery) GetServiceClientByKind(sd.APIKind) sd.ServiceClient { return nil }
 func (*countingServiceDiscovery) GetAllServiceClients() []sd.ServiceClient           { return nil }
-func (*countingServiceDiscovery) GetOrCreateGRPCConn(string) (*grpc.ClientConn, error) {
-	return nil, nil
+func (s *countingServiceDiscovery) GetOrCreateGRPCConn(url string) (*grpc.ClientConn, error) {
+	return s.GetOrCreateGRPCConnWithContext(context.Background(), url)
+}
+func (s *countingServiceDiscovery) GetOrCreateGRPCConnWithContext(ctx context.Context, url string) (*grpc.ClientConn, error) {
+	if s.intercept != nil {
+		return s.conns[url], s.intercept("dial", ctx, url)
+	}
+	return s.conns[url], ctx.Err()
 }
 func (s *countingServiceDiscovery) RemoveClientConn(string) { s.removeCount.Add(1) }
 func (s *countingServiceDiscovery) ScheduleCheckMemberChanged() {
 	s.scheduleCount.Add(1)
+	if s.intercept != nil {
+		_ = s.intercept("retry", context.Background(), s.GetServingURL())
+	}
 }
-func (*countingServiceDiscovery) CheckMemberChanged() error                                      { return nil }
+func (s *countingServiceDiscovery) CheckMemberChanged() error {
+	s.checkCount.Add(1)
+	return nil
+}
 func (*countingServiceDiscovery) ExecAndAddLeaderSwitchedCallback(sd.LeaderSwitchedCallbackFunc) {}
 func (*countingServiceDiscovery) AddLeaderSwitchedCallback(sd.LeaderSwitchedCallbackFunc)        {}
-func (*countingServiceDiscovery) AddMembersChangedCallback(func())                               {}
+func (s *countingServiceDiscovery) AddMembersChangedCallback(cb func())                          { s.onMembers = cb }
 
 func (s *testTSODispatcherSuite) TestBasic() {
 	ctx := context.Background()
@@ -262,6 +301,30 @@ func (s *testTSODispatcherSuite) TestBasic() {
 	s.streamInner.generateNext()
 	req = s.sendReq(ctx)
 	s.reqMustNotReady(req)
+}
+
+func (s *testTSODispatcherSuite) TestPublishedStreamWakesEmptyRecovery() {
+	provider := s.dispatcher.provider.(*mockTSOServiceProvider)
+	provider.conCtxMgr.ReleaseAll()
+	attempted := make(chan struct{})
+	notifyAttempted := sync.OnceFunc(func() { close(attempted) })
+	provider.createStream = func(context.Context) *tsoStream {
+		notifyAttempted()
+		return nil
+	}
+	req := s.sendReq(context.Background())
+	waitForRecovery(s.T(), attempted, time.Second)
+	ctx, cancel := context.WithCancel(s.dispatcher.ctx)
+	stream := recoveryStream(ctx, mockStreamURL)
+	stream.stream.(*mockTSOStreamImpl).resGenPhysical += 10000
+	defer func() {
+		cancel()
+		stream.WaitForClosed()
+	}()
+	s.re.True(provider.conCtxMgr.Store(ctx, cancel, mockStreamURL, stream))
+	physical, _, err := req.waitTimeout(constants.RetryInterval / 2)
+	s.re.NoError(err, "a published stream must wake recovery before the polling interval")
+	s.re.Positive(physical)
 }
 
 func (s *testTSODispatcherSuite) TestDispatchRequestCancellationAfterEnqueue() {
@@ -382,27 +445,27 @@ func TestPushCancellationWithFullQueue(t *testing.T) {
 	}
 }
 
-func (s *testTSODispatcherSuite) TestHandleProcessRequestErrorRemoveConnOnCalleeMismatch() {
-	svcDiscovery := &countingServiceDiscovery{}
-	td := newTSODispatcher(context.Background(), &mockTSOServiceProvider{
-		option:       s.option,
-		conCtxMgr:    cctx.NewManager[*tsoStream](),
-		svcDiscovery: svcDiscovery,
-	})
-	defer td.close()
-	bo := retry.InitialBackoffer(time.Millisecond, time.Millisecond, time.Millisecond)
-
-	ok := td.handleProcessRequestError(
-		context.Background(),
-		bo,
-		cctx.NewManager[*tsoStream](),
-		mockStreamURL,
-		fmt.Errorf("%s", errs.MismatchCalleeIDErr),
-	)
-
-	s.re.True(ok)
-	s.re.Equal(int32(1), svcDiscovery.removeCount.Load())
-	s.re.Zero(svcDiscovery.scheduleCount.Load())
+func (s *testTSODispatcherSuite) TestHandleProcessRequestErrorDiscovery() {
+	for _, tc := range []struct {
+		message, leader             string
+		removed, checked, scheduled int32
+	}{
+		{errs.MismatchCalleeIDErr, "old", 1, 0, 1},
+		{"connection unavailable", "old", 0, 0, 1},
+		{errs.NotLeaderErr, "http://old", 0, 1, 0},
+		{errs.NotLeaderErr, "https://old", 0, 1, 0},
+		{errs.NotLeaderErr, "http://new", 0, 0, 1},
+	} {
+		discovery := &countingServiceDiscovery{}
+		discovery.serving.Store(tc.leader)
+		td := newTSODispatcher(context.Background(), &mockTSOServiceProvider{option: s.option, conCtxMgr: cctx.NewManager[*tsoStream](), svcDiscovery: discovery})
+		bo := retry.InitialBackoffer(time.Millisecond, time.Millisecond, time.Millisecond)
+		s.re.True(td.handleProcessRequestError(context.Background(), bo, cctx.NewManager[*tsoStream](), "old", &tsoStream{leaderURL: "old"}, fmt.Errorf("%s", tc.message)))
+		s.re.Equal(tc.removed, discovery.removeCount.Load())
+		s.re.Equal(tc.checked, discovery.checkCount.Load())
+		s.re.Equal(tc.scheduled, discovery.scheduleCount.Load())
+		td.close()
+	}
 }
 
 func (s *testTSODispatcherSuite) checkIdleTokenCount(expectedTotal int) {
@@ -582,4 +645,390 @@ func BenchmarkTSODispatcherHandleRequests(b *testing.B) {
 	}
 	// Don't count the time cost in `defer`
 	b.StopTimer()
+}
+
+type recoveryBuilder struct {
+	create    func(context.Context, string) (*tsoStream, error)
+	discovery *countingServiceDiscovery
+	url       string
+}
+
+func (b recoveryBuilder) makeBuilder(cc *grpc.ClientConn) tsoStreamBuilder {
+	b.url = cc.Target()
+	return b
+}
+func (b recoveryBuilder) build(ctx context.Context, _ context.CancelFunc, _ time.Duration) (*tsoStream, error) {
+	if b.discovery.intercept != nil {
+		if err := b.discovery.intercept("build", ctx, b.url); err != nil {
+			return nil, err
+		}
+	}
+	return b.create(ctx, b.url)
+}
+
+func recoveryStream(ctx context.Context, url string) *tsoStream {
+	return newTSOStream(ctx, url, newMockTSOStreamImpl(ctx, resultModeGenerated))
+}
+
+func newRecoveryClient(t *testing.T, option *opt.Option, build func(context.Context, string) (*tsoStream, error)) (*Cli, *countingServiceDiscovery) {
+	t.Helper()
+	discovery := &countingServiceDiscovery{conns: make(map[string]*grpc.ClientConn)}
+	discovery.serving.Store("old")
+	discovery.backups.Store([]string{"backup"})
+	for _, url := range []string{"old", "new", "backup"} {
+		conn, err := grpc.NewClient(url, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithUnaryInterceptor(func(ctx context.Context, _ string, _, reply any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
+			if discovery.intercept != nil {
+				if err := discovery.intercept("health", ctx, url); err != nil {
+					return err
+				}
+			}
+			reply.(*healthpb.HealthCheckResponse).Status = healthpb.HealthCheckResponse_SERVING
+			if url == "old" {
+				reply.(*healthpb.HealthCheckResponse).Status = healthpb.HealthCheckResponse_NOT_SERVING
+			}
+			return nil
+		}))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, conn.Close()) })
+		discovery.conns[url] = conn
+	}
+	client := NewClient(t.Context(), option, discovery, recoveryBuilder{create: build, discovery: discovery})
+	client.leaderURL.Store("old")
+	client.tryCreateTSODispatcher()
+	t.Cleanup(client.Close)
+	return client, discovery
+}
+
+func recoveryRequest(t *testing.T, client *Cli) *Request {
+	t.Helper()
+	req := client.GetTSORequest(t.Context())
+	_, err := client.DispatchRequest(req)
+	require.NoError(t, err)
+	return req
+}
+
+func TestTSORecoveryTransitions(t *testing.T) {
+	for _, tc := range []struct {
+		route, stage, change string
+	}{
+		{"direct", "dial", "slow-leader"},
+		{"direct", "dial", "late-switch"},
+		{"direct", "build", "leader"},
+		{"direct", "retry", "leader"},
+		{"direct", "churn", "timeout"},
+		{"forward", "churn", "timeout"},
+		{"direct", "dial", "round-trip"},
+		{"direct", "build", "add-member"},
+		{"direct", "canceled", "current-canceled"},
+		{"direct", "canceled", "obsolete-canceled"},
+		{"direct", "build", "mode"},
+		{"direct", "dial", "empty-proxy"},
+		{"proxy", "health", "mode"},
+		{"proxy", "build", "leader"},
+		{"proxy", "dial", "remove-member"},
+		{"proxy", "health", "remove-member"},
+		{"proxy", "build", "remove-member"},
+		{"forward", "dial", "remove-member"},
+		{"forward", "health", "remove-member"},
+		{"forward", "health", "round-trip-member"},
+		{"forward", "build", "remove-member"},
+		{"forward", "build", "add-member"},
+		{"direct", "build", "published"},
+		{"direct", "build", "cancel"},
+	} {
+		t.Run(tc.route+"/"+tc.stage+"/"+tc.change, func(t *testing.T) {
+			started, release := make(chan struct{}), make(chan struct{})
+			canceledSetup := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			var changed, canceled atomic.Bool
+			var churnAttempts atomic.Int32
+			start := sync.OnceFunc(func() { close(started) })
+			block := func(ctx context.Context) error {
+				start()
+				select {
+				case <-ctx.Done():
+				case <-release:
+				}
+				if tc.change == "round-trip-member" {
+					close(canceledSetup)
+					<-release
+				}
+				canceled.Store(ctx.Err() != nil)
+				return ctx.Err()
+			}
+			selected := func(url string) bool {
+				if tc.change == "late-switch" {
+					return url == "new"
+				}
+				return tc.route == "direct" && url == "old" || tc.route != "direct" && url == "backup"
+			}
+			option := opt.NewOption()
+			option.EnableForwarding = tc.route == "forward"
+			option.SetEnableTSOFollowerProxy(tc.route == "proxy")
+			if tc.change == "empty-proxy" || tc.stage == "churn" || tc.change == "slow-leader" || tc.change == "late-switch" {
+				option.Timeout = 50 * time.Millisecond
+			}
+			if tc.route == "proxy" {
+				<-option.EnableTSOFollowerProxyCh
+			}
+			client, discovery := newRecoveryClient(t, option, func(ctx context.Context, url string) (*tsoStream, error) {
+				if tc.route == "forward" && url == "old" || !changed.Load() && tc.stage == "retry" {
+					return nil, status.Error(codes.Unavailable, "leader unavailable")
+				}
+				return recoveryStream(ctx, url), nil
+			})
+			discovery.intercept = func(stage string, ctx context.Context, url string) error {
+				if tc.change == "late-switch" && stage == "dial" && url == "old" {
+					client.leaderURL.Store("new")
+					client.notifyLeaderSwitched()
+				}
+				if stage == "dial" && tc.stage == "churn" && (tc.route == "direct" || url != "old") {
+					churnAttempts.Add(1)
+					start()
+					next := "backup"
+					if url == next {
+						next = "new"
+					}
+					if tc.route == "forward" {
+						discovery.backups.Store([]string{next})
+						discovery.onMembers()
+					} else {
+						client.leaderURL.Store(next)
+						client.notifyLeaderSwitched()
+					}
+				}
+				if stage == "health" && tc.change == "empty-proxy" {
+					return status.Error(codes.Unavailable, "no serving endpoint")
+				}
+				blocked := stage == tc.stage && selected(url) || stage == "build" && tc.stage == "canceled"
+				if stage == "retry" {
+					blocked = tc.stage == "retry" && discovery.scheduleCount.Load() == constants.MaxRetryTimes
+				}
+				if !changed.Load() && blocked {
+					return block(ctx)
+				}
+				return ctx.Err()
+			}
+			if tc.change == "mode" || tc.change == "empty-proxy" {
+				client.wg.Add(1)
+				go client.connectionCtxsUpdater()
+			}
+			if tc.stage == "canceled" {
+				ctx, cancel := context.WithCancel(client.ctx)
+				stream := recoveryStream(ctx, "old")
+				require.True(t, client.conCtxMgr.Store(ctx, cancel, "old", stream))
+				cancel()
+				stream.WaitForClosed()
+				if tc.change == "obsolete-canceled" {
+					client.leaderURL.Store("new")
+					discovery.serving.Store("new")
+				}
+			}
+			req := recoveryRequest(t, client)
+			waitForRecovery(t, started, 5*time.Second)
+			if tc.change == "slow-leader" || tc.change == "late-switch" {
+				_, _, err := req.waitTimeout(2 * option.Timeout)
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			}
+			changed.Store(true)
+			switch tc.change {
+			case "leader", "slow-leader", "round-trip":
+				client.leaderURL.Store("new")
+				client.notifyLeaderSwitched()
+				if tc.change == "round-trip" {
+					client.leaderURL.Store("old")
+					client.notifyLeaderSwitched()
+				}
+			case "late-switch":
+				client.leaderURL.Store("backup")
+				client.notifyLeaderSwitched()
+			case "mode", "empty-proxy":
+				option.SetEnableTSOFollowerProxy(tc.route != "proxy")
+			case "remove-member", "add-member", "round-trip-member":
+				members := []string{"old", "new"}
+				if tc.change == "add-member" {
+					members = append(members, "backup")
+				}
+				discovery.backups.Store(members[1:])
+				discovery.onMembers()
+				if tc.change == "round-trip-member" {
+					waitForRecovery(t, canceledSetup, constants.RetryInterval/2)
+					discovery.backups.Store([]string{"backup"})
+					discovery.onMembers()
+					unblock()
+				}
+			case "current-canceled", "obsolete-canceled":
+				want := int32(1)
+				if tc.change == "obsolete-canceled" {
+					want = 0
+				}
+				require.Equal(t, want, discovery.scheduleCount.Load(), "refresh before entering the blocked reconnect")
+				unblock()
+			case "published":
+				ctx, cancel := context.WithCancel(client.ctx)
+				require.True(t, client.conCtxMgr.Store(ctx, cancel, "new", recoveryStream(ctx, "new")))
+			case "cancel":
+				client.cancel()
+			}
+			if tc.change == "add-member" || tc.stage == "retry" {
+				unblock()
+			}
+			physical, _, err := req.waitTimeout(constants.RetryInterval / 2)
+			switch tc.change {
+			case "cancel":
+				require.ErrorIs(t, err, context.Canceled)
+			case "empty-proxy", "timeout", "late-switch":
+				require.NoError(t, client.ctx.Err())
+				require.True(t, errs.ErrClientCreateTSOStream.Equal(err), "%v", err)
+				if tc.stage == "churn" {
+					require.GreaterOrEqual(t, churnAttempts.Load(), int32(2))
+				}
+			default:
+				require.NoError(t, err)
+				require.Positive(t, physical)
+				current := client.conCtxMgr.RandomlyPick()
+				require.NotNil(t, current)
+				require.NoError(t, current.Ctx.Err(), "publishing must detach setup cancellation")
+				if tc.route == "forward" {
+					want := "backup"
+					if tc.change == "remove-member" {
+						want = "new"
+					}
+					require.Equal(t, want, current.StreamURL)
+					require.Equal(t, "old", current.Stream.leaderURL)
+				}
+				if tc.change == "add-member" {
+					require.False(t, canceled.Load(), "adding an endpoint must preserve a valid attempt")
+				}
+			}
+		})
+	}
+}
+
+func TestTSORecoveryAdmission(t *testing.T) {
+	for _, healthy := range []bool{false, true} {
+		t.Run(strconv.FormatBool(healthy), func(t *testing.T) {
+			old, fresh, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var attempts atomic.Int32
+			start := sync.OnceFunc(func() { close(fresh) })
+			option := opt.NewOption()
+			if healthy {
+				option.Timeout = 50 * time.Millisecond
+			}
+			client, _ := newRecoveryClient(t, option, func(ctx context.Context, url string) (*tsoStream, error) {
+				if attempts.Add(1) == 1 {
+					close(old)
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				start()
+				if !healthy {
+					return nil, status.Error(codes.Unavailable, "leader unavailable")
+				}
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return recoveryStream(ctx, url), nil
+			})
+			client.wg.Add(1)
+			go client.connectionCtxsUpdater()
+			waitForRecovery(t, old, time.Second)
+			req := recoveryRequest(t, client)
+			waitForRecovery(t, fresh, constants.RetryInterval)
+			if healthy {
+				_, _, err := req.waitTimeout(option.Timeout)
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				close(release)
+			}
+			physical, _, err := req.waitTimeout(option.Timeout + constants.RetryInterval)
+			if healthy {
+				require.NoError(t, err)
+				require.Positive(t, physical)
+			} else {
+				require.True(t, errs.ErrClientCreateTSOStream.Equal(err), "%v", err)
+			}
+		})
+	}
+}
+
+func TestTSORecoveryProxyHandoff(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	notifyStarted := sync.OnceFunc(func() { close(started) })
+	option := opt.NewOption()
+	client, _ := newRecoveryClient(t, option, func(ctx context.Context, url string) (*tsoStream, error) {
+		notifyStarted()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-release:
+			return recoveryStream(ctx, url), nil
+		}
+	})
+	ctx, cancel := context.WithCancel(client.ctx)
+	proxy := recoveryStream(grpcutil.BuildForwardContext(ctx, "old"), "backup")
+	require.True(t, client.conCtxMgr.Store(ctx, cancel, "backup", proxy))
+	option.SetEnableTSOFollowerProxy(true)
+	<-option.EnableTSOFollowerProxyCh
+	option.SetEnableTSOFollowerProxy(false)
+	client.wg.Add(1)
+	go client.connectionCtxsUpdater()
+	waitForRecovery(t, started, time.Second)
+	physical, _, err := recoveryRequest(t, client).waitTimeout(constants.RetryInterval / 2)
+	require.NoError(t, err)
+	require.Positive(t, physical)
+	require.True(t, client.conCtxMgr.Exist("backup"), "the proxy must serve while direct setup is blocked")
+	unblock()
+	require.Eventually(t, func() bool { return client.conCtxMgr.Exist("old") }, time.Second, time.Millisecond)
+	require.False(t, client.conCtxMgr.Exist("backup"))
+	proxy.WaitForClosed()
+}
+
+func TestTSORecoveryRetryBudget(t *testing.T) {
+	for _, code := range []codes.Code{codes.OK, codes.Canceled, codes.DeadlineExceeded} {
+		t.Run(code.String(), func(t *testing.T) {
+			var builds int
+			option := opt.NewOption()
+			option.EnableForwarding = true
+			client, discovery := newRecoveryClient(t, option, func(ctx context.Context, url string) (*tsoStream, error) {
+				if url == "old" {
+					builds++
+					if code != codes.OK {
+						return nil, status.Error(code, "stream creation failed")
+					}
+				}
+				return recoveryStream(ctx, url), nil
+			})
+			err := client.tryConnectToTSO(client.ctx, true)
+			if code == codes.Canceled {
+				require.Equal(t, code, status.Code(err))
+				require.Zero(t, client.conCtxMgr.Size(), "active cancellation must not enable forwarding")
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, code != codes.OK, client.conCtxMgr.Exist("backup"))
+				scheduled := discovery.scheduleCount.Load()
+				require.NoError(t, client.tryConnectToTSO(client.ctx, true))
+				require.Equal(t, scheduled, discovery.scheduleCount.Load())
+			}
+			want := constants.MaxRetryTimes
+			if code == codes.OK {
+				want = 1
+				require.Zero(t, discovery.scheduleCount.Load())
+			}
+			require.Equal(t, want, builds)
+		})
+	}
+}
+
+func waitForRecovery(t *testing.T, ready <-chan struct{}, timeout time.Duration) {
+	t.Helper()
+	select {
+	case <-ready:
+	case <-time.After(timeout):
+		t.Fatal("recovery did not reach the expected operation")
+	}
 }

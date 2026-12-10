@@ -49,9 +49,20 @@ func TestManager(t *testing.T) {
 	re := require.New(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	manager := NewManager[int]()
+	checkNotification := func(write func() bool, stored bool) {
+		updated := manager.Updated()
+		re.Equal(updated, manager.Updated(), "all current subscribers share the notification")
+		re.Equal(stored, write())
+		select {
+		case <-updated:
+			re.True(stored)
+		default:
+			re.False(stored)
+		}
+	}
 
 	re.False(manager.Exist("test-url"))
-	re.True(manager.Store(ctx, cancel, "test-url", 1))
+	checkNotification(func() bool { return manager.Store(ctx, cancel, "test-url", 1) }, true)
 	re.True(manager.Exist("test-url"))
 
 	cctx := manager.RandomlyPick()
@@ -59,19 +70,19 @@ func TestManager(t *testing.T) {
 	re.Equal(1, cctx.Stream)
 	re.Equal(cctx, manager.GetConnectionCtx("test-url"))
 
-	re.False(manager.Store(ctx, cancel, "test-url", 2))
+	checkNotification(func() bool { return manager.Store(ctx, cancel, "test-url", 2) }, false)
 	cctx = manager.RandomlyPick()
 	re.Equal("test-url", cctx.StreamURL)
 	re.Equal(1, cctx.Stream)
 	re.Equal(cctx, manager.GetConnectionCtx("test-url"))
 
-	re.True(manager.Store(ctx, cancel, "test-url", 2, true))
+	checkNotification(func() bool { return manager.Store(ctx, cancel, "test-url", 2, true) }, true)
 	cctx = manager.RandomlyPick()
 	re.Equal("test-url", cctx.StreamURL)
 	re.Equal(2, cctx.Stream)
 	re.Equal(cctx, manager.GetConnectionCtx("test-url"))
 
-	re.True(manager.Store(ctx, cancel, "test-another-url", 3))
+	checkNotification(func() bool { return manager.Store(ctx, cancel, "test-another-url", 3) }, true)
 	pickedCount := make(map[string]int)
 	for range 1000 {
 		cctx = manager.RandomlyPick()
@@ -89,15 +100,15 @@ func TestManager(t *testing.T) {
 	re.True(manager.Exist("test-another-url"))
 	re.Equal(3, manager.GetConnectionCtx("test-another-url").Stream)
 
-	re.True(manager.CleanAllAndStore(ctx, cancel, "test-url", 1))
+	checkNotification(func() bool { return manager.CleanAllAndStore(ctx, cancel, "test-url", 1) }, true)
 	re.True(manager.Exist("test-url"))
-	re.False(manager.CleanAllAndStore(ctx, cancel, "test-url", 2))
+	checkNotification(func() bool { return manager.CleanAllAndStore(ctx, cancel, "test-url", 2) }, false)
 	re.Equal(1, manager.GetConnectionCtx("test-url").Stream)
 	re.False(manager.Exist("test-another-url"))
 	re.Nil(manager.GetConnectionCtx("test-another-url"))
 
 	manager.Store(ctx, cancel, "test-another-url", 3)
-	re.True(manager.CleanAllAndStore(ctx, cancel, "test-unique-url", 4))
+	checkNotification(func() bool { return manager.CleanAllAndStore(ctx, cancel, "test-unique-url", 4) }, true)
 	re.True(manager.Exist("test-unique-url"))
 	re.Equal(4, manager.GetConnectionCtx("test-unique-url").Stream)
 	re.False(manager.Exist("test-url"))

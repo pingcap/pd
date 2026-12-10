@@ -18,6 +18,7 @@ import (
 	"context"
 	"math/rand/v2"
 	"runtime/trace"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -84,10 +85,10 @@ type Cli struct {
 	tsoStreamBuilderFactory
 	// leaderURL is the URL of the TSO leader.
 	leaderURL atomic.Value
-	// leaderSwitchedMu protects leaderSwitchedCh, which is closed and replaced after each
-	// update of leaderURL so that every goroutine waiting to reconnect wakes up at once.
+	// leaderSwitchedMu protects change notifications used by unpublished stream setup.
 	leaderSwitchedMu sync.Mutex
 	leaderSwitchedCh chan struct{}
+	membersChangedCh chan struct{}
 	conCtxMgr        *cctx.Manager[*tsoStream]
 	updateConCtxsCh  chan struct{}
 
@@ -110,6 +111,7 @@ func NewClient(
 		svcDiscovery:            svcDiscovery,
 		tsoStreamBuilderFactory: factory,
 		leaderSwitchedCh:        make(chan struct{}),
+		membersChangedCh:        make(chan struct{}),
 		conCtxMgr:               newConnectionCtxManager(),
 		updateConCtxsCh:         make(chan struct{}, 1),
 		tsoReqPool: &sync.Pool{
@@ -124,7 +126,7 @@ func NewClient(
 	}
 
 	c.svcDiscovery.ExecAndAddLeaderSwitchedCallback(c.updateTSOLeaderURL)
-	c.svcDiscovery.AddMembersChangedCallback(c.scheduleUpdateTSOConnectionCtxs)
+	c.svcDiscovery.AddMembersChangedCallback(c.updateTSOMembers)
 
 	return c
 }
@@ -206,20 +208,19 @@ func (c *Cli) getLeaderURL() string {
 }
 
 // getTSOLeaderClientConn returns the TSO leader gRPC client connection.
-func (c *Cli) getTSOLeaderClientConn() (*grpc.ClientConn, string) {
-	url := c.getLeaderURL()
+func (c *Cli) getTSOLeaderClientConn(ctx context.Context, url string) *grpc.ClientConn {
 	if len(url) == 0 {
 		log.Fatal("[tso] the tso leader should exist")
 	}
-	cc, err := c.svcDiscovery.GetOrCreateGRPCConn(url)
+	cc, err := c.svcDiscovery.GetOrCreateGRPCConnWithContext(ctx, url)
 	if err != nil {
 		log.Warn("[tso] failed to get tso leader client connection",
 			zap.String("serving-url", url),
 			errs.ZapError(err),
 		)
-		return nil, url
+		return nil
 	}
-	return cc, url
+	return cc
 }
 
 // newConnectionCtxManager creates the manager of TSO streams. An evicted stream fails its
@@ -240,48 +241,70 @@ func (c *Cli) updateTSOLeaderURL(url string) error {
 	return nil
 }
 
-// notifyLeaderSwitched wakes up every goroutine waiting on the channel returned by
-// leaderSwitched. Call it after storing the new leader URL.
-func (c *Cli) notifyLeaderSwitched() {
+// updateTSOMembers notifies setup after discovery publishes the new membership.
+func (c *Cli) updateTSOMembers() {
 	c.leaderSwitchedMu.Lock()
-	defer c.leaderSwitchedMu.Unlock()
-	close(c.leaderSwitchedCh)
-	c.leaderSwitchedCh = make(chan struct{})
+	close(c.membersChangedCh)
+	c.membersChangedCh = make(chan struct{})
+	c.leaderSwitchedMu.Unlock()
+	c.scheduleUpdateTSOConnectionCtxs()
 }
 
-// leaderSwitched returns a channel that is closed when the leader URL is updated next time.
-// Get the channel before reading the leader URL so that an update in between is not missed.
+func (c *Cli) notifyLeaderSwitched() {
+	c.leaderSwitchedMu.Lock()
+	close(c.leaderSwitchedCh)
+	c.leaderSwitchedCh = make(chan struct{})
+	c.leaderSwitchedMu.Unlock()
+}
+
 func (c *Cli) leaderSwitched() <-chan struct{} {
 	c.leaderSwitchedMu.Lock()
 	defer c.leaderSwitchedMu.Unlock()
 	return c.leaderSwitchedCh
 }
 
-// backupClientConn gets a grpc client connection of the current reachable and healthy
-// backup service endpoints randomly. Backup service endpoints are followers in a
-// quorum-based cluster or secondaries in a primary/secondary configured cluster.
-func (c *Cli) backupClientConn() (*grpc.ClientConn, string) {
-	urls := c.svcDiscovery.GetBackupURLs()
-	if len(urls) < 1 {
-		return nil, ""
+func (c *Cli) memberChanges() <-chan struct{} {
+	c.leaderSwitchedMu.Lock()
+	defer c.leaderSwitchedMu.Unlock()
+	return c.membersChangedCh
+}
+
+func (c *Cli) isCurrentTSOTarget(changed <-chan struct{}, proxy bool) bool {
+	select {
+	case <-changed:
+		return false
+	default:
+		return c.option.GetEnableTSOFollowerProxy() == proxy
 	}
-	var (
-		cc  *grpc.ClientConn
-		err error
-	)
-	for range urls {
-		url := urls[rand.IntN(len(urls))]
-		if cc, err = c.svcDiscovery.GetOrCreateGRPCConn(url); err != nil {
-			continue
+}
+
+// watchStreamSetup cancels only unpublished work. Join it before transferring
+// stream ownership to the manager so a later notification cannot cancel that stream.
+func (c *Cli) watchStreamSetup(ctx context.Context, cancel context.CancelFunc, current, ready func() bool) func() {
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			changed, members, updated := c.leaderSwitched(), c.memberChanges(), c.conCtxMgr.Updated()
+			if !current() || ready() {
+				cancel()
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-stop:
+				return
+			case <-changed:
+			case <-members:
+			case <-updated:
+			}
 		}
-		healthCtx, healthCancel := context.WithTimeout(c.ctx, c.option.Timeout)
-		resp, err := healthpb.NewHealthClient(cc).Check(healthCtx, &healthpb.HealthCheckRequest{Service: ""})
-		healthCancel()
-		if err == nil && resp.GetStatus() == healthpb.HealthCheckResponse_SERVING {
-			return cc, url
-		}
+	}()
+	return func() {
+		close(stop)
+		<-done
 	}
-	return nil, ""
 }
 
 // connectionCtxsUpdater updates the `connectionCtxs` regularly.
@@ -309,13 +332,29 @@ func (c *Cli) connectionCtxsUpdater() {
 
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
+	var updateDone chan struct{}
+	updatePending := true
 	for {
-		c.updateConnectionCtxs(ctx)
+		if updatePending && updateDone == nil {
+			updatePending = false
+			done := make(chan struct{})
+			updateDone = done
+			go func() {
+				defer close(done)
+				c.refreshConnectionCtxs(ctx, false)
+			}()
+		}
 		select {
 		case <-ctx.Done():
+			if updateDone != nil {
+				<-updateDone
+			}
 			log.Info("[tso] exit tso connection contexts updater")
 			return
 		case <-c.option.EnableTSOFollowerProxyCh:
+			// Wake retry waits and cancel only unpublished work for the old mode.
+			c.notifyLeaderSwitched()
+			updatePending = true
 			enableTSOFollowerProxy := c.option.GetEnableTSOFollowerProxy()
 			log.Info("[tso] tso follower proxy status changed",
 				zap.Bool("enable", enableTSOFollowerProxy))
@@ -333,126 +372,186 @@ func (c *Cli) connectionCtxsUpdater() {
 			}
 		case <-updateTicker.C:
 			// Triggered periodically when the TSO Follower Proxy is enabled.
+			updatePending = true
 		case <-c.updateConCtxsCh:
 			// Triggered by the leader/follower change.
+			updatePending = true
+		case <-updateDone:
+			updateDone = nil
 		}
 	}
 }
 
-// updateConnectionCtxs will choose the proper way to update the connections.
-// It will return a bool to indicate whether the update is successful.
+// updateConnectionCtxs lets the dispatcher use any ready stream while background
+// recovery continues restoring the selected leader or proxy membership.
 func (c *Cli) updateConnectionCtxs(ctx context.Context) bool {
-	// Normal connection creating, it will be affected by the `enableForwarding`.
-	createTSOConnection := c.tryConnectToTSO
-	if c.option.GetEnableTSOFollowerProxy() {
-		createTSOConnection = c.tryConnectToTSOWithProxy
-	}
-	if err := createTSOConnection(ctx); err != nil {
-		log.Warn("[tso] update connection contexts failed", errs.ZapError(err))
-		return false
-	}
-	return true
+	return c.refreshConnectionCtxs(ctx, true)
 }
 
-// tryConnectToTSO will try to connect to the TSO leader. If the connection becomes unreachable
-// and enableForwarding is true, it will create a new connection to a follower to do the forwarding,
-// while a new daemon will be created also to switch back to a normal leader connection ASAP the
-// connection comes back to normal.
-func (c *Cli) tryConnectToTSO(ctx context.Context) error {
-	var (
-		networkErrNum uint64
-		err           error
-		stream        *tsoStream
-		url           string
-		cc            *grpc.ClientConn
-	)
+func (c *Cli) refreshConnectionCtxs(ctx context.Context, usePublished bool) bool {
+	if err := c.tryConnectToTSO(ctx, usePublished); err != nil && ctx.Err() == nil {
+		log.Warn("[tso] update connection contexts failed", errs.ZapError(err))
+	}
+	return c.conCtxMgr.Size() > 0
+}
 
-	timer := time.NewTimer(constants.RetryInterval)
-	defer timer.Stop()
-	// Retry several times before falling back to the follower when the network problem happens
-	for range constants.MaxRetryTimes {
-		// The next attempt starts one interval after this one starts, or earlier if the leader
-		// switches, so a slow attempt does not add a full interval on top of itself.
-		timer.Reset(constants.RetryInterval)
-		c.svcDiscovery.ScheduleCheckMemberChanged()
-		leaderSwitched := c.leaderSwitched()
-		cc, url = c.getTSOLeaderClientConn()
-		if c.conCtxMgr.Exist(url) {
-			// Just trigger the clean up of the stale connection contexts.
-			c.conCtxMgr.GC(func(curURL string) bool { return curURL != url })
+func (c *Cli) tryConnectToTSO(ctx context.Context, usePublished bool) error {
+	var changesUntil time.Time
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if usePublished && c.conCtxMgr.Size() > 0 {
 			return nil
 		}
-		if cc != nil {
-			cctx, cancel := context.WithCancel(ctx)
-			stream, err = c.tsoStreamBuilderFactory.makeBuilder(cc).build(cctx, cancel, c.option.Timeout)
-			failpoint.Inject("unreachableNetwork", func() {
-				stream = nil
-				err = status.New(codes.Unavailable, "unavailable").Err()
-			})
-			if stream != nil && err == nil {
-				failpoint.InjectCall("pauseBeforeBackgroundStoreTSOLeaderStream")
-				stored := c.conCtxMgr.CleanAllAndStore(cctx, cancel, url, stream)
-				failpoint.InjectCall("notifyAfterBackgroundStoreTSOLeaderStream")
-				if !stored {
-					cancel()
-				}
-				return nil
-			}
-
-			if err != nil && c.option.EnableForwarding {
-				// The reason we need to judge if the error code is equal to "Canceled" here is that
-				// when we create a stream we use a goroutine to manually control the timeout of the connection.
-				// There is no need to wait for the transport layer timeout which can reduce the time of unavailability.
-				// But it conflicts with the retry mechanism since we use the error code to decide if it is caused by network error.
-				// And actually the `Canceled` error can be regarded as a kind of network error in some way.
-				if rpcErr, ok := status.FromError(err); ok && (errs.IsNetworkError(rpcErr.Code()) || rpcErr.Code() == codes.Canceled) {
-					networkErrNum++
-				}
-			}
-			cancel()
+		// A stable healthy attempt may finish after this budget. Only repeated
+		// supersession is bounded, starting when the first target is replaced.
+		var err error
+		if c.option.GetEnableTSOFollowerProxy() {
+			err = c.tryConnectToTSOWithProxy(ctx, usePublished)
 		} else {
+			err = c.tryConnectToLeader(ctx, usePublished)
+		}
+		if err != context.Canceled || ctx.Err() != nil {
+			return err
+		}
+		if changesUntil.IsZero() {
+			changesUntil = time.Now().Add(c.option.Timeout)
+		} else if !time.Now().Before(changesUntil) {
+			return context.DeadlineExceeded
+		}
+	}
+}
+
+func (c *Cli) tryConnectToLeader(ctx context.Context, usePublished bool) error {
+	changed := c.leaderSwitched()
+	url := c.getLeaderURL()
+	current := func() bool { return c.isCurrentTSOTarget(changed, false) }
+	ready := func() bool { return c.conCtxMgr.Exist(url) || usePublished && c.conCtxMgr.Size() > 0 }
+	var networkErrNum int
+	var err error
+	timer := time.NewTimer(constants.RetryInterval)
+	defer timer.Stop()
+	for range constants.MaxRetryTimes {
+		if !current() {
+			return context.Canceled
+		}
+		if c.conCtxMgr.Exist(url) {
+			c.conCtxMgr.GC(func(other string) bool { return other != url })
+			return nil
+		}
+		timer.Reset(constants.RetryInterval)
+		updated := c.conCtxMgr.Updated()
+		cctx, cancel := context.WithCancel(ctx)
+		stop := c.watchStreamSetup(cctx, cancel, current, ready)
+		cc := c.getTSOLeaderClientConn(cctx, url)
+		var stream *tsoStream
+		if cc != nil && current() && !ready() && cctx.Err() == nil {
+			stream, err = c.tsoStreamBuilderFactory.makeBuilder(cc).build(cctx, cancel, c.option.Timeout)
+		}
+		stop()
+		if ready() {
+			cancel()
+			return nil
+		}
+		if !current() {
+			cancel()
+			c.svcDiscovery.ScheduleCheckMemberChanged()
+			return context.Canceled
+		}
+		failpoint.Inject("unreachableNetwork", func() {
+			stream = nil
+			err = status.Error(codes.Unavailable, "unavailable")
+		})
+		if stream != nil && err == nil && cctx.Err() == nil {
+			failpoint.InjectCall("pauseBeforeBackgroundStoreTSOLeaderStream")
+			stored := c.conCtxMgr.CleanAllAndStore(cctx, cancel, url, stream)
+			failpoint.InjectCall("notifyAfterBackgroundStoreTSOLeaderStream")
+			if !stored {
+				cancel()
+			}
+			return nil
+		}
+		if cc == nil || c.option.EnableForwarding && errs.IsNetworkError(status.Code(err)) {
 			networkErrNum++
 		}
+		cancel()
+		c.svcDiscovery.ScheduleCheckMemberChanged()
 		select {
 		case <-ctx.Done():
 			return err
 		case <-timer.C:
-		case <-leaderSwitched:
-			// Retry with the new leader without waiting for the interval.
+		case <-changed:
+		case <-updated:
+			if ready() {
+				return nil
+			}
 		}
 	}
-
+	// A switch during the last retry wait still owes the batch a new target.
+	if !current() {
+		return context.Canceled
+	}
 	if networkErrNum == constants.MaxRetryTimes {
-		// encounter the network error
-		backupClientConn, backupURL := c.backupClientConn()
-		if backupClientConn != nil {
-			log.Info("[tso] fall back to use follower to forward tso stream", zap.String("follower-url", backupURL))
-			forwardedHost := c.getLeaderURL()
-			if len(forwardedHost) == 0 {
-				return errors.Errorf("cannot find the tso leader")
-			}
+		return c.tryConnectToFollower(ctx, url, changed, ready, err)
+	}
+	return err
+}
 
-			// create the follower stream
+func (c *Cli) tryConnectToFollower(ctx context.Context, leader string, changed <-chan struct{}, ready func() bool, err error) error {
+	until := time.Now().Add(c.option.Timeout)
+	for {
+		urls := c.svcDiscovery.GetBackupURLs()
+		removed := false
+		for range urls {
+			url := urls[rand.IntN(len(urls))]
+			current := func() bool {
+				return c.isCurrentTSOTarget(changed, false) && slices.Contains(c.svcDiscovery.GetBackupURLs(), url)
+			}
 			cctx, cancel := context.WithCancel(ctx)
-			cctx = grpcutil.BuildForwardContext(cctx, forwardedHost)
-			stream, err = c.tsoStreamBuilderFactory.makeBuilder(backupClientConn).build(cctx, cancel, c.option.Timeout)
-			if err == nil {
-				forwardedHostTrim := tlsutil.TrimHTTPPrefix(forwardedHost)
-				addr := tlsutil.TrimHTTPPrefix(backupURL)
-				if !c.conCtxMgr.CleanAllAndStore(cctx, cancel, backupURL, stream) {
+			stop := c.watchStreamSetup(cctx, cancel, current, ready)
+			cc, dialErr := c.svcDiscovery.GetOrCreateGRPCConnWithContext(cctx, url)
+			var stream *tsoStream
+			if dialErr == nil && current() && !ready() && cctx.Err() == nil {
+				healthCtx, healthCancel := context.WithTimeout(cctx, c.option.Timeout)
+				resp, healthErr := healthpb.NewHealthClient(cc).Check(healthCtx, &healthpb.HealthCheckRequest{})
+				healthCancel()
+				if healthErr == nil && resp.GetStatus() == healthpb.HealthCheckResponse_SERVING && current() && !ready() {
+					forwardCtx := grpcutil.BuildForwardContext(cctx, leader)
+					stream, err = c.tsoStreamBuilderFactory.makeBuilder(cc).build(forwardCtx, cancel, c.option.Timeout)
+				}
+			}
+			stop()
+			if ready() {
+				cancel()
+				return nil
+			}
+			if !c.isCurrentTSOTarget(changed, false) {
+				cancel()
+				return context.Canceled
+			}
+			if !current() || cctx.Err() != nil {
+				cancel()
+				removed = true
+				break
+			}
+			if stream != nil && err == nil && cctx.Err() == nil {
+				if !c.conCtxMgr.CleanAllAndStore(cctx, cancel, url, stream) {
 					cancel()
 					return nil
 				}
-				// the goroutine is used to check the network and change back to the original stream
+				from, to := tlsutil.TrimHTTPPrefix(leader), tlsutil.TrimHTTPPrefix(url)
 				c.wg.Add(1)
-				go c.checkLeader(ctx, cancel, forwardedHostTrim, addr, url)
-				metrics.RequestForwarded.WithLabelValues(forwardedHostTrim, addr).Set(1)
+				go c.checkLeader(ctx, cancel, from, to, leader)
+				metrics.RequestForwarded.WithLabelValues(from, to).Set(1)
 				return nil
 			}
 			cancel()
 		}
+		if !removed || ctx.Err() != nil || !time.Now().Before(until) {
+			return err
+		}
 	}
-	return err
 }
 
 func (c *Cli) checkLeader(
@@ -466,7 +565,8 @@ func (c *Cli) checkLeader(
 		forwardCancel()
 		metrics.RequestForwarded.WithLabelValues(forwardedHostTrim, addr).Set(0)
 	}()
-	cc, u := c.getTSOLeaderClientConn()
+	u := c.getLeaderURL()
+	cc := c.getTSOLeaderClientConn(ctx, u)
 	var healthCli healthpb.HealthClient
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -506,22 +606,51 @@ func (c *Cli) checkLeader(
 			return
 		case <-ticker.C:
 			// To ensure we can get the latest tso leader and once it's changed, we can exit this function.
-			cc, u = c.getTSOLeaderClientConn()
+			u = c.getLeaderURL()
+			cc = c.getTSOLeaderClientConn(ctx, u)
 		}
 	}
 }
 
 // tryConnectToTSOWithProxy will create multiple streams to all the service endpoints to work as
 // a TSO proxy to reduce the pressure of the main serving service endpoint.
-func (c *Cli) tryConnectToTSOWithProxy(ctx context.Context) error {
-	tsoStreamBuilders := c.getAllTSOStreamBuilders()
-	leaderAddr := c.svcDiscovery.GetServingURL()
+func (c *Cli) tryConnectToTSOWithProxy(ctx context.Context, usePublished bool) (err error) {
+	changed, members := c.leaderSwitched(), c.memberChanges()
 	forwardedHost := c.getLeaderURL()
 	if len(forwardedHost) == 0 {
 		return errors.Errorf("cannot find the tso leader")
 	}
+	current := func() bool {
+		select {
+		case <-members:
+			return false
+		default:
+			return c.isCurrentTSOTarget(changed, true)
+		}
+	}
+	ready := func() bool { return usePublished && c.conCtxMgr.Size() > 0 }
+	recoveryCtx, recoveryCancel := context.WithCancel(ctx)
+	stop := c.watchStreamSetup(recoveryCtx, recoveryCancel, current, ready)
+	defer recoveryCancel()
+	defer func() {
+		stop()
+		if !current() {
+			err = context.Canceled
+		}
+	}()
+	tsoStreamBuilders := c.getAllTSOStreamBuilders(recoveryCtx)
+	if !current() {
+		return context.Canceled
+	}
+	if recoveryCtx.Err() != nil {
+		return recoveryCtx.Err()
+	}
+	leaderAddr := c.svcDiscovery.GetServingURL()
 	// GC the stale one.
 	c.conCtxMgr.GC(func(addr string) bool {
+		if !current() {
+			return false
+		}
 		_, ok := tsoStreamBuilders[addr]
 		if !ok {
 			log.Info("[tso] remove the stale tso stream",
@@ -543,7 +672,15 @@ func (c *Cli) tryConnectToTSOWithProxy(ctx context.Context) error {
 			cctx = grpcutil.BuildForwardContext(cctx, forwardedHost)
 		}
 		// Create the TSO stream.
+		// A published stream outlives this refresh; cancellation applies only
+		// until the build is complete and its result is checked.
+		stopCancel := context.AfterFunc(recoveryCtx, cancel)
 		stream, err := tsoStreamBuilder.build(cctx, cancel, c.option.Timeout)
+		stopCancel()
+		if !current() || recoveryCtx.Err() != nil {
+			cancel()
+			return context.Canceled
+		}
 		if err == nil {
 			if addr != leaderAddr {
 				forwardedHostTrim := tlsutil.TrimHTTPPrefix(forwardedHost)
@@ -560,12 +697,12 @@ func (c *Cli) tryConnectToTSOWithProxy(ctx context.Context) error {
 			zap.String("addr", addr), errs.ZapError(err))
 		cancel()
 	}
-	return nil
+	return recoveryCtx.Err()
 }
 
 // getAllTSOStreamBuilders returns a TSO stream builder for every service endpoint of TSO leader/followers
 // or of keyspace group primary/secondaries.
-func (c *Cli) getAllTSOStreamBuilders() map[string]tsoStreamBuilder {
+func (c *Cli) getAllTSOStreamBuilders(ctx context.Context) map[string]tsoStreamBuilder {
 	var (
 		addrs          = c.svcDiscovery.GetServiceURLs()
 		streamBuilders = make(map[string]tsoStreamBuilder, len(addrs))
@@ -576,10 +713,13 @@ func (c *Cli) getAllTSOStreamBuilders() map[string]tsoStreamBuilder {
 		if len(addrs) == 0 {
 			continue
 		}
-		if cc, err = c.svcDiscovery.GetOrCreateGRPCConn(addr); err != nil {
+		if ctx.Err() != nil {
+			break
+		}
+		if cc, err = c.svcDiscovery.GetOrCreateGRPCConnWithContext(ctx, addr); err != nil {
 			continue
 		}
-		healthCtx, healthCancel := context.WithTimeout(c.ctx, c.option.Timeout)
+		healthCtx, healthCancel := context.WithTimeout(ctx, c.option.Timeout)
 		resp, err := healthpb.NewHealthClient(cc).Check(healthCtx, &healthpb.HealthCheckRequest{Service: ""})
 		healthCancel()
 		if err == nil && resp.GetStatus() == healthpb.HealthCheckResponse_SERVING {
