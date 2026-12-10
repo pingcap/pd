@@ -1470,11 +1470,13 @@ func (s *evictSlowStoreScheduler) expandLockedDomain(cluster sche.SchedulerClust
 	}
 
 	// Reconcile: add newly-slow same-domain stores that reached the evict threshold.
-	// EvictedAsSlowStore() is the authoritative "already marked" check; it covers
-	// both disk- and network-evicted stores, so no separate set is needed.
+	// Check the disk group's own membership, not EvictedAsSlowStore(): a network-evicted
+	// store must still join so the disk group holds its own mark, otherwise network
+	// recovery would release the only mark of a store that is still disk-slow.
+	evicted := s.conf.evictedStores()
 	var toAdd []*core.StoreInfo
 	for _, store := range slowStores {
-		if store.EvictedAsSlowStore() {
+		if slices.Contains(evicted, store.GetID()) {
 			continue
 		}
 		if sameLocation(lockedRef, store, labels) && store.GetSlowScore() >= slowStoreEvictThreshold {
