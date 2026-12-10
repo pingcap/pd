@@ -24,10 +24,8 @@ const (
 	// TODO: remove old label in 8.x
 	resourceGroupNameLabel    = "name"
 	newResourceGroupNameLabel = "resource_group"
-	requestSourceLabel        = "request_source"
-	directionLabel            = "direction"
 
-	typeLabel = "type"
+	errType = "type"
 )
 
 var (
@@ -51,8 +49,6 @@ var (
 	LowTokenRequestNotifyCounter *prometheus.CounterVec
 	// TokenConsumedHistogram comments placeholder
 	TokenConsumedHistogram *prometheus.HistogramVec
-	// RequestSourceRUCounter comments placeholder
-	RequestSourceRUCounter *prometheus.CounterVec
 	// FailedTokenRequestDuration comments placeholder, WithLabelValues is a heavy operation, define variable to avoid call it every time.
 	FailedTokenRequestDuration prometheus.Observer
 	// SuccessfulTokenRequestDuration comments placeholder, WithLabelValues is a heavy operation, define variable to avoid call it every time.
@@ -116,7 +112,7 @@ func initMetrics(constLabels prometheus.Labels) {
 			Name:        "fail",
 			Help:        "Counter of failed request.",
 			ConstLabels: constLabels,
-		}, []string{resourceGroupNameLabel, newResourceGroupNameLabel, typeLabel})
+		}, []string{resourceGroupNameLabel, newResourceGroupNameLabel, errType})
 
 	GroupRunningKVRequestCounter = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
@@ -172,15 +168,6 @@ func initMetrics(constLabels prometheus.Labels) {
 			Help:        "Bucketed histogram of token consume.",
 			ConstLabels: constLabels,
 		}, []string{newResourceGroupNameLabel})
-
-	RequestSourceRUCounter = prometheus.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace:   namespace,
-			Subsystem:   requestSubsystem,
-			Name:        "ru_total",
-			Help:        "Counter of request RU accounting deltas grouped by resource group and request source. Refund deltas are stored as positive values under direction=refund.",
-			ConstLabels: constLabels,
-		}, []string{newResourceGroupNameLabel, requestSourceLabel, typeLabel, directionLabel})
 
 	// WithLabelValues is a heavy operation, define variable to avoid call it every time.
 	FailedTokenRequestDuration = TokenRequestDuration.WithLabelValues("fail")
@@ -250,7 +237,6 @@ func InitAndRegisterMetrics(constLabels prometheus.Labels) {
 	prometheus.MustRegister(ResourceGroupTokenRequestCounter)
 	prometheus.MustRegister(LowTokenRequestNotifyCounter)
 	prometheus.MustRegister(TokenConsumedHistogram)
-	prometheus.MustRegister(RequestSourceRUCounter)
 	prometheus.MustRegister(CopReadPrechargeCounter)
 	prometheus.MustRegister(CopReadNoPrechargeCounter)
 	prometheus.MustRegister(PagingPrechargeBytesCounter)
