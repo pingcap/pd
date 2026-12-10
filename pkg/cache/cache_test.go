@@ -401,3 +401,52 @@ func TestPriorityQueue(t *testing.T) {
 	re.Nil(pq.peek())
 	re.Nil(pq.tail())
 }
+
+func TestPriorityQueueSamePriority(t *testing.T) {
+	re := require.New(t)
+	elemIDs := func(pq *PriorityQueue) []uint64 {
+		ids := make([]uint64, 0, pq.Len())
+		for _, e := range pq.Elems() {
+			ids = append(ids, e.Value.ID())
+		}
+		return ids
+	}
+
+	pq := NewPriorityQueue(5)
+	for _, id := range []uint64{3, 1, 4, 2} {
+		re.True(pq.Put(-1, PriorityQueueItemTest(id)))
+	}
+	re.True(pq.Put(-2, PriorityQueueItemTest(5)))
+	re.Equal(5, pq.Len())
+	re.Len(pq.items, 5)
+	// Entries are ordered by priority, and entries with the same priority by ID.
+	re.Equal([]uint64{5, 1, 2, 3, 4}, elemIDs(pq))
+	re.Equal(uint64(5), pq.peek().Value.ID())
+	re.Equal(uint64(4), pq.tail().Value.ID())
+
+	// Putting an existing entry with the same priority keeps one entry.
+	re.True(pq.Put(-1, PriorityQueueItemTest(2)))
+	re.Equal(5, pq.Len())
+
+	// The queue is full, so an entry whose priority is not higher than the
+	// lowest one is rejected.
+	for id := uint64(6); id < 100; id++ {
+		re.False(pq.Put(-1, PriorityQueueItemTest(id)))
+	}
+	re.Equal(5, pq.Len())
+	re.Len(pq.items, 5)
+
+	// An entry with a higher priority evicts only the tail entry.
+	re.True(pq.Put(-2, PriorityQueueItemTest(6)))
+	re.Nil(pq.Get(4))
+	re.Equal([]uint64{5, 6, 1, 2, 3}, elemIDs(pq))
+	re.Len(pq.items, 5)
+
+	// Removing an entry does not remove other entries with the same priority.
+	pq.Remove(1)
+	re.Equal([]uint64{5, 6, 2, 3}, elemIDs(pq))
+	re.Len(pq.items, 4)
+	pq.Remove(5)
+	re.Equal([]uint64{6, 2, 3}, elemIDs(pq))
+	re.Len(pq.items, 3)
+}

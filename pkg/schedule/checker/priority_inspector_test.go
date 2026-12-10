@@ -46,6 +46,35 @@ func TestCheckPriorityRegions(t *testing.T) {
 	})
 }
 
+func TestCheckPriorityRegionsWithSamePriority(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		opt := mockconfig.NewTestOptions()
+		tc := mockcluster.NewCluster(t.Context(), opt)
+		tc.AddRegionStore(1, 0)
+		tc.AddRegionStore(2, 0)
+		tc.AddRegionStore(3, 0)
+		// Each region lacks one replica, so all of them have the same priority.
+		tc.AddLeaderRegion(1, 1, 2)
+		tc.AddLeaderRegion(2, 2, 3)
+		tc.AddLeaderRegion(3, 1, 3)
+
+		pc := NewPriorityInspector(tc, tc.GetCheckerConfig())
+		for _, id := range []uint64{3, 1, 2} {
+			pc.Inspect(tc.GetRegion(id))
+		}
+		re.Equal(3, pc.getQueueLen())
+		// The retry condition is strictly after the deadline.
+		synctest.Sleep(opt.GetPatrolRegionInterval()*10 + time.Nanosecond)
+		re.Equal([]uint64{1, 2, 3}, pc.GetPriorityRegions())
+
+		// Removing one region keeps the others.
+		pc.RemovePriorityRegion(1)
+		re.Equal(2, pc.getQueueLen())
+		re.Equal([]uint64{2, 3}, pc.GetPriorityRegions())
+	})
+}
+
 func checkPriorityRegionTest(re *require.Assertions, pc *PriorityInspector, tc *mockcluster.Cluster) {
 	// case1: inspect region 1, it doesn't lack replica
 	region := tc.GetRegion(1)

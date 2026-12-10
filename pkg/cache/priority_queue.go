@@ -51,7 +51,7 @@ func (pq *PriorityQueue) Put(priority int, value PriorityQueueItem) bool {
 		if pq.Len() >= pq.capacity {
 			min, found := pq.btree.Min()
 			// avoid to capacity equal 0
-			if !found || !min.Less(entry) {
+			if !found || min.Priority <= entry.Priority {
 				return false
 			}
 			pq.Remove(min.Value.ID())
@@ -121,8 +121,11 @@ type Entry struct {
 }
 
 // Less returns true if the entry has smaller priority.
+// Entries with the same priority are ordered by ID, so that the btree does
+// not treat entries of different items as equal.
 func (r *Entry) Less(other *Entry) bool {
-	left := r.Priority
-	right := other.Priority
-	return left > right
+	if r.Priority != other.Priority {
+		return r.Priority > other.Priority
+	}
+	return r.Value.ID() > other.Value.ID()
 }
