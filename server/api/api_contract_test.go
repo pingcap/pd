@@ -237,7 +237,10 @@ func apiIdent(expr ast.Expr, name string) bool {
 
 func apiStringLiteral(expr ast.Expr) string {
 	if lit, ok := ast.Unparen(expr).(*ast.BasicLit); ok && lit.Kind == token.STRING {
-		value, _ := strconv.Unquote(lit.Value)
+		value, err := strconv.Unquote(lit.Value)
+		if err != nil {
+			return ""
+		}
 		return value
 	}
 	return ""
