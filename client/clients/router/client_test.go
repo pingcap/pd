@@ -900,13 +900,17 @@ func TestRouterRequestLifecycleAndBackoff(t *testing.T) {
 		// Fill the queue so subsequent enqueues would block without select.
 		cli.requestCh <- newTestRequest(context.Background())
 
-		timeoutCtx, timeoutCancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
-		defer timeoutCancel()
-		_, err := cli.GetRegion(timeoutCtx, []byte("k1"))
+		timeoutCtx1, timeoutCancel1 := context.WithTimeout(t.Context(), 30*time.Millisecond)
+		defer timeoutCancel1()
+		_, err := cli.GetRegion(timeoutCtx1, []byte("k1"))
 		re.ErrorIs(err, context.DeadlineExceeded)
-		_, err = cli.GetPrevRegion(timeoutCtx, []byte("k1"))
+		timeoutCtx2, timeoutCancel2 := context.WithTimeout(t.Context(), 30*time.Millisecond)
+		defer timeoutCancel2()
+		_, err = cli.GetPrevRegion(timeoutCtx2, []byte("k1"))
 		re.ErrorIs(err, context.DeadlineExceeded)
-		_, err = cli.GetRegionByID(timeoutCtx, 1)
+		timeoutCtx3, timeoutCancel3 := context.WithTimeout(t.Context(), 30*time.Millisecond)
+		defer timeoutCancel3()
+		_, err = cli.GetRegionByID(timeoutCtx3, 1)
 		re.ErrorIs(err, context.DeadlineExceeded)
 
 		// Closing the router client unblocks a caller waiting to enqueue with ErrClientClosed.

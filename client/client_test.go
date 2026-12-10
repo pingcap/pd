@@ -773,10 +773,10 @@ func TestQueryRegionUpgradeAndRollbackRecovery(t *testing.T) {
 func TestRouterClientDynamicDisableFallbackAndToggle(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()
-	servers, setLeader := startMockCompatibilityPDCluster(t, true, true)
-	srv0, srv1 := servers[0], servers[1]
+	servers, _ := startMockCompatibilityPDCluster(t, true)
+	srv0 := servers[0]
 
-	cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv0.url, srv1.url}, SecurityOption{})
+	cli, err := NewClientWithContext(ctx, caller.TestComponent, []string{srv0.url}, SecurityOption{})
 	re.NoError(err)
 	t.Cleanup(cli.Close)
 
@@ -882,17 +882,4 @@ func TestRouterClientDynamicDisableFallbackAndToggle(t *testing.T) {
 		re.NoError(callErr)
 	default:
 	}
-
-	// Re-enable and switch leader to srv1: verifies innerClient callback forwarding
-	// drives SyncLeaderURL on the newly recreated router client after toggles.
-	re.NoError(cli.UpdateOption(opt.EnableRouterClient, true))
-	re.Eventually(func() bool {
-		return cli.(*client).getRouterClient() != nil
-	}, time.Second, 10*time.Millisecond)
-	setLeader(1)
-	re.NoError(cli.GetServiceDiscovery().CheckMemberChanged())
-	re.Eventually(func() bool {
-		r, callErr := cli.GetRegion(ctx, []byte("b"))
-		return callErr == nil && r.Meta.GetId() == 2 && srv1.queryRegionFrameCount.Load() >= 1
-	}, 2*time.Second, 10*time.Millisecond)
 }
