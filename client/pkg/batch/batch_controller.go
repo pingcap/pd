@@ -35,6 +35,7 @@ type Controller[T any] struct {
 
 	collectedRequests     []T
 	collectedRequestCount int
+	requestFilter         func(T) bool
 
 	// The finisher function to cancel collected requests when an internal error occurs.
 	finisher FinisherFunc[T]
@@ -42,6 +43,25 @@ type Controller[T any] struct {
 	bestBatchObserver prometheus.Histogram
 	// The time after getting the first request and the token, and before performing extra batching.
 	extraBatchingStartTime time.Time
+}
+
+// SetRequestFilter sets a filter applied when collecting requests and by FilterCollectedRequests.
+// The filter must finish any request it rejects.
+func (bc *Controller[T]) SetRequestFilter(filter func(T) bool) {
+	bc.requestFilter = filter
+}
+
+// FilterCollectedRequests removes requests rejected by the filter while preserving their order.
+func (bc *Controller[T]) FilterCollectedRequests() {
+	if bc.requestFilter == nil {
+		return
+	}
+	count := bc.collectedRequestCount
+	bc.collectedRequestCount = 0
+	for _, req := range bc.collectedRequests[:count] {
+		bc.pushRequest(req)
+	}
+	clear(bc.collectedRequests[bc.collectedRequestCount:count])
 }
 
 // NewController creates a new batch controller.
@@ -96,7 +116,7 @@ func (bc *Controller[T]) FetchPendingRequests(ctx context.Context, requestCh <-c
 			}
 		}
 
-		if tokenCh != nil {
+		if tokenCh != nil && !tokenAcquired {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -120,6 +140,9 @@ func (bc *Controller[T]) FetchPendingRequests(ctx context.Context, requestCh <-c
 			case firstRequest := <-requestCh:
 				bc.pushRequest(firstRequest)
 			}
+			if bc.collectedRequestCount == 0 {
+				continue
+			}
 		}
 
 		// Both token and the first request have arrived.
@@ -129,8 +152,9 @@ func (bc *Controller[T]) FetchPendingRequests(ctx context.Context, requestCh <-c
 	bc.extraBatchingStartTime = time.Now()
 
 	// This loop is for trying best to collect more requests, so we use `bc.maxBatchSize` here.
+	// Bound dequeues as well so rejected requests cannot delay an already collected request indefinitely.
 fetchPendingRequestsLoop:
-	for bc.collectedRequestCount < bc.maxBatchSize {
+	for drained := 0; bc.collectedRequestCount < bc.maxBatchSize && drained < bc.maxBatchSize; drained++ {
 		select {
 		case req := <-requestCh:
 			bc.pushRequest(req)
@@ -167,7 +191,7 @@ fetchPendingRequestsLoop:
 	// Do an additional non-block try. Here we test the length with `bc.maxBatchSize` instead
 	// of `bc.bestBatchSize` because trying best to fetch more requests is necessary so that
 	// we can adjust the `bc.bestBatchSize` dynamically later.
-	for bc.collectedRequestCount < bc.maxBatchSize {
+	for drained := 0; bc.collectedRequestCount < bc.maxBatchSize && drained < bc.maxBatchSize; drained++ {
 		select {
 		case req := <-requestCh:
 			bc.pushRequest(req)
@@ -197,7 +221,7 @@ batchingLoop:
 
 	// Try to collect more requests in non-blocking way.
 nonWaitingBatchLoop:
-	for bc.collectedRequestCount < bc.maxBatchSize {
+	for drained := 0; bc.collectedRequestCount < bc.maxBatchSize && drained < bc.maxBatchSize; drained++ {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -212,6 +236,9 @@ nonWaitingBatchLoop:
 }
 
 func (bc *Controller[T]) pushRequest(req T) {
+	if bc.requestFilter != nil && !bc.requestFilter(req) {
+		return
+	}
 	bc.collectedRequests[bc.collectedRequestCount] = req
 	bc.collectedRequestCount++
 }
