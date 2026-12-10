@@ -16,6 +16,7 @@ package pd
 
 import (
 	"context"
+	goerrors "errors"
 	"time"
 
 	"go.uber.org/zap"
@@ -31,6 +32,8 @@ import (
 
 const maxAsyncTSORetries = 15
 
+var errTSOClientModeMismatch = goerrors.New("tso client does not match the service mode")
+
 // tsoRetryFuture keeps the first dispatch eager and reissues failed requests only in Wait.
 type tsoRetryFuture struct {
 	first  tso.TSFuture
@@ -41,14 +44,14 @@ type tsoRetryFuture struct {
 // Wait returns a timestamp, reissuing the request after a retryable failure.
 func (f *tsoRetryFuture) Wait() (physical, logical int64, err error) {
 	physical, logical, err = f.first.Wait()
-	if err == nil || !isTSOLeaderOrStreamError(err) {
+	if err == nil || !isRetryableAsyncTSOError(err) {
 		return physical, logical, err
 	}
 	return retryAsyncTSO(f.ctx, err, f.client.redispatchTSORequest)
 }
 
-func isTSOLeaderOrStreamError(err error) bool {
-	return errs.IsLeaderChange(err) || errs.ErrClientTSOStreamClosed.Equal(err)
+func isRetryableAsyncTSOError(err error) bool {
+	return errs.IsLeaderChange(err) || errs.ErrClientTSOStreamClosed.Equal(err) || goerrors.Is(err, errTSOClientModeMismatch)
 }
 
 // retryTSO continues after the first failure. nextDelay can stop the loop before
@@ -103,7 +106,7 @@ func retryAsyncTSO(
 	}
 	delay := sd.UpdateMemberBackOffBaseTime
 	nextDelay := func(round int, err error) (time.Duration, bool) {
-		if round == maxAsyncTSORetries || !isTSOLeaderOrStreamError(err) {
+		if round == maxAsyncTSORetries || !isRetryableAsyncTSOError(err) {
 			return 0, false
 		}
 		interval := delay
