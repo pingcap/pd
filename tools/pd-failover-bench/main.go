@@ -98,10 +98,15 @@ func (c config) validate() error {
 		c.RequestTimeout <= 0 || c.Timeout <= c.RequestTimeout || c.Timeout <= c.Warmup || c.Timeout <= c.Stable {
 		return errors.New("rounds and durations must be positive; windows must cover at least one interval; timeout must exceed request timeout and observation windows")
 	}
-	for _, scenario := range strings.Split(c.Scenarios, ",") {
+	seen := make(map[string]struct{}, 2)
+	for scenario := range strings.SplitSeq(c.Scenarios, ",") {
 		if scenario != "transfer" && scenario != "kill" {
 			return fmt.Errorf("unknown scenario %q (expected transfer or kill)", scenario)
 		}
+		if _, exists := seen[scenario]; exists {
+			return fmt.Errorf("duplicate scenario %q; use --rounds to repeat a scenario", scenario)
+		}
+		seen[scenario] = struct{}{}
 	}
 	return nil
 }
@@ -150,12 +155,22 @@ func run(ctx context.Context, cfg config) (retErr error) {
 	if err = c.waitHealthy(ctx, cfg.Timeout); err != nil {
 		return err
 	}
-	client, err := pd.NewClientWithContext(ctx, caller.TestComponent, c.urls(), pd.SecurityOption{}, opt.WithCustomTimeoutOption(cfg.RequestTimeout))
+	clientCtx, cancelClient := context.WithCancelCause(ctx)
+	defer cancelClient(nil)
+	startupTimer := time.AfterFunc(cfg.Timeout, func() { cancelClient(context.DeadlineExceeded) })
+	client, err := pd.NewClientWithContext(clientCtx, caller.TestComponent, c.urls(), pd.SecurityOption{}, opt.WithCustomTimeoutOption(cfg.RequestTimeout))
+	if !startupTimer.Stop() {
+		// Stop does not wait for an expired timer's callback to finish.
+		cancelClient(context.DeadlineExceeded)
+	}
 	if err != nil {
-		return err
+		return fmt.Errorf("initialize PD client: %w", errors.Join(err, context.Cause(clientCtx)))
 	}
 	defer client.Close()
-	for _, scenario := range strings.Split(cfg.Scenarios, ",") {
+	if err = context.Cause(clientCtx); err != nil {
+		return fmt.Errorf("initialize PD client: %w", err)
+	}
+	for scenario := range strings.SplitSeq(cfg.Scenarios, ",") {
 		for round := 1; round <= cfg.Rounds; round++ {
 			result, roundErr := runRound(ctx, cfg, c, client, scenario, round, dir)
 			rep.Results = append(rep.Results, result)

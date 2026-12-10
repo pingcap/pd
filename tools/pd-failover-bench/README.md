@@ -36,7 +36,7 @@ Flags:
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--pd-server` | `./bin/pd-server` | Server executable |
-| `--scenarios` | `transfer,kill` | Scenarios to run |
+| `--scenarios` | `transfer,kill` | Distinct scenarios to run; use `--rounds` for repetition |
 | `--rounds` | `3` | Switches per scenario |
 | `--warmup` | `2s` | Successful probe window before injection |
 | `--stable` | `1s` | Successful probe window after observing the new leader |
