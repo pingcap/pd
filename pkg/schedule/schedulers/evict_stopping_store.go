@@ -38,6 +38,7 @@ type evictStoppingStoreSchedulerConfig struct {
 	baseDefaultSchedulerConfig
 
 	cluster *core.BasicCluster
+	cleaned bool
 	// EvictedStores stores the stopping stores that are being evicted
 	EvictedStores []uint64 `json:"evicted-stores"`
 	// Batch is used to generate multiple operators by one scheduling
@@ -147,6 +148,10 @@ func (handler *evictStoppingStoreHandler) updateConfig(w http.ResponseWriter, r 
 
 	handler.config.Lock()
 	defer handler.config.Unlock()
+	if handler.config.cleaned {
+		handler.rd.JSON(w, http.StatusServiceUnavailable, "scheduler is shutting down")
+		return
+	}
 
 	if err := handler.config.persistLocked(func() {
 		if inputBatch {
@@ -220,7 +225,13 @@ func (s *evictStoppingStoreScheduler) PrepareConfig(cluster sche.SchedulerCluste
 
 // CleanConfig implements the Scheduler interface.
 func (s *evictStoppingStoreScheduler) CleanConfig(cluster sche.SchedulerCluster) {
-	s.cleanupEvictLeader(cluster)
+	s.conf.Lock()
+	defer s.conf.Unlock()
+	s.conf.cleaned = true
+	if len(s.conf.EvictedStores) > 0 {
+		releaseStoppingStore(cluster, s.conf.EvictedStores[0])
+		s.conf.EvictedStores = nil
+	}
 }
 
 func (s *evictStoppingStoreScheduler) prepareEvictLeader(cluster sche.SchedulerCluster, storeID uint64) error {
@@ -243,18 +254,21 @@ func (s *evictStoppingStoreScheduler) cleanupEvictLeader(cluster sche.SchedulerC
 	if err != nil {
 		log.Warn("evict-stopping-store-scheduler persist config failed", zap.Uint64("store-id", evictStoppingStore))
 	}
-	if evictStoppingStore == 0 {
-		return
+	if evictStoppingStore != 0 {
+		releaseStoppingStore(cluster, evictStoppingStore)
 	}
-	cluster.StoppingStoreRecovered(evictStoppingStore)
-	storeIDStr := strconv.FormatUint(evictStoppingStore, 10)
-	if store := cluster.GetStore(evictStoppingStore); store == nil || store.IsRemoved() {
+}
+
+func releaseStoppingStore(cluster sche.SchedulerCluster, storeID uint64) {
+	cluster.StoppingStoreRecovered(storeID)
+	storeIDStr := strconv.FormatUint(storeID, 10)
+	if store := cluster.GetStore(storeID); store == nil || store.IsRemoved() {
 		evictedStoppingStoreStatusGauge.DeleteLabelValues(storeIDStr)
 		return
 	}
 	evictedStoppingStoreStatusGauge.WithLabelValues(storeIDStr).Set(0)
 	// Burial may have cleared the metrics after we read the live snapshot.
-	if store := cluster.GetStore(evictStoppingStore); store == nil || store.IsRemoved() {
+	if store := cluster.GetStore(storeID); store == nil || store.IsRemoved() {
 		evictedStoppingStoreStatusGauge.DeleteLabelValues(storeIDStr)
 	}
 }

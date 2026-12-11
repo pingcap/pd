@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -848,6 +849,26 @@ func (suite *evictSlowStoreTestSuite) TestEvictSlowStorePrepare() {
 	re.NoError(err)
 }
 
+func (suite *evictSlowStoreTestSuite) TestConfigUpdateAfterCleanConfig() {
+	re := suite.Require()
+	es := suite.es.(*evictSlowStoreScheduler)
+	re.NoError(es.prepareEvictLeader(suite.tc, []uint64{1}))
+	batch := es.conf.getBatch()
+	handler := es.handler
+
+	es.CleanConfig(suite.tc)
+	re.Empty(es.conf.evictedStores())
+
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/config", strings.NewReader(`{"batch": 5}`)))
+	var persisted evictSlowStoreSchedulerConfig
+	re.NoError(es.conf.load(&persisted))
+	re.Equal([]uint64{1}, persisted.EvictedStores)
+	re.Equal(http.StatusServiceUnavailable, resp.Code)
+	re.Equal(batch, es.conf.getBatch())
+	re.Equal(batch, persisted.Batch)
+}
+
 // TestEvictSlowStorePrepareFailureUndoneByCleanConfig: PrepareConfig applies every mark it
 // can and reports the failures; the CleanConfig that Controller.AddScheduler and
 // AddSchedulerHandler run on that failure then undoes each mark exactly once.
@@ -874,11 +895,7 @@ func (suite *evictSlowStoreTestSuite) TestEvictSlowStorePrepareFailureUndoneByCl
 	suite.tc.ResumeLeaderTransfer(3, constant.In)
 }
 
-// TestEvictSlowStoreCleanConfigReleasesMarksOnPersistFailure: the final cleanup releases
-// every disk-evicted mark even if the empty set cannot be persisted, because nothing runs
-// afterwards to retry. A cleanup during scheduling keeps the set and the marks instead, and
-// the next cycle retries.
-func (suite *evictSlowStoreTestSuite) TestEvictSlowStoreCleanConfigReleasesMarksOnPersistFailure() {
+func (suite *evictSlowStoreTestSuite) TestEvictSlowStoreCleanupAfterPersistFailure() {
 	re := suite.Require()
 	es2, ok := suite.es.(*evictSlowStoreScheduler)
 	re.True(ok)
@@ -902,13 +919,16 @@ func (suite *evictSlowStoreTestSuite) TestEvictSlowStoreCleanConfigReleasesMarks
 	re.NoError(es2.conf.setEvictedStoresAndPersist([]uint64{1}))
 	re.NoError(suite.es.PrepareConfig(suite.tc))
 	re.NoError(failpoint.Enable(persistFail, "return(true)"))
-	es2.cleanupEvictLeader(suite.tc, false)
+	es2.cleanupEvictLeader(suite.tc)
 	re.Equal([]uint64{1}, es2.conf.evictedStores())
 	re.True(suite.tc.GetStore(1).EvictedAsSlowStore())
 	re.NoError(failpoint.Disable(persistFail))
-	es2.cleanupEvictLeader(suite.tc, false)
+	es2.cleanupEvictLeader(suite.tc)
 	re.Empty(es2.conf.evictedStores())
 	requireSlowMarkCleared(re, suite.tc, 1)
+	var persisted evictSlowStoreSchedulerConfig
+	re.NoError(es2.conf.load(&persisted))
+	re.Empty(persisted.evictedStores())
 }
 
 func (suite *evictSlowStoreTestSuite) TestEvictSlowStorePersistFail() {
@@ -2022,7 +2042,7 @@ func TestEvictSlowStorePrepareDoesNotOverwriteConcurrentReload(t *testing.T) {
 	re.NoError(conf.load(&persisted))
 	re.Equal([]uint64{1, 3, 2}, persisted.evictedStoresLocked())
 
-	es.(*evictSlowStoreScheduler).cleanupEvictLeader(tc, true)
+	es.CleanConfig(tc)
 	requireSlowMarkCleared(re, tc, 1, 2, 3)
 }
 
@@ -2065,7 +2085,7 @@ func TestEvictSlowStoreReloadReconcilesSlowMarks(t *testing.T) {
 
 	// Reloading the same value changes nothing.
 	re.NoError(es.ReloadConfig())
-	es.(*evictSlowStoreScheduler).cleanupEvictLeader(tc, true)
+	es.CleanConfig(tc)
 	requireSlowMarkCleared(re, tc, 1, 2, 3)
 }
 
@@ -2341,6 +2361,7 @@ func TestEvictSlowStoreConfigUpdateKeepsPersistedEvictions(t *testing.T) {
 	resp := httptest.NewRecorder()
 	handlerOnly.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/config", bytes.NewReader(body)))
 	re.Equal(http.StatusOK, resp.Code)
+	re.Empty(handlerOnly.(*evictSlowStoreScheduler).conf.evictedStores())
 
 	// The service's config watcher reloads the saved config.
 	re.NoError(service.ReloadConfig())

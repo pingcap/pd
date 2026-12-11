@@ -47,6 +47,7 @@ type Scheduler interface {
 	GetMinInterval() time.Duration
 	GetNextInterval(interval time.Duration) time.Duration
 	PrepareConfig(cluster sche.SchedulerCluster) error
+	// CleanConfig releases local state without writing scheduler config to storage.
 	CleanConfig(cluster sche.SchedulerCluster)
 	Schedule(cluster sche.SchedulerCluster, dryRun bool) ([]*operator.Operator, []plan.Plan)
 	IsScheduleAllowed(cluster sche.SchedulerCluster) bool

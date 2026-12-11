@@ -84,23 +84,28 @@ func newSchedulingController(parentCtx context.Context, basicCluster *core.Basic
 	}
 }
 
-func (c *RaftCluster) stopSchedulingJobs() bool {
+func (c *RaftCluster) stopSchedulingJobs() {
 	sc := c.schedulingController
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	if !sc.running {
-		return false
-	}
+	c.stopSchedulingJobsLocked()
+}
+
+func (c *RaftCluster) stopSchedulingJobsLocked() {
+	sc := c.schedulingController
 	watch := c.boundaryWatcher.Swap(nil)
-	sc.coordinator.Stop()
+	if sc.coordinator != nil {
+		sc.coordinator.Stop()
+	}
 	sc.cancel()
 	sc.wg.Wait()
 	if watch != nil {
 		watch.watcher.Close()
 	}
-	sc.running = false
-	log.Info("scheduling service is stopped")
-	return true
+	if sc.running {
+		sc.running = false
+		log.Info("scheduling service is stopped")
+	}
 }
 
 func (c *RaftCluster) startSchedulingJobs(cluster sche.ClusterInformer, hbstreams *hbstream.HeartbeatStreams) {
@@ -110,7 +115,7 @@ func (c *RaftCluster) startSchedulingJobs(cluster sche.ClusterInformer, hbstream
 	if sc.running {
 		return
 	}
-	sc.initCoordinatorLocked(sc.parentCtx, cluster, hbstreams)
+	c.initCoordinatorLocked(sc.parentCtx, cluster, hbstreams)
 	if c.etcdClient != nil {
 		watcher := keyspace.StartBoundaryWatcher(sc.ctx, c.etcdClient, "pd-keyspace-meta-watcher",
 			&keyspace.BoundaryCache{}, sc.coordinator.GetCheckerController().AddSuspectKeyRange, true /* retryInitialLoad */)
@@ -124,17 +129,20 @@ func (c *RaftCluster) startSchedulingJobs(cluster sche.ClusterInformer, hbstream
 	log.Info("scheduling service is started")
 }
 
-func (sc *schedulingController) initCoordinator(ctx context.Context, cluster sche.ClusterInformer, hbstreams *hbstream.HeartbeatStreams) {
+func (c *RaftCluster) initCoordinator(ctx context.Context, cluster sche.ClusterInformer, hbstreams *hbstream.HeartbeatStreams) {
+	sc := c.schedulingController
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	sc.initCoordinatorLocked(ctx, cluster, hbstreams)
+	if !sc.running && sc.coordinator != nil {
+		return
+	}
+	c.initCoordinatorLocked(ctx, cluster, hbstreams)
 	sc.coordinator.InitSchedulers(false)
 }
 
-func (sc *schedulingController) initCoordinatorLocked(ctx context.Context, cluster sche.ClusterInformer, hbstreams *hbstream.HeartbeatStreams) {
-	// Stop the coordinator that is replaced. It is not running: it was stopped,
-	// or kept for the APIs while the scheduling service was independent.
-	sc.cancel()
+func (c *RaftCluster) initCoordinatorLocked(ctx context.Context, cluster sche.ClusterInformer, hbstreams *hbstream.HeartbeatStreams) {
+	sc := c.schedulingController
+	c.stopSchedulingJobsLocked()
 	sc.ctx, sc.cancel = context.WithCancel(ctx)
 	sc.coordinator = schedule.NewCoordinator(sc.ctx, cluster, hbstreams)
 }

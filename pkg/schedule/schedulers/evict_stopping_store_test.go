@@ -16,6 +16,9 @@ package schedulers
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
@@ -70,6 +73,26 @@ func (suite *evictStoppingStoreTestSuite) TearDownTest() {
 	suite.cancel()
 }
 
+func (suite *evictStoppingStoreTestSuite) TestConfigUpdateAfterCleanConfig() {
+	re := suite.Require()
+	es := suite.es.(*evictStoppingStoreScheduler)
+	re.NoError(es.prepareEvictLeader(suite.tc, 1))
+	batch := es.conf.getBatch()
+	handler := es.handler
+
+	es.CleanConfig(suite.tc)
+	re.Zero(es.conf.evictStore())
+
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/config", strings.NewReader(`{"batch": 5}`)))
+	var persisted evictStoppingStoreSchedulerConfig
+	re.NoError(es.conf.load(&persisted))
+	re.Equal([]uint64{1}, persisted.EvictedStores)
+	re.Equal(http.StatusServiceUnavailable, resp.Code)
+	re.Equal(batch, es.conf.getBatch())
+	re.Equal(batch, persisted.Batch)
+}
+
 func (suite *evictStoppingStoreTestSuite) TestEvictStoppingStore() {
 	re := suite.Require()
 
@@ -120,6 +143,9 @@ func (suite *evictStoppingStoreTestSuite) TestEvictStoppingStoreRecovery() {
 	// Balance leader scheduler should work normally
 	ops, _ = suite.bs.Schedule(suite.tc, false)
 	re.NotEmpty(ops)
+	var persisted evictStoppingStoreSchedulerConfig
+	re.NoError(suite.es.(*evictStoppingStoreScheduler).conf.load(&persisted))
+	re.Empty(persisted.EvictedStores)
 }
 
 func (suite *evictStoppingStoreTestSuite) TestRemovedStoppingStore() {

@@ -16,7 +16,6 @@ package schedulers
 
 import (
 	"context"
-	"maps"
 	"net/http"
 	"slices"
 	"sync"
@@ -58,7 +57,7 @@ type Controller struct {
 	schedulers map[string]*ScheduleController
 	// schedulerHandlers is used to manage the HTTP handlers of schedulers,
 	// which will only be initialized and used in the microservice env now.
-	schedulerHandlers map[string]http.Handler
+	schedulerHandlers map[string]Scheduler
 	opController      *operator.Controller
 }
 
@@ -69,7 +68,7 @@ func NewController(ctx context.Context, cluster sche.SchedulerCluster, storage e
 		cluster:           cluster,
 		storage:           storage,
 		schedulers:        make(map[string]*ScheduleController),
-		schedulerHandlers: make(map[string]http.Handler),
+		schedulerHandlers: make(map[string]Scheduler),
 		opController:      opController,
 	}
 }
@@ -79,6 +78,17 @@ func (c *Controller) Wait() {
 	c.Lock()
 	defer c.Unlock()
 	c.wg.Wait()
+}
+
+// CleanSchedulerHandlers releases the local state of handler-only schedulers
+// after cancellation. Running schedulers release their state on exit.
+func (c *Controller) CleanSchedulerHandlers() {
+	c.Lock()
+	defer c.Unlock()
+	for name, scheduler := range c.schedulerHandlers {
+		scheduler.CleanConfig(c.cluster)
+		delete(c.schedulerHandlers, name)
+	}
 }
 
 // WaitForRemovals waits for pending scheduler removals to finish. Call it
@@ -145,7 +155,9 @@ func (c *Controller) GetSchedulerHandlers() map[string]http.Handler {
 		}
 		handlers[name] = scheduler.Scheduler
 	}
-	maps.Copy(handlers, c.schedulerHandlers)
+	for name, scheduler := range c.schedulerHandlers {
+		handlers[name] = scheduler
+	}
 	return handlers
 }
 
@@ -200,6 +212,9 @@ func ResetSchedulerMetrics() {
 func (c *Controller) AddSchedulerHandler(scheduler Scheduler, args ...string) error {
 	c.Lock()
 	defer c.Unlock()
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
 
 	name := scheduler.GetName()
 	if _, ok := c.schedulerHandlers[name]; ok {
@@ -265,7 +280,7 @@ func (c *Controller) RemoveSchedulerHandler(name string) error {
 	}
 
 	conf := c.cluster.GetSchedulerConfig()
-	conf.RemoveSchedulerCfg(s.(Scheduler).GetType())
+	conf.RemoveSchedulerCfg(s.GetType())
 	if err := conf.Persist(c.storage); err != nil {
 		log.Error("the option can not persist scheduler config", errs.ZapError(err))
 		return err
@@ -275,13 +290,13 @@ func (c *Controller) RemoveSchedulerHandler(name string) error {
 	// SetDisable will not work now, because the config is removed. We can't
 	// remove the config in the future, if we want to use `Disable` of independent
 	// config.
-	_ = s.(Scheduler).SetDisable(true)
+	_ = s.SetDisable(true)
 	if err := c.storage.RemoveSchedulerConfig(name); err != nil {
 		log.Error("can not remove the scheduler config", errs.ZapError(err))
 		return err
 	}
 
-	s.(Scheduler).CleanConfig(c.cluster)
+	s.CleanConfig(c.cluster)
 	delete(c.schedulerHandlers, name)
 	return nil
 }
