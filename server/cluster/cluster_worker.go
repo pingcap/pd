@@ -140,7 +140,12 @@ func (c *RaftCluster) HandleAskBatchSplit(request *pdpb.AskBatchSplitRequest) (*
 	}
 
 	region := c.GetRegion(reqRegion.GetId())
-	if affinityManager := c.GetAffinityManager(); affinityManager != nil && !affinityManager.CheckSplit(region, request.GetReason(), c.hbstreams) {
+	splitRegion := region
+	if reqRegion != nil && (splitRegion == nil || reqRegion.GetRegionEpoch().GetVersion() > splitRegion.GetRegionEpoch().GetVersion()) {
+		// A child may request a split before its first heartbeat, even if it keeps the parent's ID.
+		splitRegion = core.NewRegionInfo(reqRegion, nil)
+	}
+	if affinityManager := c.GetAffinityManager(); affinityManager != nil && !affinityManager.CheckSplit(splitRegion, request.GetReason(), c.hbstreams) {
 		return nil, errors.New("cannot split affinity region")
 	}
 

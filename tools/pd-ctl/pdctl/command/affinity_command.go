@@ -428,10 +428,8 @@ func affinityUpdatePolicyCommandFunc(cmd *cobra.Command, _ []string) error {
 		return errors.Errorf("balance-policy must be %q or %q", affinity.BalancePolicyAuto, affinity.BalancePolicyFixed)
 	}
 	if cmd.Flags().Changed("group-ids") {
-		for _, name := range []string{"group-id", "table-id", "partition-id", "keyspace-id"} {
-			if cmd.Flags().Changed(name) {
-				return errors.Errorf("--group-ids cannot be used with --%s", name)
-			}
+		if err := rejectGroupSelectors(cmd, "group-ids"); err != nil {
+			return err
 		}
 		groupIDs, err := cmd.Flags().GetStringSlice("group-ids")
 		if err != nil {
@@ -460,12 +458,19 @@ func affinityUpdatePolicyCommandFunc(cmd *cobra.Command, _ []string) error {
 	return nil
 }
 
+func rejectGroupSelectors(cmd *cobra.Command, flag string) error {
+	for _, name := range []string{"group-id", "table-id", "partition-id", "keyspace-id"} {
+		if name != flag && cmd.Flags().Changed(name) {
+			return errors.Errorf("--%s cannot be used with --%s", flag, name)
+		}
+	}
+	return nil
+}
+
 func getGroupID(cmd *cobra.Command) (string, error) {
 	if cmd.Flags().Changed("group-id") {
-		for _, name := range []string{"table-id", "partition-id", "keyspace-id"} {
-			if cmd.Flags().Changed(name) {
-				return "", errors.Errorf("--group-id cannot be used with --%s", name)
-			}
+		if err := rejectGroupSelectors(cmd, "group-id"); err != nil {
+			return "", err
 		}
 		groupID, _ := cmd.Flags().GetString("group-id")
 		if !rawGroupIDRegexp.MatchString(groupID) {
@@ -490,11 +495,6 @@ func getGroupID(cmd *cobra.Command) (string, error) {
 		keyspaceID = &id
 	}
 	return formatAffinityGroupID(tableID, partitionID, keyspaceID), nil
-}
-
-// FormatGroupID builds the affinity group ID from table/partition IDs following TiDB convention.
-func FormatGroupID(tableID, partitionID uint64) string {
-	return formatAffinityGroupID(tableID, partitionID, nil)
 }
 
 func formatAffinityGroupID(tableID, partitionID uint64, keyspaceID *uint32) string {
@@ -563,11 +563,6 @@ func parseAffinityKeyRanges(rawRanges []string) ([]pd.AffinityGroupKeyRange, err
 		ranges = append(ranges, pd.AffinityGroupKeyRange{StartKey: startKey, EndKey: endKey})
 	}
 	return ranges, nil
-}
-
-// formatAffinityKeyRange formats a key range as --range takes it.
-func formatAffinityKeyRange(r pd.AffinityGroupKeyRange) string {
-	return hex.EncodeToString(r.StartKey) + "," + hex.EncodeToString(r.EndKey)
 }
 
 func parseUint64List(input string) ([]uint64, error) {

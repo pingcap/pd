@@ -401,8 +401,13 @@ func (s *Service) AskBatchSplit(ctx context.Context, request *schedulingpb.AskBa
 		}, nil
 	}
 	region := c.GetRegion(reqRegion.GetId())
+	splitRegion := region
+	if reqRegion != nil && (splitRegion == nil || reqRegion.GetRegionEpoch().GetVersion() > splitRegion.GetRegionEpoch().GetVersion()) {
+		// A child may request a split before its first heartbeat, even if it keeps the parent's ID.
+		splitRegion = core.NewRegionInfo(reqRegion, nil)
+	}
 	// Unlike c.GetHeartbeatStreams, the coordinator's streams stay set after the cluster stops.
-	if affinityManager := c.GetAffinityManager(); affinityManager != nil && !affinityManager.CheckSplit(region, request.GetReason(), c.GetCoordinator().GetHeartbeatStreams()) {
+	if affinityManager := c.GetAffinityManager(); affinityManager != nil && !affinityManager.CheckSplit(splitRegion, request.GetReason(), c.GetCoordinator().GetHeartbeatStreams()) {
 		return &schedulingpb.AskBatchSplitResponse{
 			Header: wrapErrorToHeader(schedulingpb.ErrorType_UNKNOWN, "cannot split affinity region"),
 		}, nil

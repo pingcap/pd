@@ -17,6 +17,7 @@ package checker
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -159,6 +160,46 @@ func TestAffinityBalancerPartitionsOnly(t *testing.T) {
 		re.Equal(uint64(1), f.affinityManager.GetAffinityGroupState(id).LeaderStoreID)
 	}
 	re.Len(f.affinityManager.GetEligibleBalanceTables(), 2)
+}
+
+type balanceTestTargetWriter func(context.Context, []affinity.GroupTarget) (affinity.GroupTargetsResponse, error)
+
+func (write balanceTestTargetWriter) WriteGroupTargets(ctx context.Context, targets []affinity.GroupTarget) (affinity.GroupTargetsResponse, error) {
+	return write(ctx, targets)
+}
+
+func TestAffinityBalancerPartialWriteAcrossTables(t *testing.T) {
+	re := require.New(t)
+	f := newAffinityBalanceTestWithFastStoreScan(t, 3)
+	first := f.seed("100", 1, 1, 1, 1, 1)
+	second := f.seed("200", 5, 1, 1)
+	f.waitForStoreScan(first[0])
+
+	var writes [][]affinity.GroupTarget
+	f.affinityManager.SetTargetWriter(balanceTestTargetWriter(func(_ context.Context, targets []affinity.GroupTarget) (affinity.GroupTargetsResponse, error) {
+		writes = append(writes, targets)
+		if len(writes) == 1 {
+			re.Len(targets, 2)
+			// PD confirms the first target before the second write fails.
+			return affinity.GroupTargetsResponse{WrittenGroupIDs: []string{targets[0].Expected.ID}}, errors.New("second target write failed")
+		}
+		re.Len(targets, 1)
+		return affinity.GroupTargetsResponse{WrittenGroupIDs: []string{targets[0].Expected.ID}}, nil
+	}))
+
+	failures := affinityBalancePlanCounters[affinityBalanceError]
+	before := testutil.ToFloat64(failures)
+	re.True(newAffinityBalancer(f.AffinityChecker).balance(t.Context()))
+	re.Equal(before+1, testutil.ToFloat64(failures))
+	re.Len(writes, 2)
+	re.Equal(first[0], writes[0][0].Expected.ID)
+	re.Equal(uint64(2), writes[0][0].LeaderStoreID)
+	re.Equal(first[1], writes[0][1].Expected.ID)
+	re.Equal(uint64(3), writes[0][1].LeaderStoreID)
+	// Store 2 gains the confirmed leader. Counting both moves or neither
+	// would leave stores 2 and 3 tied, and the lower ID would win.
+	re.Equal(second[0], writes[1][0].Expected.ID)
+	re.Equal(uint64(3), writes[1][0].LeaderStoreID)
 }
 
 func TestAffinityBalanceStoreAndGroupGates(t *testing.T) {

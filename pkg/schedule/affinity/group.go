@@ -57,19 +57,6 @@ const (
 	groupExpired
 )
 
-func (a groupAvailability) String() string {
-	switch a {
-	case groupAvailable:
-		return "available"
-	case groupDegraded:
-		return "degraded"
-	case groupExpired:
-		return "expired"
-	default:
-		return "unknown"
-	}
-}
-
 // Phase is a status intended for API display
 type Phase string
 
@@ -118,6 +105,11 @@ func (g *Group) hasTarget() bool {
 func (g *Group) String() string {
 	b, _ := json.Marshal(g)
 	return string(b)
+}
+
+// GroupsResponse is the HTTP response for operations returning affinity groups by ID.
+type GroupsResponse struct {
+	AffinityGroups map[string]*GroupState `json:"affinity_groups"`
 }
 
 // GroupState defines the runtime state of an affinity group.
@@ -202,8 +194,8 @@ type runtimeGroupInfo struct {
 	// AffinityRegionCount indicates how many Regions have all Voter and Leader peers in the correct stores. (AffinityVer equals).
 	AffinityRegionCount int
 
-	// Regions represents the cache of Regions.
-	Regions map[uint64]regionCache
+	// Regions indexes this group's entries in Manager.regions.
+	Regions map[uint64]struct{}
 	// RangeCount counts how many KeyRanges exist in the Label.
 	RangeCount int
 	// rangeConflict disables affinity for the entire group until its ranges no longer overlap.
@@ -292,7 +284,7 @@ func (g *runtimeGroupInfo) SetAvailability(newAvailability groupAvailability) {
 		// Do nothing if the original availability is already groupDegraded or groupExpired.
 		if g.availability == groupAvailable {
 			g.availability = groupDegraded
-			g.degradedExpiredAt = newDegradedExpiredAtFromNow()
+			g.degradedExpiredAt = uint64(time.Now().Unix()) + defaultDegradedExpirationSeconds
 		}
 	}
 }
@@ -302,14 +294,10 @@ func (g *runtimeGroupInfo) SetAvailability(newAvailability groupAvailability) {
 func (g *runtimeGroupInfo) resetTargetAvailability(availability groupAvailability) {
 	g.availability = availability
 	if availability == groupDegraded {
-		g.degradedExpiredAt = newDegradedExpiredAtFromNow()
+		g.degradedExpiredAt = uint64(time.Now().Unix()) + defaultDegradedExpirationSeconds
 	} else {
 		g.degradedExpiredAt = 0
 	}
-}
-
-func newDegradedExpiredAtFromNow() uint64 {
-	return uint64(time.Now().Unix()) + defaultDegradedExpirationSeconds
 }
 
 // IsAffinitySchedulingAllowed indicates whether affinity scheduling is allowed.
