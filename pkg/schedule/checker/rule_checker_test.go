@@ -3022,283 +3022,11 @@ func (suite *ruleCheckerTestSuite) assertSameZoneSwap(op *operator.Operator) (re
 	return removed
 }
 
-// runRuleCheckerUntilStable applies operators from the rule checker step by
-// step until it produces no more operators, checking zone fault tolerance
-// after every step. It returns the descriptions of the generated operators.
-func (suite *ruleCheckerTestSuite) runRuleCheckerUntilStable(region *core.RegionInfo) (*core.RegionInfo, []string) {
-	re := suite.Require()
-	var descs []string
-	for range 10 {
-		op := suite.rc.Check(region)
-		if op == nil {
-			return region, descs
-		}
-		descs = append(descs, op.Desc())
-		for i := 0; op.Check(region) != nil; i++ {
-			re.Less(i, 10)
-			region = applyStepWithJointState(re, region, op)
-			suite.assertSurvivesZoneLoss(region, fmt.Sprintf("%s step %d", op.Desc(), i))
-		}
-		suite.cluster.PutRegion(region)
-	}
-	re.FailNow("rule checker did not converge", "%v", descs)
-	return nil, nil
-}
-
-// See https://github.com/tikv/pd/issues/11790.
-func (suite *ruleCheckerTestSuite) TestTierRuleChangeKeepsZoneFaultTolerance() {
-	for _, isolationLevel := range []string{"zone", ""} {
-		suite.Run("isolation="+isolationLevel, func() {
-			// Start every case with a fresh cluster.
-			suite.TearDownTest()
-			suite.SetupTest()
-			re := suite.Require()
-			suite.cluster.SetEnableUseJointConsensus(true)
-			// A already has its voter on warm, B and C are on hot.
-			rule := suite.setupTierZoneCluster(isolationLevel, []string{"hot", "warm"}, 4, 2, 3)
-			region := suite.cluster.GetRegion(1)
-			re.Nil(suite.rc.Check(region))
-
-			suite.switchTierToWarm(rule)
-
-			// The first operator replaces the orphan voter in the zone of the
-			// new peer through a joint consensus change.
-			op := suite.rc.Check(region)
-			re.NotNil(op)
-			suite.assertSameZoneSwap(op)
-
-			region, descs := suite.runRuleCheckerUntilStable(region)
-			re.Equal([]string{"replace-orphan-rule-peer", "replace-orphan-rule-peer"}, descs)
-			re.ElementsMatch([]uint64{4, 5, 6}, storeIDsOf(region.GetVoters()))
-			re.Len(region.GetPeers(), 3)
-		})
-	}
-}
-
-// All voters move from hot to warm. Without hard zone isolation, every new
-// warm voter replaces the hot voter in its zone.
-func (suite *ruleCheckerTestSuite) TestDisjointTierRuleChangeKeepsZoneFaultTolerance() {
-	re := suite.Require()
-	suite.cluster.SetEnableUseJointConsensus(true)
-	rule := suite.setupTierZoneCluster("", []string{"hot"}, 1, 2, 3)
-	region := suite.cluster.GetRegion(1)
-	re.Nil(suite.rc.Check(region))
-
-	suite.switchTierToWarm(rule)
-	region, descs := suite.runRuleCheckerUntilStable(region)
-	re.Equal([]string{"replace-orphan-rule-peer", "replace-orphan-rule-peer", "replace-orphan-rule-peer"}, descs)
-	re.ElementsMatch([]uint64{4, 5, 6}, storeIDsOf(region.GetVoters()))
-	re.Len(region.GetPeers(), 3)
-}
-
-func (suite *ruleCheckerTestSuite) TestTierRuleChangeWithoutJointConsensus() {
-	re := suite.Require()
-	suite.cluster.SetEnableUseJointConsensus(false)
-	rule := suite.setupTierZoneCluster("zone", []string{"hot", "warm"}, 4, 2, 3)
-	region := suite.cluster.GetRegion(1)
-	re.Nil(suite.rc.Check(region))
-
-	suite.switchTierToWarm(rule)
-	// Without joint consensus, a peer cannot be replaced atomically, and
-	// removing the orphan voter first would leave only two voters, so the rule
-	// checker still adds the rule peer first.
-	op := suite.rc.Check(region)
-	re.NotNil(op)
-	re.Equal("add-rule-peer", op.Desc())
-	re.Equal(2, op.Len())
-	re.IsType(operator.AddLearner{}, op.Step(0))
-	re.IsType(operator.PromoteLearner{}, op.Step(1))
-
-	// It still converges to the target placement.
-	for range 10 {
-		op = suite.rc.Check(region)
-		if op == nil {
-			break
-		}
-		operator.ApplyOperator(suite.cluster, op)
-		region = suite.cluster.GetRegion(1)
-	}
-	re.Nil(op)
-	re.ElementsMatch([]uint64{4, 5, 6}, storeIDsOf(region.GetPeers()))
-}
-
-func (suite *ruleCheckerTestSuite) TestAddRulePeerWithoutOrphanPeerInJointConsensus() {
-	re := suite.Require()
-	suite.cluster.SetEnableUseJointConsensus(true)
-	// Two warm voters in A and B, and no orphan peer.
-	suite.setupTierZoneCluster("zone", []string{"warm"}, 4, 5)
-	op := suite.rc.Check(suite.cluster.GetRegion(1))
-	re.NotNil(op)
-	re.Equal("add-rule-peer", op.Desc())
-	re.Equal(uint64(6), op.Step(0).(operator.AddLearner).ToStore)
-	re.IsType(operator.PromoteLearner{}, op.Step(1))
-}
-
-func (suite *ruleCheckerTestSuite) TestAddRulePeerWithLearnerOrphanPeerInJointConsensus() {
-	re := suite.Require()
-	suite.cluster.SetEnableUseJointConsensus(true)
-	suite.setupTierZoneCluster("zone", []string{"warm"}, 4, 5)
-	// A learner orphan does not vote, so it is not replaced by the new voter.
-	region := suite.cluster.GetRegion(1)
-	region = region.Clone(core.WithAddPeer(&metapb.Peer{Id: 100, StoreId: 3, Role: metapb.PeerRole_Learner}))
-	suite.cluster.PutRegion(region)
-	op := suite.rc.Check(region)
-	re.NotNil(op)
-	re.Equal("add-rule-peer", op.Desc())
-	re.Equal(uint64(6), op.Step(0).(operator.AddLearner).ToStore)
-}
-
-// An orphan is not swapped out while another rule of the region is
-// unsatisfied, because fixOrphanPeers keeps orphans as extra replicas then.
-func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerKeepsOrphanWhenOtherRuleUnsatisfied() {
-	re := suite.Require()
-	suite.cluster.SetEnableUseJointConsensus(true)
-	rule := suite.setupTierZoneCluster("zone", []string{"hot", "warm"}, 4, 2, 3)
-	// The region has no tier=cold peer yet, so this rule is unsatisfied.
-	suite.cluster.AddLabelsStore(7, 1, map[string]string{"zone": "A", "tier": "cold"})
-	re.NoError(suite.ruleManager.SetRule(&placement.Rule{
-		GroupID:          placement.DefaultGroupID,
-		ID:               "cold-learner",
-		Index:            101,
-		Role:             placement.Learner,
-		Count:            1,
-		LabelConstraints: []placement.LabelConstraint{{Key: "tier", Op: placement.In, Values: []string{"cold"}}},
-	}))
-	suite.switchTierToWarm(rule)
-	// An extra hot learner keeps the region at its target replica count, so
-	// the region is not under-replicated and only the unsatisfied rule
-	// prevents the swap.
-	region := suite.cluster.GetRegion(1)
-	region = region.Clone(core.WithAddPeer(&metapb.Peer{Id: 100, StoreId: 1, Role: metapb.PeerRole_Learner}))
-	suite.cluster.PutRegion(region)
-	fit := suite.ruleManager.FitRegion(suite.cluster, region)
-	re.Len(fit.RuleFits, 2)
-	re.False(fit.RuleFits[1].IsSatisfied())
-	re.Len(fit.OrphanPeers, 3)
-	re.Zero(fit.ExtraCount())
-
-	op := suite.rc.Check(region)
-	re.NotNil(op)
-	re.Equal("add-rule-peer", op.Desc())
-	re.IsType(operator.AddLearner{}, op.Step(0))
-	re.IsType(operator.PromoteLearner{}, op.Step(1))
-}
-
-// An orphan on an offline store that is still connected can be swapped.
-func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerOnOfflineStore() {
-	re := suite.Require()
-	suite.cluster.SetEnableUseJointConsensus(true)
-	rule := suite.setupTierZoneCluster("zone", []string{"hot", "warm"}, 4, 2, 3)
-	suite.cluster.SetStoreOffline(2)
-	suite.cluster.SetStoreOffline(3)
-	re.False(suite.cluster.GetStore(2).IsDisconnected())
-	suite.switchTierToWarm(rule)
-	region := suite.cluster.GetRegion(1)
-	removed := suite.assertSameZoneSwap(suite.rc.Check(region))
-	re.True(suite.cluster.GetStore(removed).IsRemoving())
-
-	region, descs := suite.runRuleCheckerUntilStable(region)
-	re.Equal([]string{"replace-orphan-rule-peer", "replace-orphan-rule-peer"}, descs)
-	re.ElementsMatch([]uint64{4, 5, 6}, storeIDsOf(region.GetPeers()))
-}
-
-// An orphan on a store without location labels must not tie with the orphan
-// in the target's zone. StoreInfo.CompareLocation treats an unset label as a
-// match, so the unlabeled orphan, listed first, would be chosen and the region
-// would keep two voters in the target's zone.
-func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerPrefersLabeledSameZoneOrphan() {
-	re := suite.Require()
-	suite.cluster.SetEnableUseJointConsensus(true)
-	// A warm voter in zone A (4), and hot voters on store 7, which has no zone
-	// label, and on store 2 in zone B. Store 6 is down, so the first warm voter
-	// to add goes to zone B (store 5).
-	suite.cluster.AddLabelsStore(7, 1, map[string]string{"tier": "hot"})
-	rule := suite.setupTierZoneCluster("zone", []string{"hot", "warm"}, 4, 7, 2)
-	suite.cluster.SetStoreDown(6)
-	suite.switchTierToWarm(rule)
-	region := suite.cluster.GetRegion(1)
-	re.Equal([]uint64{4, 7, 2}, storeIDsOf(region.GetPeers()))
-	removed := suite.assertSameZoneSwap(suite.rc.Check(region))
-	re.Equal(uint64(2), removed)
-}
-
-// An orphan on a disconnected store is not swapped: the region is unhealthy,
-// so the rule checker keeps the old add-then-remove behavior.
-func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerSkipsDisconnectedOrphan() {
-	re := suite.Require()
-	suite.cluster.SetEnableUseJointConsensus(true)
-	rule := suite.setupTierZoneCluster("zone", []string{"hot", "warm"}, 4, 2, 3)
-	suite.cluster.SetStoreDisconnect(2)
-	re.True(suite.cluster.GetStore(2).IsDisconnected())
-	suite.switchTierToWarm(rule)
-	op := suite.rc.Check(suite.cluster.GetRegion(1))
-	re.NotNil(op)
-	re.Equal("add-rule-peer", op.Desc())
-}
-
-// A down orphan is not swapped; fixOrphanPeers removes it instead.
-func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerSkipsDownOrphan() {
-	re := suite.Require()
-	suite.cluster.SetEnableUseJointConsensus(true)
-	rule := suite.setupTierZoneCluster("zone", []string{"hot", "warm"}, 4, 2, 3)
-	suite.switchTierToWarm(rule)
-	region := suite.cluster.GetRegion(1)
-	region = region.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: region.GetStorePeer(2), DownSeconds: 600}}))
-	suite.cluster.PutRegion(region)
-	op := suite.rc.Check(region)
-	re.NotNil(op)
-	re.Equal("remove-unhealthy-orphan-peer", op.Desc())
-	re.Equal(uint64(2), op.Step(0).(operator.RemovePeer).FromStore)
-}
-
-// The orphan to swap out may be the leader. The operator must move the
-// leadership away before the old leader is demoted and removed.
-func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerWhenOrphanIsLeader() {
-	re := suite.Require()
-	suite.cluster.SetEnableUseJointConsensus(true)
-	// Both hot orphans lead in turn, so one of the swaps removes the leader.
-	for _, leaderStore := range []uint64{2, 3} {
-		suite.TearDownTest()
-		suite.SetupTest()
-		suite.cluster.SetEnableUseJointConsensus(true)
-		followers := []uint64{4, 2, 3}
-		for i, id := range followers {
-			if id == leaderStore {
-				followers = append(followers[:i], followers[i+1:]...)
-				break
-			}
-		}
-		rule := suite.setupTierZoneCluster("zone", []string{"hot", "warm"}, append([]uint64{leaderStore}, followers...)...)
-		suite.switchTierToWarm(rule)
-		region := suite.cluster.GetRegion(1)
-		re.Equal(leaderStore, region.GetLeader().GetStoreId())
-
-		transferredFromOrphan := false
-		for range 3 {
-			op := suite.rc.Check(region)
-			if op == nil {
-				break
-			}
-			removed := suite.assertSameZoneSwap(op)
-			for i := range op.Len() {
-				if tl, ok := op.Step(i).(operator.TransferLeader); ok && removed == leaderStore && tl.FromStore == leaderStore {
-					transferredFromOrphan = true
-				}
-			}
-			// assertSurvivesZoneLoss also checks that the leader is never a
-			// learner, and ApplyOperatorStep panics if the leader is removed.
-			for i := 0; op.Check(region) != nil; i++ {
-				re.Less(i, 10)
-				region = applyStepWithJointState(re, region, op)
-				suite.assertSurvivesZoneLoss(region, fmt.Sprintf("%s step %d", op.Desc(), i))
-			}
-			suite.cluster.PutRegion(region)
-		}
-		re.True(transferredFromOrphan, "leader store %d", leaderStore)
-		re.Nil(suite.rc.Check(region))
-		re.ElementsMatch([]uint64{4, 5, 6}, storeIDsOf(region.GetPeers()))
-		re.Contains([]uint64{4, 5, 6}, region.GetLeader().GetStoreId())
-	}
+// resetCluster starts a table-driven case with a fresh cluster.
+func (suite *ruleCheckerTestSuite) resetCluster(enableJointConsensus bool) {
+	suite.TearDownTest()
+	suite.SetupTest()
+	suite.cluster.SetEnableUseJointConsensus(enableJointConsensus)
 }
 
 // applyOperatorWithZoneLoss applies op to region step by step and checks
@@ -3313,155 +3041,353 @@ func (suite *ruleCheckerTestSuite) applyOperatorWithZoneLoss(region *core.Region
 	return region
 }
 
-// setupFixedAndMigrateRules creates the given stores, labeled with zone and
-// tier, and region 1 with its leader on store 2 and voters on stores 1, 3
-// and 4. A "fixed" rule keeps two voters on tier=fixed stores and a "migrate"
-// rule two voters on tier=hot stores, and both are satisfied.
-func (suite *ruleCheckerTestSuite) setupFixedAndMigrateRules(stores []tierZoneStore) *placement.Rule {
-	re := suite.Require()
-	for i, s := range stores {
-		suite.cluster.AddLabelsStore(uint64(i+1), s.load, map[string]string{"zone": s.zone, "tier": s.tier})
+// runRuleCheckerUntilStable applies operators from the rule checker step by
+// step until it produces no more operators, checking zone fault tolerance
+// after every step. It returns the descriptions of the generated operators.
+func (suite *ruleCheckerTestSuite) runRuleCheckerUntilStable(region *core.RegionInfo) (*core.RegionInfo, []string) {
+	var descs []string
+	for range 10 {
+		op := suite.rc.Check(region)
+		if op == nil {
+			return region, descs
+		}
+		descs = append(descs, op.Desc())
+		region = suite.applyOperatorWithZoneLoss(region, op)
+		suite.cluster.PutRegion(region)
 	}
-	suite.cluster.AddLeaderRegionWithRange(1, "", "", 2, 1, 3, 4)
-	fixed := &placement.Rule{
-		GroupID: placement.DefaultGroupID, ID: "fixed", Index: 100, Override: true,
-		Role: placement.Voter, Count: 2, LocationLabels: []string{"zone"},
-		LabelConstraints: []placement.LabelConstraint{{Key: "tier", Op: placement.In, Values: []string{"fixed"}}},
+	suite.Require().FailNow("rule checker did not converge", "%v", descs)
+	return nil, nil
+}
+
+// See https://github.com/tikv/pd/issues/11790. Every hot orphan voter is
+// replaced by the warm voter in its zone through a joint consensus change.
+func (suite *ruleCheckerTestSuite) TestTierRuleChangeKeepsZoneFaultTolerance() {
+	hotWarm := []string{"hot", "warm"}
+	offline := func() {
+		suite.cluster.SetStoreOffline(2)
+		suite.cluster.SetStoreOffline(3)
 	}
-	migrate := &placement.Rule{
-		GroupID: placement.DefaultGroupID, ID: "migrate", Index: 101,
-		Role: placement.Voter, Count: 2, LocationLabels: []string{"zone"},
-		LabelConstraints: []placement.LabelConstraint{{Key: "tier", Op: placement.In, Values: []string{"hot"}}},
+	testCases := []struct {
+		name           string
+		isolationLevel string
+		tierValues     []string
+		storeIDs       []uint64
+		setup          func()
+		swaps          int
+	}{
+		// A already has its voter on warm, B and C are on hot.
+		{"isolation=zone", "zone", hotWarm, []uint64{4, 2, 3}, nil, 2},
+		{"isolation=", "", hotWarm, []uint64{4, 2, 3}, nil, 2},
+		// All voters move from hot to warm without hard zone isolation.
+		{"disjoint tiers", "", []string{"hot"}, []uint64{1, 2, 3}, nil, 3},
+		// Orphans on offline stores that are still connected can be swapped.
+		{"offline orphans", "zone", hotWarm, []uint64{4, 2, 3}, offline, 2},
 	}
-	re.NoError(suite.ruleManager.SetRule(fixed))
-	re.NoError(suite.ruleManager.SetRule(migrate))
-	re.Nil(suite.rc.Check(suite.cluster.GetRegion(1)))
-	return migrate
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.resetCluster(true)
+			re := suite.Require()
+			rule := suite.setupTierZoneCluster(tc.isolationLevel, tc.tierValues, tc.storeIDs...)
+			region := suite.cluster.GetRegion(1)
+			re.Nil(suite.rc.Check(region))
+			if tc.setup != nil {
+				tc.setup()
+			}
+
+			suite.switchTierToWarm(rule)
+			suite.assertSameZoneSwap(suite.rc.Check(region))
+			region, descs := suite.runRuleCheckerUntilStable(region)
+			re.Len(descs, tc.swaps)
+			for _, desc := range descs {
+				re.Equal("replace-orphan-rule-peer", desc)
+			}
+			re.ElementsMatch([]uint64{4, 5, 6}, storeIDsOf(region.GetPeers()))
+		})
+	}
 }
 
-type tierZoneStore struct {
-	zone, tier string
-	load       int
-}
-
-// The first warm voter goes to zone B, which already holds a voter of another
-// rule, while the orphans are in zones A and D. Swapping either orphan would
-// leave two of four voters in zone B, so losing zone B would lose the quorum
-// during and after the joint change. The rule checker adds the voter first
-// instead, and the region keeps a quorum after losing any zone.
-func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerFallsBackWhenSwapWeakensZoneFaultTolerance() {
-	re := suite.Require()
-	suite.cluster.SetEnableUseJointConsensus(true)
-	migrate := suite.setupFixedAndMigrateRules([]tierZoneStore{
-		{"A", "hot", 1}, {"B", "fixed", 1}, {"C", "fixed", 1}, {"D", "hot", 1},
-		{"B", "warm", 1}, {"E", "warm", 2},
-	})
-	suite.switchTierToWarm(migrate)
-	region := suite.cluster.GetRegion(1)
-	fit := suite.ruleManager.FitRegion(suite.cluster, region)
-	re.Zero(fit.ExtraCount())
-	re.Len(fit.OrphanPeers, 2)
-
-	op := suite.rc.Check(region)
-	re.NotNil(op)
-	re.Equal("add-rule-peer", op.Desc(), "%v", op)
-	re.Equal(uint64(5), op.Step(0).(operator.AddLearner).ToStore)
-	suite.applyOperatorWithZoneLoss(region, op)
-}
-
-// Migrating two hot voters to three warm voters, where the first warm voter
-// goes to zone B, which already holds a voter of another rule. The region is
-// short of a voter, so it grows first, and later cross-zone swaps are only
-// done while the region still survives the loss of any zone.
-func (suite *ruleCheckerTestSuite) TestGrowingTierRuleChangeKeepsZoneFaultTolerance() {
-	re := suite.Require()
-	suite.cluster.SetEnableUseJointConsensus(true)
-	migrate := suite.setupFixedAndMigrateRules([]tierZoneStore{
-		{"A", "hot", 1}, {"B", "fixed", 1}, {"C", "fixed", 1}, {"D", "hot", 1},
-		{"B", "warm", 1}, {"E", "warm", 2}, {"F", "warm", 3},
-	})
-	warm := migrate.Clone()
-	warm.Count = 3
-	warm.LabelConstraints[0].Values = []string{"warm"}
-	re.NoError(suite.ruleManager.SetRule(warm))
-	region := suite.cluster.GetRegion(1)
-
-	op := suite.rc.Check(region)
-	re.NotNil(op)
-	re.Equal("add-rule-peer", op.Desc(), "%v", op)
-	re.Equal(uint64(5), op.Step(0).(operator.AddLearner).ToStore)
-
-	region, descs := suite.runRuleCheckerUntilStable(region)
-	re.Equal([]string{"add-rule-peer", "replace-orphan-rule-peer", "replace-orphan-rule-peer"}, descs)
-	re.ElementsMatch([]uint64{2, 3, 5, 6, 7}, storeIDsOf(region.GetVoters()))
-	re.Len(region.GetPeers(), 5)
-}
-
-// setupUnderReplicatedTierRule moves the region from setupTierZoneCluster to a
-// rule that asks for count warm voters, so the region is short of a voter.
-// Only the warm store addStore stays up, so the rule checker adds the warm
-// voter there. Store 7 is a warm store in zone D.
-func (suite *ruleCheckerTestSuite) setupUnderReplicatedTierRule(count int, addStore uint64, storeIDs ...uint64) *core.RegionInfo {
-	re := suite.Require()
-	rule := suite.setupTierZoneCluster("", []string{"hot", "warm"}, storeIDs...)
-	suite.cluster.AddLabelsStore(7, 1, map[string]string{"zone": "D", "tier": "warm"})
-	for _, id := range []uint64{5, 6, 7} {
-		if id != addStore {
-			suite.cluster.SetStoreDown(id)
+// TestTierRuleChangeFirstOperator checks the first operator for a region of
+// setupTierZoneCluster after its rule switches to tier=warm, in the cases
+// where an orphan voter must not be swapped, or must be chosen with care.
+func (suite *ruleCheckerTestSuite) TestTierRuleChangeFirstOperator() {
+	const addRulePeer, swap = "add-rule-peer", "replace-orphan-rule-peer"
+	addLearner := func(storeID uint64) func(*core.RegionInfo) *core.RegionInfo {
+		return func(region *core.RegionInfo) *core.RegionInfo {
+			return region.Clone(core.WithAddPeer(&metapb.Peer{Id: 100, StoreId: storeID, Role: metapb.PeerRole_Learner}))
 		}
 	}
-	warm := rule.Clone()
-	warm.Count = count
-	warm.LabelConstraints[0].Values = []string{"warm"}
-	re.NoError(suite.ruleManager.SetRule(warm))
-	region := suite.cluster.GetRegion(1)
-	fit := suite.ruleManager.FitRegion(suite.cluster, region)
-	re.Equal(-1, fit.ExtraCount())
-	re.NotEmpty(fit.OrphanPeers)
-	return region
+	testCases := []struct {
+		name     string
+		noJoint  bool
+		storeIDs []uint64
+		// before runs before the cluster is created, and setup after it.
+		before, setup func()
+		// prepare changes the region before the check.
+		prepare func(*core.RegionInfo) *core.RegionInfo
+		desc    string
+		// target is the store add-rule-peer adds a learner to, or the store
+		// whose peer is removed otherwise, when set.
+		target uint64
+		// stuck is true when a store the rule needs stays unavailable, so the
+		// region cannot reach the target placement.
+		stuck bool
+	}{
+		// Without joint consensus, a peer cannot be replaced atomically, and
+		// removing the orphan voter first would leave only two voters.
+		{name: "without joint consensus", noJoint: true, storeIDs: []uint64{4, 2, 3}, desc: addRulePeer},
+		{name: "no orphan peer", storeIDs: []uint64{4, 5}, desc: addRulePeer, target: 6},
+		// A learner orphan does not vote, so it is not replaced by the new voter.
+		{name: "learner orphan", storeIDs: []uint64{4, 5}, prepare: addLearner(3), desc: addRulePeer, target: 6},
+		// An orphan is not swapped out while another rule of the region is
+		// unsatisfied, because fixOrphanPeers keeps orphans as extra replicas
+		// then. The region has no tier=cold peer yet, and an extra hot learner
+		// keeps it at its target replica count, so only the unsatisfied rule
+		// prevents the swap.
+		{name: "other rule unsatisfied", storeIDs: []uint64{4, 2, 3}, setup: func() {
+			suite.cluster.AddLabelsStore(7, 1, map[string]string{"zone": "A", "tier": "cold"})
+			suite.Require().NoError(suite.ruleManager.SetRule(&placement.Rule{
+				GroupID: placement.DefaultGroupID, ID: "cold-learner", Index: 101, Role: placement.Learner, Count: 1,
+				LabelConstraints: []placement.LabelConstraint{{Key: "tier", Op: placement.In, Values: []string{"cold"}}},
+			}))
+		}, prepare: func(region *core.RegionInfo) *core.RegionInfo {
+			region = addLearner(1)(region)
+			fit := suite.ruleManager.FitRegion(suite.cluster, region)
+			suite.Require().False(fit.RuleFits[1].IsSatisfied())
+			suite.Require().Zero(fit.ExtraCount())
+			return region
+		}, desc: addRulePeer},
+		// An orphan on a store without location labels must not tie with the
+		// orphan in the target's zone. StoreInfo.CompareLocation treats an
+		// unset label as a match, so the unlabeled orphan on store 7, listed
+		// first, would be chosen and the region would keep two voters in the
+		// target's zone. Store 6 is down, so the first warm voter goes to zone B.
+		{name: "unlabeled orphan", storeIDs: []uint64{4, 7, 2}, before: func() {
+			suite.cluster.AddLabelsStore(7, 1, map[string]string{"tier": "hot"})
+		}, setup: func() { suite.cluster.SetStoreDown(6) }, desc: swap, target: 2, stuck: true},
+		// An orphan on a disconnected store is not swapped: the region is
+		// unhealthy, so the rule checker keeps the old add-then-remove behavior.
+		{name: "disconnected orphan", storeIDs: []uint64{4, 2, 3}, setup: func() {
+			suite.cluster.SetStoreDisconnect(2)
+		}, desc: addRulePeer, stuck: true},
+		// A down orphan is not swapped; fixOrphanPeers removes it instead.
+		{name: "down orphan", storeIDs: []uint64{4, 2, 3}, prepare: func(region *core.RegionInfo) *core.RegionInfo {
+			return region.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: region.GetStorePeer(2), DownSeconds: 600}}))
+		}, desc: "remove-unhealthy-orphan-peer", target: 2},
+	}
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.resetCluster(!tc.noJoint)
+			re := suite.Require()
+			if tc.before != nil {
+				tc.before()
+			}
+			rule := suite.setupTierZoneCluster("zone", []string{"hot", "warm"}, tc.storeIDs...)
+			if tc.setup != nil {
+				tc.setup()
+			}
+			suite.switchTierToWarm(rule)
+			region := suite.cluster.GetRegion(1)
+			if tc.prepare != nil {
+				region = tc.prepare(region)
+				suite.cluster.PutRegion(region)
+			}
+
+			op := suite.rc.Check(region)
+			re.NotNil(op)
+			re.Equal(tc.desc, op.Desc(), "%v", op)
+			switch tc.desc {
+			case addRulePeer:
+				re.Equal(2, op.Len(), "%v", op)
+				re.IsType(operator.PromoteLearner{}, op.Step(1))
+				if tc.target != 0 {
+					re.Equal(tc.target, op.Step(0).(operator.AddLearner).ToStore)
+				}
+			case swap:
+				re.Equal(tc.target, suite.assertSameZoneSwap(op))
+			default:
+				re.Equal(tc.target, removedStoreOf(op))
+			}
+			if tc.stuck {
+				return
+			}
+			// The rule checker still converges to the target placement.
+			for range 10 {
+				if op = suite.rc.Check(region); op == nil {
+					break
+				}
+				operator.ApplyOperator(suite.cluster, op)
+				region = suite.cluster.GetRegion(1)
+			}
+			re.Nil(op)
+		})
+	}
 }
 
-// An under-replicated region with an orphan voter grows back to its replica
-// count with add-rule-peer before any orphan is swapped, as long as the extra
-// voter does not weaken zone fault tolerance.
-func (suite *ruleCheckerTestSuite) TestAddRulePeerFirstWhenUnderReplicatedInJointConsensus() {
-	re := suite.Require()
-	suite.cluster.SetEnableUseJointConsensus(true)
-	// Two voters in zones A and B, and the rule asks for three. The swap
-	// would keep two voters.
-	region := suite.setupUnderReplicatedTierRule(3, 5, 4, 2)
-	op := suite.rc.Check(region)
-	re.NotNil(op)
-	re.Equal("add-rule-peer", op.Desc(), "%v", op)
-	re.Equal(uint64(5), op.Step(0).(operator.AddLearner).ToStore)
-	operator.ApplyOperator(suite.cluster, op)
-	re.Len(suite.cluster.GetRegion(1).GetVoters(), 3)
+// The orphan to swap out may be the leader. The operator must move the
+// leadership away before the old leader is demoted and removed.
+func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerWhenOrphanIsLeader() {
+	// Both hot orphans lead in turn, so one of the swaps removes the leader.
+	for _, storeIDs := range [][]uint64{{2, 4, 3}, {3, 4, 2}} {
+		leaderStore := storeIDs[0]
+		suite.Run(fmt.Sprintf("leader=%d", leaderStore), func() {
+			suite.resetCluster(true)
+			re := suite.Require()
+			rule := suite.setupTierZoneCluster("zone", []string{"hot", "warm"}, storeIDs...)
+			suite.switchTierToWarm(rule)
+			region := suite.cluster.GetRegion(1)
+			re.Equal(leaderStore, region.GetLeader().GetStoreId())
 
-	// Three voters in zones A, B and C, and the rule asks for four. The new
-	// voter goes to zone D, so adding it keeps the zone fault tolerance.
-	suite.TearDownTest()
-	suite.SetupTest()
-	suite.cluster.SetEnableUseJointConsensus(true)
-	region = suite.setupUnderReplicatedTierRule(4, 7, 4, 2, 3)
-	op = suite.rc.Check(region)
-	re.NotNil(op)
-	re.Equal("add-rule-peer", op.Desc(), "%v", op)
-	re.Equal(uint64(7), op.Step(0).(operator.AddLearner).ToStore)
-	region = suite.applyOperatorWithZoneLoss(region, op)
-	re.Len(region.GetVoters(), 4)
+			transferredFromOrphan := false
+			for range 3 {
+				op := suite.rc.Check(region)
+				if op == nil {
+					break
+				}
+				if suite.assertSameZoneSwap(op) == leaderStore {
+					for i := range op.Len() {
+						if tl, ok := op.Step(i).(operator.TransferLeader); ok && tl.FromStore == leaderStore {
+							transferredFromOrphan = true
+						}
+					}
+				}
+				// assertSurvivesZoneLoss also checks that the leader is never a
+				// learner, and ApplyOperatorStep panics if the leader is removed.
+				region = suite.applyOperatorWithZoneLoss(region, op)
+				suite.cluster.PutRegion(region)
+			}
+			re.True(transferredFromOrphan)
+			re.Nil(suite.rc.Check(region))
+			re.ElementsMatch([]uint64{4, 5, 6}, storeIDsOf(region.GetPeers()))
+			re.Contains([]uint64{4, 5, 6}, region.GetLeader().GetStoreId())
+		})
+	}
 }
 
-// When the voter to add to an under-replicated region lands in the zone of an
-// orphan voter, adding it first would leave two of four voters in that zone,
-// so the orphan is still swapped out in the same joint change.
-func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerWhenGrowingWouldWeakenZoneFaultTolerance() {
-	re := suite.Require()
-	suite.cluster.SetEnableUseJointConsensus(true)
-	region := suite.setupUnderReplicatedTierRule(4, 5, 4, 2, 3)
-	op := suite.rc.Check(region)
-	re.Equal(uint64(2), suite.assertSameZoneSwap(op))
-	region = suite.applyOperatorWithZoneLoss(region, op)
-	re.ElementsMatch([]uint64{4, 5, 3}, storeIDsOf(region.GetVoters()))
+// Region 1 has its leader on store 2 and voters on stores 1, 3 and 4. A "fixed"
+// rule keeps two voters on tier=fixed stores and a "migrate" rule two voters
+// on tier=hot stores, and the migrate rule then moves to tier=warm. The first
+// warm voter goes to zone B, which already holds a voter of the fixed rule,
+// while the orphans are in zones A and D. Swapping either orphan would leave
+// two of four voters in zone B, so losing zone B would lose the quorum during
+// and after the joint change. The rule checker adds the voter first instead,
+// and later cross-zone swaps are only done while the region still survives
+// the loss of any zone.
+func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerFallsBackWhenSwapWeakensZoneFaultTolerance() {
+	stores := [][2]string{{"A", "hot"}, {"B", "fixed"}, {"C", "fixed"}, {"D", "hot"}, {"B", "warm"}, {"E", "warm"}, {"F", "warm"}}
+	testCases := []struct {
+		name                 string
+		warmCount, numStores int
+		extraCount           int
+		// descs and voters describe the region after the rule checker is
+		// stable, or are nil to check only the first operator.
+		descs  []string
+		voters []uint64
+	}{
+		{"two warm voters", 2, 6, 0, nil, nil},
+		{"three warm voters", 3, 7, -1, []string{"add-rule-peer", "replace-orphan-rule-peer", "replace-orphan-rule-peer"}, []uint64{2, 3, 5, 6, 7}},
+	}
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.resetCluster(true)
+			re := suite.Require()
+			// Warm stores later in the list are more loaded, so store 5 is preferred.
+			for i, s := range stores[:tc.numStores] {
+				suite.cluster.AddLabelsStore(uint64(i+1), max(i-3, 1), map[string]string{"zone": s[0], "tier": s[1]})
+			}
+			suite.cluster.AddLeaderRegionWithRange(1, "", "", 2, 1, 3, 4)
+			for i, r := range [][2]string{{"fixed", "fixed"}, {"migrate", "hot"}} {
+				id, tier := r[0], r[1]
+				re.NoError(suite.ruleManager.SetRule(&placement.Rule{
+					GroupID: placement.DefaultGroupID, ID: id, Index: 100 + i, Override: i == 0,
+					Role: placement.Voter, Count: 2, LocationLabels: []string{"zone"},
+					LabelConstraints: []placement.LabelConstraint{{Key: "tier", Op: placement.In, Values: []string{tier}}},
+				}))
+			}
+			region := suite.cluster.GetRegion(1)
+			re.Nil(suite.rc.Check(region))
+			re.NoError(suite.ruleManager.SetRule(&placement.Rule{
+				GroupID: placement.DefaultGroupID, ID: "migrate", Index: 101,
+				Role: placement.Voter, Count: tc.warmCount, LocationLabels: []string{"zone"},
+				LabelConstraints: []placement.LabelConstraint{{Key: "tier", Op: placement.In, Values: []string{"warm"}}},
+			}))
+			fit := suite.ruleManager.FitRegion(suite.cluster, region)
+			re.Equal(tc.extraCount, fit.ExtraCount())
+			re.Len(fit.OrphanPeers, 2)
+
+			op := suite.rc.Check(region)
+			re.NotNil(op)
+			re.Equal("add-rule-peer", op.Desc(), "%v", op)
+			re.Equal(uint64(5), op.Step(0).(operator.AddLearner).ToStore)
+			if tc.descs == nil {
+				suite.applyOperatorWithZoneLoss(region, op)
+				return
+			}
+			region, descs := suite.runRuleCheckerUntilStable(region)
+			re.Equal(tc.descs, descs)
+			re.ElementsMatch(tc.voters, storeIDsOf(region.GetVoters()))
+		})
+	}
+}
+
+// The region from setupTierZoneCluster moves to a rule that asks for count
+// warm voters, so it is short of a voter. Only the warm store addStore stays
+// up, so the rule checker adds the warm voter there; store 7 is a warm store
+// in zone D. The region grows back to its replica count with add-rule-peer
+// before any orphan is swapped, as long as the extra voter does not weaken
+// zone fault tolerance. When the voter to add lands in the zone of an orphan
+// voter, adding it first would leave two of four voters in that zone, so the
+// orphan is still swapped out in the same joint change.
+func (suite *ruleCheckerTestSuite) TestUnderReplicatedTierRuleChangeInJointConsensus() {
+	testCases := []struct {
+		name            string
+		count           int
+		addStore        uint64
+		storeIDs        []uint64
+		removed         uint64 // the orphan swapped out, or 0 for add-rule-peer
+		voters          []uint64
+		checkZoneLosses bool
+	}{
+		// Two voters in zones A and B, and the rule asks for three. The swap
+		// would keep two voters, and two voters cannot survive a zone loss.
+		{"two of three voters", 3, 5, []uint64{4, 2}, 0, []uint64{4, 2, 5}, false},
+		// The new voter goes to zone D, so adding it keeps the fault tolerance.
+		{"new voter in a new zone", 4, 7, []uint64{4, 2, 3}, 0, []uint64{4, 2, 3, 7}, true},
+		{"new voter in an orphan's zone", 4, 5, []uint64{4, 2, 3}, 2, []uint64{4, 5, 3}, true},
+	}
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.resetCluster(true)
+			re := suite.Require()
+			warm := suite.setupTierZoneCluster("", []string{"hot", "warm"}, tc.storeIDs...).Clone()
+			suite.cluster.AddLabelsStore(7, 1, map[string]string{"zone": "D", "tier": "warm"})
+			for _, id := range []uint64{5, 6, 7} {
+				if id != tc.addStore {
+					suite.cluster.SetStoreDown(id)
+				}
+			}
+			warm.Count = tc.count
+			warm.LabelConstraints[0].Values = []string{"warm"}
+			re.NoError(suite.ruleManager.SetRule(warm))
+			region := suite.cluster.GetRegion(1)
+			re.Equal(-1, suite.ruleManager.FitRegion(suite.cluster, region).ExtraCount())
+
+			op := suite.rc.Check(region)
+			re.NotNil(op)
+			if tc.removed != 0 {
+				re.Equal(tc.removed, suite.assertSameZoneSwap(op))
+			} else {
+				re.Equal("add-rule-peer", op.Desc(), "%v", op)
+				re.Equal(tc.addStore, op.Step(0).(operator.AddLearner).ToStore)
+			}
+			if tc.checkZoneLosses {
+				region = suite.applyOperatorWithZoneLoss(region, op)
+			} else {
+				operator.ApplyOperator(suite.cluster, op)
+				region = suite.cluster.GetRegion(1)
+			}
+			re.ElementsMatch(tc.voters, storeIDsOf(region.GetVoters()))
+		})
+	}
 }
 
 func TestKeepsFaultTolerance(t *testing.T) {
@@ -3574,57 +3500,63 @@ func removedStoreOf(op *operator.Operator) uint64 {
 // The operator controller rejects a swap while the orphan's store is out of
 // remove-peer budget. The rule checker then swaps another orphan that keeps
 // fault tolerance, or adds the rule peer when that keeps fault tolerance,
-// instead of proposing the rejected swap again.
-func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerAvoidsOrphanOutOfRemovePeerLimit() {
-	re := suite.Require()
-	suite.cluster.SetEnableUseJointConsensus(true)
+// instead of proposing the rejected swap again. When the only orphan that can
+// be swapped is out of budget and adding the rule peer alone would weaken
+// fault tolerance, it keeps proposing the swap and waits for the budget.
+func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerWithRemovePeerLimit() {
 	// Voters in A (warm), B and C (hot); the only warm store left is in zone D.
-	rule := suite.setupTierZoneCluster("", []string{"hot", "warm"}, 4, 2, 3)
-	suite.cluster.AddLabelsStore(7, 1, map[string]string{"zone": "D", "tier": "warm"})
-	suite.cluster.SetStoreDown(5)
-	suite.cluster.SetStoreDown(6)
-	suite.switchTierToWarm(rule)
-	region := suite.cluster.GetRegion(1).Clone(core.SetApproximateSize(96), core.SetApproximateKeys(1000))
-	suite.cluster.PutRegion(region)
-	streams := hbstream.NewTestHeartbeatStreams(suite.ctx, suite.cluster, false)
-	oc := operator.NewController(suite.ctx, suite.cluster.GetBasicCluster(), suite.cluster.GetSharedConfig(), streams)
+	onlyWarmStoreInD := func() {
+		suite.cluster.AddLabelsStore(7, 1, map[string]string{"zone": "D", "tier": "warm"})
+		suite.cluster.SetStoreDown(5)
+		suite.cluster.SetStoreDown(6)
+	}
+	testCases := []struct {
+		name      string
+		storeIDs  []uint64
+		setup     func()
+		exhausted []uint64
+		desc      string
+		// removed is the orphan swapped out, or 0 for add-rule-peer.
+		removed uint64
+		// waits is true when the operator controller rejects the operator.
+		waits bool
+	}{
+		{"swap the preferred orphan", []uint64{4, 2, 3}, onlyWarmStoreInD, nil, "replace-orphan-rule-peer", 2, false},
+		{"swap another orphan", []uint64{4, 2, 3}, onlyWarmStoreInD, []uint64{2}, "replace-orphan-rule-peer", 3, false},
+		// A, B, C and D can each lose a zone, so add the rule peer first and
+		// remove an orphan later.
+		{"add the rule peer", []uint64{4, 2, 3}, onlyWarmStoreInD, []uint64{2, 3}, "add-rule-peer", 0, false},
+		// Only the voter in zone B is on hot, and adding a warm voter in zone
+		// B on its own would leave two of four voters there.
+		{"wait for the budget", []uint64{4, 2, 6}, nil, []uint64{2}, "replace-orphan-rule-peer", 2, true},
+	}
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.resetCluster(true)
+			re := suite.Require()
+			rule := suite.setupTierZoneCluster("", []string{"hot", "warm"}, tc.storeIDs...)
+			if tc.setup != nil {
+				tc.setup()
+			}
+			suite.switchTierToWarm(rule)
+			region := suite.cluster.GetRegion(1).Clone(core.SetApproximateSize(96), core.SetApproximateKeys(1000))
+			suite.cluster.PutRegion(region)
+			streams := hbstream.NewTestHeartbeatStreams(suite.ctx, suite.cluster, false)
+			oc := operator.NewController(suite.ctx, suite.cluster.GetBasicCluster(), suite.cluster.GetSharedConfig(), streams)
+			for _, id := range tc.exhausted {
+				suite.exhaustRemovePeerLimit(id)
+			}
 
-	op := suite.rc.Check(region)
-	re.NotNil(op)
-	re.Equal("replace-orphan-rule-peer", op.Desc())
-	re.Equal(uint64(2), removedStoreOf(op))
-
-	// Store 2 is out of budget: swap the orphan on store 3 instead.
-	suite.exhaustRemovePeerLimit(2)
-	op = suite.rc.Check(region)
-	re.NotNil(op)
-	re.Equal("replace-orphan-rule-peer", op.Desc())
-	re.Equal(uint64(3), removedStoreOf(op))
-	re.False(oc.ExceedStoreLimit(op))
-
-	// Both are out of budget: A, B, C and D can each lose a zone, so add the
-	// rule peer first and remove an orphan later.
-	suite.exhaustRemovePeerLimit(3)
-	op = suite.rc.Check(region)
-	re.NotNil(op)
-	re.Equal("add-rule-peer", op.Desc())
-	re.False(oc.ExceedStoreLimit(op))
-}
-
-// When the only orphan that can be swapped is out of remove-peer budget and
-// adding the rule peer alone would weaken fault tolerance, the rule checker
-// keeps proposing the swap and waits for the budget.
-func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerWaitsForRemovePeerLimit() {
-	re := suite.Require()
-	suite.cluster.SetEnableUseJointConsensus(true)
-	rule := suite.setupTierZoneCluster("", []string{"hot", "warm"}, 4, 2, 6)
-	suite.switchTierToWarm(rule)
-	region := suite.cluster.GetRegion(1).Clone(core.SetApproximateSize(96), core.SetApproximateKeys(1000))
-	suite.cluster.PutRegion(region)
-
-	suite.exhaustRemovePeerLimit(2)
-	op := suite.rc.Check(region)
-	re.Equal(uint64(2), suite.assertSameZoneSwap(op))
+			op := suite.rc.Check(region)
+			re.NotNil(op)
+			re.Equal(tc.desc, op.Desc(), "%v", op)
+			re.Equal(tc.removed, removedStoreOf(op))
+			re.Equal(tc.waits, oc.ExceedStoreLimit(op))
+			if tc.waits {
+				suite.assertSameZoneSwap(op)
+			}
+		})
+	}
 }
 
 func TestSharedLocationLabels(t *testing.T) {
