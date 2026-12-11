@@ -55,20 +55,22 @@ var gcInterval = time.Minute
 // MergeChecker ensures region to merge with adjacent region when size is small
 type MergeChecker struct {
 	PauseController
-	cluster    sche.CheckerCluster
-	conf       config.CheckerConfigProvider
-	splitCache *cache.TTLUint64
-	startTime  time.Time // it's used to judge whether server recently start.
+	cluster      sche.CheckerCluster
+	conf         config.CheckerConfigProvider
+	opController *operator.Controller
+	splitCache   *cache.TTLUint64
+	startTime    time.Time // it's used to judge whether server recently start.
 }
 
 // NewMergeChecker creates a merge checker.
-func NewMergeChecker(ctx context.Context, cluster sche.CheckerCluster, conf config.CheckerConfigProvider) *MergeChecker {
+func NewMergeChecker(ctx context.Context, cluster sche.CheckerCluster, conf config.CheckerConfigProvider, opController *operator.Controller) *MergeChecker {
 	splitCache := cache.NewIDTTL(ctx, gcInterval, conf.GetSplitMergeInterval())
 	return &MergeChecker{
-		cluster:    cluster,
-		conf:       conf,
-		splitCache: splitCache,
-		startTime:  time.Now(),
+		cluster:      cluster,
+		conf:         conf,
+		opController: opController,
+		splitCache:   splitCache,
+		startTime:    time.Now(),
 	}
 }
 
@@ -106,6 +108,10 @@ func (c *MergeChecker) Check(region *core.RegionInfo) []*operator.Operator {
 
 	if c.splitCache.Exists(region.GetID()) {
 		mergeCheckerRecentlySplitCounter.Inc()
+		return nil
+	}
+
+	if c.opController.IsMergeInCooldown(region.GetID()) {
 		return nil
 	}
 
@@ -200,6 +206,10 @@ func (c *MergeChecker) checkTarget(region, adjacent *core.RegionInfo) bool {
 		return false
 	}
 
+	if c.opController.IsMergeInCooldown(adjacent.GetID()) {
+		return false
+	}
+
 	if c.cluster.IsRegionHot(adjacent) {
 		mergeCheckerAdjRegionHotCounter.Inc()
 		return false
@@ -230,6 +240,10 @@ func (c *MergeChecker) checkTarget(region, adjacent *core.RegionInfo) bool {
 
 // AllowMerge reports whether regular scheduling can merge two regions.
 func AllowMerge(cluster sche.SharedCluster, region, adjacent *core.RegionInfo) bool {
+	if region.IsInfrequentAccess() != adjacent.IsInfrequentAccess() {
+		return false
+	}
+
 	start, middle, end, ok := mergeKeyRange(region, adjacent)
 	if !ok {
 		return false

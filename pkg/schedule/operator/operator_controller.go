@@ -90,6 +90,7 @@ type Controller struct {
 
 	// fast path, TTLUint64 is safe for concurrent.
 	fastOperators *cache.TTLUint64
+	mergeCooldown *cache.TTLUint64
 
 	// opNotifierQueue is a priority queue to notify the operator to be checked.
 	// safe for concurrent.
@@ -114,6 +115,7 @@ func NewController(ctx context.Context, cluster *core.BasicCluster, config confi
 		config:          config,
 		hbStreams:       hbStreams,
 		fastOperators:   cache.NewIDTTL(ctx, time.Minute, FastOperatorFinishTime),
+		mergeCooldown:   cache.NewIDTTL(ctx, time.Minute, mergeCooldownInterval),
 		opNotifierQueue: newConcurrentHeapOpQueue(),
 
 		successCallbacks: nil, // Will be set by coordinator
@@ -129,6 +131,13 @@ func NewController(ctx context.Context, cluster *core.BasicCluster, config confi
 // Must be called before the controller starts running.
 func (oc *Controller) SetSuccessCallbacks(callbacks ...func(op *Operator)) {
 	oc.successCallbacks = callbacks
+}
+
+const mergeCooldownInterval = 10 * time.Minute
+
+// IsMergeInCooldown reports whether a region recently participated in a timed-out merge.
+func (oc *Controller) IsMergeInCooldown(regionID uint64) bool {
+	return oc.mergeCooldown.Exists(regionID)
 }
 
 // Ctx returns a context which will be canceled once RaftCluster is stopped.
@@ -507,6 +516,9 @@ func (oc *Controller) checkAddOperator(isPromoting bool, ops ...*Operator) (bool
 		if op.SchedulerKind() == OpAdmin || op.IsLeaveJointStateOperator() {
 			continue
 		}
+		if op.HasRelatedMergeRegion() && oc.IsMergeInCooldown(op.RegionID()) {
+			return false, MergeInCooldown
+		}
 	}
 	var reason CancelReasonType
 	for _, op := range ops {
@@ -714,6 +726,11 @@ func (oc *Controller) RemoveOperator(op *Operator, reasons ...CancelReasonType) 
 func (oc *Controller) removeOperatorWithoutBury(op *Operator) bool {
 	regionID := op.RegionID()
 	if oc.operators.CompareAndDelete(regionID, op) {
+		if op.Status() == TIMEOUT && op.HasRelatedMergeRegion() {
+			oc.mergeCooldown.Put(regionID, nil)
+			oc.mergeCooldown.Put(op.GetRelatedMergeRegion(), nil)
+		}
+
 		oc.counts.dec(op.SchedulerKind())
 		operatorCounter.WithLabelValues(op.Desc(), "remove").Inc()
 		oc.ack(op)

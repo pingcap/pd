@@ -1431,3 +1431,53 @@ func (suite *operatorControllerTestSuite) TestMergeOperatorsSynchronousCancellat
 		})
 	}
 }
+
+func TestMergeTimeoutCooldown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		cluster := mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())
+		cluster.AddRegionStore(1, 1)
+		streams := hbstream.NewTestHeartbeatStreams(ctx, cluster, false)
+		defer streams.Close()
+		oc := NewController(ctx, cluster.GetBasicCluster(), cluster.GetSharedConfig(), streams)
+		peer := &metapb.Peer{Id: 1, StoreId: 1}
+		source := core.NewRegionInfo(&metapb.Region{Id: 1, StartKey: []byte("a"), EndKey: []byte("b"),
+			RegionEpoch: &metapb.RegionEpoch{}, Peers: []*metapb.Peer{peer}}, peer)
+		target := source.Clone(core.WithNewRegionID(2), core.WithStartKey([]byte("b")), core.WithEndKey([]byte("c")))
+		cluster.PutRegion(source)
+		cluster.PutRegion(target)
+		ops, err := CreateMergeRegionOperator("merge-region", cluster, source, target, OpMerge)
+		re.NoError(err)
+		re.Equal(2, oc.AddWaitingOperator(ops...))
+		re.Equal(uint64(2), oc.OperatorCount(OpMerge))
+		time.Sleep(time.Minute + time.Second)
+		oc.Dispatch(source, DispatchFromNotifierQueue, func(uint64) {})
+		re.Empty(oc.GetOperators())
+		re.Zero(oc.OperatorCount(OpMerge))
+		re.Equal(TIMEOUT, ops[0].Status())
+		re.Equal(CANCELED, ops[1].Status())
+		re.True(oc.IsMergeInCooldown(source.GetID()))
+		re.True(oc.IsMergeInCooldown(target.GetID()))
+
+		retry, err := CreateMergeRegionOperator("merge-region", cluster, source, target, OpMerge)
+		re.NoError(err)
+		re.Zero(oc.AddWaitingOperator(retry...))
+		// Other operations on these regions are still allowed.
+		move := NewTestOperator(source.GetID(), source.GetRegionEpoch(), OpLeader, TransferLeader{ToStore: 1})
+		allowed, reason := oc.checkAddOperator(false, move)
+		re.True(allowed)
+		re.Empty(reason)
+
+		time.Sleep(mergeCooldownInterval + time.Second)
+		re.False(oc.IsMergeInCooldown(source.GetID()))
+		re.False(oc.IsMergeInCooldown(target.GetID()))
+		retry, err = CreateMergeRegionOperator("merge-region", cluster, source, target, OpMerge)
+		re.NoError(err)
+		re.Equal(2, oc.AddWaitingOperator(retry...))
+		re.True(oc.RemoveOperator(retry[0], AdminStop))
+		re.False(oc.IsMergeInCooldown(source.GetID()))
+		re.False(oc.IsMergeInCooldown(target.GetID()))
+	})
+}

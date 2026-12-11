@@ -176,6 +176,10 @@ func CreateMergeRegionOperator(desc string, ci sche.SharedCluster, source *core.
 		return nil, errors.Errorf("cannot merge regions which are in joint state")
 	}
 
+	if source.IsInfrequentAccess() != target.IsInfrequentAccess() {
+		return nil, errors.New("cannot merge regions with different storage classes")
+	}
+
 	var steps []OpStep
 	if !isRegionMatch(source, target) {
 		peers := make(map[uint64]*metapb.Peer)
