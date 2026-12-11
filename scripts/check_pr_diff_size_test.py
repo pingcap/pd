@@ -164,6 +164,21 @@ class PRDiffSizePreflightTest(unittest.TestCase):
             contains=("| Total (non-generated) | 2 | 3932 | 11190 | -7258 |",),
         )
 
+    def test_multi_file_net_deletion_consolidation_suppresses_per_file_warnings(self):
+        lookups = []
+        summary = check_pr_diff_size.analyze(
+            check_pr_diff_size.parse_numstat(
+                b"0\t500\ta_test.go\0"
+                b"0\t500\tb_test.go\0"
+                b"600\t0\tconsolidated_test.go\0"
+                b"200\t0\toversized_dest_test.go\0"
+            ),
+            lambda path: lookups.append(path) or 2000,
+        )
+        self.assertEqual(lookups, [])
+        self.assertEqual(summary.count("WARNING:"), 0, summary)
+        self.assertIn("| Tests | 4 | 800 | 1000 | -200 |", summary)
+
     def test_oversized_check_only_looks_up_candidates(self):
         entries = [
             (500, 0, b"client.go"),
@@ -189,7 +204,8 @@ class PRDiffSizeGitTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.repo = Path(tmp.name)
-        self.git("init", "--quiet", "--initial-branch=master")
+        self.git("init", "--quiet")
+        self.git("symbolic-ref", "HEAD", "refs/heads/master")
         self.git("config", "user.name", "Diff Size Test")
         self.git("config", "user.email", "diff-size@example.com")
         self.git("config", "commit.gpgSign", "false")
@@ -198,7 +214,11 @@ class PRDiffSizeGitTest(unittest.TestCase):
 
     def git(self, *args, check=True):
         return subprocess.run(
-            ["git", *args], cwd=self.repo, capture_output=True, check=check
+            ["git", *args],
+            cwd=str(self.repo),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=check,
         )
 
     def test_growing_oversized_renamed_test_file(self):
@@ -210,14 +230,20 @@ class PRDiffSizeGitTest(unittest.TestCase):
 
         for destination in (b"dir/caf\xc3\xa9 suite_test.go", b"dir/raw\xff suite_test.go"):
             with self.subTest(destination=destination):
-                self.git("switch", "--quiet", "--detach", "master")
-                new_path = old_path.rename(self.repo / os.fsdecode(destination))
+                self.git("checkout", "--quiet", "--detach", "master")
+                new_path = self.repo / os.fsdecode(destination)
+                old_path.rename(new_path)
                 with new_path.open("ab") as test_file:
                     test_file.write(b"new test line\n" * 149 + b"last test line")
                 self.git("add", "-A")
                 self.git("commit", "--quiet", "-m", "Move and extend test")
 
-                result = subprocess.run([str(SCRIPT)], cwd=self.repo, capture_output=True)
+                result = subprocess.run(
+                    [str(SCRIPT)],
+                    cwd=str(self.repo),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
                 report = result.stdout.decode("utf-8")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("WARNING: Growing oversized test files.", report)
@@ -231,7 +257,10 @@ class PRDiffSizeGitTest(unittest.TestCase):
             check=False,
         )
         result = subprocess.run(
-            [str(SCRIPT), "--base", "nonexistent-ref"], cwd=self.repo, capture_output=True
+            [str(SCRIPT), "--base", "nonexistent-ref"],
+            cwd=str(self.repo),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
         self.assertNotEqual(diff.returncode, 0)
         self.assertEqual(result.returncode, diff.returncode)

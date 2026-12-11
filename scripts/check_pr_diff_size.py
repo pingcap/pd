@@ -14,7 +14,7 @@
 # limitations under the License.
 
 import argparse
-from collections.abc import Callable, Iterable, Iterator
+from typing import Callable, Iterable, Iterator, Tuple
 import os
 import subprocess
 import sys
@@ -36,7 +36,7 @@ def category(path: str) -> str:
     return "Other"
 
 
-def parse_numstat(data: bytes) -> Iterator[tuple[int, int, bytes]]:
+def parse_numstat(data: bytes) -> Iterator[Tuple[int, int, bytes]]:
     if not data:
         return
     if not data.endswith(b"\0"):
@@ -66,11 +66,11 @@ def count_blob_lines(data: bytes) -> int:
 
 
 def analyze(
-    entries: Iterable[tuple[int, int, bytes]], line_counter: Callable[[bytes], int]
+    entries: Iterable[Tuple[int, int, bytes]], line_counter: Callable[[bytes], int]
 ) -> str:
     summary = {name: [0, 0, 0] for name in ("Production", "Tests", "Other", "Generated")}
     large_tests = []
-    oversized_tests = []
+    oversized_candidates = []
     for added, deleted, path in entries:
         display_path = path.decode("utf-8", errors="backslashreplace")
         name = category(display_path)
@@ -84,9 +84,16 @@ def analyze(
         if added > 400 and net > 200:
             large_tests.append((display_path, added, deleted))
             continue
-        total_lines = line_counter(path)
-        if total_lines > 1500:
-            oversized_tests.append((display_path, added, deleted, total_lines))
+        oversized_candidates.append((display_path, path, added, deleted))
+
+    oversized_tests = []
+    if summary["Tests"][1] <= summary["Tests"][2]:
+        large_tests.clear()
+    else:
+        for display_path, path, added, deleted in oversized_candidates:
+            total_lines = line_counter(path)
+            if total_lines > 1500:
+                oversized_tests.append((display_path, added, deleted, total_lines))
     return render_report(summary, large_tests, oversized_tests)
 
 
