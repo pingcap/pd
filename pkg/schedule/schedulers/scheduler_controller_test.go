@@ -183,7 +183,9 @@ func checkAutomaticEvictionLeaderLimit(t *testing.T, typ types.CheckerSchedulerT
 	limitCounter := autoEvictionLeaderLimitCounter(t, typ)
 	tick := func(wantIncrement float64) {
 		before := promtestutil.ToFloat64(limitCounter)
-		synctest.Sleep(interval)
+		synctest.Sleep(interval - time.Nanosecond)
+		re.Equal(before, promtestutil.ToFloat64(limitCounter), "leader limit count before the next tick")
+		synctest.Sleep(time.Nanosecond)
 		re.Equal(wantIncrement, promtestutil.ToFloat64(limitCounter)-before, "leader limit count per tick")
 	}
 	var firstIncrement float64
@@ -205,6 +207,10 @@ func checkAutomaticEvictionLeaderLimit(t *testing.T, typ types.CheckerSchedulerT
 
 	re.Equal(uint64(limit), oc.OperatorCount(operator.OpLeader))
 	tick(1)
+	if typ == types.EvictSlowTrendScheduler {
+		interval = base.GetNextInterval(interval)
+		tick(1)
+	}
 
 	setSlow(false)
 	synctest.Sleep(time.Second + MaxScheduleInterval)
