@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pingcap/failpoint"
@@ -59,13 +60,14 @@ type schedulingController struct {
 	mu        syncutil.RWMutex
 	wg        sync.WaitGroup
 	*core.BasicCluster
-	opt         sc.ConfProvider
-	coordinator *schedule.Coordinator
-	labelStats  *statistics.LabelStatistics
-	regionStats *statistics.RegionStatistics
-	hotStat     *statistics.HotStat
-	slowStat    *statistics.SlowStat
-	running     bool
+	opt                sc.ConfProvider
+	coordinator        *schedule.Coordinator
+	operatorController atomic.Pointer[operator.Controller]
+	labelStats         *statistics.LabelStatistics
+	regionStats        *statistics.RegionStatistics
+	hotStat            *statistics.HotStat
+	slowStat           *statistics.SlowStat
+	running            bool
 }
 
 // newSchedulingController creates a new scheduling controller.
@@ -137,6 +139,7 @@ func (sc *schedulingController) initCoordinatorLocked(ctx context.Context, clust
 	sc.cancel()
 	sc.ctx, sc.cancel = context.WithCancel(ctx)
 	sc.coordinator = schedule.NewCoordinator(sc.ctx, cluster, hbstreams)
+	sc.operatorController.Store(sc.coordinator.GetOperatorController())
 }
 
 // runCoordinator runs the main scheduling loop.
@@ -394,6 +397,15 @@ func (sc *schedulingController) GetOperatorController() *operator.Controller {
 	sc.mu.RLock()
 	defer sc.mu.RUnlock()
 	return sc.coordinator.GetOperatorController()
+}
+
+// CancelAllOperators cancels all running and waiting operators without taking
+// sc.mu, avoiding a lock cycle when stopSchedulingJobs waits for jobs that
+// check IsSchedulingHalted.
+func (sc *schedulingController) CancelAllOperators() {
+	if oc := sc.operatorController.Load(); oc != nil {
+		oc.CancelAllOperators(operator.UnsafeRecovery)
+	}
 }
 
 // GetRegionScatterer returns the region scatter.
