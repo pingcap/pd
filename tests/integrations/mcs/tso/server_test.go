@@ -1155,6 +1155,12 @@ func runTSOServiceSwitch(t *testing.T, apiMode, fallback bool) {
 	re.True(tsoAllocator.GetMember().IsServing())
 	re.True(pdLeader.GetServer().IsServiceIndependent(mcs.TSOServiceName))
 	re.NoError(checkTSOMonotonic(ctx, pdClient, &globalLastTS, 10))
+	minTS, err := legacy.GetMinTS(ctx, &pdpb.GetMinTSRequest{
+		Header: testutil.NewRequestHeader(pdLeader.GetClusterID()),
+	})
+	re.NoError(err)
+	re.Nil(minTS.GetHeader().GetError())
+	re.Positive(minTS.GetTimestamp().GetPhysical())
 	_, err = client.Put(ctx, registryKey, string(registration.Kvs[0].Value), clientv3.WithLease(clientv3.LeaseID(registration.Kvs[0].Lease)))
 	re.NoError(err)
 

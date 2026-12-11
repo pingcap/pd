@@ -336,6 +336,13 @@ func (s *GrpcServer) GetMinTSFromTSOService() (*pdpb.Timestamp, error) {
 	}
 	addrs := s.getTSOServiceDiscovery().GetTSOServiceAddrs()
 	if len(addrs) == 0 {
+		if primary := s.getServicePrimary(constant.TSOServiceName); primary != nil && !primary.embedded {
+			// Registration loss does not invalidate the elected primary. The
+			// response checks below still require coverage of every group.
+			addrs = []string{primary.addr}
+		}
+	}
+	if len(addrs) == 0 {
 		return &pdpb.Timestamp{}, errs.ErrGetMinTS.FastGenByArgs("no tso servers/pods discovered")
 	}
 
