@@ -611,6 +611,11 @@ error = '''
 assignment count must be non-negative
 '''
 
+["PD:keyspace:ErrInvalidKeyspaceGroupMergeList"]
+error = '''
+invalid keyspace group merge list: %s
+'''
+
 ["PD:keyspace:ErrKeyspaceConfigPreconditionFailed"]
 error = '''
 keyspace config precondition failed, %s
@@ -654,6 +659,11 @@ keyspace group %v is in split state
 ["PD:keyspace:ErrKeyspaceGroupModRevisionStale"]
 error = '''
 keyspace group mod revision is stale
+'''
+
+["PD:keyspace:ErrKeyspaceGroupNotEmpty"]
+error = '''
+keyspace group %v still contains keyspaces
 '''
 
 ["PD:keyspace:ErrKeyspaceGroupNotEnoughReplicas"]

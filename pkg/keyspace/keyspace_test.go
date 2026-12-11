@@ -541,7 +541,7 @@ func (suite *keyspaceTestSuite) TestCreateKeyspaceWithTransitioningGroup() {
 		err   error
 	}{
 		{"split", &endpoint.KeyspaceGroup{ID: 10, UserKind: endpoint.Standard.String(), SplitState: &endpoint.SplitState{SplitSource: 10}}, errs.ErrKeyspaceGroupInSplit},
-		{"merge", &endpoint.KeyspaceGroup{ID: 20, UserKind: endpoint.Enterprise.String(), MergeState: &endpoint.MergeState{MergeList: []uint32{21}}}, errs.ErrKeyspaceGroupInMerging},
+		{"merge", &endpoint.KeyspaceGroup{ID: 20, UserKind: endpoint.Enterprise.String(), MergeState: &endpoint.MergeState{MergeList: []uint32{24}}}, errs.ErrKeyspaceGroupInMerging},
 	} {
 		id, kind, before := tc.group.ID, tc.group.UserKind, 3*i
 		saveGroup(tc.group)
@@ -1328,7 +1328,11 @@ func (suite *keyspaceTestSuite) TestPatrolRepairsLegacyOrphanAfterMerge() {
 	kgm := manager.kgm
 	const target, source, orphan = uint32(1), uint32(2), uint32(111)
 	re.NoError(kgm.CreateKeyspaceGroups([]*endpoint.KeyspaceGroup{
-		{ID: target, UserKind: endpoint.Standard.String()},
+		{
+			ID:       target,
+			UserKind: endpoint.Standard.String(),
+			Members:  make([]endpoint.KeyspaceGroupMember, mcs.DefaultKeyspaceGroupReplicaCount),
+		},
 		{ID: source, UserKind: endpoint.Standard.String()},
 	}))
 	re.NoError(manager.saveNewKeyspace(&keyspacepb.KeyspaceMeta{

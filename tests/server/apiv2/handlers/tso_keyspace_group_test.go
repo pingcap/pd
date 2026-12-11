@@ -45,6 +45,7 @@ import (
 	mcsconstant "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/utils/apiutil"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
@@ -296,23 +297,44 @@ func (suite *keyspaceGroupTestSuite) TestLoadKeyspaceGroup() {
 	re.False(ok)
 }
 
-func (suite *keyspaceGroupTestSuite) TestDeleteDefaultKeyspaceGroupReturnsBadRequest() {
+func (suite *keyspaceGroupTestSuite) TestDeleteKeyspaceGroup() {
 	re := suite.Require()
-	httpReq, err := http.NewRequest(
-		http.MethodDelete,
-		suite.server.GetAddr()+keyspaceGroupsPrefix+"/0",
-		http.NoBody,
-	)
-	re.NoError(err)
-	resp, err := tests.TestDialClient.Do(httpReq)
-	re.NoError(err)
-	defer resp.Body.Close()
-	re.Equal(http.StatusBadRequest, resp.StatusCode)
+	const targetID, sourceID, emptyID uint32 = 1, 2, 3
+	MustCreateKeyspaceGroup(re, suite.server, &handlers.CreateKeyspaceGroupParams{
+		KeyspaceGroups: []*endpoint.KeyspaceGroup{
+			{
+				ID:       targetID,
+				UserKind: endpoint.Standard.String(),
+				Members:  []endpoint.KeyspaceGroupMember{{Address: "127.0.0.1:1234"}},
+			},
+			{ID: sourceID, UserKind: endpoint.Standard.String(), Keyspaces: []uint32{111}},
+			{ID: emptyID, UserKind: endpoint.Standard.String()},
+		},
+	})
+	checkRejected := func(id uint32, expected error) {
+		before := MustLoadKeyspaceGroupByID(re, suite.server, id)
+		request, err := http.NewRequest(
+			http.MethodDelete,
+			fmt.Sprintf("%s%s/%d", suite.server.GetAddr(), keyspaceGroupsPrefix, id),
+			http.NoBody,
+		)
+		re.NoError(err)
+		response, err := tests.TestDialClient.Do(request)
+		re.NoError(err)
+		defer response.Body.Close()
+		re.Equal(http.StatusBadRequest, response.StatusCode)
 
-	var errorMessage string
-	re.NoError(json.NewDecoder(resp.Body).Decode(&errorMessage))
-	re.Equal(errs.ErrModifyDefaultKeyspaceGroup.Error(), errorMessage)
-	re.NotNil(MustLoadKeyspaceGroupByID(re, suite.server, kgconstant.DefaultKeyspaceGroupID))
+		var message string
+		re.NoError(json.NewDecoder(response.Body).Decode(&message))
+		re.Equal(expected.Error(), message)
+		re.Equal(before, MustLoadKeyspaceGroupByID(re, suite.server, id))
+	}
+
+	checkRejected(kgconstant.DefaultKeyspaceGroupID, errs.ErrModifyDefaultKeyspaceGroup)
+	checkRejected(sourceID, errs.ErrKeyspaceGroupNotEmpty.FastGenByArgs(sourceID))
+	MustMergeKeyspaceGroup(re, suite.server, targetID, &handlers.MergeKeyspaceGroupsParams{MergeList: []uint32{sourceID}})
+	checkRejected(targetID, errs.ErrKeyspaceGroupInMerging.FastGenByArgs(targetID))
+	MustDeleteKeyspaceGroup(re, suite.server, emptyID)
 }
 
 func (suite *keyspaceGroupTestSuite) TestSplitKeyspaceGroup() {
@@ -350,12 +372,55 @@ func (suite *keyspaceGroupTestSuite) TestSplitKeyspaceGroup() {
 	// They should have the same user kind and members.
 	re.Equal(kg1.UserKind, kg2.UserKind)
 	re.Equal(kg1.Members, kg2.Members)
+
+	request, err := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s%s/%d", suite.server.GetAddr(), keyspaceGroupsPrefix, kg2.ID), http.NoBody)
+	re.NoError(err)
+	response, err := tests.TestDialClient.Do(request)
+	re.NoError(err)
+	defer response.Body.Close()
+	re.Equal(http.StatusBadRequest, response.StatusCode)
+
 	// Finish the split and check the split state.
 	MustFinishSplitKeyspaceGroup(re, suite.server, 2)
 	kg1 = MustLoadKeyspaceGroupByID(re, suite.server, 1)
 	re.False(kg1.IsSplitting())
 	kg2 = MustLoadKeyspaceGroupByID(re, suite.server, 2)
 	re.False(kg2.IsSplitting())
+}
+
+func (suite *keyspaceGroupTestSuite) TestMergingSourceIDReuseReturnsBadRequest() {
+	re := suite.Require()
+	MustCreateKeyspaceGroup(re, suite.server, &handlers.CreateKeyspaceGroupParams{
+		KeyspaceGroups: []*endpoint.KeyspaceGroup{
+			{ID: 1},
+			{
+				ID:        2,
+				Keyspaces: []uint32{111, 222},
+				Members:   make([]endpoint.KeyspaceGroupMember, mcsconstant.DefaultKeyspaceGroupReplicaCount),
+			},
+			{
+				ID:      3,
+				Members: []endpoint.KeyspaceGroupMember{{Address: "127.0.0.1:1234"}},
+			},
+		},
+	})
+	MustMergeKeyspaceGroup(re, suite.server, 3, &handlers.MergeKeyspaceGroupsParams{
+		MergeList: []uint32{1},
+	})
+	FailCreateKeyspaceGroupWithCode(re, suite.server, &handlers.CreateKeyspaceGroupParams{
+		KeyspaceGroups: []*endpoint.KeyspaceGroup{{ID: 1}},
+	}, http.StatusBadRequest)
+
+	request, err := http.NewRequest(http.MethodPost, suite.server.GetAddr()+keyspaceGroupsPrefix+"/2/split",
+		strings.NewReader(`{"new-id":1,"keyspaces":[222]}`))
+	re.NoError(err)
+	resp, err := tests.TestDialClient.Do(request)
+	re.NoError(err)
+	defer resp.Body.Close()
+	var message string
+	re.NoError(json.NewDecoder(resp.Body).Decode(&message))
+	re.Equal(http.StatusBadRequest, resp.StatusCode, message)
+	re.Equal(errs.ErrKeyspaceGroupInMerging.FastGenByArgs(uint32(1)).Error(), message)
 }
 
 // TestKeyspaceGroupErrorMessage verifies that BindJSON errors return clear error messages.
@@ -445,6 +510,92 @@ func (suite *keyspaceGroupTestSuite) TestKeyspaceGroupErrorMessage() {
 	re.NoError(json.NewDecoder(resp.Body).Decode(&errorMsg))
 	re.NotEmpty(errorMsg, "Error message should not be empty")
 	re.Contains(errorMsg, "invalid", "Error message should indicate invalid input")
+}
+
+func (suite *keyspaceGroupTestSuite) TestFinishMergeKeyspaceGroupRevision() {
+	re := suite.Require()
+	MustCreateKeyspaceGroup(re, suite.server, &handlers.CreateKeyspaceGroupParams{
+		KeyspaceGroups: []*endpoint.KeyspaceGroup{{ID: 1}, {ID: 2}},
+	})
+	manager := suite.server.GetServer().GetKeyspaceGroupManager()
+	const targetID = kgconstant.DefaultKeyspaceGroupID
+	finishURL := suite.server.GetAddr() + keyspaceGroupsPrefix + "/0/merge"
+	finish := func(query string, status int, message string) {
+		req, err := http.NewRequestWithContext(suite.ctx, http.MethodDelete, finishURL+query, http.NoBody)
+		re.NoError(err)
+		resp, err := tests.TestDialClient.Do(req)
+		re.NoError(err)
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		re.NoError(err)
+		re.Equal(status, resp.StatusCode, string(body))
+		re.Contains(string(body), message)
+	}
+
+	re.NoError(manager.MergeKeyspaceGroups(targetID, []uint32{1}))
+	first, err := manager.GetKeyspaceGroupByID(targetID)
+	re.NoError(err)
+	re.Positive(first.ModRevision)
+	finish("", http.StatusOK, "null")
+
+	re.NoError(manager.MergeKeyspaceGroups(targetID, []uint32{2}))
+	second, err := manager.GetKeyspaceGroupByID(targetID)
+	re.NoError(err)
+	re.Greater(second.ModRevision, first.ModRevision)
+	finish("?mod_revision=0", http.StatusBadRequest, "invalid mod_revision")
+	finish("?mod_revision=-1", http.StatusBadRequest, "invalid mod_revision")
+	finish("?mod_revision=invalid", http.StatusBadRequest, "invalid mod_revision")
+	finish(fmt.Sprintf("?mod_revision=%d", first.ModRevision), http.StatusBadRequest, "keyspace group mod revision is stale")
+	current, err := manager.GetKeyspaceGroupByID(targetID)
+	re.NoError(err)
+	re.Equal(second.ModRevision, current.ModRevision)
+	re.Equal([]uint32{2}, current.MergeState.MergeList)
+	finish(fmt.Sprintf("?mod_revision=%d", second.ModRevision), http.StatusOK, "null")
+	current, err = manager.GetKeyspaceGroupByID(targetID)
+	re.NoError(err)
+	re.Nil(current.MergeState)
+}
+
+func (suite *keyspaceGroupTestSuite) TestMergeKeyspaceGroupValidation() {
+	re := suite.Require()
+	MustCreateKeyspaceGroup(re, suite.server, &handlers.CreateKeyspaceGroupParams{
+		KeyspaceGroups: []*endpoint.KeyspaceGroup{{ID: 1}, {ID: 2}, {ID: 4095}},
+	})
+	FailCreateKeyspaceGroupWithCode(re, suite.server, &handlers.CreateKeyspaceGroupParams{
+		KeyspaceGroups: []*endpoint.KeyspaceGroup{{ID: 4096}},
+	}, http.StatusBadRequest)
+	MustMergeKeyspaceGroup(re, suite.server, 0, &handlers.MergeKeyspaceGroupsParams{MergeList: []uint32{2}})
+
+	oversizedList := make([]uint32, etcdutil.MaxEtcdTxnOps/2)
+	for i := range oversizedList {
+		oversizedList[i] = uint32(i + 1)
+	}
+	oversizedBody, err := json.Marshal(handlers.MergeKeyspaceGroupsParams{MergeList: oversizedList})
+	re.NoError(err)
+	baseURL := suite.server.GetAddr() + keyspaceGroupsPrefix
+	for _, tc := range []struct {
+		name, groupID, body, message string
+	}{
+		{"target in list", "1", `{"merge-list":[1]}`, "merge list includes the target group"},
+		{"duplicate source", "0", `{"merge-list":[1,1]}`, "duplicate source group 1"},
+		{"out of range target", "4096", `{"merge-list":[1]}`, "invalid keyspace group id"},
+		{"out of range source", "0", `{"merge-list":[4096]}`, "invalid keyspace group id"},
+		{"overflowing target", "4294967296", `{"merge-list":[1]}`, "invalid keyspace group id"},
+		{"memberless target", "4095", `{"merge-list":[1]}`, "not enough replicas"},
+		{"too many transaction operations", "0", string(oversizedBody), "exceed max etcd txn operations"},
+		{"target already merging", "0", `{"merge-list":[1]}`, errs.ErrKeyspaceGroupInMerging.FastGenByArgs(uint32(0)).Error()},
+	} {
+		suite.Run(tc.name, func() {
+			re := suite.Require()
+			resp, err := tests.TestDialClient.Post(baseURL+"/"+tc.groupID+"/merge", "application/json", strings.NewReader(tc.body))
+			re.NoError(err)
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			re.NoError(err)
+			re.Equal(http.StatusBadRequest, resp.StatusCode, string(body))
+			re.Contains(string(body), tc.message)
+		})
+	}
 }
 
 func (suite *keyspaceGroupTestSuite) TestRemoveKeyspacesFromGroup() {

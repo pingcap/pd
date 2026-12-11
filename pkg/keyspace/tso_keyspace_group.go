@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	goerrors "errors"
+	"fmt"
 	"regexp"
 	"slices"
 	"sort"
@@ -551,6 +552,11 @@ func findNextAvailableKeyspaceGroupID(groups []*endpoint.KeyspaceGroup, maxCount
 		if g.ID < maxCount {
 			used[g.ID] = struct{}{}
 		}
+		if g.IsMerging() {
+			for _, id := range g.MergeState.MergeList {
+				used[id] = struct{}{}
+			}
+		}
 	}
 	for id := uint32(1); id < maxCount; id++ {
 		if _, exists := used[id]; !exists {
@@ -834,7 +840,7 @@ func (m *GroupManager) GetKeyspaceGroupByID(id uint32) (*endpoint.KeyspaceGroup,
 	return kg, nil
 }
 
-// DeleteKeyspaceGroupByID deletes the keyspace group by ID.
+// DeleteKeyspaceGroupByID deletes an empty, non-default keyspace group outside a split or merge.
 func (m *GroupManager) DeleteKeyspaceGroupByID(id uint32) (*endpoint.KeyspaceGroup, error) {
 	if id == constant.DefaultKeyspaceGroupID {
 		return nil, errs.ErrModifyDefaultKeyspaceGroup
@@ -859,6 +865,12 @@ func (m *GroupManager) DeleteKeyspaceGroupByID(id uint32) (*endpoint.KeyspaceGro
 		if kg.IsSplitting() {
 			return errs.ErrKeyspaceGroupInSplit.FastGenByArgs(id)
 		}
+		if kg.IsMerging() {
+			return errs.ErrKeyspaceGroupInMerging.FastGenByArgs(id)
+		}
+		if len(kg.Keyspaces) > 0 {
+			return errs.ErrKeyspaceGroupNotEmpty.FastGenByArgs(id)
+		}
 		return m.store.DeleteKeyspaceGroup(txn, id)
 	}); err != nil {
 		return nil, err
@@ -867,8 +879,6 @@ func (m *GroupManager) DeleteKeyspaceGroupByID(id uint32) (*endpoint.KeyspaceGro
 		return nil, nil
 	}
 
-	// TODO: move out the keyspace to another group
-	// we don't need the keyspace group as the return value
 	m.removeKeyspaceGroupFromCacheLocked(id)
 
 	return kg, nil
@@ -891,19 +901,48 @@ func (m *GroupManager) saveKeyspaceGroupsWithConditions(ctx context.Context, key
 			if oldKG != nil {
 				return errs.ErrKeyspaceGroupExists
 			}
+		}
+		var mergeSources map[uint32]struct{}
+		if len(keyspaceGroups) > 1 || (len(keyspaceGroups) == 1 && keyspaceGroups[0].ID != constant.DefaultKeyspaceGroupID) {
+			var err error
+			mergeSources, err = m.loadMergingSourceIDs()
+			if err != nil {
+				return err
+			}
+		}
+		for _, keyspaceGroup := range keyspaceGroups {
+			if _, merging := mergeSources[keyspaceGroup.ID]; merging {
+				return errs.ErrKeyspaceGroupInMerging.FastGenByArgs(keyspaceGroup.ID)
+			}
 			newKG := &endpoint.KeyspaceGroup{
 				ID:        keyspaceGroup.ID,
 				UserKind:  keyspaceGroup.UserKind,
 				Members:   keyspaceGroup.Members,
 				Keyspaces: keyspaceGroup.Keyspaces,
 			}
-			err = m.store.SaveKeyspaceGroup(txn, newKG)
-			if err != nil {
+			if err := m.store.SaveKeyspaceGroup(txn, newKG); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+// loadMergingSourceIDs requires m.Lock to be held by the caller.
+func (m *GroupManager) loadMergingSourceIDs() (map[uint32]struct{}, error) {
+	groups, err := m.store.LoadKeyspaceGroups(constant.DefaultKeyspaceGroupID, 0)
+	if err != nil {
+		return nil, err
+	}
+	ids := make(map[uint32]struct{})
+	for _, group := range groups {
+		if group.IsMerging() {
+			for _, id := range group.MergeState.MergeList {
+				ids[id] = struct{}{}
+			}
+		}
+	}
+	return ids, nil
 }
 
 // GetKeyspaceConfigByKind returns the keyspace config for the given user kind.
@@ -1654,6 +1693,13 @@ func (m *GroupManager) splitKeyspaceGroupWithConditions(
 		if splitTargetKg != nil {
 			return errs.ErrKeyspaceGroupExists
 		}
+		mergeSources, err := m.loadMergingSourceIDs()
+		if err != nil {
+			return err
+		}
+		if _, merging := mergeSources[splitTargetID]; merging {
+			return errs.ErrKeyspaceGroupInMerging.FastGenByArgs(splitTargetID)
+		}
 		// Update the old keyspace group.
 		splitSourceKg.Keyspaces = splitSourceKeyspaces
 		splitSourceKg.SplitState = &endpoint.SplitState{
@@ -2035,6 +2081,21 @@ func (m *GroupManager) IsExistNode(addr string) (bool, string) {
 	return false, ""
 }
 
+// validateMergeList checks that each source is unique and distinct from the target.
+func validateMergeList(mergeTargetID uint32, mergeList []uint32) error {
+	seen := make(map[uint32]struct{}, len(mergeList))
+	for _, id := range mergeList {
+		if id == mergeTargetID {
+			return errs.ErrInvalidKeyspaceGroupMergeList.FastGenByArgs("merge list includes the target group")
+		}
+		if _, ok := seen[id]; ok {
+			return errs.ErrInvalidKeyspaceGroupMergeList.FastGenByArgs(fmt.Sprintf("duplicate source group %d", id))
+		}
+		seen[id] = struct{}{}
+	}
+	return nil
+}
+
 // MergeKeyspaceGroups merges the keyspace group in the list into the target keyspace group.
 func (m *GroupManager) MergeKeyspaceGroups(mergeTargetID uint32, mergeList []uint32) error {
 	mergeListNum := len(mergeList)
@@ -2047,6 +2108,9 @@ func (m *GroupManager) MergeKeyspaceGroups(mergeTargetID uint32, mergeList []uin
 	// So we pre-check the number of operations to avoid exceeding the maximum number of etcd transaction.
 	if (mergeListNum+1)*2 > etcdutil.MaxEtcdTxnOps {
 		return errs.ErrExceedMaxEtcdTxnOps
+	}
+	if err := validateMergeList(mergeTargetID, mergeList); err != nil {
+		return err
 	}
 	if slices.Contains(mergeList, constant.DefaultKeyspaceGroupID) {
 		return errs.ErrModifyDefaultKeyspaceGroup
@@ -2081,6 +2145,9 @@ func (m *GroupManager) MergeKeyspaceGroups(mergeTargetID uint32, mergeList []uin
 		}
 		// Build the new keyspaces for the merge target keyspace group.
 		mergeTargetKg = groups[mergeTargetID]
+		if mergeTargetID != constant.DefaultKeyspaceGroupID && len(mergeTargetKg.Members) == 0 {
+			return errs.ErrKeyspaceGroupNotEnoughReplicas
+		}
 		keyspaces := make(map[uint32]struct{})
 		for _, keyspace := range mergeTargetKg.Keyspaces {
 			keyspaces[keyspace] = struct{}{}
@@ -2125,6 +2192,12 @@ func (m *GroupManager) MergeKeyspaceGroups(mergeTargetID uint32, mergeList []uin
 
 // FinishMergeKeyspaceByID finishes the merging keyspace group by the merge target ID.
 func (m *GroupManager) FinishMergeKeyspaceByID(mergeTargetID uint32) error {
+	return m.FinishMergeKeyspaceByIDWithRevision(mergeTargetID, 0)
+}
+
+// FinishMergeKeyspaceByIDWithRevision finishes the merge round identified by the expected
+// etcd modification revision. A zero revision skips the round check for legacy callers.
+func (m *GroupManager) FinishMergeKeyspaceByIDWithRevision(mergeTargetID uint32, expectedModRevision uint64) error {
 	var (
 		mergeTargetKg *endpoint.KeyspaceGroup
 		mergeList     []uint32
@@ -2143,6 +2216,9 @@ func (m *GroupManager) FinishMergeKeyspaceByID(mergeTargetID uint32) error {
 		// Check if it's in the merging state.
 		if !mergeTargetKg.IsMergeTarget() {
 			return errs.ErrKeyspaceGroupNotInMerging.FastGenByArgs(mergeTargetID)
+		}
+		if expectedModRevision > 0 && mergeTargetKg.ModRevision != expectedModRevision {
+			return errs.ErrKeyspaceGroupModRevisionStale
 		}
 		// Make sure all merging keyspace groups are deleted.
 		for _, kgID := range mergeTargetKg.MergeState.MergeList {

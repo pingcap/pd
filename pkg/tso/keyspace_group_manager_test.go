@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strconv"
@@ -88,7 +89,7 @@ func TestKeyspaceGroupPrimaryElectionPurposeIncludesGroupID(t *testing.T) {
 	re.Equal("keyspace group primary election 12345", keyspaceGroupPrimaryElectionPurpose(12345))
 }
 
-func TestDeletedGroupCleanerPreservesTimestamp(t *testing.T) {
+func TestDeletedKeyspaceGroupCleanerPreservesTimestamp(t *testing.T) {
 	re := require.New(t)
 	const cleaner = "github.com/tikv/pd/pkg/tso/fastDeletedGroupCleaner"
 	re.NoError(failpoint.Enable(cleaner, "return(true)"))
@@ -101,11 +102,15 @@ func TestDeletedGroupCleanerPreservesTimestamp(t *testing.T) {
 		manager.wg.Wait()
 	}()
 	manager.initialize()
-	const groupID uint32 = 1
+	const groupID, targetID uint32 = 1, 2
 	window := time.Now().Add(time.Hour)
 	re.NoError(manager.storage.Save(keypath.TimestampPath(groupID), string(typeutil.Uint64ToBytes(uint64(window.UnixNano())))))
 	manager.deletedGroups[groupID] = struct{}{}
 	manager.requestedGroups[groupID] = struct{}{}
+	manager.kgs[targetID] = &endpoint.KeyspaceGroup{
+		ID:         targetID,
+		MergeState: &endpoint.MergeState{MergeList: []uint32{groupID}},
+	}
 
 	manager.wg.Add(1)
 	go manager.deletedGroupCleaner()
@@ -186,6 +191,135 @@ func TestFinishSplitKeyspaceGroupDoesNotBlockStateReads(t *testing.T) {
 	kgm.RUnlock()
 	re.Same(&newerSplitGroup, currentGroup)
 	re.Equal(groupID+1, currentGroup.SplitSource())
+}
+
+func TestFinishMergeKeyspaceGroupDoesNotBlockStateReads(t *testing.T) {
+	re := require.New(t)
+	const groupID, revision = 3, 20
+	received := make(chan *http.Request, 1)
+	release := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received <- r
+		select {
+		case <-release:
+			w.WriteHeader(http.StatusOK)
+		case <-r.Context().Done():
+		}
+	}))
+	defer backend.Close()
+	releaseRequest := sync.OnceFunc(func() { close(release) })
+	defer releaseRequest()
+	kgm := &KeyspaceGroupManager{
+		ctx:        t.Context(),
+		httpClient: backend.Client(),
+		cfg:        &TestServiceConfig{BackendEndpoints: backend.URL},
+		metrics:    newKeyspaceGroupMetrics(),
+	}
+	first := &endpoint.KeyspaceGroup{
+		ID:          groupID,
+		ModRevision: revision,
+		MergeState:  &endpoint.MergeState{MergeList: []uint32{1}},
+	}
+	kgm.kgs[groupID] = first
+
+	finished, err := kgm.finishMergeKeyspaceGroup(groupID, revision-1)
+	re.NoError(err)
+	re.False(finished)
+	re.Empty(received)
+	type finishResult struct {
+		finished bool
+		err      error
+	}
+	resultCh := make(chan finishResult, 1)
+	go func() {
+		finished, err := kgm.finishMergeKeyspaceGroup(groupID, revision)
+		resultCh <- finishResult{finished: finished, err: err}
+	}()
+	select {
+	case req := <-received:
+		re.Equal(http.MethodDelete, req.Method)
+		re.Equal(keyspaceGroupsAPIPrefix+"/3/merge", req.URL.Path)
+		re.Equal("20", req.URL.Query().Get("mod_revision"))
+	case <-time.After(3 * time.Second):
+		t.Fatal("finish merge request did not reach PD")
+	}
+	re.True(kgm.TryRLock(), "state lock should be available while PD is blocked")
+	kgm.RUnlock()
+	second := &endpoint.KeyspaceGroup{
+		ID:          groupID,
+		ModRevision: revision + 1,
+		MergeState:  &endpoint.MergeState{MergeList: []uint32{2}},
+	}
+	kgm.Lock()
+	kgm.kgs[groupID] = second
+	kgm.Unlock()
+	releaseRequest()
+	result := <-resultCh
+	re.NoError(result.err)
+	re.True(result.finished)
+	_, current := kgm.getKeyspaceGroupMeta(groupID)
+	re.Same(second, current)
+	re.Equal([]uint32{2}, current.MergeState.MergeList)
+}
+
+func TestUpdateKeyspaceGroupRestartsMergingChecker(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	metrics := newKeyspaceGroupMetrics()
+	metrics.mergeSourceGauge = prometheus.NewGauge(prometheus.GaugeOpts{Name: "test_merge_source"})
+	metrics.mergeTargetGauge = prometheus.NewGauge(prometheus.GaugeOpts{Name: "test_merge_target"})
+	kgm := &KeyspaceGroupManager{
+		ctx:          ctx,
+		tsoServiceID: &discovery.ServiceRegistryEntry{ServiceAddr: "http://tso"},
+		metrics:      metrics,
+	}
+	defer func() {
+		cancel()
+		kgm.wg.Wait()
+	}()
+	const targetID uint32 = 3
+	kgm.allocators[targetID] = &Allocator{}
+	members := []endpoint.KeyspaceGroupMember{{Address: kgm.tsoServiceID.ServiceAddr}}
+	first := &endpoint.KeyspaceGroup{
+		ID:          targetID,
+		Members:     members,
+		ModRevision: 10,
+		MergeState:  &endpoint.MergeState{MergeList: []uint32{1}},
+	}
+	kgm.updateKeyspaceGroup(first)
+	var checkerStopped bool
+	previousCancel, ok := kgm.mergeCheckerCancelMap.Load(targetID)
+	re.True(ok)
+	kgm.mergeCheckerCancelMap.Store(targetID, context.CancelFunc(func() {
+		previousCancel.(context.CancelFunc)()
+		checkerStopped = true
+	}))
+	second := &endpoint.KeyspaceGroup{
+		ID:          targetID,
+		Members:     members,
+		ModRevision: 12,
+		MergeState:  &endpoint.MergeState{MergeList: []uint32{2}},
+	}
+	kgm.updateKeyspaceGroup(second)
+	re.True(checkerStopped)
+	_, running := kgm.mergeCheckerCancelMap.Load(targetID)
+	re.True(running)
+	_, current := kgm.getKeyspaceGroupMeta(targetID)
+	re.Same(second, current)
+	re.Equal(second.ModRevision, current.ModRevision)
+
+	var metric dto.Metric
+	re.NoError(metrics.mergeSourceGauge.Write(&metric))
+	re.InDelta(1, metric.GetGauge().GetValue(), 0.001)
+	re.NoError(metrics.mergeTargetGauge.Write(&metric))
+	re.InDelta(1, metric.GetGauge().GetValue(), 0.001)
+	kgm.updateKeyspaceGroup(&endpoint.KeyspaceGroup{ID: targetID, Members: members, ModRevision: 13})
+	_, running = kgm.mergeCheckerCancelMap.Load(targetID)
+	re.False(running)
+	re.NoError(metrics.mergeSourceGauge.Write(&metric))
+	re.Zero(metric.GetGauge().GetValue())
+	re.NoError(metrics.mergeTargetGauge.Write(&metric))
+	re.Zero(metric.GetGauge().GetValue())
 }
 
 func (suite *keyspaceGroupManagerTestSuite) SetupSuite() {
@@ -335,10 +469,11 @@ func (suite *keyspaceGroupManagerTestSuite) TestInitialLoadSetsModRevision() {
 	re.Len(resp.Kvs, 1)
 
 	re.NoError(mgr.Initialize())
-	_, _, loadedGroupID, loadedRevision, err := mgr.FindGroupByKeyspaceID(suite.ctx, keyspaceID)
+	_, group, loadedGroupID, loadedRevision, err := mgr.FindGroupByKeyspaceID(suite.ctx, keyspaceID)
 	re.NoError(err)
 	re.Equal(groupID, loadedGroupID)
 	re.Equal(uint64(resp.Kvs[0].ModRevision), loadedRevision)
+	re.Equal(loadedRevision, group.ModRevision)
 }
 
 // TestLoadWithDifferentBatchSize tests the loading of the keyspace group assignment with the different batch size.
@@ -1215,6 +1350,15 @@ func (suite *keyspaceGroupManagerTestSuite) TestUpdateKeyspaceGroupMembership() 
 	}
 }
 
+func TestGroupDeletionPreservesCurrentKeyspaceOwners(t *testing.T) {
+	manager := &KeyspaceGroupManager{}
+	manager.initialize()
+	manager.updateKeyspaceGroupMembership(nil, &endpoint.KeyspaceGroup{ID: 7, Keyspaces: []uint32{7, 42, 43}}, true)
+	manager.updateKeyspaceGroupMembership(nil, &endpoint.KeyspaceGroup{ID: 9, Keyspaces: []uint32{7, 42}}, true)
+	manager.deleteKeyspaceGroup(7)
+	require.Equal(t, map[uint32]uint32{7: 9, 42: 9}, manager.keyspaceLookupTable)
+}
+
 func verifyLocalKeyspaceLookupTable(
 	re *require.Assertions, keyspaceLookupTable map[uint32]struct{}, newKeyspaces []uint32,
 ) {
@@ -1740,7 +1884,9 @@ func (suite *keyspaceGroupManagerTestSuite) TestDeleteRequestsUseBackendEndpoint
 				}, nil
 			},
 			run: func(re *require.Assertions, kgm *KeyspaceGroupManager) {
-				re.NoError(kgm.finishMergeKeyspaceGroup(2))
+				finished, err := kgm.finishMergeKeyspaceGroup(2, 0)
+				re.NoError(err)
+				re.True(finished)
 			},
 			assert: func(re *require.Assertions, kgm *KeyspaceGroupManager) {
 				re.NotNil(kgm.kgs[2])
