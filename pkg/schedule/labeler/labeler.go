@@ -348,7 +348,7 @@ func (l *RegionLabeler) DeleteLabelRuleLocked(id string) (*LabelRule, error) {
 
 // Patch updates multiple region rules in a batch.
 func (l *RegionLabeler) Patch(patch LabelRulePatch) error {
-	// The last set wins for each ID and takes precedence over deletes.
+	// The last set wins for each ID. A nil entry represents a deletion.
 	rules := make(map[string]*LabelRule)
 	for _, rule := range patch.SetRules {
 		if err := rule.checkAndAdjust(); err != nil {
@@ -357,22 +357,25 @@ func (l *RegionLabeler) Patch(patch LabelRulePatch) error {
 		rules[rule.ID] = rule
 	}
 
-	// Apply deletes in input order, then sets. Keep this order to publish the
-	// confirmed prefix, including repeated deletes.
+	// Apply each delete once in input order, then sets. Keep this order to
+	// publish the confirmed prefix.
 	ids := make([]string, 0, len(rules)+len(patch.DeleteRules))
 	for _, id := range patch.DeleteRules {
 		if _, ok := rules[id]; ok {
 			continue
 		}
+		rules[id] = nil
 		ids = append(ids, id)
 	}
-	for id := range rules {
-		ids = append(ids, id)
+	for id, rule := range rules {
+		if rule != nil {
+			ids = append(ids, id)
+		}
 	}
 	batch := make([]func(kv.Txn) error, 0, len(ids))
 	for _, id := range ids {
 		batch = append(batch, func(txn kv.Txn) error {
-			if rule, ok := rules[id]; ok {
+			if rule := rules[id]; rule != nil {
 				return l.storage.SaveRegionRule(txn, id, rule)
 			}
 			return l.storage.DeleteRegionRule(txn, id)
@@ -389,7 +392,7 @@ func (l *RegionLabeler) Patch(patch LabelRulePatch) error {
 	l.Lock()
 	defer l.Unlock()
 	for _, id := range ids[:committed] {
-		if rule, ok := rules[id]; ok {
+		if rule := rules[id]; rule != nil {
 			l.ruleIndex.set(rule)
 		} else {
 			l.ruleIndex.delete(id)
