@@ -3038,6 +3038,7 @@ func (suite *ruleCheckerTestSuite) applyOperatorWithZoneLoss(region *core.Region
 		region = applyStepWithJointState(re, region, op)
 		suite.assertSurvivesZoneLoss(region, fmt.Sprintf("%s step %d", op.Desc(), i))
 	}
+	re.Equal(operator.SUCCESS, op.Status(), "%v", op)
 	return region
 }
 
@@ -3156,11 +3157,11 @@ func (suite *ruleCheckerTestSuite) TestTierRuleChangeFirstOperator() {
 			suite.Require().Zero(fit.ExtraCount())
 			return region
 		}, desc: addRulePeer},
-		// An orphan on a store without location labels must not tie with the
-		// orphan in the target's zone. StoreInfo.CompareLocation treats an
-		// unset label as a match, so the unlabeled orphan on store 7, listed
-		// first, would be chosen and the region would keep two voters in the
-		// target's zone. Store 6 is down, so the first warm voter goes to zone B.
+		// With three voters, swapping the unlabeled orphan on store 7 for the
+		// warm voter in zone B would leave two of three voters in zone B, so
+		// the rule checker rejects that swap and removes the orphan in zone B.
+		// Store 6 is down, so the first warm voter goes to zone B.
+		// TestReplaceOrphanRulePeerPrefersOrphanInTargetZone covers the ranking.
 		{name: "unlabeled orphan", storeIDs: []uint64{4, 7, 2}, before: func() {
 			suite.cluster.AddLabelsStore(7, 1, map[string]string{"tier": "hot"})
 		}, setup: func() { suite.cluster.SetStoreDown(6) }, desc: swap, target: 2, stuck: true},
@@ -3173,6 +3174,11 @@ func (suite *ruleCheckerTestSuite) TestTierRuleChangeFirstOperator() {
 		{name: "down orphan", storeIDs: []uint64{4, 2, 3}, prepare: func(region *core.RegionInfo) *core.RegionInfo {
 			return region.Clone(core.WithDownPeers([]*pdpb.PeerStats{{Peer: region.GetStorePeer(2), DownSeconds: 600}}))
 		}, desc: "remove-unhealthy-orphan-peer", target: 2},
+		// Nor is an orphan swapped while the region has a pending peer: the
+		// rule checker adds the rule peer first.
+		{name: "pending peer", storeIDs: []uint64{4, 2, 3}, prepare: func(region *core.RegionInfo) *core.RegionInfo {
+			return region.Clone(core.WithPendingPeers([]*metapb.Peer{region.GetStorePeer(4)}))
+		}, desc: addRulePeer, stuck: true},
 	}
 	for _, tc := range testCases {
 		suite.Run(tc.name, func() {
@@ -3210,15 +3216,21 @@ func (suite *ruleCheckerTestSuite) TestTierRuleChangeFirstOperator() {
 			if tc.stuck {
 				return
 			}
-			// The rule checker still converges to the target placement.
+			// The rule checker still converges to the target placement. A
+			// removed peer no longer reports as down after the next heartbeat.
 			for range 10 {
 				if op = suite.rc.Check(region); op == nil {
 					break
 				}
-				operator.ApplyOperator(suite.cluster, op)
-				region = suite.cluster.GetRegion(1)
+				for i := 0; op.Check(region) != nil; i++ {
+					re.Less(i, 10)
+					region = applyStepWithJointState(re, region, op)
+				}
+				region = region.Clone(core.WithDownPeers(nil))
+				suite.cluster.PutRegion(region)
 			}
 			re.Nil(op)
+			re.True(suite.ruleManager.FitRegion(suite.cluster, region).IsSatisfied(), "%v", region.GetPeers())
 		})
 	}
 }
@@ -3244,7 +3256,11 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerWhenOrphanIsLeader()
 					break
 				}
 				if suite.assertSameZoneSwap(op) == leaderStore {
+					// The leadership moves before the joint change demotes the leader.
 					for i := range op.Len() {
+						if _, ok := op.Step(i).(operator.ChangePeerV2Enter); ok {
+							break
+						}
 						if tl, ok := op.Step(i).(operator.TransferLeader); ok && tl.FromStore == leaderStore {
 							transferredFromOrphan = true
 						}
@@ -3261,6 +3277,25 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerWhenOrphanIsLeader()
 			re.Contains([]uint64{4, 5, 6}, region.GetLeader().GetStoreId())
 		})
 	}
+}
+
+// With five voters in zones A, C and D, on the unlabeled store 7 and in zone B
+// (store 2), the new warm voter goes to zone B (store 5). Swapping either
+// orphan keeps fault tolerance, so the ranking decides: the orphan in zone B
+// shares the target's zone and is removed, although store 7 is listed first.
+// StoreInfo.CompareLocation treats an unset label as a match and would tie them.
+func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerPrefersOrphanInTargetZone() {
+	re := suite.Require()
+	suite.cluster.SetEnableUseJointConsensus(true)
+	suite.cluster.AddLabelsStore(7, 1, map[string]string{"tier": "hot"})
+	suite.cluster.AddLabelsStore(8, 1, map[string]string{"zone": "D", "tier": "warm"})
+	warm := suite.setupTierZoneCluster("", []string{"hot", "warm"}, 4, 6, 8, 7, 2).Clone()
+	warm.Count = 5
+	warm.LabelConstraints[0].Values = []string{"warm"}
+	re.NoError(suite.ruleManager.SetRule(warm))
+	region := suite.cluster.GetRegion(1)
+	re.Equal([]uint64{7, 2}, storeIDsOf(suite.ruleManager.FitRegion(suite.cluster, region).OrphanPeers))
+	re.Equal(uint64(2), suite.assertSameZoneSwap(suite.rc.Check(region)))
 }
 
 // Region 1 has its leader on store 2 and voters on stores 1, 3 and 4. A "fixed"
