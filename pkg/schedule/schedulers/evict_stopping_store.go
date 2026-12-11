@@ -259,19 +259,8 @@ func (s *evictStoppingStoreScheduler) cleanupEvictLeader(cluster sche.SchedulerC
 	}
 }
 
-func (s *evictStoppingStoreScheduler) schedulerEvictLeader(cluster sche.SchedulerCluster) []*operator.Operator {
-	return scheduleEvictLeaderBatch(s.GetName(), cluster, s.conf)
-}
-
 // IsScheduleAllowed implements the Scheduler interface.
-func (s *evictStoppingStoreScheduler) IsScheduleAllowed(cluster sche.SchedulerCluster) bool {
-	if s.conf.evictStore() != 0 {
-		allowed := s.OpController.OperatorCount(operator.OpLeader) < cluster.GetSchedulerConfig().GetLeaderScheduleLimit()
-		if !allowed {
-			operator.IncOperatorLimitCounter(s.GetType(), operator.OpLeader)
-		}
-		return allowed
-	}
+func (*evictStoppingStoreScheduler) IsScheduleAllowed(sche.SchedulerCluster) bool {
 	return true
 }
 
@@ -279,7 +268,14 @@ func (s *evictStoppingStoreScheduler) IsScheduleAllowed(cluster sche.SchedulerCl
 func (s *evictStoppingStoreScheduler) Schedule(cluster sche.SchedulerCluster, _ bool) ([]*operator.Operator, []plan.Plan) {
 	evictStoppingStoreCounter.Inc()
 	s.scheduleStoppingStore(cluster)
-	return s.schedulerEvictLeader(cluster), nil
+	if s.conf.evictStore() == 0 {
+		return nil, nil
+	}
+	if s.OpController.OperatorCount(operator.OpLeader) >= cluster.GetSchedulerConfig().GetLeaderScheduleLimit() {
+		operator.IncOperatorLimitCounter(s.GetType(), operator.OpLeader)
+		return nil, nil
+	}
+	return scheduleEvictLeaderBatch(s.GetName(), cluster, s.conf, maxScheduleRetries), nil
 }
 
 func (s *evictStoppingStoreScheduler) scheduleStoppingStore(cluster sche.SchedulerCluster) {
