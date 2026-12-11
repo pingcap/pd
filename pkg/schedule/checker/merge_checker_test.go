@@ -18,6 +18,8 @@ import (
 	"context"
 	"encoding/hex"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -72,6 +74,164 @@ func TestMergeCheckerTestSuite(t *testing.T) {
 	require.NoError(t, failpoint.Enable(modeFlag, "return(false)"))
 	t.Cleanup(func() { require.NoError(t, failpoint.Disable(modeFlag)) })
 	suite.Run(t, new(mergeCheckerTestSuite))
+}
+
+func TestTryAddOperatorsPreservesMergePairLimit(t *testing.T) {
+	for _, limit := range []int{0, 1, 3} {
+		t.Run(strconv.Itoa(limit), func(t *testing.T) {
+			re := require.New(t)
+			ctx := t.Context()
+			tc := mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())
+			tc.SetMergeScheduleLimit(limit)
+			tc.SetSplitMergeInterval(0)
+			for storeID := uint64(1); storeID <= 3; storeID++ {
+				tc.AddRegionStore(storeID, 0)
+			}
+			tc.AddLeaderRegionWithRange(1, "", "a", 1, 2, 3)
+			tc.AddLeaderRegionWithRange(2, "a", "b", 1, 2, 3)
+			tc.AddLeaderRegionWithRange(3, "b", "c", 1, 2, 3)
+			tc.AddLeaderRegionWithRange(4, "c", "d", 1, 2, 3)
+			stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
+			defer stream.Close()
+			oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
+			controller := NewController(ctx, tc, tc.GetCheckerConfig(), oc)
+
+			controller.tryAddOperators(tc.GetRegion(1))
+			controller.tryAddOperators(tc.GetRegion(3))
+			expected := uint64((limit + 1) / 2 * 2)
+			re.Equal(expected, oc.OperatorCount(operator.OpMerge))
+		})
+	}
+}
+
+type blockingIDAllocator struct {
+	*mockcluster.Cluster
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (c *blockingIDAllocator) AllocID(count uint32) (uint64, uint32, error) {
+	c.once.Do(func() {
+		close(c.entered)
+		<-c.release
+	})
+	return c.Cluster.AllocID(count)
+}
+
+func TestCheckerChecksRegionsConcurrently(t *testing.T) {
+	for _, scenario := range []string{"normal", "priority", "halted"} {
+		t.Run(scenario, func(t *testing.T) {
+			re := require.New(t)
+			tc := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
+			tc.SetMergeScheduleLimit(0)
+			tc.SetAffinityScheduleLimit(0)
+			for storeID := uint64(1); storeID <= 3; storeID++ {
+				tc.AddRegionStore(storeID, 0)
+			}
+			tc.AddLeaderRegionWithRange(1, "a", "b", 1)
+			tc.AddLeaderRegionWithRange(2, "b", "c", 1, 2, 3)
+			probe := &blockingIDAllocator{Cluster: tc, entered: make(chan struct{}), release: make(chan struct{})}
+			stream := hbstream.NewTestHeartbeatStreams(t.Context(), tc, false)
+			defer stream.Close()
+			oc := operator.NewController(t.Context(), tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
+			controller := NewController(t.Context(), probe, tc.GetCheckerConfig(), oc)
+			var wg sync.WaitGroup
+			release := sync.OnceFunc(func() { close(probe.release) })
+			defer func() {
+				release()
+				wg.Wait()
+			}()
+			wg.Go(func() {
+				controller.tryAddOperators(tc.GetRegion(1))
+			})
+			select {
+			case <-probe.entered:
+			case <-time.After(2 * time.Second):
+				re.FailNow("replica repair did not reach ID allocation")
+			}
+			done := make(chan struct{})
+			wg.Go(func() {
+				defer close(done)
+				if scenario == "priority" {
+					controller.addPriorityOperator(tc.GetRegion(2))
+				} else {
+					controller.tryAddOperators(tc.GetRegion(2))
+				}
+			})
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				re.FailNow("unrelated region check blocked on ID allocation")
+			}
+			if scenario == "halted" {
+				tc.SetHaltScheduling(true, "test")
+			}
+			release()
+			wg.Wait()
+			if scenario == "halted" {
+				re.Empty(oc.GetOperators())
+			} else {
+				re.NotNil(oc.GetOperator(1))
+			}
+		})
+	}
+}
+
+func TestCheckerCountsPromotingOperator(t *testing.T) {
+	for _, priority := range []bool{false, true} {
+		t.Run(strconv.FormatBool(priority), func(t *testing.T) {
+			re := require.New(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			opt := mockconfig.NewTestOptions()
+			scheduleCfg := opt.GetScheduleConfig().Clone()
+			scheduleCfg.ReplicaScheduleLimit = 1
+			opt.SetScheduleConfig(scheduleCfg)
+			tc := mockcluster.NewCluster(ctx, opt)
+			for storeID := uint64(1); storeID <= 3; storeID++ {
+				tc.AddRegionStore(storeID, 0)
+			}
+			tc.AddLeaderRegion(1, 1)
+			tc.AddLeaderRegion(2, 1)
+			stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
+			defer stream.Close()
+			oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
+			controller := NewController(ctx, tc, tc.GetCheckerConfig(), oc)
+			op, err := operator.CreateAddPeerOperator("promoting-replica", tc, tc.GetRegion(1),
+				&metapb.Peer{Id: 10, StoreId: 2}, operator.OpReplica)
+			re.NoError(err)
+
+			published, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var blocked atomic.Bool
+			const fp = "github.com/tikv/pd/pkg/schedule/operator/afterPublishOperator"
+			re.NoError(failpoint.EnableCall(fp, func() {
+				if blocked.CompareAndSwap(false, true) {
+					close(published)
+					<-resume
+				}
+			}))
+			defer func() {
+				close(resume)
+				<-done
+				re.NoError(failpoint.Disable(fp))
+			}()
+			go func() {
+				defer close(done)
+				oc.AddWaitingOperator(op)
+			}()
+			<-published
+			re.Zero(oc.OperatorCount(operator.OpReplica))
+			re.Equal(uint64(1), oc.OperatorCountIncludingWaiting(operator.OpReplica))
+			if priority {
+				controller.addPriorityOperator(tc.GetRegion(2))
+			} else {
+				controller.tryAddOperators(tc.GetRegion(2))
+			}
+			re.Nil(oc.GetOperator(2))
+			re.Empty(oc.GetWaitingOperators())
+		})
+	}
 }
 
 func (suite *mergeCheckerTestSuite) SetupTest() {

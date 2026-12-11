@@ -282,17 +282,24 @@ func (c *Controller) checkPriorityRegions() {
 			removes = append(removes, id)
 			continue
 		}
-		ops := c.CheckRegion(region)
-		// it should skip if region needs to merge
-		if len(ops) == 0 || ops[0].HasRelatedMergeRegion() {
-			continue
-		}
-		if !c.opController.ExceedStoreLimit(ops...) {
-			c.opController.AddWaitingOperator(ops...)
-		}
+		c.addPriorityOperator(region)
 	}
 	for _, v := range removes {
 		c.RemovePriorityRegions(v)
+	}
+}
+
+func (c *Controller) addPriorityOperator(region *core.RegionInfo) {
+	if c.cluster.IsSchedulingHalted() {
+		return
+	}
+	ops := c.CheckRegion(region)
+	// It should skip if region needs to merge.
+	if len(ops) == 0 || ops[0].HasRelatedMergeRegion() {
+		return
+	}
+	if !c.opController.ExceedStoreLimit(ops...) {
+		c.addWaitingOperators(ops...)
 	}
 }
 
@@ -330,7 +337,7 @@ func (c *Controller) CheckRegion(region *core.RegionInfo) []*operator.Operator {
 					panic("cached should be used")
 				})
 				fit := c.priorityInspector.Inspect(region)
-				if opController.OperatorCount(operator.OpReplica) < c.conf.GetReplicaScheduleLimit() {
+				if opController.OperatorCountIncludingWaiting(operator.OpReplica) < c.conf.GetReplicaScheduleLimit() {
 					return []*operator.Operator{c.ruleChecker.CheckWithFit(region, fit)}
 				}
 				operator.IncOperatorLimitCounter(c.ruleChecker.GetType(), operator.OpReplica)
@@ -349,7 +356,7 @@ func (c *Controller) CheckRegion(region *core.RegionInfo) []*operator.Operator {
 
 		if ops := measureChecker(c.metrics.checkRegionHistograms[replicaChecker], func() []*operator.Operator {
 			if op := c.replicaChecker.Check(region); op != nil {
-				if opController.OperatorCount(operator.OpReplica) < c.conf.GetReplicaScheduleLimit() {
+				if opController.OperatorCountIncludingWaiting(operator.OpReplica) < c.conf.GetReplicaScheduleLimit() {
 					return []*operator.Operator{op}
 				}
 				operator.IncOperatorLimitCounter(c.replicaChecker.GetType(), operator.OpReplica)
@@ -369,8 +376,7 @@ func (c *Controller) CheckRegion(region *core.RegionInfo) []*operator.Operator {
 	}
 
 	if ops := measureChecker(c.metrics.checkRegionHistograms[affinityChecker], func() []*operator.Operator {
-		if opController.OperatorCount(operator.OpAffinity) < c.conf.GetAffinityScheduleLimit() {
-			// It makes sure that two affinity merge operators can be added successfully altogether.
+		if opController.OperatorCountIncludingWaiting(operator.OpAffinity) < c.conf.GetAffinityScheduleLimit() {
 			return c.affinityChecker.Check(region)
 		}
 		if c.affinityChecker.hasAffinityGroups() {
@@ -382,8 +388,7 @@ func (c *Controller) CheckRegion(region *core.RegionInfo) []*operator.Operator {
 	}
 
 	if ops := measureChecker(c.metrics.checkRegionHistograms[mergeChecker], func() []*operator.Operator {
-		if opController.OperatorCount(operator.OpMerge) < c.conf.GetMergeScheduleLimit() {
-			// It makes sure that two operators can be added successfully altogether.
+		if opController.OperatorCountIncludingWaiting(operator.OpMerge) < c.conf.GetMergeScheduleLimit() {
 			return c.mergeChecker.Check(region)
 		}
 		operator.IncOperatorLimitCounter(c.mergeChecker.GetType(), operator.OpMerge)
@@ -392,6 +397,24 @@ func (c *Controller) CheckRegion(region *core.RegionInfo) []*operator.Operator {
 		return ops
 	}
 	return nil
+}
+
+func (c *Controller) addWaitingOperators(ops ...*operator.Operator) int {
+	if c.cluster.IsSchedulingHalted() {
+		return 0
+	}
+	var limit uint64
+	switch ops[0].SchedulerKind() {
+	case operator.OpReplica:
+		limit = c.conf.GetReplicaScheduleLimit()
+	case operator.OpMerge:
+		limit = c.conf.GetMergeScheduleLimit()
+	case operator.OpAffinity:
+		limit = c.conf.GetAffinityScheduleLimit()
+	default:
+		return c.opController.AddWaitingOperator(ops...)
+	}
+	return c.opController.AddWaitingOperatorWithLimit(limit, ops...)
 }
 
 func (c *Controller) tryAddOperators(region *core.RegionInfo) {
@@ -404,13 +427,15 @@ func (c *Controller) tryAddOperators(region *core.RegionInfo) {
 		c.RemovePendingProcessedRegion(id)
 		return
 	}
+	if c.cluster.IsSchedulingHalted() {
+		return
+	}
 	ops := c.CheckRegion(region)
 	if len(ops) == 0 {
 		return
 	}
 
-	if !c.opController.ExceedStoreLimit(ops...) {
-		c.opController.AddWaitingOperator(ops...)
+	if !c.opController.ExceedStoreLimit(ops...) && c.addWaitingOperators(ops...) > 0 {
 		c.RemovePendingProcessedRegion(id)
 	} else {
 		c.AddPendingProcessedRegions(true, id)

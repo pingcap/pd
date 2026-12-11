@@ -65,6 +65,8 @@ var (
 	ExceedStoreLimit CancelReasonType = "exceed store limit"
 	// ExceedWaitLimit is the cancel reason when the operator exceeds the waiting queue limit.
 	ExceedWaitLimit CancelReasonType = "exceed wait limit"
+	// ExceedScheduleLimit is the cancel reason when the operator exceeds its schedule limit.
+	ExceedScheduleLimit CancelReasonType = "exceed schedule limit"
 	// RelatedMergeRegion is the cancel reason when the operator is cancelled by related merge region.
 	RelatedMergeRegion CancelReasonType = "related merge region"
 	// StartFailed is the cancel reason when the operator fails to start.

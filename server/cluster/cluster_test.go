@@ -5105,9 +5105,7 @@ func TestPatrolRegionConcurrency(t *testing.T) {
 	// test patrol region concurrency
 	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/checker/breakPatrol", `return`))
 	checker.PatrolRegions()
-	testutil.Eventually(re, func() bool {
-		return len(oc.GetOperators()) >= mergeScheduleLimit
-	})
+	re.Len(oc.GetOperators(), (mergeScheduleLimit+1)/2*2)
 	checkOperatorDuplicate(re, oc.GetOperators())
 
 	// test patrol region concurrency with suspect regions
@@ -5117,13 +5115,44 @@ func TestPatrolRegionConcurrency(t *testing.T) {
 	}
 	checker.AddPendingProcessedRegions(false, suspectRegions...)
 	checker.PatrolRegions()
-	testutil.Eventually(re, func() bool {
-		return len(oc.GetOperators()) >= mergeScheduleLimit
-	})
+	re.Len(oc.GetOperators(), (mergeScheduleLimit+1)/2*2)
 	checkOperatorDuplicate(re, oc.GetOperators())
 	co.GetSchedulersController().Wait()
 	co.GetWaitGroup().Wait()
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/checker/breakPatrol"))
+}
+
+func TestPatrolRegionConcurrencyRespectReplicaLimit(t *testing.T) {
+	re := require.New(t)
+
+	const (
+		regionNum            = 128
+		replicaScheduleLimit = 1
+	)
+
+	tc, co, cleanup := prepare(func(cfg *sc.ScheduleConfig) {
+		cfg.PatrolRegionWorkerCount = 8
+		cfg.ReplicaScheduleLimit = replicaScheduleLimit
+	}, nil, nil, re)
+	defer cleanup()
+	oc := co.GetOperatorController()
+	checker := co.GetCheckerController()
+
+	for i := range 3 {
+		re.NoError(tc.addRegionStore(uint64(i+1), regionNum))
+	}
+	for i := range regionNum {
+		re.NoError(tc.addLeaderRegion(uint64(i+1), 1))
+	}
+
+	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/schedule/checker/breakPatrol", `return`))
+	defer func() {
+		re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/checker/breakPatrol"))
+	}()
+	checker.PatrolRegions()
+	re.Equal(uint64(replicaScheduleLimit), oc.OperatorCount(operator.OpReplica))
+	re.Len(oc.GetOperators(), replicaScheduleLimit)
+	re.NotEmpty(checker.GetPendingProcessedRegions())
 }
 
 func checkOperatorDuplicate(re *require.Assertions, ops []*operator.Operator) {
