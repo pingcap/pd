@@ -148,6 +148,9 @@ func (c *Controller) PatrolRegions() {
 			})
 			c.updateTickerIfNeeded(ticker)
 			c.updatePatrolWorkersIfNeeded()
+			if !c.opController.IsPrepared() {
+				continue
+			}
 			if c.cluster.IsSchedulingHalted() {
 				for len(c.patrolRegionContext.regionChan) > 0 {
 					<-c.patrolRegionContext.regionChan
@@ -274,25 +277,25 @@ func (c *Controller) checkPendingProcessedRegions() {
 // checkPriorityRegions checks priority regions
 func (c *Controller) checkPriorityRegions() {
 	items := c.GetPriorityRegions()
-	removes := make([]uint64, 0)
 	priorityListGauge.Set(float64(len(items)))
 	for _, id := range items {
-		region := c.cluster.GetRegion(id)
-		if region == nil {
-			removes = append(removes, id)
-			continue
+		if !c.opController.RunIfPrepared(func() {
+			region := c.cluster.GetRegion(id)
+			if region == nil {
+				c.RemovePriorityRegions(id)
+				return
+			}
+			ops := c.CheckRegion(region)
+			// Priority checks do not schedule merges.
+			if len(ops) == 0 || ops[0].HasRelatedMergeRegion() {
+				return
+			}
+			if !c.opController.ExceedStoreLimit(ops...) {
+				c.opController.AddWaitingOperator(ops...)
+			}
+		}) {
+			return
 		}
-		ops := c.CheckRegion(region)
-		// it should skip if region needs to merge
-		if len(ops) == 0 || ops[0].HasRelatedMergeRegion() {
-			continue
-		}
-		if !c.opController.ExceedStoreLimit(ops...) {
-			c.opController.AddWaitingOperator(ops...)
-		}
-	}
-	for _, v := range removes {
-		c.RemovePriorityRegions(v)
 	}
 }
 
@@ -395,6 +398,12 @@ func (c *Controller) CheckRegion(region *core.RegionInfo) []*operator.Operator {
 }
 
 func (c *Controller) tryAddOperators(region *core.RegionInfo) {
+	c.opController.RunIfPrepared(func() {
+		c.tryAddOperatorsLocked(region)
+	})
+}
+
+func (c *Controller) tryAddOperatorsLocked(region *core.RegionInfo) {
 	if region == nil {
 		// the region could be recent split, continue to wait.
 		return

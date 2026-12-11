@@ -549,6 +549,7 @@ func (s *Server) startServer(ctx context.Context, migrationCutoff int64) error {
 	s.tsoAllocator = tso.NewAllocator(s.ctx, constant.DefaultKeyspaceGroupID, s.tsoMember, tsoStorage, s)
 	s.basicCluster = core.NewBasicCluster()
 	s.cluster = cluster.NewRaftCluster(ctx, s.GetMember(), s.GetBasicCluster(), s.GetStorage(), syncer.NewRegionSyncer(s), s.client, s.httpClient, s.tsoAllocator)
+	s.cluster.SetResetSchedulingCacheFunc(s.resetSchedulingCache)
 	s.cluster.SetTSOReadyCallback(func(lease *election.Lease) {
 		if lease != nil {
 			s.tsoMember.beginTerm(lease)
@@ -2510,6 +2511,23 @@ func (s *Server) GetServicePrimaryAddr(ctx context.Context, serviceName string) 
 		}
 	}
 	return "", false
+}
+
+func (s *Server) resetSchedulingCache(ctx context.Context) error {
+	addr, ok := s.GetServicePrimaryAddr(ctx, mcs.SchedulingServiceName)
+	if !ok {
+		return errs.ErrNotFoundSchedulingPrimary.FastGenByArgs()
+	}
+	url := fmt.Sprintf("%s/scheduling/api/v1/admin/cache/regions/", addr)
+	resp, err := apiutil.DoDeleteWithContext(ctx, s.GetHTTPClient(), url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return errs.ErrSchedulingServer.FastGenByArgs(resp.StatusCode)
+	}
+	return nil
 }
 
 // SetServicePrimaryAddr sets the primary address directly.

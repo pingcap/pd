@@ -154,13 +154,10 @@ func (h *adminHandler) DeleteAllRegionCache(w http.ResponseWriter, r *http.Reque
 		h.rd.JSON(w, http.StatusOK, "All regions are removed from follower cache and the follower starts to resync regions from leader.")
 		return
 	}
-	rc.ResetRegionCache()
+	err = rc.ResetPreparedAndResetRegionCache(r.Context())
 	msg := "All regions are removed from server cache."
-	if rc.IsServiceIndependent(constant.SchedulingServiceName) {
-		err = h.deleteRegionCacheInSchedulingServer()
-		if err != nil {
-			msg = buildMsg(err)
-		}
+	if err != nil {
+		msg = buildMsg(err)
 	}
 
 	h.rd.JSON(w, http.StatusOK, msg)

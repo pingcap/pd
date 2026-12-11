@@ -80,13 +80,21 @@ func (c *opCounter) getCountByKind(kind OpKind) uint64 {
 	return c.count[kind]
 }
 
+// PrepareChecker controls admission of new automatic scheduling decisions.
+type PrepareChecker interface {
+	IsPrepared() bool
+	RunIfPrepared(func()) bool
+	WasReset() bool
+}
+
 // Controller is used to limit the speed of scheduling.
 type Controller struct {
-	operators sync.Map
-	ctx       context.Context
-	config    config.SharedConfigProvider
-	cluster   *core.BasicCluster
-	hbStreams *hbstream.HeartbeatStreams
+	operators      sync.Map
+	ctx            context.Context
+	config         config.SharedConfigProvider
+	cluster        *core.BasicCluster
+	hbStreams      *hbstream.HeartbeatStreams
+	prepareChecker PrepareChecker
 
 	// fast path, TTLUint64 is safe for concurrent.
 	fastOperators *cache.TTLUint64
@@ -123,6 +131,26 @@ func NewController(ctx context.Context, cluster *core.BasicCluster, config confi
 		wopStatus: newWaitingOperatorStatus(),
 		counts:    &opCounter{count: make(map[OpKind]uint64)},
 	}
+}
+
+// SetPrepareChecker binds automatic scheduling to the coordinator readiness.
+// It must be called before the controller starts running.
+func (oc *Controller) SetPrepareChecker(checker PrepareChecker) {
+	oc.prepareChecker = checker
+}
+
+// IsPrepared reports readiness, or true for a standalone controller.
+func (oc *Controller) IsPrepared() bool {
+	return oc.prepareChecker == nil || oc.prepareChecker.IsPrepared()
+}
+
+// RunIfPrepared runs a scheduling decision while the cluster remains prepared.
+func (oc *Controller) RunIfPrepared(fn func()) bool {
+	if oc.prepareChecker == nil {
+		fn()
+		return true
+	}
+	return oc.prepareChecker.RunIfPrepared(fn)
 }
 
 // SetSuccessCallbacks sets callbacks for operator success.
@@ -286,6 +314,21 @@ func (oc *Controller) pollNeedDispatchRegion() (r *core.RegionInfo, next bool) {
 	// Check the operator lightly. It cant't dispatch the op for some scenario.
 	var reason CancelReasonType
 	r, reason = oc.checkOperatorLightly(op)
+	// During recollection, a missing Region does not establish that it disappeared.
+	// Keep its operator in the notifier queue without extending its timeout.
+	if reason == RegionNotFound && oc.prepareChecker != nil && oc.prepareChecker.WasReset() && !oc.IsPrepared() {
+		if op.CheckTimeout() {
+			reason = Timeout
+		} else if !op.IsEnd() {
+			now := time.Now()
+			next = !now.Before(item.time)
+			if next {
+				item.time = getNextPushOperatorTime(op.Step(int(op.currentStep.Load())), now)
+			}
+			oc.opNotifierQueue.push(item)
+			return nil, next
+		}
+	}
 	if len(reason) != 0 {
 		_ = oc.removeOperatorWithoutBury(op)
 		if op.Cancel(reason) {

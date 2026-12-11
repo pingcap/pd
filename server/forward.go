@@ -312,7 +312,7 @@ func forwardRegionHeartbeatToScheduling(rc *cluster.RaftCluster, forwardStream s
 			return
 		}
 		// TODO: find a better way to halt scheduling immediately.
-		if rc.IsSchedulingHalted() {
+		if rc.IsSchedulingHalted() || rc.IsSchedulingCacheResetPending() {
 			continue
 		}
 		// The error types defined for schedulingpb and pdpb are different, so we need to convert them.

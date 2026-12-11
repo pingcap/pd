@@ -15,6 +15,7 @@
 package schedule
 
 import (
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -29,26 +30,28 @@ type prepareChecker struct {
 	syncutil.RWMutex
 	start              time.Time
 	totalRegionCountFn func() (int, error)
-	prepared           bool
+	prepared           atomic.Bool
+	afterReset         atomic.Bool
 	storesPrepared     bool
 }
 
 func newPrepareChecker(totalRegionCountFn func() (int, error)) *prepareChecker {
-	return &prepareChecker{
-		start:              time.Now(),
-		totalRegionCountFn: totalRegionCountFn,
-	}
+	return &prepareChecker{start: time.Now(), totalRegionCountFn: totalRegionCountFn}
 }
 
-// Before starting up the scheduler, we need to take the proportion of the regions on each store into consideration.
+// check reports whether cluster information has been collected.
 func (checker *prepareChecker) check(c *core.BasicCluster) bool {
 	checker.Lock()
 	defer checker.Unlock()
-	if checker.prepared {
-		return true
+	if !checker.prepared.Load() && checker.checkCollected(c, checker.afterReset.Load()) {
+		checker.prepared.Store(true)
 	}
+	return checker.prepared.Load()
+}
+
+// checkCollected runs under the preparation lock.
+func (checker *prepareChecker) checkCollected(c *core.BasicCluster, afterReset bool) bool {
 	if time.Since(checker.start) > CollectTimeout {
-		checker.prepared = true
 		return true
 	}
 	notLoadedFromRegionsCnt := c.GetNotFromStorageRegionsCnt()
@@ -56,15 +59,19 @@ func (checker *prepareChecker) check(c *core.BasicCluster) bool {
 	if err != nil {
 		return false
 	}
-	// Store preparation retains its 90% latch while scheduling waits for full collection.
+	// Store preparation retains its Preparing/Serving filter and 90% latch.
 	if !checker.storesPrepared && float64(totalRegionCount)*core.CollectFactor <= float64(notLoadedFromRegionsCnt) {
-		checker.storesPrepared = areStoreRegionsCollected(c, core.CollectFactor)
+		checker.storesPrepared = areStoreRegionsCollected(c, core.CollectFactor, false)
 	}
 	// Wait for all regions so incomplete leader counts do not trigger premature balancing.
 	if notLoadedFromRegionsCnt < totalRegionCount {
 		return false
 	}
-	if !areStoreRegionsCollected(c, 1) {
+	if !areStoreRegionsCollected(c, 1, afterReset) {
+		return false
+	}
+	// Establish full key coverage before checking its leaders and store counts.
+	if afterReset && (notLoadedFromRegionsCnt == 0 || c.HasRangeHoles()) {
 		return false
 	}
 	// Synced metadata can be complete while some leaders are still unknown.
@@ -83,18 +90,22 @@ func (checker *prepareChecker) check(c *core.BasicCluster) bool {
 		}
 	}
 	log.Info("not loaded from storage region number is satisfied, finish prepare checker", zap.Int("not-from-storage-region", notLoadedFromRegionsCnt), zap.Int("total-region", totalRegionCount))
-	checker.prepared = true
 	return true
 }
 
-func areStoreRegionsCollected(c *core.BasicCluster, factor float64) bool {
+func areStoreRegionsCollected(c *core.BasicCluster, factor float64, afterReset bool) bool {
 	for _, store := range c.GetStores() {
-		if !store.IsPreparing() && !store.IsServing() {
+		if store.IsRemoved() || (!afterReset && !store.IsUp()) {
 			continue
 		}
 		storeID := store.GetID()
 		collected := c.GetNotFromStorageRegionsCntByStore(storeID)
-		if float64(collected) < float64(store.GetStoreStats().GetRegionCount())*factor || float64(collected) < float64(c.GetStoreRegionCount(storeID))*factor {
+		// Unavailable stores can retain obsolete counts while their peers are
+		// removed. Full scheduling readiness uses their current membership;
+		// the original store-preparation threshold still uses reported counts.
+		useReportedCount := !store.IsRemoving() && (!afterReset || !store.IsDisconnected())
+		if float64(collected) < float64(c.GetStoreRegionCount(storeID))*factor ||
+			(useReportedCount && float64(collected) < float64(store.GetStoreStats().GetRegionCount())*factor) {
 			return false
 		}
 	}
@@ -108,22 +119,52 @@ func (checker *prepareChecker) AreStoresPrepared() bool {
 	}
 	checker.RLock()
 	defer checker.RUnlock()
-	return checker.prepared || checker.storesPrepared
+	return checker.prepared.Load() || checker.storesPrepared
 }
 
-// IsPrepared returns whether the coordinator is prepared.
+// IsPrepared reports whether the coordinator is prepared.
 func (checker *prepareChecker) IsPrepared() bool {
-	if checker == nil {
+	return checker != nil && checker.prepared.Load()
+}
+
+// RunIfPrepared runs fn while readiness remains valid, skipping busy checks or resets.
+// fn must not re-enter methods that acquire the preparation lock.
+func (checker *prepareChecker) RunIfPrepared(fn func()) bool {
+	if checker == nil || !checker.TryRLock() {
 		return false
 	}
-	checker.RLock()
 	defer checker.RUnlock()
-	return checker.prepared
+	if !checker.prepared.Load() {
+		return false
+	}
+	fn()
+	return true
 }
 
-// SetPrepared is for test purpose
+// SetPrepared marks scheduling readiness.
 func (checker *prepareChecker) SetPrepared() {
 	checker.Lock()
 	defer checker.Unlock()
-	checker.prepared = true
+	checker.prepared.Store(true)
+}
+
+// WasReset reports whether preparation follows a cache reset.
+func (checker *prepareChecker) WasReset() bool {
+	return checker.afterReset.Load()
+}
+
+// ResetAndRun starts collection while fencing decisions and checks.
+// afterReset marks cache invalidation; false retains the existing reset policy.
+func (checker *prepareChecker) ResetAndRun(afterReset bool, fn func()) {
+	checker.Lock()
+	defer checker.Unlock()
+	checker.prepared.Store(false)
+	checker.storesPrepared = false
+	checker.start = time.Now()
+	if afterReset {
+		checker.afterReset.Store(true)
+	}
+	if fn != nil {
+		fn()
+	}
 }

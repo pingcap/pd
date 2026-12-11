@@ -15,11 +15,23 @@
 package scheduling
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
+
+	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/mcs/utils/constant"
+	"github.com/tikv/pd/pkg/mock/mockhbstream"
+	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/tests"
@@ -78,12 +90,93 @@ func TestAllocIDAfterFirstPDMemberStops(t *testing.T) {
 		return len(primary.GetClient().Endpoints()) > 1
 	})
 
+	rc := leader.GetRaftCluster()
+	testutil.Eventually(re, func() bool {
+		return rc.IsServiceIndependent(constant.SchedulingServiceName) && !rc.IsSchedulingCacheResetPending()
+	})
+
+	target, err := url.Parse(primary.GetAddr())
+	re.NoError(err)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	var allowReset atomic.Bool
+	var attempts atomic.Int32
+	resetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		if !allowReset.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(resetServer.Close)
+	for _, server := range pd.GetServers() {
+		backend := server.GetServer()
+		testutil.Eventually(re, func() bool {
+			addr, ok := backend.GetServicePrimaryAddr(t.Context(), constant.SchedulingServiceName)
+			return ok && addr == primary.GetAddr()
+		})
+		backend.SetServicePrimaryAddr(constant.SchedulingServiceName, resetServer.URL)
+	}
+	peers := []*metapb.Peer{{Id: 11, StoreId: 1}, {Id: 22, StoreId: 2}}
+	region := core.NewRegionInfo(&metapb.Region{Id: 42, Peers: peers, RegionEpoch: &metapb.RegionEpoch{}}, peers[0])
+	cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: 2}, core.SetLastHeartbeatTS(time.Now())))
+	primary.GetPersistConfig().SetHaltScheduling(true, "test")
+	cluster.PutRegion(region)
+	cluster.SetPrepared()
+	coordinator := cluster.GetCoordinator()
+	stream := mockhbstream.NewHeartbeatStream()
+	coordinator.GetHeartbeatStreams().BindStream(1, stream)
+	op := operator.NewTestOperator(region.GetID(), region.GetRegionEpoch(), operator.OpLeader|operator.OpAdmin,
+		operator.TransferLeader{FromStore: 1, ToStore: 2})
+	re.True(coordinator.GetOperatorController().AddOperator(op))
+	for range 2 {
+		// Observe creation and a retry from the real notifier before the reset.
+		testutil.Eventually(re, func() bool { return stream.Recv() != nil })
+	}
+	re.Error(rc.ResetPreparedAndResetRegionCache(t.Context()))
+	re.Positive(attempts.Load(), "the remote reset must have been attempted")
+	re.True(rc.IsSchedulingCacheResetPending())
+	re.True(cluster.IsPrepared())
+	re.NotNil(cluster.GetRegion(region.GetID()))
+	re.NoError(rc.HandleRegionHeartbeat(region.Clone(core.SetSource(core.Heartbeat))))
+	_, err = rc.HandleAskSplit(&pdpb.AskSplitRequest{Region: region.GetMeta()})
+	re.NoError(err, "pending remote invalidation must not reject split ID allocation")
+	_, err = rc.HandleAskBatchSplit(&pdpb.AskBatchSplitRequest{Region: region.GetMeta(), SplitCount: 1, Reason: pdpb.SplitReason_SIZE})
+	re.NoError(err)
+	attempted := attempts.Load()
+	testutil.Eventually(re, func() bool { return attempts.Load() > attempted })
+	re.NotNil(rc.GetRegion(region.GetID()), "failed retries must retain recollected metadata")
+
 	re.NoError(leader.Stop())
 	re.NotEmpty(pd.WaitLeaderChange(leaderName))
+	newLeader := pd.GetLeaderServer()
+	rc = newLeader.GetRaftCluster()
+	re.True(rc.IsSchedulingCacheResetPending(), "a new PD leader must invalidate a surviving scheduling cache")
+	re.Same(cluster, primary.GetCluster(), "the scheduling primary must survive the PD leader change")
+	re.True(cluster.IsPrepared())
+	re.NotNil(cluster.GetRegion(region.GetID()))
 	// AllocID failures trigger membership checks. The first probe must time out
 	// so the same scan can reach the new leader, without the one-minute ticker.
 	testutil.Eventually(re, func() bool {
 		id, _, err := cluster.AllocID(1)
 		return err == nil && id > before
 	}, testutil.WithWaitFor(15*time.Second))
+	re.NoError(rc.HandleRegionHeartbeat(region.Clone(core.SetSource(core.Heartbeat))))
+	allowReset.Store(true)
+	testutil.Eventually(re, func() bool { return !rc.IsSchedulingCacheResetPending() })
+	re.NotNil(rc.GetRegion(region.GetID()), "successful retries must retain recollected metadata")
+	re.False(cluster.IsPrepared())
+	re.Nil(cluster.GetRegion(region.GetID()))
+	// Three seconds spans the notifier's two-second transfer-leader retry.
+	re.Never(func() bool { return op.Status() != operator.STARTED }, 3*time.Second, 10*time.Millisecond)
+	re.Same(op, coordinator.GetOperatorController().GetOperator(region.GetID()))
+
+	coordinator.GetHeartbeatStreams().BindStream(1, stream)
+	tests.MustPutRegionInfo(re, pd, region.Clone(core.SetSource(core.Heartbeat)))
+	testutil.Eventually(re, func() bool { return stream.Recv() != nil && cluster.IsPrepared() })
+	re.Same(op, coordinator.GetOperatorController().GetOperator(region.GetID()))
+	re.NoError(rc.Start(newLeader.GetServer(), false))
+	re.False(rc.IsSchedulingCacheResetPending(), "starting an already running cluster must not request another reset")
+	re.True(cluster.IsPrepared())
+	re.NotNil(cluster.GetRegion(region.GetID()))
 }

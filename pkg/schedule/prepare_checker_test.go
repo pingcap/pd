@@ -16,6 +16,8 @@ package schedule
 
 import (
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -30,6 +32,7 @@ import (
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
+	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/schedulers"
 	"github.com/tikv/pd/pkg/schedule/types"
@@ -81,6 +84,7 @@ func TestPrepareCheckerRequiresAllRegions(t *testing.T) {
 			cluster.UpdateAllStoreStatus()
 			re.Equal(tc.prepared, checker.check(cluster))
 			re.Equal(tc.prepared, checker.IsPrepared())
+			re.True(checker.AreStoresPrepared(), "the original 90% store threshold is retained")
 		})
 	}
 }
@@ -244,6 +248,10 @@ func TestPrepareCheckerCollectionTimeout(t *testing.T) {
 		re.True(checker.check(cluster))
 		re.True(checker.IsPrepared())
 		re.True(checker.AreStoresPrepared())
+		checker.ResetAndRun(true, nil)
+		re.False(checker.check(cluster))
+		time.Sleep(CollectTimeout + time.Nanosecond)
+		re.True(checker.check(cluster))
 	})
 }
 
@@ -296,4 +304,144 @@ func TestPrepareCheckerAllowsStatisticsLag(t *testing.T) {
 	re.True(checker.check(cluster))
 	re.Equal(int64(10), cluster.GetStore(1).GetLeaderSize())
 	re.Equal(int64(20), cluster.GetStoreLeaderRegionSize(1))
+}
+
+func TestResetPreparedAndRunFencesPreparation(t *testing.T) {
+	re := require.New(t)
+	cluster := core.NewBasicCluster()
+	cluster.PutRegion(core.NewTestRegionInfo(1, 1, nil, nil, core.SetSource(core.Heartbeat)))
+	var resetFinished, checkedBeforeResetFinished atomic.Bool
+	checker := newPrepareChecker(func() (int, error) {
+		if !resetFinished.Load() {
+			checkedBeforeResetFinished.Store(true)
+		}
+		return 0, nil
+	})
+	checker.SetPrepared()
+	resetStarted, finishReset := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(finishReset) })
+	workers := new(sync.WaitGroup)
+	workers.Go(func() {
+		checker.ResetAndRun(true, func() {
+			close(resetStarted)
+			<-finishReset
+			resetFinished.Store(true)
+		})
+	})
+	defer workers.Wait()
+	defer release()
+	<-resetStarted
+
+	decisionDone := make(chan bool, 1)
+	workers.Go(func() {
+		decisionDone <- checker.RunIfPrepared(func() { t.Error("scheduling ran during cache reset") })
+	})
+	select {
+	case ran := <-decisionDone:
+		re.False(ran)
+	case <-time.After(time.Second):
+		t.Fatal("scheduling decision waited for the cache reset")
+	}
+
+	checkStarted, checkDone := make(chan struct{}), make(chan bool, 1)
+	workers.Go(func() {
+		close(checkStarted)
+		checkDone <- checker.check(cluster)
+	})
+	<-checkStarted
+	select {
+	case <-checkDone:
+		t.Fatal("prepare check completed before reset callback")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	re.True(<-checkDone)
+	re.False(checkedBeforeResetFinished.Load())
+}
+
+func TestPrepareCheckerStoreReports(t *testing.T) {
+	for _, state := range []metapb.NodeState{metapb.NodeState_Preparing, metapb.NodeState_Serving,
+		metapb.NodeState_Removing, metapb.NodeState_Removed} {
+		for _, disconnected := range []bool{false, true} {
+			for _, reset := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s_disconnected_%t_reset_%t", state, disconnected, reset), func(t *testing.T) {
+					re := require.New(t)
+					cluster := core.NewBasicCluster()
+					heartbeat := time.Now()
+					if disconnected {
+						heartbeat = heartbeat.Add(-time.Hour)
+					}
+					cluster.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1, NodeState: state},
+						core.SetStoreStats(&pdpb.StoreStats{RegionCount: 2}), core.SetLastHeartbeatTS(heartbeat)))
+					checker := newPrepareChecker(func() (int, error) { return cluster.GetTotalRegionCount(), nil })
+					if reset {
+						checker.storesPrepared = true
+						checker.SetPrepared()
+						checker.ResetAndRun(true, cluster.ResetRegionCache)
+						re.False(checker.IsPrepared())
+						re.False(checker.AreStoresPrepared())
+						cluster.PutRegion(core.NewTestRegionInfo(1, 1, nil, []byte("m"), core.SetSource(core.Heartbeat)))
+						cluster.UpdateAllStoreStatus()
+						re.False(checker.check(cluster), "missing ranges on removing stores must also block readiness")
+					}
+					cluster.PutRegion(core.NewTestRegionInfo(1, 1, nil, nil, core.SetSource(core.Heartbeat)))
+					cluster.UpdateAllStoreStatus()
+					ignored := state == metapb.NodeState_Removing || state == metapb.NodeState_Removed
+					re.Equal(ignored, areStoreRegionsCollected(cluster, core.CollectFactor, false))
+					re.Equal(ignored || reset && disconnected, checker.check(cluster))
+					if reset {
+						checker.ResetAndRun(true, cluster.ResetRegionCache)
+						re.False(checker.AreStoresPrepared())
+					}
+				})
+			}
+		}
+	}
+}
+
+type haltCheckCluster struct {
+	sche.SchedulerCluster
+	checkHalt func() bool
+}
+
+func (c *haltCheckCluster) IsSchedulingHalted() bool {
+	return c.checkHalt()
+}
+
+func TestSchedulerHaltCheckDoesNotBlockPreparationReset(t *testing.T) {
+	schedulers.Register()
+	synctest.Test(t, func(t *testing.T) {
+		re := require.New(t)
+		tc := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
+		tc.AddLeaderStore(1, 1)
+		tc.AddLeaderRegion(1, 1)
+		preparation := newPrepareChecker(func() (int, error) { return 0, nil })
+		preparation.SetPrepared()
+		oc := operator.NewController(t.Context(), tc.GetBasicCluster(), tc.GetSharedConfig(), nil)
+		oc.SetPrepareChecker(preparation)
+		haltEntered, resumeHalt := make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(resumeHalt) })
+		wait := sync.OnceFunc(func() { close(haltEntered); <-resumeHalt })
+		cluster := &haltCheckCluster{SchedulerCluster: tc, checkHalt: func() bool { wait(); return false }}
+		c := schedulers.NewController(t.Context(), cluster, tc.GetStorage(), oc)
+		t.Cleanup(func() { release(); c.Wait() })
+		scheduler, err := schedulers.CreateScheduler(types.ShuffleLeaderScheduler, oc, tc.GetStorage(),
+			schedulers.ConfigSliceDecoder(types.ShuffleLeaderScheduler, []string{"", ""}))
+		re.NoError(err)
+		re.NoError(c.AddScheduler(scheduler))
+		<-haltEntered
+		resetDone := make(chan struct{})
+		go func() {
+			preparation.ResetAndRun(true, tc.ResetRegionCache)
+			close(resetDone)
+		}()
+		synctest.Wait()
+		select {
+		case <-resetDone:
+			re.False(preparation.IsPrepared())
+			re.Zero(tc.GetTotalRegionCount())
+		default:
+			t.Fatal("cache reset blocked on the scheduler's halt check")
+		}
+	})
 }

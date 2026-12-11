@@ -532,6 +532,50 @@ func (n *node[T]) getWithIndex(key T) (_ T, _ int) {
 	return zero, i
 }
 
+func (n *node[T]) getFloorWithNeighbors(key T) (item, prev, next T, found bool) {
+	var previousSubtree *node[T]
+	for {
+		i, exact := n.items.find(key)
+		if exact {
+			prev = item
+			if i > 0 {
+				prev = n.items[i-1]
+			}
+			if i+1 < len(n.items) {
+				next = n.items[i+1]
+			}
+			if len(n.children) > 0 {
+				prev, _ = max(n.children[i])
+				next, _ = min(n.children[i+1])
+			}
+			return n.items[i], prev, next, true
+		}
+		if i < len(n.items) {
+			next = n.items[i]
+		}
+		if i > 0 {
+			if len(n.children) > 0 {
+				previousSubtree = n.children[i-1]
+			} else {
+				previousSubtree = nil
+				prev = item
+				if i > 1 {
+					prev = n.items[i-2]
+				}
+			}
+			item, found = n.items[i-1], true
+		}
+		if len(n.children) == 0 {
+			break
+		}
+		n = n.children[i]
+	}
+	if previousSubtree != nil {
+		prev, _ = max(previousSubtree)
+	}
+	return
+}
+
 // min returns the first item in the subtree.
 func min[T Item[T]](n *node[T]) (_ T, found bool) {
 	if n == nil {
@@ -1035,6 +1079,17 @@ func (t *BTreeG[T]) GetWithIndex(key T) (_ T, _ int) {
 		return zero, 0
 	}
 	return t.root.getWithIndex(key)
+}
+
+// GetFloorWithNeighbors returns the last item not greater than key and that
+// item's immediate neighbors in one search. Missing items and neighbors have
+// the zero value; found reports whether a floor item exists. If no floor exists,
+// next is the first item in the tree.
+func (t *BTreeG[T]) GetFloorWithNeighbors(key T) (item, prev, next T, found bool) {
+	if t.root == nil {
+		return
+	}
+	return t.root.getFloorWithNeighbors(key)
 }
 
 // GetAt returns the item with index k. If k < 0 or k >= t.Len(), returns nil.

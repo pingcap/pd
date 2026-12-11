@@ -533,14 +533,18 @@ func (c *Controller) runScheduler(s *ScheduleController) {
 			if s.Ctx().Err() != nil {
 				return
 			}
+			// Recovery clears the cache while holding its lock. Check the halt
+			// before taking the readiness lock to preserve that lock order.
 			diagnosable := s.IsDiagnosticAllowed()
 			if !s.AllowSchedule(diagnosable) {
 				continue
 			}
-			if op := s.Schedule(diagnosable); len(op) > 0 {
-				added := c.opController.AddWaitingOperator(op...)
-				log.Debug("add operator", zap.Int("added", added), zap.Int("total", len(op)), zap.String("scheduler", s.GetName()))
-			}
+			c.opController.RunIfPrepared(func() {
+				if op := s.Schedule(diagnosable); len(op) > 0 {
+					added := c.opController.AddWaitingOperator(op...)
+					log.Debug("add operator", zap.Int("added", added), zap.Int("total", len(op)), zap.String("scheduler", s.GetName()))
+				}
+			})
 			// Note: we reset the ticker here to support updating configuration dynamically.
 			ticker.Reset(s.GetInterval())
 		case <-s.Ctx().Done():

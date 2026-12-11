@@ -66,6 +66,9 @@ type schedulingController struct {
 	hotStat     *statistics.HotStat
 	slowStat    *statistics.SlowStat
 	running     bool
+
+	prepareMu  syncutil.Mutex // serializes cache reset and coordinator replacement
+	afterReset bool
 }
 
 // newSchedulingController creates a new scheduling controller.
@@ -136,7 +139,12 @@ func (sc *schedulingController) initCoordinatorLocked(ctx context.Context, clust
 	// or kept for the APIs while the scheduling service was independent.
 	sc.cancel()
 	sc.ctx, sc.cancel = context.WithCancel(ctx)
+	sc.prepareMu.Lock()
+	defer sc.prepareMu.Unlock()
 	sc.coordinator = schedule.NewCoordinator(sc.ctx, cluster, hbstreams)
+	if sc.afterReset {
+		sc.coordinator.GetPrepareChecker().ResetAndRun(true, nil)
+	}
 }
 
 // runCoordinator runs the main scheduling loop.
@@ -559,6 +567,22 @@ func (sc *schedulingController) SetPrepared() {
 	sc.mu.RLock()
 	defer sc.mu.RUnlock()
 	sc.coordinator.GetPrepareChecker().SetPrepared()
+}
+
+// ResetRegionCache clears the local Region cache and resets scheduling readiness.
+func (sc *schedulingController) ResetRegionCache() {
+	sc.resetPreparationAndCache(true)
+}
+
+func (sc *schedulingController) resetPreparationAndCache(afterReset bool) {
+	sc.prepareMu.Lock()
+	defer sc.prepareMu.Unlock()
+	sc.afterReset = sc.afterReset || afterReset
+	if sc.coordinator == nil {
+		sc.BasicCluster.ResetRegionCache()
+		return
+	}
+	sc.coordinator.GetPrepareChecker().ResetAndRun(sc.afterReset, sc.BasicCluster.ResetRegionCache)
 }
 
 // IsSchedulingControllerRunning returns whether the scheduling controller is running. Only for test purpose.

@@ -250,18 +250,22 @@ func (t *regionTree) remove(region *RegionInfo) {
 	if result == nil || result.GetID() != region.GetID() {
 		return
 	}
+	t.removeItem(result, item)
+}
 
-	t.totalSize -= result.GetApproximateSize()
-	regionWriteBytesRate, regionWriteKeysRate := result.GetWriteRate()
+// removeItem removes an already located item without repeating the lookup.
+func (t *regionTree) removeItem(item, key *regionItem) {
+	t.totalSize -= item.GetApproximateSize()
+	regionWriteBytesRate, regionWriteKeysRate := item.GetWriteRate()
 	t.totalWriteBytesRate -= regionWriteBytesRate
 	t.totalWriteKeysRate -= regionWriteKeysRate
 	if t.countRef {
-		result.DecRef()
+		item.DecRef()
 	}
-	if !region.LoadedFromStorage() {
+	if !key.LoadedFromStorage() {
 		t.notFromStorageRegionsCnt--
 	}
-	t.tree.Delete(item)
+	t.tree.Delete(key)
 }
 
 // search returns a region that contains the key.

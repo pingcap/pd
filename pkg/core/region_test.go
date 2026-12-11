@@ -1697,6 +1697,96 @@ func TestRegionCount(t *testing.T) {
 	}
 }
 
+func TestRangeCoverageMutations(t *testing.T) {
+	var empty RegionsInfo
+	empty.RemoveRegion(NewTestRegionInfo(1, 1, nil, nil))
+	require.True(t, empty.HasRangeHoles())
+
+	for _, method := range []string{"set", "check", "atomic", "root"} {
+		t.Run(method, func(t *testing.T) {
+			regions := NewRegionsInfo()
+			ctx := &MetaProcessContext{Tracer: NewNoopHeartbeatProcessTracer()}
+			put := func(region *RegionInfo) {
+				switch method {
+				case "set":
+					regions.SetRegion(region)
+				case "check":
+					regions.CheckAndPutRegion(region)
+				case "atomic":
+					_, err := regions.AtomicCheckAndPutRegion(ctx, region)
+					require.NoError(t, err)
+				case "root":
+					_, err := regions.CheckAndPutRootTree(ctx, region)
+					require.NoError(t, err)
+				}
+			}
+			checkCoverage := func() {
+				holes := len(regions.GetRangeHoles())
+				if regions.GetTotalRegionCount() == 0 {
+					holes = 1
+				}
+				require.Equal(t, holes, regions.rangeHoles)
+				require.Equal(t, holes > 0, regions.HasRangeHoles())
+			}
+			checkCoverage()
+			// Exercise both orders of split reports, merges, and movement of an
+			// existing ID outside its old range, including adjacency at each end.
+			for i, step := range []struct {
+				id         uint64
+				start, end string
+			}{
+				{1, "", ""}, {1, "", "m"}, {2, "m", ""},
+				{1, "a", "b"}, {3, "", "a"}, {4, "b", "m"},
+				{2, "p", ""}, {4, "m", "p"}, {1, "b", "m"},
+				{3, "p", ""}, {2, "", "a"}, {1, "", ""},
+				{2, "m", ""}, {1, "", "m"}, {2, "", ""},
+			} {
+				region := NewTestRegionInfo(step.id, 1, []byte(step.start), []byte(step.end))
+				region = region.Clone(SetRegionVersion(uint64(i + 1)))
+				put(region)
+				checkCoverage()
+				put(region.Clone(SetApproximateSize(int64(i + 1))))
+				checkCoverage()
+			}
+
+			// The diagnostic traversal is an independent oracle for every
+			// incremental update; use a fixed seed to keep failures reproducible.
+			rng := mrand.New(mrand.NewPCG(3, 17))
+			for i := range 2000 {
+				id := uint64(rng.IntN(24) + 1)
+				switch rng.IntN(16) {
+				case 0:
+					regions.ResetRegionCache()
+				case 1, 2, 3:
+					if region := regions.GetRegion(id); region != nil {
+						regions.RemoveRegion(region)
+						regions.RemoveRegion(region)
+					}
+				default:
+					left := rng.IntN(16)
+					right := left + 1 + rng.IntN(16-left)
+					var start, end []byte
+					if left > 0 {
+						start = []byte{byte(left)}
+					}
+					if right < 16 {
+						end = []byte{byte(right)}
+					}
+					put(NewTestRegionInfo(id, 1, start, end).Clone(SetRegionVersion(uint64(i + 100))))
+				}
+				checkCoverage()
+			}
+			regions.ResetRegionCache()
+			checkCoverage()
+			put(NewTestRegionInfo(1, 1, nil, nil))
+			checkCoverage()
+			// A different ID at the same key must not remove the stored range.
+			regions.RemoveRegion(NewTestRegionInfo(2, 1, nil, nil))
+			checkCoverage()
+		})
+	}
+}
+
 func TestResetRegionCache(t *testing.T) {
 	re := require.New(t)
 	regions := NewRegionsInfo()

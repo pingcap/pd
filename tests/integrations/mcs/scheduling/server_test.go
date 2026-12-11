@@ -1246,6 +1246,12 @@ func (suite *serverTestSuite) TestPrepareChecker() {
 			ApproximateSize: 10 * units.MiB,
 			ApproximateKeys: 100,
 		}
+		if i == 1 {
+			regionReq.Region.StartKey = nil
+		}
+		if i == 100 {
+			regionReq.Region.EndKey = nil
+		}
 		err = stream.Send(regionReq)
 		re.NoError(err)
 	}
@@ -1303,6 +1309,9 @@ func (suite *serverTestSuite) TestPrepareChecker() {
 			ApproximateSize: 10 * units.MiB,
 			ApproximateKeys: 100,
 		}
+		if i == 1 {
+			regionReq.Region.StartKey = nil
+		}
 		err = stream.Send(regionReq)
 		re.NoError(err)
 	}
@@ -1326,7 +1335,6 @@ func (suite *serverTestSuite) TestPrepareChecker() {
 			Id:       100,
 			Peers:    peers,
 			StartKey: []byte("k100"),
-			EndKey:   []byte("k101"),
 		},
 		Leader:          leaderPeer,
 		ApproximateSize: 10 * units.MiB,

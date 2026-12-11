@@ -23,6 +23,8 @@ import (
 
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
+	"github.com/tikv/pd/pkg/schedule/hbstream"
+	"github.com/tikv/pd/pkg/schedule/operator"
 )
 
 func TestCheckPriorityRegions(t *testing.T) {
@@ -89,4 +91,45 @@ func checkPriorityRegionTest(re *require.Assertions, pc *PriorityInspector, tc *
 	// recover
 	tc.AddLeaderRegion(2, 2, 3)
 	pc.RemovePriorityRegion(uint64(3))
+}
+
+func TestPriorityRegionsYieldToReset(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	tc := mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())
+	for storeID := uint64(1); storeID <= 3; storeID++ {
+		tc.AddRegionStore(storeID, 0)
+	}
+	tc.AddLeaderRegionWithRange(1, "", "m", 1)
+	tc.AddLeaderRegionWithRange(2, "m", "", 2, 3)
+	stream := hbstream.NewTestHeartbeatStreams(ctx, tc, false)
+	defer stream.Close()
+	oc := operator.NewController(ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
+	controller := NewController(ctx, tc, tc.GetCheckerConfig(), oc)
+	for id, priority := range map[uint64]int{1: -2, 2: -1} {
+		entry := NewRegionEntry(id)
+		entry.Last = time.Now().Add(-time.Hour)
+		controller.priorityInspector.mu.queue.Put(priority, entry)
+	}
+
+	re.Len(controller.GetPriorityRegions(), 2)
+
+	preparation := &testPrepareChecker{prepared: true}
+	preparation.afterRun = func() {
+		// A waiting reset takes effect when the first admission releases its fence.
+		if len(oc.GetOperators()) > 0 {
+			preparation.prepared = false
+		}
+	}
+	oc.SetPrepareChecker(preparation)
+	runPatrolOnce(t, controller)
+
+	re.False(preparation.prepared)
+	re.Len(oc.GetOperators(), 1)
+	re.Len(controller.GetPriorityRegions(), 1)
+
+	preparation.afterRun = nil
+	preparation.prepared = true
+	controller.checkPriorityRegions()
+	re.Len(oc.GetOperators(), 2)
 }

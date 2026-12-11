@@ -462,121 +462,131 @@ func (c *splitScatterController) recordSplitScatterBatch(sourceRegionID, splitVe
 }
 
 func (c *splitScatterController) dispatchSplitScatterRegions() {
-	now := time.Now()
-	if c.cleanupExpiredPendingSplitScatter() == 0 {
-		return
-	}
-	limit := c.cluster.GetCheckerConfig().GetSplitScatterScheduleLimit()
-	if limit == 0 {
-		splitScatterDispatchDisabledCounter.Inc()
-		c.clearPendingSplitScatter()
-		return
-	}
-	if c.skipDispatchUntil(now) {
-		return
-	}
-	running := c.opController.OperatorCount(operator.OpSplitScatter)
-	if running >= limit {
-		splitScatterDispatchScheduleLimitCounter.Inc()
-		operator.IncOperatorLimitCounter(types.SplitScatterChecker, operator.OpSplitScatter)
-		c.delayNextDispatch(now)
-		return
-	}
-	dispatchLimit := int(limit - running)
-	// Dispatch sequentially so operators added for earlier pending items in this pass
-	// are visible to later ScatterInternal calls through the running-operator delta.
-	pendingItems := c.collectTopPendingSplitScatter(dispatchLimit)
-	if len(pendingItems) == 0 {
-		c.delayNextDispatch(now)
-		return
-	}
+	var pendingItems []splitScatterPendingItem
+	c.opController.RunIfPrepared(func() {
+		now := time.Now()
+		if c.cleanupExpiredPendingSplitScatter() == 0 {
+			return
+		}
+		limit := c.cluster.GetCheckerConfig().GetSplitScatterScheduleLimit()
+		if limit == 0 {
+			splitScatterDispatchDisabledCounter.Inc()
+			c.clearPendingSplitScatter()
+			return
+		}
+		if c.skipDispatchUntil(now) {
+			return
+		}
+		running := c.opController.OperatorCount(operator.OpSplitScatter)
+		if running >= limit {
+			splitScatterDispatchScheduleLimitCounter.Inc()
+			operator.IncOperatorLimitCounter(types.SplitScatterChecker, operator.OpSplitScatter)
+			c.delayNextDispatch(now)
+			return
+		}
+		dispatchLimit := int(limit - running)
+		pendingItems = c.collectTopPendingSplitScatter(dispatchLimit)
+		if len(pendingItems) == 0 {
+			c.delayNextDispatch(now)
+			return
+		}
+	})
+	// Keep each decision and admission together, but let resets run between items.
 	for _, pending := range pendingItems {
-		region := c.cluster.GetRegion(pending.regionID)
-		if region == nil {
-			splitScatterDispatchRegionMissingCounter.Inc()
-			c.delayPendingSplitScatter(pending)
-			continue
+		if !c.opController.RunIfPrepared(func() {
+			c.dispatchSplitScatterRegion(pending)
+		}) {
+			return
 		}
-		ready, stale := splitScatterResultReady(region, pending.splitVersion)
-		if stale {
-			c.deletePendingSplitScatter(pending)
-			continue
+	}
+}
+
+func (c *splitScatterController) dispatchSplitScatterRegion(pending splitScatterPendingItem) {
+	region := c.cluster.GetRegion(pending.regionID)
+	if region == nil {
+		splitScatterDispatchRegionMissingCounter.Inc()
+		c.delayPendingSplitScatter(pending)
+		return
+	}
+	ready, stale := splitScatterResultReady(region, pending.splitVersion)
+	if stale {
+		c.deletePendingSplitScatter(pending)
+		return
+	}
+	if !ready {
+		return
+	}
+	sourceRegion := c.cluster.GetRegion(pending.sourceRegionID)
+	if sourceRegion == nil {
+		splitScatterDispatchRegionMissingCounter.Inc()
+		c.delayPendingSplitScatter(pending)
+		return
+	}
+	if !splitScatterSourceObserved(sourceRegion, pending.splitVersion) ||
+		!c.isCurrentPendingSplitScatter(pending) {
+		return
+	}
+	rangeHint := resolveSplitScatterRangeHintWithKeyspaceValidator(region, c.hasSplitScatterTxnKeyspaceBounds)
+	scatterGroup := pending.group
+	if rangeHint.scatterGroup != "" {
+		scatterGroup = rangeHint.scatterGroup
+	}
+	if labeler := c.cluster.GetRegionLabeler(); labeler != nil && labeler.ScheduleDisabled(region) {
+		splitScatterDispatchScheduleDisabledCounter.Inc()
+		c.delayPendingSplitScatter(pending)
+		return
+	}
+	if !filter.IsRegionReplicated(c.cluster, region) {
+		splitScatterDispatchNotReplicatedCounter.Inc()
+		c.delayPendingSplitScatter(pending)
+		log.Info("dispatch internal split scatter delayed",
+			zap.Uint64("region-id", pending.regionID),
+			zap.String("batch-group", pending.group),
+			zap.String("scatter-group", scatterGroup),
+			zap.String("reason", "not-fully-replicated"))
+		return
+	}
+	op, err := c.regionScatterer.ScatterInternal(region, scatterGroup, rangeHint.startKey, rangeHint.endKey)
+	if err != nil {
+		if retryLater, ok := stderrors.AsType[*scatter.InternalScatterRetryLater](err); ok {
+			c.delayPendingSplitScatterRetryLater(pending, scatterGroup, retryLater.Reason)
+			return
 		}
-		if !ready {
-			continue
-		}
-		sourceRegion := c.cluster.GetRegion(pending.sourceRegionID)
-		if sourceRegion == nil {
-			splitScatterDispatchRegionMissingCounter.Inc()
-			c.delayPendingSplitScatter(pending)
-			continue
-		}
-		if !splitScatterSourceObserved(sourceRegion, pending.splitVersion) ||
-			!c.isCurrentPendingSplitScatter(pending) {
-			continue
-		}
-		rangeHint := resolveSplitScatterRangeHintWithKeyspaceValidator(region, c.hasSplitScatterTxnKeyspaceBounds)
-		scatterGroup := pending.group
-		if rangeHint.scatterGroup != "" {
-			scatterGroup = rangeHint.scatterGroup
-		}
-		if labeler := c.cluster.GetRegionLabeler(); labeler != nil && labeler.ScheduleDisabled(region) {
-			splitScatterDispatchScheduleDisabledCounter.Inc()
-			c.delayPendingSplitScatter(pending)
-			continue
-		}
-		if !filter.IsRegionReplicated(c.cluster, region) {
-			splitScatterDispatchNotReplicatedCounter.Inc()
+		splitScatterDispatchScatterFailedCounter.Inc()
+		c.delayPendingSplitScatter(pending)
+		log.Info("dispatch internal split scatter failed",
+			zap.Uint64("region-id", pending.regionID),
+			zap.String("batch-group", pending.group),
+			zap.String("scatter-group", scatterGroup),
+			zap.Error(err))
+		return
+	}
+	if op != nil {
+		op.SetAdditionalInfo("batch-group", pending.group)
+		if c.opController.ExceedStoreLimit(op) {
+			splitScatterDispatchStoreLimitCounter.Inc()
 			c.delayPendingSplitScatter(pending)
 			log.Info("dispatch internal split scatter delayed",
 				zap.Uint64("region-id", pending.regionID),
 				zap.String("batch-group", pending.group),
 				zap.String("scatter-group", scatterGroup),
-				zap.String("reason", "not-fully-replicated"))
-			continue
+				zap.String("reason", "exceed-store-limit"),
+				zap.String("operator-desc", op.Desc()))
+			return
 		}
-		op, err := c.regionScatterer.ScatterInternal(region, scatterGroup, rangeHint.startKey, rangeHint.endKey)
-		if err != nil {
-			if retryLater, ok := stderrors.AsType[*scatter.InternalScatterRetryLater](err); ok {
-				c.delayPendingSplitScatterRetryLater(pending, scatterGroup, retryLater.Reason)
-				continue
-			}
-			splitScatterDispatchScatterFailedCounter.Inc()
+		if !c.opController.AddOperator(op) {
+			splitScatterDispatchAddOperatorFailedCounter.Inc()
 			c.delayPendingSplitScatter(pending)
-			log.Info("dispatch internal split scatter failed",
+			log.Info("dispatch internal split scatter add operator failed",
 				zap.Uint64("region-id", pending.regionID),
 				zap.String("batch-group", pending.group),
 				zap.String("scatter-group", scatterGroup),
-				zap.Error(err))
-			continue
+				zap.String("operator-desc", op.Desc()))
+			return
 		}
-		if op != nil {
-			op.SetAdditionalInfo("batch-group", pending.group)
-			if c.opController.ExceedStoreLimit(op) {
-				splitScatterDispatchStoreLimitCounter.Inc()
-				c.delayPendingSplitScatter(pending)
-				log.Info("dispatch internal split scatter delayed",
-					zap.Uint64("region-id", pending.regionID),
-					zap.String("batch-group", pending.group),
-					zap.String("scatter-group", scatterGroup),
-					zap.String("reason", "exceed-store-limit"),
-					zap.String("operator-desc", op.Desc()))
-				continue
-			}
-			if !c.opController.AddOperator(op) {
-				splitScatterDispatchAddOperatorFailedCounter.Inc()
-				c.delayPendingSplitScatter(pending)
-				log.Info("dispatch internal split scatter add operator failed",
-					zap.Uint64("region-id", pending.regionID),
-					zap.String("batch-group", pending.group),
-					zap.String("scatter-group", scatterGroup),
-					zap.String("operator-desc", op.Desc()))
-				continue
-			}
-			splitScatterDispatchOperatorCreatedCounter.Inc()
-		} else {
-			splitScatterDispatchNoOperatorNeededCounter.Inc()
-		}
-		c.deletePendingSplitScatter(pending)
+		splitScatterDispatchOperatorCreatedCounter.Inc()
+	} else {
+		splitScatterDispatchNoOperatorNeededCounter.Inc()
 	}
+	c.deletePendingSplitScatter(pending)
 }

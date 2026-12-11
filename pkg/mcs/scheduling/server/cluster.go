@@ -727,10 +727,10 @@ func (c *Cluster) GetPrepareRegionCount() (int, error) {
 }
 
 func (c *Cluster) getPrepareRegionCountFromPD() (int, error) {
-	backendAddresses := strings.Split(c.backendAddress, ",")
-	var backendAddress string
-	if len(backendAddresses) >= 1 {
-		backendAddress = backendAddresses[0]
+	backendAddress, err := c.getPDLeaderURL()
+	if err != nil {
+		// Keep the bootstrap endpoint available before membership is discovered.
+		backendAddress = strings.Split(c.backendAddress, ",")[0]
 	}
 
 	url := fmt.Sprintf("%s/pd/api/v1/regions/count", backendAddress)
@@ -1058,6 +1058,12 @@ func (c *Cluster) IsPrepared() bool {
 // SetPrepared set the prepare check to prepared. Only for test purpose.
 func (c *Cluster) SetPrepared() {
 	c.coordinator.GetPrepareChecker().SetPrepared()
+}
+
+// ResetPreparedAndResetRegionCache atomically pauses scheduling and clears the
+// region cache.
+func (c *Cluster) ResetPreparedAndResetRegionCache() {
+	c.coordinator.GetPrepareChecker().ResetAndRun(true, c.ResetRegionCache)
 }
 
 // IsSchedulingHalted returns whether the scheduling is halted.

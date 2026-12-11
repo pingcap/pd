@@ -15,7 +15,10 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"io"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -25,6 +28,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/server/cluster"
 	"github.com/tikv/pd/server/config"
@@ -67,12 +71,67 @@ func TestForwardSchedulingHeartbeatChangeSplit(t *testing.T) {
 	}
 }
 
+func TestForwardSchedulingHeartbeatWaitsForCacheReset(t *testing.T) {
+	re := require.New(t)
+	rc := cluster.NewRaftCluster(t.Context(), nil, core.NewBasicCluster(), storage.NewStorageWithMemoryBackend(), nil, nil, nil, nil)
+	re.NoError(rc.InitCluster(nil, config.NewPersistOptions(config.NewConfig()), nil, nil))
+	rc.SetServiceIndependent(constant.SchedulingServiceName)
+	fail := true
+	rc.SetResetSchedulingCacheFunc(func(context.Context) error {
+		if fail {
+			return errors.New("scheduling service unavailable")
+		}
+		return nil
+	})
+	received := make(chan struct{}, 1)
+	responses := make(chan *schedulingpb.RegionHeartbeatResponse)
+	closeResponses := sync.OnceFunc(func() { close(responses) })
+	source := &testSchedulingHeartbeatClient{recv: func() (*schedulingpb.RegionHeartbeatResponse, error) {
+		received <- struct{}{}
+		response, ok := <-responses
+		if !ok {
+			return nil, io.EOF
+		}
+		return response, nil
+	}}
+	destination := &testPDHeartbeatServer{}
+	errCh := make(chan error, 1)
+	go forwardRegionHeartbeatToScheduling(rc, source, &heartbeatServer{stream: destination}, errCh)
+	t.Cleanup(func() { closeResponses(); <-errCh })
+	<-received
+	forward := func(want int) {
+		responses <- &schedulingpb.RegionHeartbeatResponse{RegionId: 2}
+		<-received
+		re.Len(destination.responses, want)
+	}
+	forward(1)
+	re.Error(rc.ResetPreparedAndResetRegionCache(t.Context()))
+	re.False(rc.IsSchedulingHalted())
+	forward(1)
+	rc.UnsetServiceIndependent(constant.SchedulingServiceName)
+	rc.ResetRegionCache()
+	forward(1)
+	rc.SetServiceIndependent(constant.SchedulingServiceName)
+	forward(1)
+	fail = false
+	re.NoError(rc.ResetPreparedAndResetRegionCache(t.Context()))
+	forward(2)
+	rc.UnsetServiceIndependent(constant.SchedulingServiceName)
+	forward(3)
+	closeResponses()
+	re.ErrorIs(<-errCh, io.EOF)
+}
+
 type testSchedulingHeartbeatClient struct {
 	schedulingpb.Scheduling_RegionHeartbeatClient
 	response *schedulingpb.RegionHeartbeatResponse
+	recv     func() (*schedulingpb.RegionHeartbeatResponse, error)
 }
 
 func (s *testSchedulingHeartbeatClient) Recv() (*schedulingpb.RegionHeartbeatResponse, error) {
+	if s.recv != nil {
+		return s.recv()
+	}
 	if s.response == nil {
 		return nil, io.EOF
 	}

@@ -39,6 +39,7 @@ import (
 
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/response"
+	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/utils/apiutil"
 	"github.com/tikv/pd/pkg/utils/logutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
@@ -1744,4 +1745,39 @@ func sendRequest(re *require.Assertions, url string, method string, statusCode i
 	})
 
 	return output
+}
+
+func TestDeleteAllRegionCacheScheduling(t *testing.T) {
+	re := require.New(t)
+	env := tests.NewSchedulingTestEnvironment(t)
+	defer env.Cleanup()
+	env.RunTest(func(cluster *tests.TestCluster) {
+		leader := cluster.GetLeaderServer()
+		rc := leader.GetRaftCluster()
+		coordinator := rc.GetCoordinator()
+		if primary := cluster.GetSchedulingPrimaryServer(); primary != nil {
+			coordinator = primary.GetCluster().GetCoordinator()
+		}
+		region := rc.GetRegionByKey(nil)
+		first := region.Clone(core.WithEndKey([]byte("z")), core.WithLeader(region.GetPeers()[0]),
+			core.WithIncVersion(), core.SetSource(core.Heartbeat))
+		second := first.Clone(core.WithNewRegionID(10001), core.WithStartKey([]byte("z")), core.WithEndKey(nil), core.SetSource(core.Heartbeat))
+		for _, region := range []*core.RegionInfo{first, second} {
+			tests.MustPutRegionInfo(re, cluster, region)
+		}
+		oc := coordinator.GetOperatorController()
+		testutil.Eventually(re, func() bool { return oc.OperatorCount(operator.OpSplit) > 0 })
+		output := sendRequest(re, leader.GetAddr()+"/pd/api/v1/admin/cache/regions", http.MethodDelete, http.StatusOK)
+		re.Contains(string(output), "All regions are removed from server cache")
+		re.False(coordinator.GetPrepareChecker().IsPrepared())
+		oc.RemoveOperators()
+		re.False(coordinator.ShouldRun(), "an empty cache must remain unprepared")
+		tests.MustPutRegionInfo(re, cluster, first)
+		re.False(coordinator.ShouldRun())
+		re.Never(func() bool {
+			return coordinator.GetPrepareChecker().IsPrepared() || len(oc.GetOperators()) > 0 || len(oc.GetWaitingOperators()) > 0
+		}, 4*time.Second, 10*time.Millisecond)
+		tests.MustPutRegionInfo(re, cluster, second)
+		testutil.Eventually(re, func() bool { return oc.OperatorCount(operator.OpSplit) > 0 })
+	})
 }

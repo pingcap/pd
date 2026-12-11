@@ -24,6 +24,7 @@ import (
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
+	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
@@ -40,6 +41,24 @@ import (
 	"github.com/tikv/pd/pkg/statistics/utils"
 )
 
+type testPrepareChecker struct {
+	prepared bool
+	afterRun func()
+}
+
+func (c *testPrepareChecker) IsPrepared() bool { return c.prepared }
+func (*testPrepareChecker) WasReset() bool     { return true }
+func (c *testPrepareChecker) RunIfPrepared(fn func()) bool {
+	if !c.prepared {
+		return false
+	}
+	fn()
+	if c.afterRun != nil {
+		c.afterRun()
+	}
+	return true
+}
+
 const (
 	splitScatterObservedRegionID      uint64 = 101
 	splitScatterTestTableID           int64  = 42
@@ -55,10 +74,6 @@ const (
 
 func (c *Controller) collectTopPendingSplitScatter(limit int) []splitScatterPendingItem {
 	return c.splitScatter.collectTopPendingSplitScatter(limit)
-}
-
-func (c *Controller) dispatchSplitScatterRegions() {
-	c.splitScatter.dispatchSplitScatterRegions()
 }
 
 func TestSplitScatterControllerCleanupResetsPendingGauge(t *testing.T) {
@@ -106,7 +121,7 @@ func TestCheckSplitScatterRegionsCreatesScatterOperator(t *testing.T) {
 
 	group := splitScatterPendingGroup(t, controller, 101)
 
-	controller.dispatchSplitScatterRegions()
+	controller.splitScatter.dispatchSplitScatterRegions()
 
 	var op *operator.Operator
 	for _, regionID := range []uint64{100, 101, 102} {
@@ -132,7 +147,7 @@ func TestDispatchSplitScatterKeepsPendingUntilSplitHeartbeat(t *testing.T) {
 
 	controller.RecordSplitScatterBatch(100, splitScatterTestSplitVersion, []uint64{101})
 
-	controller.dispatchSplitScatterRegions()
+	controller.splitScatter.dispatchSplitScatterRegions()
 
 	re.Equal(2, splitScatterPendingCount(controller))
 	re.Nil(oc.GetOperator(101))
@@ -145,11 +160,57 @@ func TestDispatchSplitScatterKeepsPendingUntilSplitHeartbeat(t *testing.T) {
 	setSplitScatterNextDispatchAt(t, controller, time.Now().Add(-time.Second))
 	re.ElementsMatch([]uint64{100, 101}, pendingRegionIDs(controller.collectTopPendingSplitScatter(2)))
 
-	controller.dispatchSplitScatterRegions()
+	preparation := &testPrepareChecker{}
+	oc.SetPrepareChecker(preparation)
+	controller.splitScatter.dispatchSplitScatterRegions()
+	re.Empty(oc.GetOperators())
+	re.Equal(2, splitScatterPendingCount(controller))
+	preparation.prepared = true
+	controller.splitScatter.dispatchSplitScatterRegions()
 
 	op := oc.GetOperator(101)
 	re.NotNil(op)
 	re.Equal(scatter.InternalScatterOperatorDesc, op.Desc())
+}
+
+// runPatrolOnce exercises the automatic scheduling entry point and joins its workers.
+func runPatrolOnce(t *testing.T, controller *Controller) {
+	t.Helper()
+	const point = "github.com/tikv/pd/pkg/schedule/checker/breakPatrol"
+	require.NoError(t, failpoint.Enable(point, "return(true)"))
+	defer func() { require.NoError(t, failpoint.Disable(point)) }()
+	controller.PatrolRegions()
+}
+
+func TestDispatchSplitScatterYieldsToReset(t *testing.T) {
+	re := require.New(t)
+	controller, tc, oc, cleanup := newTestSplitScatterController(t)
+	defer cleanup()
+
+	controller.RecordSplitScatterBatch(100, splitScatterTestSplitVersion, []uint64{101, 102})
+	putSplitScatterRegion(tc, 101, "m", "t")
+	putSplitScatterRegion(tc, 102, "t", "")
+	advanceSplitScatterSourceVersion(t, tc)
+
+	preparation := &testPrepareChecker{prepared: true}
+	preparation.afterRun = func() {
+		// A waiting reset takes effect when the first dispatch releases its fence.
+		if splitScatterPendingCount(controller) < 3 {
+			preparation.prepared = false
+		}
+	}
+	oc.SetPrepareChecker(preparation)
+	controller.splitScatter.dispatchSplitScatterRegions()
+
+	re.False(preparation.prepared)
+	re.Equal(2, splitScatterPendingCount(controller))
+	re.LessOrEqual(len(oc.GetOperators()), 1)
+
+	preparation.afterRun = nil
+	preparation.prepared = true
+	controller.splitScatter.dispatchSplitScatterRegions()
+	re.Equal(0, splitScatterPendingCount(controller))
+	re.NotEmpty(oc.GetOperators())
 }
 
 func TestDispatchSplitScatterVersionLifecycle(t *testing.T) {
@@ -163,7 +224,7 @@ func TestDispatchSplitScatterVersionLifecycle(t *testing.T) {
 	putSplitScatterRegionWithVersion(tc, 102, "t", "", splitScatterReportedCPUUsage, 7)
 
 	advanceSplitScatterRegionVersion(t, tc, 100)
-	controller.dispatchSplitScatterRegions()
+	controller.splitScatter.dispatchSplitScatterRegions()
 	re.Empty(oc.GetOperators())
 	re.Equal(2, splitScatterPendingCount(controller))
 	re.NotContains(pendingRegionIDSet(controller), uint64(102))
@@ -177,7 +238,7 @@ func TestDispatchSplitScatterVersionLifecycle(t *testing.T) {
 	transferSplitScatterLeader(t, tc, 101, 2)
 	advanceSplitScatterRegionVersion(t, tc, 100)
 	setSplitScatterNextDispatchAt(t, controller, time.Now().Add(-time.Second))
-	controller.dispatchSplitScatterRegions()
+	controller.splitScatter.dispatchSplitScatterRegions()
 
 	re.NotNil(oc.GetOperator(101))
 	re.NotContains(pendingRegionIDSet(controller), uint64(100))
@@ -197,7 +258,7 @@ func TestDispatchSplitScatterMatchesTiKVBatchSplitVersion(t *testing.T) {
 	putSplitScatterRegionWithVersion(tc, 101, "m", "t", splitScatterReportedCPUUsage, splitVersion)
 	putSplitScatterRegionWithVersion(tc, 102, "t", "", splitScatterReportedCPUUsage, splitVersion)
 	tc.PutRegion(tc.GetRegion(100).Clone(core.SetRegionVersion(splitVersion)))
-	controller.dispatchSplitScatterRegions()
+	controller.splitScatter.dispatchSplitScatterRegions()
 	re.Empty(oc.GetOperators())
 	re.Equal(0, splitScatterPendingCount(controller))
 
@@ -220,7 +281,7 @@ func TestRecordSplitScatterBatchDoesNotBumpPastRequestSplitVersion(t *testing.T)
 
 	putSplitScatterRegionWithVersion(tc, 101, "m", "", splitScatterReportedCPUUsage, 6)
 	transferSplitScatterLeader(t, tc, 101, 2)
-	controller.dispatchSplitScatterRegions()
+	controller.splitScatter.dispatchSplitScatterRegions()
 
 	re.NotNil(oc.GetOperator(101))
 	re.NotContains(pendingRegionIDSet(controller), uint64(100))
@@ -238,12 +299,12 @@ func TestDispatchSplitScatterRespectsScheduleLimit(t *testing.T) {
 	advanceSplitScatterSourceVersion(t, tc)
 
 	tc.SetSplitScatterScheduleLimit(1)
-	controller.dispatchSplitScatterRegions()
+	controller.splitScatter.dispatchSplitScatterRegions()
 
 	re.Len(oc.GetOperators(), 1)
 	re.Equal(uint64(1), oc.OperatorCount(operator.OpSplitScatter))
 
-	controller.dispatchSplitScatterRegions()
+	controller.splitScatter.dispatchSplitScatterRegions()
 
 	re.Len(oc.GetOperators(), 1)
 }
@@ -302,7 +363,7 @@ func TestDispatchSplitScatterClearsPendingWhenDisabled(t *testing.T) {
 	tc.SetSplitScatterScheduleLimit(0)
 	setSplitScatterNextDispatchAt(t, controller, time.Now().Add(splitScatterRetryBackoff))
 	disabledBefore := promtestutil.ToFloat64(splitScatterDispatchDisabledCounter)
-	controller.dispatchSplitScatterRegions()
+	controller.splitScatter.dispatchSplitScatterRegions()
 
 	re.Empty(oc.GetOperators())
 	re.Equal(0, splitScatterPendingCount(controller))
@@ -353,7 +414,7 @@ func TestDispatchSplitScatterCleansExpiredPendingBeforeEarlyReturn(t *testing.T)
 
 			expiredBefore := splitScatterPendingExpiredCount("false")
 			counterBefore := promtestutil.ToFloat64(testCase.counter)
-			controller.dispatchSplitScatterRegions()
+			controller.splitScatter.dispatchSplitScatterRegions()
 
 			re.Equal(0, splitScatterPendingCount(controller))
 			re.Equal(float64(0), promtestutil.ToFloat64(splitScatterPendingGauge))
@@ -388,19 +449,19 @@ func TestDispatchSplitScatterBacksOffWhenNoCandidates(t *testing.T) {
 
 	controller.RecordSplitScatterBatch(100, splitScatterTestSplitVersion, []uint64{101})
 
-	controller.dispatchSplitScatterRegions()
+	controller.splitScatter.dispatchSplitScatterRegions()
 
 	re.True(splitScatterNextDispatchAt(t, controller).After(time.Now()))
 	putSplitScatterRegion(tc, 101, "m", "")
 	advanceSplitScatterSourceVersion(t, tc)
 
-	controller.dispatchSplitScatterRegions()
+	controller.splitScatter.dispatchSplitScatterRegions()
 
 	re.Empty(oc.GetOperators())
 
 	retrySplitScatterPendingAt(t, controller, 101, time.Now().Add(-time.Second))
 	setSplitScatterNextDispatchAt(t, controller, time.Now().Add(-time.Second))
-	controller.dispatchSplitScatterRegions()
+	controller.splitScatter.dispatchSplitScatterRegions()
 
 	re.NotNil(oc.GetOperator(101))
 }
@@ -422,7 +483,7 @@ func TestDispatchSplitScatterRespectsScheduleDeny(t *testing.T) {
 	}))
 
 	counterBefore := promtestutil.ToFloat64(splitScatterDispatchScheduleDisabledCounter)
-	controller.dispatchSplitScatterRegions()
+	controller.splitScatter.dispatchSplitScatterRegions()
 
 	re.Empty(oc.GetOperators())
 	re.Equal(2, splitScatterPendingCount(controller))
@@ -686,7 +747,7 @@ func TestDispatchSplitScatterUsesRangeScatterGroup(t *testing.T) {
 
 	batchGroup := splitScatterPendingGroup(t, controller, 101)
 
-	controller.dispatchSplitScatterRegions()
+	controller.splitScatter.dispatchSplitScatterRegions()
 
 	expectedScatterGroup := makeSplitScatterIndexGroup(splitScatterTestTableID, splitScatterTestIndexID)
 	op := oc.GetOperator(101)
@@ -715,7 +776,7 @@ func TestDispatchSplitScatterUsesKeyspaceRangeScatterGroup(t *testing.T) {
 
 	batchGroup := splitScatterPendingGroup(t, controller, 101)
 
-	controller.dispatchSplitScatterRegions()
+	controller.splitScatter.dispatchSplitScatterRegions()
 
 	expectedScatterGroup := makeSplitScatterKeyspaceIndexGroup(
 		splitScatterTestKeyspaceID,
@@ -763,7 +824,7 @@ func TestDispatchSplitScatterKeepsStableGroupWhenRegionSplitsAgain(t *testing.T)
 			splitVersion,
 		)
 
-		controller.dispatchSplitScatterRegions()
+		controller.splitScatter.dispatchSplitScatterRegions()
 
 		requireInternalScatterOpsUseGroups(t, oc, stableGroup, batchGroup)
 		removeInternalScatterOps(oc)
@@ -820,7 +881,7 @@ func TestDispatchSplitScatterBacksOff(t *testing.T) {
 			testCase.setup(tc)
 			advanceSplitScatterSourceVersion(t, tc)
 
-			controller.dispatchSplitScatterRegions()
+			controller.splitScatter.dispatchSplitScatterRegions()
 
 			re.Equal(len(testCase.wantPending), splitScatterPendingCount(controller))
 			requireSplitScatterPendingDelayed(t, controller, testCase.wantPending...)
@@ -841,7 +902,7 @@ func TestDispatchSplitScatterBacksOffWhenHot(t *testing.T) {
 
 	hotBefore := promtestutil.ToFloat64(splitScatterDispatchHotRegionCounter)
 	failedBefore := promtestutil.ToFloat64(splitScatterDispatchScatterFailedCounter)
-	controller.dispatchSplitScatterRegions()
+	controller.splitScatter.dispatchSplitScatterRegions()
 
 	re.True(splitScatterPendingMaybe(controller, 101))
 	requireSplitScatterPendingDelayed(t, controller, 101)

@@ -1147,6 +1147,7 @@ func (l *RWLockStats) RUnlock() {
 type RegionsInfo struct {
 	t            RWLockStats
 	tree         *regionTree
+	rangeHoles   int                    // uncovered intervals in the root tree, guarded by t
 	regions      map[uint64]*regionItem // regionID -> regionInfo
 	st           RWLockStats
 	subRegions   map[uint64]*regionItem // regionID -> regionInfo
@@ -1163,6 +1164,7 @@ type RegionsInfo struct {
 func NewRegionsInfo() *RegionsInfo {
 	return &RegionsInfo{
 		tree:         newRegionTreeWithCountRef(),
+		rangeHoles:   1,
 		regions:      make(map[uint64]*regionItem),
 		subRegions:   make(map[uint64]*regionItem),
 		leaders:      make(map[uint64]*regionTree),
@@ -1193,18 +1195,18 @@ func (r *RegionsInfo) getRegionLocked(regionID uint64) *RegionInfo {
 func (r *RegionsInfo) CheckAndPutRegion(region *RegionInfo) []*RegionInfo {
 	r.t.Lock()
 	origin := r.getRegionLocked(region.GetID())
-	var ols []*RegionInfo
+	var ols rootRegionOverlaps
 	if origin == nil || !bytes.Equal(origin.GetStartKey(), region.GetStartKey()) || !bytes.Equal(origin.GetEndKey(), region.GetEndKey()) {
-		ols = r.tree.overlaps(&regionItem{RegionInfo: region})
+		ols = r.getRootOverlapsLocked(&regionItem{RegionInfo: region})
 	}
-	err := check(region, origin, ols)
+	err := check(region, origin, ols.regions)
 	if err != nil {
 		log.Debug("region is stale", zap.Stringer("origin", origin.GetMeta()), errs.ZapError(err))
 		// return the state region to delete.
 		r.t.Unlock()
 		return []*RegionInfo{region}
 	}
-	origin, overlaps, rangeChanged := r.setRegionLocked(region, true, ols...)
+	origin, overlaps, rangeChanged := r.setRegionLocked(region, &ols)
 	r.t.Unlock()
 	r.UpdateSubTree(region, origin, overlaps, rangeChanged)
 	return overlaps
@@ -1228,20 +1230,20 @@ func (r *RegionsInfo) PreCheckPutRegion(region *RegionInfo) (*RegionInfo, []*Reg
 func (r *RegionsInfo) AtomicCheckAndPutRegion(ctx *MetaProcessContext, region *RegionInfo) ([]*RegionInfo, error) {
 	tracer := ctx.Tracer
 	r.t.Lock()
-	var ols []*RegionInfo
+	var ols rootRegionOverlaps
 	origin := r.getRegionLocked(region.GetID())
 	if origin == nil || !bytes.Equal(origin.GetStartKey(), region.GetStartKey()) || !bytes.Equal(origin.GetEndKey(), region.GetEndKey()) {
-		ols = r.tree.overlaps(&regionItem{RegionInfo: region})
+		ols = r.getRootOverlapsLocked(&regionItem{RegionInfo: region})
 	}
 	tracer.OnCheckOverlapsFinished()
-	err := check(region, origin, ols)
+	err := check(region, origin, ols.regions)
 	if err != nil {
 		r.t.Unlock()
 		tracer.OnValidateRegionFinished()
 		return nil, err
 	}
 	tracer.OnValidateRegionFinished()
-	origin, overlaps, rangeChanged := r.setRegionLocked(region, true, ols...)
+	origin, overlaps, rangeChanged := r.setRegionLocked(region, &ols)
 	r.t.Unlock()
 	tracer.OnSetRegionFinished()
 	r.UpdateSubTree(region, origin, overlaps, rangeChanged)
@@ -1254,20 +1256,20 @@ func (r *RegionsInfo) AtomicCheckAndPutRegion(ctx *MetaProcessContext, region *R
 func (r *RegionsInfo) CheckAndPutRootTree(ctx *MetaProcessContext, region *RegionInfo) ([]*RegionInfo, error) {
 	tracer := ctx.Tracer
 	r.t.Lock()
-	var ols []*RegionInfo
+	var ols rootRegionOverlaps
 	origin := r.getRegionLocked(region.GetID())
 	if origin == nil || !bytes.Equal(origin.GetStartKey(), region.GetStartKey()) || !bytes.Equal(origin.GetEndKey(), region.GetEndKey()) {
-		ols = r.tree.overlaps(&regionItem{RegionInfo: region})
+		ols = r.getRootOverlapsLocked(&regionItem{RegionInfo: region})
 	}
 	tracer.OnCheckOverlapsFinished()
-	err := check(region, origin, ols)
+	err := check(region, origin, ols.regions)
 	if err != nil {
 		r.t.Unlock()
 		tracer.OnValidateRegionFinished()
 		return nil, err
 	}
 	tracer.OnValidateRegionFinished()
-	_, overlaps, _ := r.setRegionLocked(region, true, ols...)
+	_, overlaps, _ := r.setRegionLocked(region, &ols)
 	r.t.Unlock()
 	tracer.OnSetRegionFinished()
 	return overlaps, nil
@@ -1441,57 +1443,162 @@ func check(region, origin *RegionInfo, overlaps []*RegionInfo) error {
 func (r *RegionsInfo) SetRegion(region *RegionInfo) (*RegionInfo, []*RegionInfo, bool) {
 	r.t.Lock()
 	defer r.t.Unlock()
-	return r.setRegionLocked(region, false)
+	return r.setRegionLocked(region, nil)
 }
 
-func (r *RegionsInfo) setRegionLocked(region *RegionInfo, withOverlaps bool, ol ...*RegionInfo) (*RegionInfo, []*RegionInfo, bool) {
+type rootRegionOverlaps struct {
+	regions    []*RegionInfo
+	prev, next *RegionInfo
+}
+
+// getRootOverlapsLocked reuses neighboring bounds for coverage and avoids a
+// forward scan when they already bound the entire overlap.
+func (r *RegionsInfo) getRootOverlapsLocked(item *regionItem) (overlaps rootRegionOverlaps) {
+	region := item.RegionInfo
+	start, prev, next, found := r.tree.tree.GetFloorWithNeighbors(item)
+	containsStart := found && start.contain(region.GetStartKey())
+	if !containsStart {
+		prev, start = start, next
+	}
+	if prev != nil {
+		overlaps.prev = prev.RegionInfo
+	}
+	if start == nil {
+		return overlaps
+	}
+	endKey := region.GetEndKey()
+	if len(endKey) > 0 && bytes.Compare(endKey, start.GetStartKey()) <= 0 {
+		overlaps.next = start.RegionInfo
+		return overlaps
+	}
+	if containsStart && (next == nil || len(endKey) > 0 && bytes.Compare(endKey, next.GetStartKey()) <= 0) {
+		overlaps.regions = []*RegionInfo{start.RegionInfo}
+		if next != nil {
+			overlaps.next = next.RegionInfo
+		}
+		return overlaps
+	}
+	r.tree.tree.AscendGreaterOrEqual(start, func(i *regionItem) bool {
+		if len(endKey) > 0 && bytes.Compare(endKey, i.GetStartKey()) <= 0 {
+			overlaps.next = i.RegionInfo
+			return false
+		}
+		overlaps.regions = append(overlaps.regions, i.RegionInfo)
+		return true
+	})
+	return overlaps
+}
+
+func rangeGap(left, right *RegionInfo) int {
+	if left == nil && right == nil {
+		return 1
+	}
+	var end, start []byte
+	if left != nil {
+		end = left.GetEndKey()
+	}
+	if right != nil {
+		start = right.GetStartKey()
+	}
+	if !bytes.Equal(end, start) {
+		return 1
+	}
+	return 0
+}
+
+func (overlaps *rootRegionOverlaps) holeDelta(region *RegionInfo) int {
+	delta := rangeGap(overlaps.prev, region) + rangeGap(region, overlaps.next)
+	prev := overlaps.prev
+	for _, old := range overlaps.regions {
+		delta -= rangeGap(prev, old)
+		prev = old
+	}
+	return delta - rangeGap(prev, overlaps.next)
+}
+
+// removeRootRegionLocked also updates a pending replacement's overlap bounds.
+func (r *RegionsInfo) removeRootRegionLocked(key *regionItem, overlaps *rootRegionOverlaps) {
+	var prev, next *RegionInfo
+	item, p, n, found := r.tree.tree.GetFloorWithNeighbors(key)
+	if !found || item.GetID() != key.GetID() || !bytes.Equal(item.GetStartKey(), key.GetStartKey()) {
+		return
+	}
+	if p != nil {
+		prev = p.RegionInfo
+	}
+	if n != nil {
+		next = n.RegionInfo
+	}
+	removed := item.RegionInfo
+	r.tree.removeItem(item, key)
+	r.rangeHoles += rangeGap(prev, next) - rangeGap(prev, removed) - rangeGap(removed, next)
+	if overlaps != nil {
+		if overlaps.prev == removed {
+			overlaps.prev = prev
+		}
+		if overlaps.next == removed {
+			overlaps.next = next
+		}
+	}
+}
+
+func (r *RegionsInfo) setRegionLocked(region *RegionInfo, overlaps *rootRegionOverlaps) (*RegionInfo, []*RegionInfo, bool) {
 	var (
 		item   *regionItem // Pointer to the *RegionInfo of this ID.
 		origin *RegionInfo
 	)
 	rangeChanged := true // This Region is new, or its range has changed.
-
 	if item = r.regions[region.GetID()]; item != nil {
-		// If this ID already exists, use the existing regionItem and pick out the origin.
 		origin = item.RegionInfo
 		rangeChanged = !origin.rangeEqualsTo(region)
-		if rangeChanged {
-			// Delete itself in regionTree so that overlaps will not contain itself.
-			// Because the regionItem is reused, there is no need to delete it in the regionMap.
-			idx := -1
-			for i, o := range ol {
-				if o.GetID() == region.GetID() {
-					idx = i
-					break
-				}
-			}
-			if idx >= 0 {
-				ol = slices.Delete(ol, idx, idx+1)
-			}
-			r.tree.remove(origin)
-			// Update the RegionInfo in the regionItem.
-			item.RegionInfo = region
-		} else {
-			// If the range is not changed, only the statistical on the regionTree needs to be updated.
+		if !rangeChanged {
+			// Preserve the statistics-only heartbeat fast path.
 			r.tree.updateStat(origin, region)
-			// Update the RegionInfo in the regionItem.
 			item.RegionInfo = region
 			return origin, nil, rangeChanged
 		}
-	} else {
-		// If this ID does not exist, generate a new regionItem and save it in the regionMap.
-		item = &regionItem{RegionInfo: region}
-		r.regions[region.GetID()] = item
 	}
-	var overlaps []*RegionInfo
-	if rangeChanged {
-		overlaps = r.tree.update(item, withOverlaps, ol...)
-		for _, old := range overlaps {
-			delete(r.regions, old.GetID())
+	if overlaps == nil {
+		key := &regionItem{RegionInfo: region}
+		found := r.getRootOverlapsLocked(key)
+		overlaps = &found
+		if item == nil {
+			// Reuse the lookup key as the new Region's tree item.
+			item = key
 		}
 	}
-	// return rangeChanged to prevent duplicated calculation
-	return origin, overlaps, rangeChanged
+	index := -1
+	if origin != nil {
+		for i, old := range overlaps.regions {
+			if old.GetID() == origin.GetID() {
+				index = i
+				break
+			}
+		}
+		if index < 0 {
+			r.removeRootRegionLocked(item, overlaps)
+		}
+	}
+	// Account for a replacement once, including its old range when it overlaps.
+	r.rangeHoles += overlaps.holeDelta(region)
+	if origin != nil {
+		// Remove the old range before repointing the shared tree item.
+		if index >= 0 {
+			r.tree.removeItem(item, item)
+			overlaps.regions = slices.Delete(overlaps.regions, index, index+1)
+		}
+		item.RegionInfo = region
+	} else {
+		if item == nil {
+			item = &regionItem{RegionInfo: region}
+		}
+		r.regions[region.GetID()] = item
+	}
+	removed := r.tree.update(item, true, overlaps.regions...)
+	for _, old := range removed {
+		delete(r.regions, old.GetID())
+	}
+	return origin, removed, rangeChanged
 }
 
 // UpdateSubTree updates the subtree.
@@ -1555,7 +1662,9 @@ func (r *RegionsInfo) RemoveRegion(region *RegionInfo) {
 	r.t.Lock()
 	defer r.t.Unlock()
 	// Remove from tree and regions.
-	r.tree.remove(region)
+	if r.tree.length() > 0 {
+		r.removeRootRegionLocked(&regionItem{RegionInfo: region}, nil)
+	}
 	delete(r.regions, region.GetID())
 }
 
@@ -1566,6 +1675,7 @@ func (r *RegionsInfo) ResetRegionCache() {
 	r.st.Lock()
 	defer r.st.Unlock()
 	r.tree = newRegionTreeWithCountRef()
+	r.rangeHoles = 1
 	r.regions = make(map[uint64]*regionItem)
 	failpoint.InjectCall("afterResetRegionRoot")
 	r.subRegions = make(map[uint64]*regionItem)
@@ -2425,6 +2535,13 @@ func (r *RegionsInfo) GetAdjacentRegions(region *RegionInfo) (prev, next *Region
 		next = n.RegionInfo
 	}
 	return prev, next
+}
+
+// HasRangeHoles reports whether the cached Regions leave any key range uncovered.
+func (r *RegionsInfo) HasRangeHoles() bool {
+	r.t.RLock()
+	defer r.t.RUnlock()
+	return r.tree.length() == 0 || r.rangeHoles > 0
 }
 
 // GetRangeHoles returns all range holes, i.e the key ranges without any region info.
