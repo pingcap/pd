@@ -56,6 +56,73 @@ func TestHandleAskBatchSplitRejectsExpiredAffinity(t *testing.T) {
 	re.Equal(1, cluster.hbstreams.MsgLength())
 }
 
+func TestHandleAskBatchSplitChecksAffinityBeforeChildHeartbeat(t *testing.T) {
+	re := require.New(t)
+	cluster, _ := newSplitScatterTestCluster(t)
+	cluster.opt.SetAffinityScheduleLimit(4)
+	manager, err := affinity.NewManager(t.Context(), cluster.storage, cluster, cluster.opt, cluster.regionLabeler)
+	re.NoError(err)
+	cluster.affinityManager = manager
+	cluster.hbstreams = cluster.GetCoordinator().GetHeartbeatStreams()
+
+	parentRange := testutil.TxnKeyspaceRange([]byte("a"), []byte("z"))
+	parent := cluster.GetRegion(100).Clone(core.WithStartKey(parentRange.StartKey), core.WithEndKey(parentRange.EndKey))
+	re.NoError(cluster.putRegion(parent))
+	groupRange := testutil.TxnKeyspaceRange([]byte("b"), []byte("y"))
+	largeRange := testutil.TxnKeyspaceRange([]byte("za"), []byte("zz"))
+	re.NoError(manager.CreateAffinityGroups([]affinity.GroupKeyRanges{{
+		GroupID: "g1", KeyRanges: []keyutil.KeyRange{groupRange, largeRange},
+	}}))
+	_, err = manager.UpdateAffinityGroupPeers("g1", 1, []uint64{1, 2, 3})
+	re.NoError(err)
+
+	retained := parent.Clone(core.WithIncVersion(), core.WithStartKey(groupRange.StartKey), core.WithEndKey(groupRange.EndKey))
+	inside := retained.Clone(core.WithNewRegionID(101))
+	outside := parent.Clone(core.WithNewRegionID(102), core.WithIncVersion(), core.WithEndKey(groupRange.StartKey))
+	crossing := retained.Clone(core.WithNewRegionID(103), core.WithEndKey(parent.GetEndKey()))
+	large := parent.Clone(core.WithNewRegionID(104), core.WithStartKey(largeRange.StartKey), core.WithEndKey(largeRange.EndKey),
+		core.SetApproximateSize(2048))
+	re.NoError(cluster.putRegion(large))
+	for _, tc := range []struct {
+		name   string
+		child  *core.RegionInfo
+		cached *core.RegionInfo
+		reason pdpb.SplitReason
+		denied bool
+	}{
+		{"size", inside, nil, pdpb.SplitReason_SIZE, true},
+		{"load", inside, nil, pdpb.SplitReason_LOAD, true},
+		{"admin", inside, nil, pdpb.SplitReason_ADMIN, false},
+		{"outside", outside, nil, pdpb.SplitReason_SIZE, false},
+		{"crosses group end", crossing, nil, pdpb.SplitReason_LOAD, false},
+		{"retained ID size", retained, parent, pdpb.SplitReason_SIZE, true},
+		{"retained ID load", retained, parent, pdpb.SplitReason_LOAD, true},
+		{"retained ID admin", retained, parent, pdpb.SplitReason_ADMIN, false},
+		{"large with newer confver", large.Clone(core.WithIncConfVer()), large, pdpb.SplitReason_SIZE, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			if tc.cached != nil {
+				re.Same(tc.cached, cluster.GetRegion(tc.child.GetID()))
+			} else {
+				re.Nil(cluster.GetRegion(tc.child.GetID()))
+			}
+			resp, err := cluster.HandleAskBatchSplit(&pdpb.AskBatchSplitRequest{
+				Region: tc.child.GetMeta(), SplitCount: 1, Reason: tc.reason,
+			})
+			if tc.denied {
+				re.ErrorContains(err, "cannot split affinity region")
+				re.Nil(resp)
+			} else {
+				re.NoError(err)
+				re.Len(resp.GetIds(), 1)
+			}
+			re.Zero(cluster.hbstreams.MsgLength())
+			re.Zero(manager.GetAffinityGroupState("g1").RegionCount)
+		})
+	}
+}
+
 func TestReportSplit(t *testing.T) {
 	re := require.New(t)
 	ctx := t.Context()

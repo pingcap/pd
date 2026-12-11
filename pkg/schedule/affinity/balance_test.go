@@ -99,7 +99,9 @@ func TestBalanceTableLifecycle(t *testing.T) {
 	changed()
 	// Region cache updates keep the version.
 	test.GetAndCacheRegionAffinityGroupState(generateRegionForTest(1, []uint64{1, 2, 3}, ranges.KeyRanges[0]))
-	test.Equal(version, test.balanceSnapshot().Version)
+	unchanged, exists := test.GetBalanceVersion(balanceTestTableID)
+	test.True(exists)
+	test.Equal(version, unchanged)
 	_, err = test.UpdateAffinityGroupPolicy(ids[0], BalancePolicyFixed)
 	test.NoError(err)
 	changed()
@@ -159,7 +161,7 @@ func TestBalanceTableLifecycle(t *testing.T) {
 	test.NoError(test.DeleteAffinityGroups(ids[1:2], true))
 	changed()
 	test.NoError(test.DeleteAffinityGroups(ids[:1], true))
-	_, exists := test.GetBalanceVersion(balanceTestTableID)
+	_, exists = test.GetBalanceVersion(balanceTestTableID)
 	test.False(exists)
 	test.Nil(test.balanceSnapshot())
 	test.NoError(test.CreateAffinityGroups([]GroupKeyRanges{{GroupID: ids[0]}}))
@@ -167,23 +169,23 @@ func TestBalanceTableLifecycle(t *testing.T) {
 }
 
 func TestCommitBalanceTargets(t *testing.T) {
-	writeErr := errors.New("writer unavailable")
-	for _, scenario := range []string{"stored", "admin", "fixed", "recreated", "writer", "watched", "superseded", "error", "partial"} {
+	t.Run("empty and ineligible", testCommitBalanceTargetsSkipsEmptyAndIneligibleTargets)
+	t.Run("writer chunks", testCommitBalanceTargetsWriterChunks)
+	t.Run("cancellation", testCommitBalanceTargetsCancellation)
+	t.Run("lost reply", testCommitBalanceTargetsAfterLostReply)
+	t.Run("stale revision", testCommitBalanceTargetsRejectsStaleRevision)
+	for _, scenario := range []string{"stored", "admin", "fixed", "recreated"} {
 		t.Run(scenario, func(t *testing.T) {
-			test := newTargetTest(t)
 			const id = balanceTestGroupID
-			expected := Group{ID: id, CreateTimestamp: 1, LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}}
-			test.NoError(test.store.SaveAffinityGroup(test.store, id, &expected))
-			test.SyncGroupFromEtcd(&expected)
-			test.checkGroupsAvailability()
-			test.ExpireAffinityGroup(id)
+			test := newTargetTest(t, id)
+			test.write([]string{id}, test.target(id, 1, 1, 2, 3))
+			if scenario == "stored" {
+				test.checkGroupsAvailability()
+				test.True(test.GetAffinityGroupState(id).AffinitySchedulingAllowed)
+				test.ExpireAffinityGroup(id)
+				test.False(test.GetAffinityGroupState(id).AffinitySchedulingAllowed)
+			}
 			snapshot := test.balanceSnapshot()
-			target := expected
-			target.LeaderStoreID, target.VoterStoreIDs = 2, []uint64{1, 2, 4}
-			stored, want, allowed := target, target, true
-			wantWritten := []string{id}
-			var wantErr error
-			useWriter := false
 			switch scenario {
 			case "admin":
 				_, err := test.UpdateAffinityGroupPeers(id, 3, []uint64{1, 3, 4})
@@ -192,59 +194,32 @@ func TestCommitBalanceTargets(t *testing.T) {
 				_, err := test.UpdateAffinityGroupPolicy(id, BalancePolicyFixed)
 				test.NoError(err)
 			case "recreated":
-				test.NoError(test.DeleteAffinityGroups([]string{id}, true))
-				test.NoError(test.CreateAffinityGroups([]GroupKeyRanges{{GroupID: id}}))
-				_, err := test.UpdateAffinityGroupPeers(id, 1, []uint64{1, 2, 3})
-				test.NoError(err)
-			case "watched":
-				useWriter = true
-			case "superseded":
-				// The watcher delivers another target, which is used instead.
-				useWriter = true
-				want.LeaderStoreID, want.VoterStoreIDs = 4, []uint64{1, 3, 4}
-			case "writer":
-				useWriter, want, allowed = true, expected, false
-			case "partial":
-				useWriter, want, allowed, wantErr = true, expected, false, writeErr
-			case "error":
-				useWriter, want, allowed, wantWritten, wantErr = true, expected, false, nil, writeErr
+				recreated := test.stored(id)
+				recreated.CreateTimestamp++
+				test.NoError(test.store.SaveAffinityGroup(test.store, id, recreated))
+				test.SyncGroupFromEtcd(recreated)
 			}
-			if useWriter {
-				stored = expected
-				test.useWriter(func(_ context.Context, targets []GroupTarget) (GroupTargetsResponse, error) {
-					test.Equal([]GroupTarget{{Expected: expected, LeaderStoreID: 2, VoterStoreIDs: []uint64{1, 2, 4}}}, targets)
-					if scenario == "watched" || scenario == "superseded" {
-						test.SyncGroupFromEtcd(&want)
-					}
-					return GroupTargetsResponse{WrittenGroupIDs: wantWritten}, wantErr
-				})
-			} else if scenario != "stored" {
-				current := test.GetAffinityGroupState(id)
-				stored, want, allowed, wantWritten = current.Group, current.Group, current.AffinitySchedulingAllowed, nil
+			want := *test.stored(id)
+			wantAllowed := test.GetAffinityGroupState(id).AffinitySchedulingAllowed
+			target := test.groupTarget(id, 2, 1, 2, 4)
+			var written []string
+			if scenario == "stored" {
+				want, written = *target, []string{id}
+				wantAllowed = true
 			}
-			written, err := test.CommitBalanceTargets(t.Context(), snapshot, []*Group{&target})
-			if wantErr != nil {
-				test.ErrorIs(err, wantErr)
-			} else {
-				test.NoError(err)
-			}
-			test.ElementsMatch(wantWritten, written)
+			got, err := test.CommitBalanceTargets(t.Context(), snapshot, []*Group{target})
+			test.NoError(err)
+			test.ElementsMatch(written, got)
+			test.Equal(want, *test.stored(id))
 			state := test.GetAffinityGroupState(id)
 			test.Equal(want, state.Group)
-			test.Equal(allowed, state.AffinitySchedulingAllowed)
-			test.Equal(stored, *test.stored(id))
-			if scenario == "writer" || scenario == "partial" {
-				// The reply only reports persisted IDs; the watcher publishes them.
-				test.SyncGroupFromEtcd(&target)
-				state = test.GetAffinityGroupState(id)
-				test.Equal(target, state.Group)
-				test.True(state.AffinitySchedulingAllowed)
-			}
+			test.Equal(wantAllowed, state.AffinitySchedulingAllowed)
 		})
 	}
 }
 
-func TestCommitBalanceTargetsRejectsStaleRevision(t *testing.T) {
+func testCommitBalanceTargetsRejectsStaleRevision(t *testing.T) {
+	t.Helper()
 	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
 	defer clean()
 	const id = balanceTestGroupID
@@ -273,7 +248,8 @@ func TestCommitBalanceTargetsRejectsStaleRevision(t *testing.T) {
 // TestCommitBalanceTargetsAfterLostReply checks a commit that succeeded but
 // returned an error: the next plan, decided from the stale memory, is not
 // written and refreshes the memory, so that the plan after it is written.
-func TestCommitBalanceTargetsAfterLostReply(t *testing.T) {
+func testCommitBalanceTargetsAfterLostReply(t *testing.T) {
+	t.Helper()
 	const id = balanceTestGroupID
 	test := newTargetTest(t, id)
 	test.storage = &lostReplyStorage{AffinityStorage: test.storage, lose: true}
@@ -294,7 +270,8 @@ func TestCommitBalanceTargetsAfterLostReply(t *testing.T) {
 	test.Equal(uint64(2), test.stored(id).LeaderStoreID)
 }
 
-func TestCommitBalanceTargetsCancellation(t *testing.T) {
+func testCommitBalanceTargetsCancellation(t *testing.T) {
+	t.Helper()
 	for _, tc := range []struct {
 		name         string
 		beforeCommit bool
@@ -335,14 +312,26 @@ func TestCommitBalanceTargetsCancellation(t *testing.T) {
 	}
 }
 
-func TestCommitBalanceTargetsWriterChunks(t *testing.T) {
-	for _, outcome := range []string{"success", "error", "partial", "cancel"} {
+func testCommitBalanceTargetsWriterChunks(t *testing.T) {
+	t.Helper()
+	writeErr := errors.New("later chunk failed")
+	for _, tc := range []struct {
+		name        string
+		err         error
+		lastWritten bool
+	}{
+		{"success", nil, true},
+		{"error", writeErr, false},
+		{"partial", writeErr, true},
+		{"cancel", context.Canceled, false},
+	} {
 		run := func(t *testing.T) {
 			test := newTargetTest(t)
-			targets, allIDs, snapshot := test.balanceTargets(etcdutil.MaxEtcdTxnOps + 1)
+			targets, allIDs, _ := test.balanceTargets(etcdutil.MaxEtcdTxnOps + 1)
+			test.checkGroupsAvailability()
+			snapshot := test.balanceSnapshot()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			writeErr := errors.New("later chunk failed")
 			calls := 0
 			test.useWriter(func(gotCtx context.Context, batch []GroupTarget) (GroupTargetsResponse, error) {
 				test.Equal(ctx, gotCtx)
@@ -352,37 +341,34 @@ func TestCommitBalanceTargetsWriterChunks(t *testing.T) {
 				for i, target := range batch {
 					test.Equal(chunkIDs[i], target.Expected.ID)
 				}
-				if calls == 1 && outcome == "cancel" {
-					cancel()
-				}
-				if calls == 2 {
-					switch outcome {
-					case "error":
-						return GroupTargetsResponse{}, writeErr
-					case "partial":
-						return GroupTargetsResponse{WrittenGroupIDs: chunkIDs}, writeErr
+				if calls == 1 {
+					if tc.err == context.Canceled {
+						cancel()
 					}
+					return GroupTargetsResponse{WrittenGroupIDs: chunkIDs}, nil
 				}
-				return GroupTargetsResponse{WrittenGroupIDs: chunkIDs}, nil
+				if !tc.lastWritten {
+					chunkIDs = nil
+				}
+				return GroupTargetsResponse{WrittenGroupIDs: chunkIDs}, tc.err
 			})
 			written, err := test.CommitBalanceTargets(ctx, snapshot, targets)
-			want := len(targets)
-			switch outcome {
-			case "success":
-				test.NoError(err)
-			case "cancel":
-				test.ErrorIs(err, context.Canceled)
-				test.Equal(1, calls)
+			want, wantCalls := len(allIDs), 2
+			if !tc.lastWritten {
 				want--
-			default:
-				test.ErrorIs(err, writeErr)
-				if outcome == "error" {
-					want--
-				}
 			}
+			if tc.err == context.Canceled {
+				wantCalls = 1
+			}
+			test.ErrorIs(err, tc.err)
+			test.Equal(wantCalls, calls)
 			test.Equal(allIDs[:want], written)
+			last := allIDs[want-1]
+			test.False(test.GetAffinityGroupState(last).AffinitySchedulingAllowed)
+			test.SyncGroupFromEtcd(targets[want-1])
+			test.True(test.GetAffinityGroupState(last).AffinitySchedulingAllowed)
 		}
-		t.Run(outcome, func(t *testing.T) { synctest.Test(t, run) })
+		t.Run(tc.name, func(t *testing.T) { synctest.Test(t, run) })
 	}
 }
 
@@ -471,7 +457,8 @@ func TestBalanceWaitsForFirstWinProposal(t *testing.T) {
 	})
 }
 
-func TestCommitBalanceTargetsSkipsEmptyAndIneligibleTargets(t *testing.T) {
+func testCommitBalanceTargetsSkipsEmptyAndIneligibleTargets(t *testing.T) {
+	t.Helper()
 	const id = balanceTestGroupID
 	test := newTargetTest(t, id)
 	_, err := test.UpdateAffinityGroupPolicy(id, BalancePolicyFixed)

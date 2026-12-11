@@ -87,6 +87,7 @@ type Manager struct {
 	// A lookup reads it before the region labeler and saves its result only if it is unchanged,
 	// because the labeler may have returned the group of an outdated label rule.
 	labelRuleVer atomic.Uint64
+	groupCount   atomic.Int64
 
 	// The following members are protected by RWMutex.
 	affinityRegionCount int
@@ -116,6 +117,7 @@ type Manager struct {
 	// splitMutex orders denial and recovery notifications. Policy lookups run outside it.
 	splitMutex         syncutil.Mutex
 	splitDeniedRegions cache.Cache // region ID -> *splitDenial
+	hasSplitDenials    atomic.Bool
 }
 
 // NewManager creates a new affinity Manager.
@@ -181,13 +183,6 @@ func (m *Manager) initialize() error {
 	return nil
 }
 
-// IsAvailable checks that the Manager contains at least one Group.
-func (m *Manager) IsAvailable() bool {
-	m.RLock()
-	defer m.RUnlock()
-	return len(m.groups) > 0
-}
-
 func (m *Manager) initGroupLocked(group *Group) {
 	if _, ok := m.groups[group.ID]; ok {
 		log.Error("group already initialized", zap.String("group-id", group.ID))
@@ -200,10 +195,11 @@ func (m *Manager) setGroupLocked(group *Group) *runtimeGroupInfo {
 	groupInfo := &runtimeGroupInfo{
 		Group:       *group,
 		AffinityVer: 1,
-		Regions:     make(map[uint64]regionCache),
+		Regions:     make(map[uint64]struct{}),
 	}
 	groupInfo.VoterStoreIDs = sortedStoreIDs(group.VoterStoreIDs)
 	m.groups[group.ID] = groupInfo
+	m.groupCount.Store(int64(len(m.groups)))
 	m.touchBalanceTableLocked(group.ID)
 	return groupInfo
 }
@@ -304,34 +300,29 @@ func (m *Manager) RestoreAffinityGroup(groupID string) {
 	m.updateGroupAvailabilityLocked(groupID, groupAvailable)
 }
 
-func (m *Manager) updateGroupRangeCountLocked(groupID string, rangeCount int, needClear bool) {
+func (m *Manager) setGroupRangeCountLocked(groupID string, rangeCount int) {
 	groupInfo := m.groups[groupID]
 	m.labelRuleVer.Add(1)
-	if needClear {
-		m.clearGroupCacheLocked(groupID)
-	} else {
-		m.resetCountLocked(groupInfo)
-	}
+	m.resetCountLocked(groupInfo)
 	groupInfo.RangeCount = rangeCount
 }
 
-func (m *Manager) clearGroupCacheLocked(groupID string) {
-	groupInfo, ok := m.groups[groupID]
-	if !ok {
-		return
-	}
-
-	m.resetCountLocked(groupInfo)
+// clearGroupCacheLocked removes cache entries whose counts have already been reset.
+func (m *Manager) clearGroupCacheLocked(groupInfo *runtimeGroupInfo) {
 	for regionID := range groupInfo.Regions {
 		delete(m.regions, regionID)
 	}
-	groupInfo.Regions = make(map[uint64]regionCache)
+	groupInfo.Regions = make(map[uint64]struct{})
 }
 
 func (m *Manager) deleteGroupLocked(groupID string) {
 	m.labelRuleVer.Add(1)
-	m.clearGroupCacheLocked(groupID)
+	if group := m.groups[groupID]; group != nil {
+		m.resetCountLocked(group)
+		m.clearGroupCacheLocked(group)
+	}
 	delete(m.groups, groupID)
+	m.groupCount.Store(int64(len(m.groups)))
 	m.removeBalanceGroupLocked(groupID)
 	if len(m.groups) == 0 {
 		m.unavailableStores = nil
@@ -381,6 +372,14 @@ func isRegionSnapshotStale(region *core.RegionInfo, cachedEpoch *metapb.RegionEp
 	return epoch.GetConfVer() < cachedEpoch.GetConfVer()
 }
 
+// currentRegionSnapshot distinguishes an absent region from an absent informer.
+func (m *Manager) currentRegionSnapshot(regionID uint64) (*core.RegionInfo, bool) {
+	if m.regionInformer == nil {
+		return nil, false
+	}
+	return m.regionInformer.GetRegion(regionID), true
+}
+
 func (m *Manager) evictRegionCache(region *core.RegionInfo, group *GroupState, labelRuleVer uint64) {
 	regionID := region.GetID()
 	m.Lock()
@@ -396,7 +395,8 @@ func (m *Manager) evictRegionCache(region *core.RegionInfo, group *GroupState, l
 		}
 	}
 	// BasicCluster may already have a newer snapshot that has yet to be checked for affinity.
-	if (m.regionInformer != nil && m.regionInformer.GetRegion(regionID) == nil) ||
+	current, informing := m.currentRegionSnapshot(regionID)
+	if (informing && current == nil) ||
 		!isRegionSnapshotStale(region, cached.region.GetRegionEpoch()) {
 		m.deleteCacheLocked(regionID)
 	}
@@ -414,10 +414,9 @@ func (m *Manager) saveCache(cache *regionCache, labelRuleVer uint64, schedulingA
 	if groupInfo != nil && groupInfo.rangeConflict {
 		return false
 	}
-	if m.regionInformer != nil {
+	if current, informing := m.currentRegionSnapshot(regionID); informing {
 		// Region updates precede checker lookups and overlap cleanup. Reading under
 		// the cache lock makes those paths see any write based on the old snapshot.
-		current := m.regionInformer.GetRegion(regionID)
 		if current == nil {
 			m.deleteCacheLocked(regionID)
 			return false
@@ -438,7 +437,7 @@ func (m *Manager) saveCache(cache *regionCache, labelRuleVer uint64, schedulingA
 		groupInfo.awaitingTarget == nil && groupInfo.IsAffinitySchedulingAllowed() == schedulingAllowed {
 		m.deleteCacheLocked(regionID)
 		m.regions[regionID] = *cache
-		groupInfo.Regions[regionID] = *cache
+		groupInfo.Regions[regionID] = struct{}{}
 		if cache.isAffinity {
 			m.affinityRegionCount++
 			groupInfo.AffinityRegionCount++
@@ -476,30 +475,30 @@ func (m *Manager) GetAndCacheRegionAffinityGroupState(region *core.RegionInfo) (
 }
 
 func (m *Manager) calcRegionAffinityGroupState(region *core.RegionInfo, saveCache bool) (group *GroupState, isAffinity bool) {
-	if region == nil {
+	if region == nil || m.groupCount.Load() == 0 {
 		return nil, false
 	}
-	regionID := region.GetID()
-	m.RLock()
-	groupsEmpty := len(m.groups) == 0
-	cached, ok := m.regions[regionID]
-	if groupsEmpty {
-		m.RUnlock()
-		return nil, false
-	}
-	if ok && cached.affinityVer == cached.groupInfo.AffinityVer && region == cached.region {
-		group = newGroupState(cached.groupInfo)
-		m.RUnlock()
-		return group, cached.isAffinity && group.AffinitySchedulingAllowed
-	}
-	m.RUnlock()
 
-	labelRuleVer := m.labelRuleVer.Load()
+	var cachedRegion bool
+	var labelRuleVer uint64
+	if saveCache {
+		m.RLock()
+		cached, ok := m.regions[region.GetID()]
+		if ok && cached.affinityVer == cached.groupInfo.AffinityVer && region == cached.region {
+			group = newGroupState(cached.groupInfo)
+			m.RUnlock()
+			return group, group.AffinitySchedulingAllowed && cached.isAffinity
+		}
+		cachedRegion = ok
+		m.RUnlock()
+		labelRuleVer = m.labelRuleVer.Load()
+	}
+
 	groupID := m.regionLabeler.GetRegionLabel(region, AffinityLabelKey)
 	failpoint.InjectCall("afterRegionLabelLookup")
 	group = m.GetAffinityGroupState(groupID)
 	if group == nil || group.rangeConflict {
-		if saveCache && ok {
+		if cachedRegion {
 			m.evictRegionCache(region, group, labelRuleVer)
 		}
 		return nil, false
@@ -557,17 +556,6 @@ func (m *Manager) GetAffinityGroupCount() int {
 	return len(m.groups)
 }
 
-// GetAllAffinityGroupStates returns all affinity groups.
-func (m *Manager) GetAllAffinityGroupStates() []*GroupState {
-	m.RLock()
-	defer m.RUnlock()
-	result := make([]*GroupState, 0, len(m.groups))
-	for _, groupInfo := range m.groups {
-		result = append(result, newGroupState(groupInfo))
-	}
-	return result
-}
-
 // These methods are called by the watcher in microservice.
 // They are called by the watcher when it receives events from etcd.
 // The Sync methods do not recompute range conflicts, because each recompute
@@ -616,7 +604,7 @@ func (m *Manager) SyncGroupFromEtcdWithRevision(group *Group, modRevision int64)
 			m.RUnlock()
 			return
 		}
-		matchesStored = sameGroupTarget(&existingGroup.Group, group) && existingGroup.BalancePolicy == group.BalancePolicy
+		matchesStored = sameOrderedGroupTarget(&existingGroup.Group, group) && existingGroup.BalancePolicy == group.BalancePolicy
 		if modRevision == 0 && matchesStored {
 			m.RUnlock()
 			return
@@ -656,7 +644,7 @@ func (m *Manager) SyncGroupFromEtcdWithRevision(group *Group, modRevision int64)
 		m.rangeConflictsStale = true
 		if ranges, ok := m.labelRuleBuffer[group.ID]; ok {
 			m.keyRanges[group.ID] = ranges
-			m.updateGroupRangeCountLocked(group.ID, len(ranges.KeyRanges), false)
+			m.setGroupRangeCountLocked(group.ID, len(ranges.KeyRanges))
 			delete(m.labelRuleBuffer, group.ID)
 		}
 	}
@@ -678,31 +666,26 @@ func (m *Manager) restoreHealthyTargetLocked(group *runtimeGroupInfo, confirmed 
 	}
 }
 
+// sameOrderedGroupTarget compares targets for the same group ID.
+func sameOrderedGroupTarget(a, b *Group) bool {
+	return a.CreateTimestamp == b.CreateTimestamp && a.LeaderStoreID == b.LeaderStoreID &&
+		slices.Equal(a.VoterStoreIDs, b.VoterStoreIDs)
+}
+
 // syncGroupTargetLocked applies the stored target and returns whether it
 // replaced the group or reset its availability and counts.
 // Both metaMutex and the write lock of RWMutex must be held.
 func (m *Manager) syncGroupTargetLocked(groupInfo *runtimeGroupInfo, group *Group) bool {
-	if groupInfo.CreateTimestamp != group.CreateTimestamp {
-		m.applyGroupTargetLocked(groupInfo, group)
-		return true
-	}
-	policyChanged := groupInfo.BalancePolicy != group.BalancePolicy
 	// Preserve runtime state when the target and voter order match.
-	if sameGroupTarget(&groupInfo.Group, group) && slices.Equal(groupInfo.VoterStoreIDs, group.VoterStoreIDs) {
-		groupInfo.BalancePolicy = group.BalancePolicy
-		if policyChanged {
+	if sameOrderedGroupTarget(&groupInfo.Group, group) {
+		if groupInfo.BalancePolicy != group.BalancePolicy {
+			groupInfo.BalancePolicy = group.BalancePolicy
 			m.touchBalanceTableLocked(groupInfo.ID)
 		}
 		return false
 	}
-	m.applyGroupTargetLocked(groupInfo, group)
-	return true
-}
-
-// applyGroupTargetLocked installs the persisted target and invalidates cached affinity.
-// The write lock of RWMutex must be held.
-func (m *Manager) applyGroupTargetLocked(groupInfo *runtimeGroupInfo, group *Group) {
 	m.setTargetAvailabilityLocked(m.installGroupTargetLocked(groupInfo, group))
+	return true
 }
 
 // applyAdminGroupTargetLocked replaces the target even if its peers are unchanged.
@@ -721,10 +704,11 @@ func (m *Manager) applyAdminGroupTargetLocked(groupInfo *runtimeGroupInfo, group
 // The caller initializes target availability before releasing the write lock.
 func (m *Manager) installGroupTargetLocked(groupInfo *runtimeGroupInfo, group *Group) *runtimeGroupInfo {
 	if groupInfo.CreateTimestamp != group.CreateTimestamp {
-		m.clearGroupCacheLocked(group.ID)
+		m.resetCountLocked(groupInfo)
+		m.clearGroupCacheLocked(groupInfo)
 		recreated := m.setGroupLocked(group)
 		// The label watcher will not resend an unchanged rule for the new instance.
-		m.updateGroupRangeCountLocked(group.ID, groupInfo.RangeCount, false)
+		m.setGroupRangeCountLocked(group.ID, groupInfo.RangeCount)
 		recreated.rangeConflict = groupInfo.rangeConflict
 		return recreated
 	}
@@ -788,18 +772,21 @@ func (m *Manager) SyncKeyRangesBatch(changes []LabelRuleChange) {
 			log.Warn("failed to sync affinity key ranges", zap.String("rule-id", change.ID), zap.Error(change.err))
 			continue
 		}
+		ranges := change.ranges
+		delete(m.labelRuleBuffer, groupID)
 		// The group map is stable while metaMutex is held.
-		ranges := m.keyRanges
 		if m.groups[groupID] == nil {
-			ranges = m.labelRuleBuffer
-		} else {
-			changedGroups[groupID] = struct{}{}
+			if len(ranges.KeyRanges) > 0 {
+				m.labelRuleBuffer[groupID] = ranges
+			}
+			continue
 		}
-		if len(change.ranges.KeyRanges) > 0 {
-			ranges[groupID] = change.ranges
+		if len(ranges.KeyRanges) > 0 {
+			m.keyRanges[groupID] = ranges
 		} else {
-			delete(ranges, groupID)
+			delete(m.keyRanges, groupID)
 		}
+		changedGroups[groupID] = struct{}{}
 	}
 	if len(changedGroups) == 0 && !m.rangeConflictsStale {
 		return
@@ -808,7 +795,8 @@ func (m *Manager) SyncKeyRangesBatch(changes []LabelRuleChange) {
 	m.Lock()
 	defer m.Unlock()
 	for groupID := range changedGroups {
-		m.updateGroupRangeCountLocked(groupID, len(m.keyRanges[groupID].KeyRanges), true)
+		m.setGroupRangeCountLocked(groupID, len(m.keyRanges[groupID].KeyRanges))
+		m.clearGroupCacheLocked(m.groups[groupID])
 	}
 	m.reconcileRangeConflictsLocked(conflicts)
 }

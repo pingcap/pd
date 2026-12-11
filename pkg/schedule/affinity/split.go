@@ -96,6 +96,7 @@ func (m *Manager) CheckSplit(region *core.RegionInfo, reason pdpb.SplitReason, s
 		m.splitMutex.Lock()
 		defer m.splitMutex.Unlock()
 		streams.SendMsg(region, &hbstream.Operation{ChangeSplit: &pdpb.ChangeSplit{AutoSplitEnabled: false}})
+		m.hasSplitDenials.Store(true)
 		m.splitDeniedRegions.Put(region.GetID(), &splitDenial{expiresAt: time.Now().Add(splitDeniedRegionTTL)})
 	}
 	return false
@@ -106,7 +107,7 @@ func (m *Manager) CheckSplit(region *core.RegionInfo, reason pdpb.SplitReason, s
 // Heartbeats leave the TiKV validator's TTL alone so it can run a normal split
 // check at expiry even if the disabled checker's estimates stay below PD's limits.
 func (m *Manager) MaybeEnableSplit(region *core.RegionInfo, streams *hbstream.HeartbeatStreams) {
-	if region == nil || region.GetLeader() == nil {
+	if !m.hasSplitDenials.Load() || region == nil || region.GetLeader() == nil {
 		return
 	}
 	regionID := region.GetID()
@@ -130,4 +131,7 @@ func (m *Manager) MaybeEnableSplit(region *core.RegionInfo, streams *hbstream.He
 		streams.SendMsg(region, &hbstream.Operation{ChangeSplit: &pdpb.ChangeSplit{AutoSplitEnabled: true}})
 	}
 	m.splitDeniedRegions.Remove(regionID)
+	if m.splitDeniedRegions.Len() == 0 {
+		m.hasSplitDenials.Store(false)
+	}
 }
