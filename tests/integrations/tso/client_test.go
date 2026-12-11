@@ -611,7 +611,7 @@ func (suite *tsoClientTestSuite) TestTSONotLeaderWhenRebaseErr() {
 	}
 	memberIDList := strings.Join(memberIDs, ",")
 
-	const initializationHook = "github.com/tikv/pd/server/cluster/afterTSOInitialized"
+	const initializationHook = "github.com/tikv/pd/server/cluster/beforeTSOInitialized"
 	initialized := make(chan *tests.TestServer, 1)
 	release := make(chan struct{})
 	var initializedOnce sync.Once
@@ -647,7 +647,11 @@ func (suite *tsoClientTestSuite) TestTSONotLeaderWhenRebaseErr() {
 	re.NoError(failpoint.Disable("github.com/tikv/pd/server/exitCampaignLeader"))
 	svr := initializingServer.GetServer()
 	re.NotNil(svr.GetMember().GetLeadership().GetLease())
-	re.True(svr.GetTSOAllocator().IsInitialize())
+	// TSO initializes independently while PD metadata loading is paused.
+	testutil.Eventually(re, func() bool {
+		allocator := svr.GetTSOAllocator()
+		return allocator.IsInitialize() && allocator.GetMember().IsServing()
+	})
 	re.False(svr.IsServing())
 	// The existing client may use the new term before ID rebasing completes.
 	getTSError := func() error {
@@ -1045,7 +1049,7 @@ func TestPDClientUsesTSODuringPDInitialization(t *testing.T) {
 	re.NoError(err)
 	previous := &pdpb.Timestamp{Physical: physical, Logical: logical}
 
-	const hook = "github.com/tikv/pd/server/cluster/afterTSOInitialized"
+	const hook = "github.com/tikv/pd/server/cluster/beforeTSOInitialized"
 	reached := make(chan struct{})
 	release := make(chan struct{})
 	var reachedOnce sync.Once
@@ -1067,6 +1071,10 @@ func TestPDClientUsesTSODuringPDInitialization(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("leader initialization did not reach the TSO checkpoint")
 	}
+	testutil.Eventually(re, func() bool {
+		allocator := target.GetServer().GetTSOAllocator()
+		return allocator.IsInitialize() && allocator.GetMember().IsServing()
+	})
 	re.False(target.GetServer().IsServing())
 
 	// Recovery includes discovering the new owner and reconnecting its TSO
