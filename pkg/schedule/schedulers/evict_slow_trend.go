@@ -277,17 +277,12 @@ type evictSlowTrendScheduler struct {
 }
 
 // GetNextInterval implements the Scheduler interface.
-func (s *evictSlowTrendScheduler) GetNextInterval(time.Duration) time.Duration {
-	var growthType intervalGrowthType
-	// If it already found a slow node as candidate, the next interval should be shorter
-	// to make the next scheduling as soon as possible. This adjustment will decrease the
-	// response time, as heartbeats from other nodes will be received and updated more quickly.
-	if s.conf.hasEvictedStores() {
-		growthType = zeroGrowth
-	} else {
-		growthType = exponentialGrowth
+func (s *evictSlowTrendScheduler) GetNextInterval(interval time.Duration) time.Duration {
+	// Keep checking for candidates frequently, but back off if an active eviction produced no operators.
+	if !s.conf.hasEvictedStores() {
+		interval = s.GetMinInterval()
 	}
-	return intervalGrow(s.GetMinInterval(), MaxScheduleInterval, growthType)
+	return s.BaseScheduler.GetNextInterval(interval)
 }
 
 // ServeHTTP implements the http.Handler interface.
@@ -371,19 +366,16 @@ func (s *evictSlowTrendScheduler) scheduleEvictLeader(cluster sche.SchedulerClus
 		storeSlowTrendEvictedStatusGauge.DeleteLabelValues(address, storeIDStr)
 		return nil
 	}
-	return scheduleEvictLeaderBatch(s.GetName(), cluster, s.conf)
+	if s.OpController.OperatorCount(operator.OpLeader) >= cluster.GetSchedulerConfig().GetLeaderScheduleLimit() {
+		operator.IncOperatorLimitCounter(s.GetType(), operator.OpLeader)
+		return nil
+	}
+	return scheduleEvictLeaderBatch(s.GetName(), cluster, s.conf, maxScheduleRetries)
 }
 
 // IsScheduleAllowed implements the Scheduler interface.
-func (s *evictSlowTrendScheduler) IsScheduleAllowed(cluster sche.SchedulerCluster) bool {
-	if s.conf.evictedStore() == 0 {
-		return true
-	}
-	allowed := s.OpController.OperatorCount(operator.OpLeader) < cluster.GetSchedulerConfig().GetLeaderScheduleLimit()
-	if !allowed {
-		operator.IncOperatorLimitCounter(s.GetType(), operator.OpLeader)
-	}
-	return allowed
+func (*evictSlowTrendScheduler) IsScheduleAllowed(sche.SchedulerCluster) bool {
+	return true
 }
 
 // Schedule implements the Scheduler interface.
