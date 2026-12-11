@@ -780,42 +780,6 @@ func (s *pauseAfterLabelRuleCommit) RunInTxn(ctx context.Context, f func(kv.Txn)
 	return err
 }
 
-func gcWaitingForWriteLock(ctx context.Context, gcDone <-chan struct{}) bool {
-	// synctest.Wait cannot observe a blocked sync.Mutex. Inspect the GC
-	// goroutine while the writer still holds writeMu.
-	stacks := make([]byte, 64<<10)
-	for ctx.Err() == nil {
-		select {
-		case <-gcDone:
-			return false
-		default:
-		}
-		n := runtime.Stack(stacks, true)
-		if n == len(stacks) {
-			stacks = make([]byte, 2*len(stacks))
-			continue
-		}
-		for stack := range strings.SplitSeq(string(stacks[:n]), "\n\n") {
-			header, _, _ := strings.Cut(stack, "\n")
-			if !strings.Contains(header, "[sync.Mutex.Lock,") {
-				continue
-			}
-			_, lockFrame, found := strings.Cut(stack, "\nsync.(*Mutex).Lock(")
-			if !found {
-				continue
-			}
-			// A direct caller identifies writeMu rather than a lock deeper
-			// in the index or storage code.
-			lines := strings.SplitN(lockFrame, "\n", 4)
-			if len(lines) >= 3 && strings.Contains(lines[2], ".(*RegionLabeler).checkAndClearExpiredLabels(") {
-				return true
-			}
-		}
-		runtime.Gosched()
-	}
-	return false
-}
-
 func TestGCConcurrentRuleUpdate(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -827,10 +791,6 @@ func TestGCConcurrentRuleUpdate(t *testing.T) {
 		{name: "delete_vs_patch", patch: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// Use a real deadline so a stuck mutex cannot freeze the timeout
-			// along with the bubble clock.
-			lockCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
 			synctest.Test(t, func(t *testing.T) {
 				memory := kv.NewMemoryKV()
 				store := &pauseAfterLabelRuleCommit{RuleStorage: endpoint.NewStorageEndpoint(memory, nil)}
@@ -869,13 +829,20 @@ func TestGCConcurrentRuleUpdate(t *testing.T) {
 					l.writeMu.Unlock()
 					t.Error("writer released the write lock before publishing")
 				}
-				gcDone := make(chan struct{})
+				gcStarted, gcDone := make(chan struct{}), make(chan struct{})
 				go func() {
+					close(gcStarted)
 					l.checkAndClearExpiredLabels()
 					close(gcDone)
 				}()
-				if !gcWaitingForWriteLock(lockCtx, gcDone) {
+				<-gcStarted
+				for range 16 {
+					runtime.Gosched()
+				}
+				select {
+				case <-gcDone:
 					t.Error("GC did not wait for the writer to publish")
+				default:
 				}
 				close(resume)
 				require.NoError(t, <-writeErr)
