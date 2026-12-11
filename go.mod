@@ -37,7 +37,7 @@ require (
 	github.com/phf/go-queue v0.0.0-20170504031614-9abe38d0371d
 	github.com/pingcap/errors v0.11.5-0.20211224045212-9687c2b0f87c
 	github.com/pingcap/failpoint v0.0.0-20240528011301-b51a646c7c86
-	github.com/pingcap/kvproto v0.0.0-20261029034354-9192d38c8b67
+	github.com/pingcap/kvproto v0.0.0-20261210072514-a714ec8703f7
 	github.com/pingcap/log v1.1.1-0.20221110025148-ca232912c9f3
 	github.com/pingcap/metering_sdk v0.0.0-20261118092607-18aaee053664
 	github.com/pingcap/sysutil v1.0.1-0.20230407040306-fb007c5aff21
@@ -271,6 +271,3 @@ require (
 // which will cause several different tests to fail. So this is a temporary workaround to use the old version of `testify`.
 // TODO: fix those flasky tests introduced by the behavior change of `Eventually` and `EventuallyWithT` assertions.
 replace github.com/stretchr/testify => github.com/stretchr/testify v1.10.0
-
-// Drop this replace after columnar_sync lands in pingcap/kvproto.
-replace github.com/pingcap/kvproto => github.com/JaySon-Huang/kvproto v0.0.0-20261210025612-33c631dd213c
