@@ -18,10 +18,12 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
 	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/types"
@@ -146,4 +148,100 @@ func TestRemoveSchedulerWaitsForLoopAndCleanup(t *testing.T) {
 		t.Fatal("timed out waiting for scheduler removal")
 	}
 	re.Nil(c.GetScheduler(name))
+}
+
+func TestSchedulerControllerEvictionCleanup(t *testing.T) {
+	type storeMark struct {
+		id     uint64
+		marked func(*core.StoreInfo) bool
+	}
+	paused := func(store *core.StoreInfo) bool { return !store.AllowLeaderTransferIn() }
+	for _, tc := range []struct {
+		typ    types.CheckerSchedulerType
+		config string
+		marks  []storeMark
+	}{
+		{
+			typ: types.EvictSlowStoreScheduler,
+			config: `{
+				"evict-stores": [1], "evict-group-stores": [2], "enable-group-eviction": true,
+				"paused-network-slow-stores": [3, 4], "evicted-network-slow-stores": [4],
+				"enable-network-slow-store": true
+			}`,
+			marks: []storeMark{
+				{1, (*core.StoreInfo).EvictedAsSlowStore},
+				{2, (*core.StoreInfo).EvictedAsSlowStore},
+				{3, paused},
+				{4, paused},
+				{4, (*core.StoreInfo).EvictedAsSlowStore},
+			},
+		},
+		{
+			typ:    types.EvictSlowTrendScheduler,
+			config: `{"evict-by-trend-stores": [1]}`,
+			marks:  []storeMark{{1, (*core.StoreInfo).IsEvictedAsSlowTrend}},
+		},
+		{
+			typ:    types.EvictStoppingStoreScheduler,
+			config: `{"evicted-stores": [1]}`,
+			marks:  []storeMark{{1, (*core.StoreInfo).EvictedAsStoppingStore}},
+		},
+	} {
+		t.Run(tc.typ.String(), func(t *testing.T) {
+			for _, action := range []string{"shutdown", "remove", "remove handler"} {
+				t.Run(action, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						re := require.New(t)
+						clean, _, cluster, oc := prepareSchedulersTest()
+						defer clean()
+						for id := uint64(1); id <= 4; id++ {
+							cluster.AddLeaderStore(id, 0)
+						}
+
+						backend := storage.NewStorageWithMemoryBackend()
+						scheduler, err := CreateScheduler(tc.typ, oc, backend, ConfigJSONDecoder([]byte(tc.config)))
+						re.NoError(err)
+						name := scheduler.GetName()
+						ctx, cancel := context.WithCancel(t.Context())
+						controller := NewController(ctx, cluster, backend, oc)
+						defer func() {
+							cancel()
+							controller.Wait()
+						}()
+						if action == "remove handler" {
+							re.NoError(controller.AddSchedulerHandler(scheduler))
+						} else {
+							re.NoError(controller.AddScheduler(scheduler))
+						}
+						for _, mark := range tc.marks {
+							re.True(mark.marked(cluster.GetStore(mark.id)), "store %d", mark.id)
+						}
+						saved, err := backend.LoadSchedulerConfig(name)
+						re.NoError(err)
+						re.NotEmpty(saved)
+
+						// Shut down before the first tick so only exit cleanup can change the state.
+						switch action {
+						case "remove":
+							re.NoError(controller.RemoveScheduler(name))
+							saved = ""
+						case "remove handler":
+							re.NoError(controller.RemoveSchedulerHandler(name))
+							re.NotContains(controller.GetSchedulerHandlers(), name)
+							saved = ""
+						default:
+							cancel()
+							controller.Wait()
+						}
+						for _, mark := range tc.marks {
+							re.False(mark.marked(cluster.GetStore(mark.id)), "store %d", mark.id)
+						}
+						got, err := backend.LoadSchedulerConfig(name)
+						re.NoError(err)
+						re.Equal(saved, got)
+					})
+				})
+			}
+		})
+	}
 }

@@ -66,6 +66,7 @@ type evictSlowTrendSchedulerConfig struct {
 	evictSlowTrendSchedulerParam
 
 	cluster *core.BasicCluster
+	cleaned bool
 	// Candidate for eviction in current tick.
 	evictCandidate slowCandidate
 	// Last chosen candidate for eviction.
@@ -203,24 +204,13 @@ func (conf *evictSlowTrendSchedulerConfig) setStoreAndPersist(id uint64) error {
 	return conf.save()
 }
 
-func (conf *evictSlowTrendSchedulerConfig) clearAndPersist(cluster sche.SchedulerCluster) (oldID uint64, err error) {
-	oldID = conf.evictedStore()
-	if oldID == 0 {
-		return
-	}
-	storeIDStr := strconv.FormatUint(oldID, 10)
-	// The store's address may have changed since we reported its eviction.
-	storeSlowTrendEvictedStatusGauge.DeletePartialMatch(prometheus.Labels{"store": storeIDStr})
-	if store := cluster.GetStore(oldID); store != nil && !store.IsRemoved() {
-		address := store.GetAddress()
-		storeSlowTrendEvictedStatusGauge.WithLabelValues(address, storeIDStr).Set(0)
-		// Burial may have cleared the metrics after we read the live snapshot.
-		if current := cluster.GetStore(oldID); current == nil || current.IsRemoved() {
-			storeSlowTrendEvictedStatusGauge.DeleteLabelValues(address, storeIDStr)
-		}
-	}
+func (conf *evictSlowTrendSchedulerConfig) clearAndPersist() (uint64, error) {
 	conf.Lock()
 	defer conf.Unlock()
+	if len(conf.EvictedStores) == 0 {
+		return 0, nil
+	}
+	oldID := conf.EvictedStores[0]
 	conf.EvictedStores = []uint64{}
 	return oldID, conf.save()
 }
@@ -253,6 +243,10 @@ func (handler *evictSlowTrendHandler) updateConfig(w http.ResponseWriter, r *htt
 	}
 	handler.config.Lock()
 	defer handler.config.Unlock()
+	if handler.config.cleaned {
+		handler.rd.JSON(w, http.StatusServiceUnavailable, "scheduler is shutting down")
+		return
+	}
 	prevRecoverySec := handler.config.RecoverySec
 	recoverySec := uint64(recoveryDurationGapFloat)
 	handler.config.RecoverySec = recoverySec
@@ -334,7 +328,13 @@ func (s *evictSlowTrendScheduler) PrepareConfig(cluster sche.SchedulerCluster) e
 
 // CleanConfig implements the Scheduler interface.
 func (s *evictSlowTrendScheduler) CleanConfig(cluster sche.SchedulerCluster) {
-	s.cleanupEvictLeader(cluster)
+	s.conf.Lock()
+	defer s.conf.Unlock()
+	s.conf.cleaned = true
+	if len(s.conf.EvictedStores) > 0 {
+		releaseSlowTrendStore(cluster, s.conf.EvictedStores[0])
+		s.conf.EvictedStores = nil
+	}
 }
 
 func (s *evictSlowTrendScheduler) prepareEvictLeader(cluster sche.SchedulerCluster, storeID uint64) error {
@@ -347,14 +347,29 @@ func (s *evictSlowTrendScheduler) prepareEvictLeader(cluster sche.SchedulerClust
 }
 
 func (s *evictSlowTrendScheduler) cleanupEvictLeader(cluster sche.SchedulerCluster) {
-	evictedStoreID, err := s.conf.clearAndPersist(cluster)
+	evictedStoreID, err := s.conf.clearAndPersist()
 	if err != nil {
 		log.Info("evict-slow-trend-scheduler persist config failed", zap.Uint64("store-id", evictedStoreID))
 	}
 	if evictedStoreID != 0 {
 		// Assertion: evictStoreID == s.conf.LastEvictCandidate.storeID
 		s.conf.markCandidateRecovered()
-		cluster.SlowTrendRecovered(evictedStoreID)
+		releaseSlowTrendStore(cluster, evictedStoreID)
+	}
+}
+
+func releaseSlowTrendStore(cluster sche.SchedulerCluster, storeID uint64) {
+	cluster.SlowTrendRecovered(storeID)
+	storeIDStr := strconv.FormatUint(storeID, 10)
+	// The store's address may have changed since we reported its eviction.
+	storeSlowTrendEvictedStatusGauge.DeletePartialMatch(prometheus.Labels{"store": storeIDStr})
+	if store := cluster.GetStore(storeID); store != nil && !store.IsRemoved() {
+		address := store.GetAddress()
+		storeSlowTrendEvictedStatusGauge.WithLabelValues(address, storeIDStr).Set(0)
+		// Burial may have cleared the metrics after we read the live snapshot.
+		if current := cluster.GetStore(storeID); current == nil || current.IsRemoved() {
+			storeSlowTrendEvictedStatusGauge.DeleteLabelValues(address, storeIDStr)
+		}
 	}
 }
 

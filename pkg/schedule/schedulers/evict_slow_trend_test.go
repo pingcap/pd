@@ -17,6 +17,8 @@ package schedulers
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -199,6 +201,26 @@ func (suite *evictSlowTrendTestSuite) TestEvictSlowTrend() {
 	re.Equal(es2.conf.EvictedStores, persistValue.EvictedStores)
 	re.Zero(persistValue.evictedStore())
 	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/schedule/schedulers/transientRecoveryGap"))
+}
+
+func (suite *evictSlowTrendTestSuite) TestConfigUpdateAfterCleanConfig() {
+	re := suite.Require()
+	es := suite.es.(*evictSlowTrendScheduler)
+	re.NoError(es.prepareEvictLeader(suite.tc, 1))
+	recoverySec := es.conf.RecoverySec
+	handler := es.handler
+
+	es.CleanConfig(suite.tc)
+	re.Zero(es.conf.evictedStore())
+
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/config", strings.NewReader(`{"recovery-duration": 30}`)))
+	var persisted evictSlowTrendSchedulerConfig
+	re.NoError(es.conf.load(&persisted))
+	re.Equal([]uint64{1}, persisted.EvictedStores)
+	re.Equal(http.StatusServiceUnavailable, resp.Code)
+	re.Equal(recoverySec, es.conf.RecoverySec)
+	re.Equal(recoverySec, persisted.RecoverySec)
 }
 
 func (suite *evictSlowTrendTestSuite) TestEvictSlowTrendV2() {

@@ -6524,9 +6524,11 @@ func TestSchedulingCoordinatorAndAffinityBalancerLifecycle(t *testing.T) {
 		re.FailNow("the affinity balancer did not run")
 	}
 
-	stopped := make(chan bool, 1)
+	re.True(cluster.IsSchedulingControllerRunning())
+	stopped := make(chan struct{})
 	go func() {
-		stopped <- cluster.stopSchedulingJobs()
+		cluster.stopSchedulingJobs()
+		close(stopped)
 	}()
 	select {
 	case <-stopped:
@@ -6534,7 +6536,8 @@ func TestSchedulingCoordinatorAndAffinityBalancerLifecycle(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 	release()
-	re.True(<-stopped)
+	<-stopped
+	re.False(cluster.IsSchedulingControllerRunning())
 	re.NoError(cluster.InitCluster(cluster.id, cluster.opt, nil, nil))
 }
 
@@ -6580,6 +6583,61 @@ func TestStopDoesNotHoldClusterLockWhileWaitingSchedulingJobs(t *testing.T) {
 	case <-stopped:
 	case <-time.After(2 * time.Second):
 		t.Fatal("raft cluster stop blocked on scheduling jobs while holding cluster lock")
+	}
+}
+
+func TestStopCleansSchedulerHandlers(t *testing.T) {
+	for _, test := range []struct {
+		typ    types.CheckerSchedulerType
+		args   []string
+		config string
+		marked func(*core.StoreInfo) bool
+	}{
+		{
+			typ:    types.EvictLeaderScheduler,
+			args:   []string{"1"},
+			config: `{"store-id-ranges":{"1":[]},"batch":3}`,
+			marked: func(store *core.StoreInfo) bool { return !store.AllowLeaderTransferIn() },
+		},
+		{
+			typ:    types.EvictSlowStoreScheduler,
+			config: `{"evict-stores":[1]}`,
+			marked: (*core.StoreInfo).EvictedAsSlowStore,
+		},
+	} {
+		t.Run(test.typ.String(), func(t *testing.T) {
+			re := require.New(t)
+			_, opt, err := newTestScheduleConfig()
+			re.NoError(err)
+			opt.AddSchedulerCfg(test.typ, test.args)
+			cluster := newTestRaftCluster(t.Context(), mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+			re.NoError(cluster.PutMetaStore(newTestStores(1, "2.0.0")[0].GetMeta()))
+			name := test.typ.String()
+			re.NoError(cluster.storage.SaveSchedulerConfig(name, []byte(test.config)))
+			cluster.initCoordinator(cluster.ctx, cluster, nil)
+			cluster.SetServiceIndependent(mcsconstant.SchedulingServiceName)
+			cluster.running = true
+			t.Cleanup(cluster.Stop)
+
+			coordinator := cluster.GetCoordinator()
+			controller := coordinator.GetSchedulersController()
+			re.Contains(controller.GetSchedulerHandlers(), name)
+			re.Nil(controller.GetScheduler(name))
+			re.True(test.marked(cluster.GetStore(1)))
+			before, err := cluster.storage.LoadSchedulerConfig(name)
+			re.NoError(err)
+			re.NotEmpty(before)
+
+			cluster.initCoordinator(cluster.ctx, cluster, nil)
+			re.Same(coordinator, cluster.GetCoordinator())
+			cluster.Stop()
+
+			re.False(test.marked(cluster.GetStore(1)))
+			re.Empty(controller.GetSchedulerHandlers())
+			after, err := cluster.storage.LoadSchedulerConfig(name)
+			re.NoError(err)
+			re.Equal(before, after)
+		})
 	}
 }
 

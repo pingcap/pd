@@ -616,9 +616,7 @@ func (c *RaftCluster) checkSchedulingService() {
 			c.startSchedulingJobs(c, c.hbstreams)
 			c.UnsetServiceIndependent(constant.SchedulingServiceName)
 		} else {
-			if c.stopSchedulingJobs() || c.coordinator == nil {
-				c.initCoordinator(c.ctx, c, c.hbstreams)
-			}
+			c.initCoordinator(c.ctx, c, c.hbstreams)
 			if !c.IsServiceIndependent(constant.SchedulingServiceName) {
 				c.SetServiceIndependent(constant.SchedulingServiceName)
 			}
@@ -1114,12 +1112,11 @@ func (c *RaftCluster) runReplicationMode() {
 // Stop stops the cluster.
 func (c *RaftCluster) Stop() {
 	var (
-		cancel             context.CancelFunc
-		stopSchedulingJobs bool
-		heartbeatRunner    ratelimit.Runner
-		miscRunner         ratelimit.Runner
-		logRunner          ratelimit.Runner
-		syncRegionRunner   ratelimit.Runner
+		cancel           context.CancelFunc
+		heartbeatRunner  ratelimit.Runner
+		miscRunner       ratelimit.Runner
+		logRunner        ratelimit.Runner
+		syncRegionRunner ratelimit.Runner
 	)
 
 	c.Lock()
@@ -1136,7 +1133,6 @@ func (c *RaftCluster) Stop() {
 	}
 	c.running = false
 	cancel = c.cancel
-	stopSchedulingJobs = !c.IsServiceIndependent(constant.SchedulingServiceName)
 	heartbeatRunner = c.heartbeatRunner
 	miscRunner = c.miscRunner
 	logRunner = c.logRunner
@@ -1149,7 +1145,7 @@ func (c *RaftCluster) Stop() {
 	if cancel != nil {
 		cancel()
 	}
-	if stopSchedulingJobs {
+	if c.schedulingController != nil {
 		c.stopSchedulingJobs()
 	}
 	if heartbeatRunner != nil {

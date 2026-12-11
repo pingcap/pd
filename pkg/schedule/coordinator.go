@@ -471,6 +471,7 @@ func (c *Coordinator) waitPluginUnload(pluginPath, schedulerName string, ch chan
 // Stop stops the coordinator.
 func (c *Coordinator) Stop() {
 	c.cancel()
+	c.schedulers.CleanSchedulerHandlers()
 }
 
 // GetHotRegionsByType gets hot regions' statistics by RWType.

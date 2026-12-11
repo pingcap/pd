@@ -78,6 +78,7 @@ type evictSlowStoreSchedulerConfig struct {
 	baseDefaultSchedulerConfig
 
 	cluster *core.BasicCluster
+	cleaned bool
 	// Last timestamp of the chosen slow store for eviction.
 	lastSlowStoreCaptureTS time.Time
 	isRecovered            bool
@@ -409,26 +410,19 @@ func (conf *evictSlowStoreSchedulerConfig) tryUpdateRecoverStatus(isRecovered bo
 
 // clearEvictedAndPersist releases the whole disk slow store eviction set and
 // returns the ids that were evicted. If persisting fails, the set is kept and no
-// ids are returned so the caller can retry, unless force is set: then the
-// in-memory set is cleared anyway and the ids are returned along with the error.
-func (conf *evictSlowStoreSchedulerConfig) clearEvictedAndPersist(force bool) (oldIDs []uint64, err error) {
+// ids are returned so the caller can retry.
+func (conf *evictSlowStoreSchedulerConfig) clearEvictedAndPersist() ([]uint64, error) {
 	conf.Lock()
 	defer conf.Unlock()
-	oldIDs = conf.evictedStoresLocked()
+	oldIDs := conf.evictedStoresLocked()
 	if len(oldIDs) == 0 {
 		return nil, nil
 	}
-	err = conf.persistLocked(func() {
+	if err := conf.persistLocked(func() {
 		conf.setEvictedStoresLocked(nil)
 		conf.lastSlowStoreCaptureTS = time.Time{}
-	})
-	if err != nil {
-		if !force {
-			return nil, err
-		}
-		conf.setEvictedStoresLocked(nil)
-		conf.lastSlowStoreCaptureTS = time.Time{}
-		return oldIDs, err
+	}); err != nil {
+		return nil, err
 	}
 	return oldIDs, nil
 }
@@ -484,6 +478,10 @@ func (handler *evictSlowStoreHandler) updateConfig(w http.ResponseWriter, r *htt
 
 	handler.config.Lock()
 	defer handler.config.Unlock()
+	if handler.config.cleaned {
+		handler.rd.JSON(w, http.StatusServiceUnavailable, "scheduler is shutting down")
+		return
+	}
 	recoverySec := uint64(recoveryDurationGapFloat)
 
 	// In scheduling MCS, PD serves this handler from a handler-only copy that is never
@@ -497,6 +495,8 @@ func (handler *evictSlowStoreHandler) updateConfig(w http.ResponseWriter, r *htt
 		stored.normalizeEvictedStores()
 	}
 
+	localDiskStores, localGroupStores := handler.config.EvictedStores, handler.config.EvictedGroupStores
+	localPausedStores, localNetworkStores := handler.config.PausedNetworkSlowStores, handler.config.EvictedNetworkSlowStores
 	if err := handler.config.persistLocked(func() {
 		if loadErr == nil {
 			handler.config.EvictedStores = stored.EvictedStores
@@ -520,6 +520,9 @@ func (handler *evictSlowStoreHandler) updateConfig(w http.ResponseWriter, r *htt
 		handler.rd.JSON(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// Keep the eviction sets that own this instance's local store marks.
+	handler.config.EvictedStores, handler.config.EvictedGroupStores = localDiskStores, localGroupStores
+	handler.config.PausedNetworkSlowStores, handler.config.EvictedNetworkSlowStores = localPausedStores, localNetworkStores
 	log.Info("evict-slow-store-scheduler update config",
 		zap.Uint64("cur-recovery-duration", recoverySec),
 		zap.Float64("cur-batch", batchFloat),
@@ -691,13 +694,23 @@ func (s *evictSlowStoreScheduler) PrepareConfig(cluster sche.SchedulerCluster) e
 
 // CleanConfig implements the Scheduler interface.
 func (s *evictSlowStoreScheduler) CleanConfig(cluster sche.SchedulerCluster) {
-	s.cleanupEvictLeader(cluster, true)
-	networkSlowStores := s.conf.getPausedNetworkSlowStores()
 	s.conf.Lock()
 	defer s.conf.Unlock()
-	for _, storeID := range networkSlowStores {
-		s.conf.deleteNetworkSlowStoreLocked(storeID, cluster)
+	s.conf.cleaned = true
+	releaseDiskSlowStores(cluster, s.conf.evictedStoresLocked())
+	s.conf.setEvictedStoresLocked(nil)
+	s.conf.lastSlowStoreCaptureTS = time.Time{}
+	for _, storeID := range s.conf.PausedNetworkSlowStores {
+		cluster.ResumeLeaderTransfer(storeID, constant.In)
+		evictedSlowStoreStatusGauge.DeleteLabelValues(strconv.FormatUint(storeID, 10), string(networkSlowStore))
 	}
+	for _, storeID := range s.conf.EvictedNetworkSlowStores {
+		cluster.SlowStoreRecovered(storeID)
+		evictedSlowStoreStatusGauge.DeleteLabelValues(strconv.FormatUint(storeID, 10), string(networkEvictedStore))
+	}
+	s.conf.PausedNetworkSlowStores = nil
+	s.conf.EvictedNetworkSlowStores = nil
+	clear(s.conf.networkSlowStoreRecoverStartAts)
 }
 
 // prepareEvictLeader marks the given newly-detected stores as evicted and adds them
@@ -736,17 +749,17 @@ func (s *evictSlowStoreScheduler) prepareEvictLeader(cluster sche.SchedulerClust
 	return nil
 }
 
-// cleanupEvictLeader releases every disk-evicted store. During scheduling (final is
-// false) a persist failure keeps the set and the marks so the next cycle retries.
-// From CleanConfig (final is true) nothing runs afterwards to retry, so the marks
-// are released even if the empty set could not be persisted; otherwise the stores
-// would stay excluded from leader transfers after they recover.
-func (s *evictSlowStoreScheduler) cleanupEvictLeader(cluster sche.SchedulerCluster, final bool) {
-	evictSlowStores, err := s.conf.clearEvictedAndPersist(final)
+// cleanupEvictLeader persists disk recovery before releasing the store marks.
+func (s *evictSlowStoreScheduler) cleanupEvictLeader(cluster sche.SchedulerCluster) {
+	evictSlowStores, err := s.conf.clearEvictedAndPersist()
 	if err != nil {
-		log.Info("evict-slow-store-scheduler persist config failed",
-			zap.Uint64s("store-ids", evictSlowStores), zap.Bool("final", final), zap.Error(err))
+		log.Info("evict-slow-store-scheduler persist config failed", zap.Error(err))
+		return
 	}
+	releaseDiskSlowStores(cluster, evictSlowStores)
+}
+
+func releaseDiskSlowStores(cluster sche.SchedulerCluster, evictSlowStores []uint64) {
 	for _, storeID := range evictSlowStores {
 		cluster.SlowStoreRecovered(storeID)
 		evictedSlowStoreStatusGauge.DeleteLabelValues(strconv.FormatUint(storeID, 10), string(diskSlowStore))
@@ -1432,7 +1445,7 @@ func (s *evictSlowStoreScheduler) reconcileDiskSlowStoreGroup(cluster sche.Sched
 			return
 		}
 		log.Info("slow store group has been recovered", zap.Uint64s("store-ids", s.conf.evictedStores()))
-		s.cleanupEvictLeader(cluster, false)
+		s.cleanupEvictLeader(cluster)
 		return
 	}
 	if err := s.conf.tryUpdateRecoverStatus(false); err != nil {
