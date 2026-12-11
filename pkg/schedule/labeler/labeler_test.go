@@ -15,10 +15,14 @@
 package labeler
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -238,6 +242,86 @@ func TestTxnWithEtcd(t *testing.T) {
 	re.Equal("rule_1", allRules[0].ID)
 	re.Len(allRules[0].Labels, 1)
 	re.Equal("k_3", allRules[0].Labels[0].Key)
+}
+
+type failSecondPatchTxn struct {
+	endpoint.RuleStorage
+	calls int
+	err   error
+}
+
+func (s *failSecondPatchTxn) RunInTxn(ctx context.Context, f func(kv.Txn) error) error {
+	s.calls++
+	return s.RuleStorage.RunInTxn(ctx, func(txn kv.Txn) error {
+		if err := f(txn); err != nil {
+			return err
+		}
+		if s.calls == 2 {
+			return s.err
+		}
+		return nil
+	})
+}
+
+func TestPatchPublishesCommittedPrefix(t *testing.T) {
+	re := require.New(t)
+	store := &failSecondPatchTxn{
+		RuleStorage: endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil),
+		err:         errors.New("second patch transaction failed"),
+	}
+	l, err := NewRegionLabeler(t.Context(), store, time.Hour)
+	re.NoError(err)
+	newRule := func(id, start, end string) *LabelRule {
+		return &LabelRule{
+			ID:       id,
+			Labels:   []RegionLabel{{Key: "k", Value: id}},
+			RuleType: KeyRange,
+			Data:     MakeKeyRanges(start, end),
+		}
+	}
+	old := newRule("old", "01", "02")
+	re.NoError(l.SetLabelRule(old))
+	store.calls = 0
+
+	// Keep the distinct deletes in the first transaction, with room for one set.
+	patch := LabelRulePatch{
+		DeleteRules: make([]string, etcdutil.MaxEtcdTxnOps-1),
+		SetRules:    []*LabelRule{newRule("a", "03", "04"), newRule("b", "05", "06")},
+	}
+	for i := range patch.DeleteRules {
+		patch.DeleteRules[i] = fmt.Sprintf("delete_%d", i)
+	}
+	patch.DeleteRules[0] = old.ID
+	re.ErrorIs(l.Patch(patch), store.err)
+	re.Equal(2, store.calls)
+
+	// Set order is unspecified. Compare both in-memory views to storage.
+	loadStoredRules := func() []*LabelRule {
+		var stored []*LabelRule
+		re.NoError(store.LoadRegionRules(func(_, value string) {
+			rule, err := NewLabelRuleFromJSON([]byte(value))
+			re.NoError(err)
+			stored = append(stored, rule)
+		}))
+		return stored
+	}
+	stored := loadStoredRules()
+	re.Len(stored, 1)
+	re.Contains([]string{"a", "b"}, stored[0].ID)
+	re.Equal(stored, l.GetAllLabelRules())
+	keyRange := stored[0].GetKeyRanges()[0]
+	re.Equal([][]byte{keyRange.StartKey, keyRange.EndKey}, l.GetSplitKeys(nil, nil))
+
+	// With one logical delete and two sets, the failing second transaction
+	// must never run, even if the delete is repeated enough to fill a batch.
+	patch.DeleteRules = slices.Repeat([]string{stored[0].ID}, etcdutil.MaxEtcdTxnOps-1)
+	patch.SetRules = []*LabelRule{newRule("c", "07", "08"), newRule("d", "09", "0a")}
+	store.calls = 0
+	re.NoError(l.Patch(patch))
+	re.Equal(1, store.calls)
+	stored = loadStoredRules()
+	re.ElementsMatch(patch.SetRules, stored)
+	re.ElementsMatch(stored, l.GetAllLabelRules())
 }
 
 func TestIndex(t *testing.T) {
@@ -677,4 +761,100 @@ func TestGC(t *testing.T) {
 		labeler.RUnlock()
 		re.LessOrEqual(currentRuleLen, 5)
 	})
+}
+
+type pauseAfterLabelRuleCommit struct {
+	endpoint.RuleStorage
+	committed chan struct{}
+	resume    chan struct{}
+}
+
+func (s *pauseAfterLabelRuleCommit) RunInTxn(ctx context.Context, f func(kv.Txn) error) error {
+	committed, resume := s.committed, s.resume
+	s.committed, s.resume = nil, nil
+	err := s.RuleStorage.RunInTxn(ctx, f)
+	if committed != nil {
+		close(committed)
+		<-resume
+	}
+	return err
+}
+
+func TestGCConcurrentRuleUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		partial bool
+		patch   bool
+	}{
+		{name: "delete_vs_set"},
+		{name: "partial_expiry_vs_set", partial: true},
+		{name: "delete_vs_patch", patch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				memory := kv.NewMemoryKV()
+				store := &pauseAfterLabelRuleCommit{RuleStorage: endpoint.NewStorageEndpoint(memory, nil)}
+				l, err := NewRegionLabeler(t.Context(), store, time.Hour)
+				require.NoError(t, err)
+				old := &LabelRule{
+					ID:       "rule",
+					Labels:   []RegionLabel{{Key: "old", Value: "expiring", TTL: "1s"}},
+					RuleType: KeyRange,
+					Data:     MakeKeyRanges("01", "02"),
+				}
+				if tc.partial {
+					old.Labels = append(old.Labels, RegionLabel{Key: "other", Value: "persistent"})
+				}
+				require.NoError(t, l.SetLabelRule(old))
+				synctest.Sleep(2 * time.Second)
+
+				replacement := &LabelRule{
+					ID:       old.ID,
+					Labels:   []RegionLabel{{Key: "new", Value: "persistent"}},
+					RuleType: KeyRange,
+					Data:     MakeKeyRanges("03", "04"),
+				}
+				committed, resume := make(chan struct{}), make(chan struct{})
+				store.committed, store.resume = committed, resume
+				writeErr := make(chan error, 1)
+				go func() {
+					if tc.patch {
+						writeErr <- l.Patch(LabelRulePatch{SetRules: []*LabelRule{replacement}})
+					} else {
+						writeErr <- l.SetLabelRule(replacement)
+					}
+				}()
+				<-committed
+				if l.writeMu.TryLock() {
+					l.writeMu.Unlock()
+					t.Error("writer released the write lock before publishing")
+				}
+				gcStarted, gcDone := make(chan struct{}), make(chan struct{})
+				go func() {
+					close(gcStarted)
+					l.checkAndClearExpiredLabels()
+					close(gcDone)
+				}()
+				<-gcStarted
+				for range 16 {
+					runtime.Gosched()
+				}
+				select {
+				case <-gcDone:
+					t.Error("GC did not wait for the writer to publish")
+				default:
+				}
+				close(resume)
+				require.NoError(t, <-writeErr)
+				<-gcDone
+
+				require.Equal(t, replacement, l.GetLabelRule(old.ID))
+				stored, err := memory.Load(keypath.RegionLabelKeyPath(old.ID))
+				require.NoError(t, err)
+				expected, err := json.Marshal(replacement)
+				require.NoError(t, err)
+				require.JSONEq(t, string(expected), stored)
+			})
+		})
+	}
 }

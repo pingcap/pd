@@ -198,7 +198,7 @@ func (l *RegionLabel) checkAndAdjustExpire() (err error) {
 	return nil
 }
 
-func (rule *LabelRule) checkAndRemoveExpireLabels(now time.Time) bool {
+func (rule *LabelRule) checkAndRemoveExpireLabels(now time.Time) {
 	labels := make([]RegionLabel, 0)
 	rule.minExpire = nil
 	for _, l := range rule.Labels {
@@ -211,11 +211,9 @@ func (rule *LabelRule) checkAndRemoveExpireLabels(now time.Time) bool {
 		}
 	}
 
-	if len(labels) == len(rule.Labels) {
-		return false
+	if len(labels) != len(rule.Labels) {
+		rule.Labels = labels
 	}
-	rule.Labels = labels
-	return true
 }
 
 func (rule *LabelRule) checkAndAdjust() error {
