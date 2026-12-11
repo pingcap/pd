@@ -16,8 +16,6 @@ package labeler
 
 import (
 	"context"
-	"hash/maphash"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -38,17 +36,15 @@ import (
 // RegionLabeler is utility to label regions.
 type RegionLabeler struct {
 	storage endpoint.RuleStorage
-	// Foreground mutations lock stripes in order before taking the index lock.
-	// GC only tries to acquire a stripe while holding the index lock.
-	ruleLocks    [1024]sync.Mutex
-	ruleLockSeed maphash.Seed
+	// writeMu serializes persistent writes through index publication. Acquire it
+	// before the index lock when both are needed.
+	writeMu sync.Mutex
 	syncutil.RWMutex
 	ruleIndex labelRuleIndex
 	ctx       context.Context
 }
 
-// Unlock publishes all derived rule-index updates before releasing the write
-// lock. This keeps a dirty index private to the write-side critical section.
+// Unlock publishes all derived rule-index updates before releasing the index lock.
 func (l *RegionLabeler) Unlock() {
 	defer l.RWMutex.Unlock()
 	l.ruleIndex.buildRanges()
@@ -62,9 +58,8 @@ func NewRegionLabeler(ctx context.Context, storage endpoint.RuleStorage, gcInter
 	}()
 
 	l := &RegionLabeler{
-		storage:      storage,
-		ruleLockSeed: maphash.MakeSeed(),
-		ctx:          ctx,
+		storage: storage,
+		ctx:     ctx,
 	}
 
 	if err := l.loadRules(); err != nil {
@@ -93,9 +88,12 @@ func (l *RegionLabeler) doGC(gcInterval time.Duration) {
 }
 
 func (l *RegionLabeler) checkAndClearExpiredLabels() {
-	now := time.Now()
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
 	l.Lock()
 	defer l.Unlock()
+
+	now := time.Now()
 	if l.ruleIndex.minExpire == nil || l.ruleIndex.minExpire.After(now) {
 		return
 	}
@@ -111,17 +109,8 @@ func (l *RegionLabeler) checkAndClearExpiredLabels() {
 }
 
 func (l *RegionLabeler) clearExpiredLabelsLocked(key string, rule *LabelRule, now time.Time) error {
-	lock := &l.ruleLocks[l.ruleLockIndex(key)]
-	// A writer may have already committed and be waiting to publish to the index.
-	if !lock.TryLock() {
-		return nil
-	}
-	defer lock.Unlock()
-
 	updated := *rule
-	if !updated.checkAndRemoveExpireLabels(now) {
-		return nil
-	}
+	updated.checkAndRemoveExpireLabels(now)
 	err := l.storage.RunInTxn(l.ctx, func(txn kv.Txn) error {
 		if len(updated.Labels) == 0 {
 			return l.storage.DeleteRegionRule(txn, key)
@@ -137,27 +126,6 @@ func (l *RegionLabeler) clearExpiredLabelsLocked(key string, rule *LabelRule, no
 		l.ruleIndex.set(&updated)
 	}
 	return nil
-}
-
-func (l *RegionLabeler) ruleLockIndex(id string) int {
-	return int(maphash.String(l.ruleLockSeed, id) % uint64(len(l.ruleLocks)))
-}
-
-func (l *RegionLabeler) lockRules(ids []string) func() {
-	indices := make([]int, len(ids))
-	for i, id := range ids {
-		indices[i] = l.ruleLockIndex(id)
-	}
-	slices.Sort(indices)
-	indices = slices.Compact(indices)
-	for _, i := range indices {
-		l.ruleLocks[i].Lock()
-	}
-	return func() {
-		for _, i := range slices.Backward(indices) {
-			l.ruleLocks[i].Unlock()
-		}
-	}
 }
 
 func (l *RegionLabeler) loadRules() error {
@@ -307,9 +275,8 @@ func (l *RegionLabeler) SetLabelRule(rule *LabelRule) error {
 	if err := rule.checkAndAdjust(); err != nil {
 		return err
 	}
-	lock := &l.ruleLocks[l.ruleLockIndex(rule.ID)]
-	lock.Lock()
-	defer lock.Unlock()
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
 
 	if err := l.storage.RunInTxn(l.ctx, func(txn kv.Txn) error {
 		return l.storage.SaveRegionRule(txn, rule.ID, rule)
@@ -344,9 +311,8 @@ func (l *RegionLabeler) SetLabelRuleLocked(rule *LabelRule) (*LabelRule, error) 
 
 // DeleteLabelRule removes a LabelRule.
 func (l *RegionLabeler) DeleteLabelRule(id string) error {
-	lock := &l.ruleLocks[l.ruleLockIndex(id)]
-	lock.Lock()
-	defer lock.Unlock()
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
 
 	if err := l.storage.RunInTxn(l.ctx, func(txn kv.Txn) error {
 		return l.storage.DeleteRegionRule(txn, id)
@@ -382,7 +348,7 @@ func (l *RegionLabeler) DeleteLabelRuleLocked(id string) (*LabelRule, error) {
 
 // Patch updates multiple region rules in a batch.
 func (l *RegionLabeler) Patch(patch LabelRulePatch) error {
-	// The last set wins for each ID. A nil entry represents a deletion.
+	// The last set wins for each ID and takes precedence over deletes.
 	rules := make(map[string]*LabelRule)
 	for _, rule := range patch.SetRules {
 		if err := rule.checkAndAdjust(); err != nil {
@@ -391,32 +357,30 @@ func (l *RegionLabeler) Patch(patch LabelRulePatch) error {
 		rules[rule.ID] = rule
 	}
 
-	// Apply deletions before sets and retain the order for publishing committed batches.
+	// Apply deletes in input order, then sets. Keep this order to publish the
+	// confirmed prefix, including repeated deletes.
 	ids := make([]string, 0, len(rules)+len(patch.DeleteRules))
 	for _, id := range patch.DeleteRules {
 		if _, ok := rules[id]; ok {
 			continue
 		}
-		rules[id] = nil
 		ids = append(ids, id)
 	}
-	for id, rule := range rules {
-		if rule != nil {
-			ids = append(ids, id)
-		}
+	for id := range rules {
+		ids = append(ids, id)
 	}
 	batch := make([]func(kv.Txn) error, 0, len(ids))
 	for _, id := range ids {
 		batch = append(batch, func(txn kv.Txn) error {
-			if rule := rules[id]; rule != nil {
+			if rule, ok := rules[id]; ok {
 				return l.storage.SaveRegionRule(txn, id, rule)
 			}
 			return l.storage.DeleteRegionRule(txn, id)
 		})
 	}
 
-	unlockRules := l.lockRules(ids)
-	defer unlockRules()
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
 	committed, err := endpoint.RunBatchOpInTxnWithCount(l.ctx, l.storage, batch)
 	if committed == 0 {
 		return err
@@ -425,7 +389,7 @@ func (l *RegionLabeler) Patch(patch LabelRulePatch) error {
 	l.Lock()
 	defer l.Unlock()
 	for _, id := range ids[:committed] {
-		if rule := rules[id]; rule != nil {
+		if rule, ok := rules[id]; ok {
 			l.ruleIndex.set(rule)
 		} else {
 			l.ruleIndex.delete(id)

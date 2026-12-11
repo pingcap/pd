@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -239,6 +240,70 @@ func TestTxnWithEtcd(t *testing.T) {
 	re.Equal("rule_1", allRules[0].ID)
 	re.Len(allRules[0].Labels, 1)
 	re.Equal("k_3", allRules[0].Labels[0].Key)
+}
+
+type failSecondPatchTxn struct {
+	endpoint.RuleStorage
+	calls int
+	err   error
+}
+
+func (s *failSecondPatchTxn) RunInTxn(ctx context.Context, f func(kv.Txn) error) error {
+	s.calls++
+	return s.RuleStorage.RunInTxn(ctx, func(txn kv.Txn) error {
+		if err := f(txn); err != nil {
+			return err
+		}
+		if s.calls == 2 {
+			return s.err
+		}
+		return nil
+	})
+}
+
+func TestPatchPublishesCommittedPrefix(t *testing.T) {
+	re := require.New(t)
+	store := &failSecondPatchTxn{
+		RuleStorage: endpoint.NewStorageEndpoint(kv.NewMemoryKV(), nil),
+		err:         errors.New("second patch transaction failed"),
+	}
+	l, err := NewRegionLabeler(t.Context(), store, time.Hour)
+	re.NoError(err)
+	newRule := func(id, start, end string) *LabelRule {
+		return &LabelRule{
+			ID:       id,
+			Labels:   []RegionLabel{{Key: "k", Value: id}},
+			RuleType: KeyRange,
+			Data:     MakeKeyRanges(start, end),
+		}
+	}
+	old := newRule("old", "01", "02")
+	re.NoError(l.SetLabelRule(old))
+	store.calls = 0
+
+	// Keep the repeated deletes in the first transaction, with room for one set.
+	patch := LabelRulePatch{
+		DeleteRules: make([]string, etcdutil.MaxEtcdTxnOps-1),
+		SetRules:    []*LabelRule{newRule("a", "03", "04"), newRule("b", "05", "06")},
+	}
+	for i := range patch.DeleteRules {
+		patch.DeleteRules[i] = old.ID
+	}
+	re.ErrorIs(l.Patch(patch), store.err)
+	re.Equal(2, store.calls)
+
+	// Set order is unspecified. Compare both in-memory views to storage.
+	var stored []*LabelRule
+	re.NoError(store.LoadRegionRules(func(_, value string) {
+		rule, err := NewLabelRuleFromJSON([]byte(value))
+		re.NoError(err)
+		stored = append(stored, rule)
+	}))
+	re.Len(stored, 1)
+	re.Contains([]string{"a", "b"}, stored[0].ID)
+	re.Equal(stored, l.GetAllLabelRules())
+	keyRange := stored[0].GetKeyRanges()[0]
+	re.Equal([][]byte{keyRange.StartKey, keyRange.EndKey}, l.GetSplitKeys(nil, nil))
 }
 
 func TestIndex(t *testing.T) {
@@ -742,9 +807,20 @@ func TestGCConcurrentRuleUpdate(t *testing.T) {
 					}
 				}()
 				<-committed
-				l.checkAndClearExpiredLabels()
+				if l.writeMu.TryLock() {
+					l.writeMu.Unlock()
+					t.Error("writer released the write lock before publishing")
+				}
+				gcStarted, gcDone := make(chan struct{}), make(chan struct{})
+				go func() {
+					close(gcStarted)
+					l.checkAndClearExpiredLabels()
+					close(gcDone)
+				}()
+				<-gcStarted
 				close(resume)
 				require.NoError(t, <-writeErr)
+				<-gcDone
 
 				require.Equal(t, replacement, l.GetLabelRule(old.ID))
 				stored, err := memory.Load(keypath.RegionLabelKeyPath(old.ID))
