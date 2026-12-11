@@ -93,12 +93,15 @@ func TestColumnarSyncOlderStartTimeDoesNotRebill(t *testing.T) {
 	re := require.New(t)
 	collector := newColumnarSyncCollector(enabledNamer(7))
 	writer := registerCollector(collector)
+	before := testutil.ToFloat64(columnarSyncOlderGenerationTotal.WithLabelValues("1"))
 
 	HandleColumnarSyncReport(writer, 1, 100, columnarReport(columnarStat(7, 1000)))
 	HandleColumnarSyncReport(writer, 1, 200, columnarReport(columnarStat(7, 10)))
 	// The first generation arrives again after the restart.
 	HandleColumnarSyncReport(writer, 1, 100, columnarReport(columnarStat(7, 1000)))
 	HandleColumnarSyncReport(writer, 1, 200, columnarReport(columnarStat(7, 20)))
+
+	re.Equal(before+1, testutil.ToFloat64(columnarSyncOlderGenerationTotal.WithLabelValues("1")))
 
 	re.Equal(uint64(20), recordBytes(t, collector.Aggregate(), "ks_7"))
 	re.Equal(uint64(20), mustWatermark(t, collector, 1, 7))

@@ -101,6 +101,17 @@ var (
 			Name:      "columnar_sync_duplicate_keyspace_total",
 			Help:      "Extra occurrences of the same keyspace in one columnar sync report.",
 		})
+
+	// columnarSyncOlderGenerationTotal counts reports ignored because the store
+	// start_time is older than the generation this PD leader term already tracks.
+	// store is the store id. The previous and current start_time stay in the log.
+	columnarSyncOlderGenerationTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "pd",
+			Subsystem: "cluster",
+			Name:      "columnar_sync_older_generation_total",
+			Help:      "Columnar sync reports ignored because the store start_time went backward.",
+		}, []string{"store"})
 )
 
 func init() {
@@ -114,4 +125,5 @@ func init() {
 	prometheus.MustRegister(raftClusterStartDuration)
 	prometheus.MustRegister(columnarSyncRejectedTotal)
 	prometheus.MustRegister(columnarSyncDuplicateKeyspaceTotal)
+	prometheus.MustRegister(columnarSyncOlderGenerationTotal)
 }

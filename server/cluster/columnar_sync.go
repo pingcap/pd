@@ -15,6 +15,7 @@
 package cluster
 
 import (
+	"strconv"
 	"sync"
 
 	"go.uber.org/zap"
@@ -230,6 +231,7 @@ func (c *columnarSyncCollector) accept(storeID uint64, startTime uint32, stats m
 			zap.Uint64("store-id", storeID),
 			zap.Uint32("start-time", startTime),
 			zap.Uint32("tracked-start-time", prevStart))
+		columnarSyncOlderGenerationTotal.WithLabelValues(strconv.FormatUint(storeID, 10)).Inc()
 		return
 	}
 	if startTime > prevStart {
