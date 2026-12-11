@@ -225,6 +225,7 @@ func (a *Allocator) SetTSO(tso uint64, ignoreSmaller, skipUpperBoundCheck bool) 
 // GenerateTSO is used to generate the given number of TSOs. Make sure you have initialized the TSO allocator before calling this method.
 func (a *Allocator) GenerateTSO(ctx context.Context, count uint32) (pdpb.Timestamp, error) {
 	defer trace.StartRegion(ctx, "Allocator.GenerateTSO").End()
+	lease := a.member.GetLeadership().GetLease()
 	// A closing allocator resets its timestamp before it resigns, so treat it as not serving
 	// once it starts to close, and let the clients look for the new primary.
 	if !a.isServing() || a.ctx.Err() != nil {
@@ -232,6 +233,9 @@ func (a *Allocator) GenerateTSO(ctx context.Context, count uint32) (pdpb.Timesta
 	}
 	failpoint.InjectCall("afterGenerateTSOServingCheck")
 	ts, err := a.timestampOracle.getTS(ctx, count)
+	if a.member.GetLeadership().GetLease() != lease {
+		return pdpb.Timestamp{}, a.notLeaderErr()
+	}
 	// The allocator may also start to close while generating the TSO.
 	if err != nil && a.ctx.Err() != nil {
 		return pdpb.Timestamp{}, a.notLeaderErr()
@@ -268,16 +272,15 @@ func (a *Allocator) resetAllocatorLocked(resetLeadership bool) {
 	a.timestampOracle.resetTimestamp()
 }
 
-// The PD server will conduct its own leadership election independently of the TSO allocator,
-// while the TSO service will manage its leadership election within the TSO allocator.
-// This function is used to manually initiate the TSO allocator leadership election loop.
-func (a *Allocator) startPrimaryElectionLoop() {
+// StartPrimaryElectionLoop starts primary election for a Participant-backed
+// allocator. Embedded PD TSO and independent TSO use the same election.
+func (a *Allocator) StartPrimaryElectionLoop() {
 	a.wg.Add(1)
 	go a.primaryElectionLoop()
 }
 
 // primaryElectionLoop is used to maintain the TSO primary election and TSO's
-// running allocator. It is only used in microservice env.
+// running allocator for PD and independent TSO.
 func (a *Allocator) primaryElectionLoop() {
 	defer logutil.LogPanic()
 	defer a.wg.Done()
@@ -301,6 +304,14 @@ func (a *Allocator) primaryElectionLoop() {
 			primary.Watch(a.ctx)
 			log.Info("the tso primary has changed, try to re-campaign a primary",
 				append(a.logFields, zap.Stringer("old-tso-primary", primary))...)
+		}
+		if !m.CanCampaign() || !a.canCampaignProvider() {
+			select {
+			case <-a.ctx.Done():
+				return
+			case <-time.After(constant.PrimaryTickInterval):
+				continue
+			}
 		}
 
 		// To make sure the expected primary(if existed) and new primary are on the same server.
@@ -372,6 +383,14 @@ func (a *Allocator) campaignPrimary(expectedPrimary string) {
 	// maintain the leadership, after this, TSO can be service.
 	a.member.GetLeadership().Keep(ctx)
 	log.Info("campaign tso primary ok", a.logFields...)
+	if err := a.admitPrimaryProvider(ctx); err != nil {
+		log.Info("TSO primary is not admitted", append(a.logFields, zap.Error(err))...)
+		select {
+		case <-ctx.Done():
+		case <-time.After(constant.PrimaryTickInterval):
+		}
+		return
+	}
 
 	// We have won the campaign, so the expected primary flag (if any) has served its
 	// purpose as the affinity guard. Delete it so steady state is clean and a later
@@ -387,6 +406,8 @@ func (a *Allocator) campaignPrimary(expectedPrimary string) {
 		// Primary will be reset in `resetPrimaryOnce` later.
 		a.Reset(false)
 	}()
+
+	failpoint.InjectCall("afterTSOInitializationBeforeReady", a.member.ID())
 
 	// The ready log is written before the promotion for the same reason as in
 	// campaignLeader: between the promotion and the loop below nothing checks

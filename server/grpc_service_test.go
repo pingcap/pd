@@ -33,8 +33,10 @@ import (
 	"github.com/pingcap/kvproto/pkg/metapb"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 	"github.com/pingcap/kvproto/pkg/schedulingpb"
+	"github.com/pingcap/kvproto/pkg/tsopb"
 
 	"github.com/tikv/pd/pkg/errs"
+	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/member"
 	"github.com/tikv/pd/pkg/storage"
 	"github.com/tikv/pd/pkg/tso"
@@ -139,6 +141,7 @@ func TestGetMinTSClassicAllocatorError(t *testing.T) {
 		member:                          pdMember,
 		tsoMember:                       tsoMember,
 		tsoAllocator:                    allocator,
+		persistOptions:                  config.NewPersistOptions(config.NewConfig()),
 		serviceMiddlewarePersistOptions: config.NewServiceMiddlewarePersistOptions(&config.ServiceMiddlewareConfig{}),
 	}}
 	grpcServer.isRunning.Store(1)
@@ -151,6 +154,61 @@ func TestGetMinTSClassicAllocatorError(t *testing.T) {
 	require.NotNil(t, headerErr)
 	require.Equal(t, pdpb.ErrorType_UNKNOWN, headerErr.GetType())
 	require.Contains(t, headerErr.GetMessage(), "generate timestamp failed, requested pd "+errs.NotLeaderErr+" of cluster")
+}
+
+type minTSService struct {
+	tsopb.TSOServer
+	response *tsopb.GetMinTSResponse
+}
+
+func (s *minTSService) GetMinTS(context.Context, *tsopb.GetMinTSRequest) (*tsopb.GetMinTSResponse, error) {
+	return s.response, nil
+}
+
+func TestGetMinTSPrimaryWithoutRegistration(t *testing.T) {
+	for _, scenario := range []struct {
+		name    string
+		total   uint32
+		serving uint32
+	}{
+		{"default group", 1, 1},
+		{"incomplete groups", 2, 1},
+		{"all groups on primary", 2, 2},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			re := require.New(t)
+			listener := bufconn.Listen(1024 * 1024)
+			transport := grpc.NewServer()
+			want := &pdpb.Timestamp{Physical: 100, Logical: 1}
+			tsopb.RegisterTSOServer(transport, &minTSService{response: &tsopb.GetMinTSResponse{
+				Timestamp: want, KeyspaceGroupsTotal: scenario.total, KeyspaceGroupsServing: scenario.serving,
+			}})
+			serveErr := make(chan error, 1)
+			go func() { serveErr <- transport.Serve(listener) }()
+			t.Cleanup(func() {
+				transport.Stop()
+				re.NoError(<-serveErr)
+			})
+			conn, err := grpc.NewClient("passthrough:///tso-primary",
+				grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return listener.Dial() }),
+				grpc.WithTransportCredentials(insecure.NewCredentials()))
+			re.NoError(err)
+			t.Cleanup(func() { re.NoError(conn.Close()) })
+			server := &GrpcServer{Server: &Server{ctx: t.Context()}}
+			server.isRunning.Store(1)
+			_, err = server.GetMinTSFromTSOService()
+			re.ErrorContains(err, "no tso servers/pods discovered")
+			server.SetServicePrimaryAddr(mcs.TSOServiceName, "tso-primary")
+			server.clientConns.Store("tso-primary", conn)
+			ts, err := server.GetMinTSFromTSOService()
+			if scenario.serving != scenario.total {
+				re.ErrorContains(err, "can't query all the tso keyspace groups")
+				return
+			}
+			re.NoError(err)
+			re.Equal(want, ts)
+		})
+	}
 }
 
 func TestIsSamePDClientURL(t *testing.T) {

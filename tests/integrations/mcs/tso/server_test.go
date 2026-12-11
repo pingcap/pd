@@ -33,7 +33,9 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
@@ -50,6 +52,7 @@ import (
 	tso "github.com/tikv/pd/pkg/mcs/tso/server"
 	tsoapi "github.com/tikv/pd/pkg/mcs/tso/server/apis/v1"
 	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
+	"github.com/tikv/pd/pkg/member"
 	"github.com/tikv/pd/pkg/storage/endpoint"
 	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
@@ -856,13 +859,170 @@ func (suite *CommonTestSuite) TestBootstrapDefaultKeyspaceGroup() {
 // When the TSO server is stopped, the PD should resume providing the TSO service if `EnableTSODynamicSwitching` is enabled.
 // If `EnableTSODynamicSwitching` is disabled, the PD should not provide TSO service after the TSO server is stopped.
 func TestTSOServiceSwitch(t *testing.T) {
+	runTSOServiceSwitch(t, true, true)
+}
+
+func TestMonolithicTSOServiceSwitch(t *testing.T) {
+	for _, fallback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fallback=%t", fallback), func(t *testing.T) {
+			runTSOServiceSwitch(t, false, fallback)
+		})
+	}
+}
+
+func TestTSOClientRecoversFromDiscoveryFailure(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	tc, err := tests.NewTestCluster(ctx, 1)
+	re.NoError(err)
+	defer tc.Destroy()
+	re.NoError(tc.RunInitialServers())
+	pdServer := tc.GetServer(tc.WaitLeader())
+	testutil.Eventually(re, pdServer.GetServer().GetTSOAllocator().GetMember().IsServing)
+	re.NoError(pdServer.BootstrapCluster())
+
+	var failDiscovery atomic.Bool
+	failDiscovery.Store(true)
+	failed := make(chan struct{}, 1)
+	newClient := func() (pd.Client, *atomic.Bool) {
+		directStream := new(atomic.Bool)
+		cli, err := pd.NewClientWithContext(ctx, caller.TestComponent,
+			[]string{pdServer.GetAddr()}, pd.SecurityOption{}, opt.WithMaxErrorRetry(1),
+			opt.WithGRPCDialOptions(
+				grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any,
+					cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption,
+				) error {
+					if method == "/tsopb.TSO/FindGroupByKeyspaceID" && failDiscovery.Load() {
+						select {
+						case failed <- struct{}{}:
+						default:
+						}
+						return status.Error(codes.Unavailable, "injected TSO discovery failure")
+					}
+					return invoker(ctx, method, req, reply, cc, opts...)
+				}),
+				grpc.WithStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc,
+					cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption,
+				) (grpc.ClientStream, error) {
+					stream, err := streamer(ctx, desc, cc, method, opts...)
+					if err == nil && method == "/tsopb.TSO/Tso" {
+						directStream.Store(true)
+					}
+					return stream, err
+				})))
+		re.NoError(err)
+		t.Cleanup(cli.Close)
+		return cli, directStream
+	}
+
+	existing, existingDirect := newClient()
+	var lastTS uint64
+	re.NoError(checkTSOMonotonic(ctx, existing, &lastTS, 1))
+	tsoCluster, err := tests.NewTestTSOCluster(ctx, 1, pdServer.GetAddr())
+	re.NoError(err)
+	defer tsoCluster.Destroy()
+	tsoCluster.WaitForDefaultPrimaryServing(re)
+	select {
+	case <-failed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("client did not attempt independent TSO discovery")
+	}
+
+	// A client created during the same outage has no previous TSO client to use.
+	fresh, freshDirect := newClient()
+	_, _, err = fresh.GetTS(ctx)
+	re.Error(err)
+	failDiscovery.Store(false)
+
+	// Keep the production mode-refresh interval. Both clients must reconnect
+	// directly to TSO; successful requests through the PD proxy do not prove it.
+	for _, direct := range []*atomic.Bool{existingDirect, freshDirect} {
+		testutil.Eventually(re, direct.Load)
+	}
+	re.NoError(checkTSOMonotonic(ctx, existing, &lastTS, 10))
+	re.NoError(checkTSOMonotonic(ctx, fresh, &lastTS, 10))
+}
+
+func TestTSORegistrationWaitsForStartup(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	tc, err := tests.NewTestCluster(ctx, 1, func(cfg *config.Config, _ string) {
+		cfg.Microservice.EnableTSODynamicSwitching = true
+	})
+	re.NoError(err)
+	defer tc.Destroy()
+	re.NoError(tc.RunInitialServers())
+	pdServer := tc.GetServer(tc.WaitLeader())
+	embedded := pdServer.GetServer().GetTSOAllocator()
+	testutil.Eventually(re, func() bool { return embedded.GetMember().IsServing() })
+
+	cfg := tso.NewConfig()
+	cfg.BackendEndpoints = pdServer.GetAddr()
+	cfg.ListenAddr = tempurl.Alloc()
+	cfg.Name = cfg.ListenAddr
+	cfg, err = tso.GenerateConfig(cfg)
+	re.NoError(err)
+	service := tso.CreateServer(ctx, cfg)
+	reached, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	service.AddStartCallback(func() {
+		close(reached)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	})
+	var runErr error
+	go func() {
+		runErr = service.Run()
+		close(done)
+	}()
+	defer func() {
+		unblock()
+		<-done
+		service.Close()
+	}()
+	select {
+	case <-reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("TSO startup callback was not reached")
+	}
+	registration, err := pdServer.GetServer().GetClient().Get(ctx,
+		keypath.RegistryPath(mcs.TSOServiceName, service.GetAddr()))
+	re.NoError(err)
+	re.Empty(registration.Kvs, "an unfinished startup must not make PD yield")
+	before, err := embedded.GenerateTSO(ctx, 1)
+	re.NoError(err)
+	unblock()
+	<-done
+	re.NoError(runErr)
+	testutil.Eventually(re, func() bool {
+		allocator, err := service.GetTSOAllocator(0)
+		return err == nil && allocator.GetMember().IsServing()
+	})
+	allocator, err := service.GetTSOAllocator(0)
+	re.NoError(err)
+	after, err := allocator.GenerateTSO(ctx, 1)
+	re.NoError(err)
+	re.Positive(tsoutil.CompareTimestamp(&after, &before))
+}
+
+func runTSOServiceSwitch(t *testing.T, apiMode, fallback bool) {
 	re := require.New(t)
 	re.NoError(failpoint.Enable("github.com/tikv/pd/client/servicediscovery/fastUpdateServiceMode", `return(true)`))
 	ctx := t.Context()
+	re.NoError(failpoint.Enable("github.com/tikv/pd/server/skipKeyspaceRegionCheck", "return"))
+	t.Cleanup(func() { re.NoError(failpoint.Disable("github.com/tikv/pd/server/skipKeyspaceRegionCheck")) })
 
-	tc, err := tests.NewTestClusterWithKeyspaceGroup(ctx, 1,
+	newCluster := tests.NewTestCluster
+	if apiMode {
+		newCluster = tests.NewTestClusterWithKeyspaceGroup
+	}
+	tc, err := newCluster(ctx, 1,
 		func(conf *config.Config, _ string) {
-			conf.Microservice.EnableTSODynamicSwitching = true
+			conf.Microservice.EnableTSODynamicSwitching = fallback
+			conf.Keyspace.WaitRegionSplit = false
 		},
 	)
 	re.NoError(err)
@@ -874,7 +1034,28 @@ func TestTSOServiceSwitch(t *testing.T) {
 	re.NotEmpty(leaderName)
 	pdLeader := tc.GetServer(leaderName)
 	backendEndpoints := pdLeader.GetAddr()
+	pdLease := pdLeader.GetServer().GetMember().GetLeadership().GetLease()
+	re.Equal(apiMode, pdLeader.GetServer().IsKeyspaceGroupEnabled())
+	// Embedded TSO owns the same primary key as the independent service, even
+	// before RaftCluster bootstrap starts its background jobs.
+	embedded := pdLeader.GetServer().GetTSOAllocator()
+	testutil.Eventually(re, func() bool { return embedded.GetMember().IsServing() })
+	re.Nil(pdLeader.GetServer().GetRaftCluster())
+	primaryKey := keypath.ElectionPath(&keypath.MsParam{ServiceName: mcs.TSOServiceName})
+	primary, err := pdLeader.GetServer().GetClient().Get(ctx, primaryKey)
+	re.NoError(err)
+	re.Len(primary.Kvs, 1)
+	re.Equal(int64(embedded.GetMember().GetLeadership().GetLease().GetID()), primary.Kvs[0].Lease)
+	re.NotEqual(pdLeader.GetServer().GetMember().GetLeadership().GetLease().GetID(),
+		embedded.GetMember().GetLeadership().GetLease().GetID())
+	_, err = embedded.GenerateTSO(ctx, 1)
+	re.NoError(err)
 	re.NoError(pdLeader.BootstrapCluster())
+	const keyspaceName = "dynamic_switch_user"
+	_, err = pdLeader.GetServer().GetKeyspaceManager().CreateKeyspace(&keyspace.CreateKeyspaceRequest{Name: keyspaceName})
+	re.NoError(err)
+	keyspaceClient := utils.SetupClientWithAPIContext(ctx, re, pd.NewAPIContextV2(keyspaceName), []string{backendEndpoints})
+	defer keyspaceClient.Close()
 	pdClient, err := pd.NewClientWithContext(ctx, caller.TestComponent,
 		[]string{backendEndpoints}, pd.SecurityOption{})
 	re.NoError(err)
@@ -882,13 +1063,67 @@ func TestTSOServiceSwitch(t *testing.T) {
 	defer pdClient.Close()
 
 	var globalLastTS uint64
-	// Initially, TSO service should be provided by PD
+	// The legacy PD RPC remains usable in every provider mode.
+	legacy, legacyConn := testutil.MustNewGrpcClient(re, backendEndpoints)
+	defer legacyConn.Close()
+	checkLegacyTSO := func() {
+		requestCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		stream, err := legacy.Tso(requestCtx)
+		re.NoError(err)
+		defer func() { _ = stream.CloseSend() }()
+		re.NoError(stream.Send(&pdpb.TsoRequest{Header: testutil.NewRequestHeader(pdLeader.GetClusterID()), Count: 1}))
+		response, err := stream.Recv()
+		re.NoError(err)
+		re.Nil(response.GetHeader().GetError())
+		next := tsoutil.ComposeTS(response.GetTimestamp().GetPhysical(), response.GetTimestamp().GetLogical())
+		re.Greater(next, globalLastTS)
+		globalLastTS = next
+	}
+	// Initially, TSO service should be provided by PD.
 	re.NoError(checkTSOMonotonic(ctx, pdClient, &globalLastTS, 10))
+	re.NoError(checkTSOMonotonic(ctx, keyspaceClient, &globalLastTS, 10))
+	checkLegacyTSO()
 
-	// Start TSO server
+	// Keep an old allocation in flight while another provider wins the primary.
+	entered, release := make(chan struct{}), make(chan struct{})
+	var enteredOnce, releaseOnce sync.Once
+	releaseSource := func() { releaseOnce.Do(func() { close(release) }) }
+	const sourceHook = "github.com/tikv/pd/pkg/tso/afterGenerateTSOServingCheck"
+	re.NoError(failpoint.EnableCall(sourceHook, func() {
+		enteredOnce.Do(func() { close(entered) })
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}))
+	t.Cleanup(func() { releaseSource(); _ = failpoint.Disable(sourceHook) })
+	oldAllocation := make(chan error, 1)
+	go func() {
+		_, err := embedded.GenerateTSO(ctx, 1)
+		oldAllocation <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("embedded allocation did not start")
+	}
+
+	// Start TSO server. It must acquire the shared key before initializing.
 	tsoCluster, err := tests.NewTestTSOCluster(ctx, 1, pdLeader.GetAddr())
 	re.NoError(err)
-	tsoCluster.WaitForDefaultPrimaryServing(re)
+	t.Cleanup(tsoCluster.Destroy)
+	// Ordinary PD starts with fallback disabled; that must not prevent an
+	// independent TSO service from taking over.
+	tsoPrimary := tsoCluster.WaitForDefaultPrimaryServing(re)
+	releaseSource()
+	re.NoError(failpoint.Disable(sourceHook))
+	select {
+	case err := <-oldAllocation:
+		re.Error(err, "an allocation from the old provider must not succeed")
+	case <-time.After(5 * time.Second):
+		t.Fatal("old allocation did not finish")
+	}
 
 	// Verify PD is not providing TSO service
 	testutil.Eventually(re, func() bool {
@@ -897,6 +1132,36 @@ func TestTSOServiceSwitch(t *testing.T) {
 	})
 
 	err = checkTSOMonotonic(ctx, pdClient, &globalLastTS, 10)
+	re.NoError(err)
+	re.NoError(checkTSOMonotonic(ctx, keyspaceClient, &globalLastTS, 10))
+	checkPDLeaderAPIAvailable(ctx, re, pdLeader)
+	checkLegacyTSO()
+
+	// A lost registry entry makes PD eligible, but the live TSO primary lease
+	// still excludes it. Watching that primary proves PD attempted election.
+	client := pdLeader.GetServer().GetClient()
+	registryKey := keypath.RegistryPath(mcs.TSOServiceName, tsoPrimary.GetAddr())
+	registration, err := client.Get(ctx, registryKey)
+	re.NoError(err)
+	re.Len(registration.Kvs, 1)
+	_, err = client.Delete(ctx, registryKey)
+	re.NoError(err)
+	tsoAllocator, err := tsoPrimary.GetTSOAllocator(0)
+	re.NoError(err)
+	testutil.Eventually(re, func() bool {
+		return embedded.GetMember().(*member.Participant).GetPrimaryID() == tsoAllocator.GetMember().ID()
+	})
+	re.False(embedded.IsInitialize())
+	re.True(tsoAllocator.GetMember().IsServing())
+	re.True(pdLeader.GetServer().IsServiceIndependent(mcs.TSOServiceName))
+	re.NoError(checkTSOMonotonic(ctx, pdClient, &globalLastTS, 10))
+	minTS, err := legacy.GetMinTS(ctx, &pdpb.GetMinTSRequest{
+		Header: testutil.NewRequestHeader(pdLeader.GetClusterID()),
+	})
+	re.NoError(err)
+	re.Nil(minTS.GetHeader().GetError())
+	re.Positive(minTS.GetTimestamp().GetPhysical())
+	_, err = client.Put(ctx, registryKey, string(registration.Kvs[0].Value), clientv3.WithLease(clientv3.LeaseID(registration.Kvs[0].Lease)))
 	re.NoError(err)
 
 	// Disable TSO switching
@@ -909,7 +1174,7 @@ func TestTSOServiceSwitch(t *testing.T) {
 
 	// Wait for the configuration change to take effect
 	time.Sleep(300 * time.Millisecond)
-	// Verify PD is not providing TSO service multiple times
+	// Disabling fallback applies to ordinary PD as well as API mode.
 	for range 10 {
 		err = checkTSOMonotonic(ctx, pdClient, &globalLastTS, 1)
 		re.Error(err, "TSO service should not be available")
@@ -931,6 +1196,10 @@ func TestTSOServiceSwitch(t *testing.T) {
 
 	// Verify PD is now providing TSO service and timestamps are monotonically increasing
 	re.NoError(checkTSOMonotonic(ctx, pdClient, &globalLastTS, 10))
+	re.NoError(checkTSOMonotonic(ctx, keyspaceClient, &globalLastTS, 10))
+	checkLegacyTSO()
+	re.Same(pdLease, pdLeader.GetServer().GetMember().GetLeadership().GetLease())
+	re.Equal(apiMode, pdLeader.GetServer().IsKeyspaceGroupEnabled())
 	re.NoError(failpoint.Disable("github.com/tikv/pd/client/servicediscovery/fastUpdateServiceMode"))
 }
 
@@ -946,7 +1215,8 @@ func TestPDModeSwitchBetweenMicroserviceAndMonolithMultipleTimes(t *testing.T) {
 	})
 
 	tc, err := tests.NewTestClusterWithKeyspaceGroup(ctx, 1, func(conf *config.Config, _ string) {
-		conf.Microservice.EnableTSODynamicSwitching = false
+		// This test returns to PD after stopping TSO, so fallback must be enabled.
+		conf.Microservice.EnableTSODynamicSwitching = true
 		conf.Keyspace.WaitRegionSplit = false
 	})
 	re.NoError(err)
@@ -1011,6 +1281,7 @@ func TestPDModeSwitchBetweenMicroserviceAndMonolithMultipleTimes(t *testing.T) {
 
 			re.True(pdServer.WaitLeader(), "normal-mode PD did not become ready while mode cleanup was pending")
 			checkPDLeaderAPIAvailable(ctx, re, pdServer)
+			testutil.Eventually(re, pdServer.GetServer().GetTSOAllocator().GetMember().IsServing)
 			checkPDTSOAvailable(ctx, re, pdServer)
 			checkKeyspaceTSOAvailable(ctx, re, pdServer, modeSwitchUserKeyspaceName)
 		} else {
@@ -1040,7 +1311,10 @@ func TestPDModeSwitchBetweenMicroserviceAndMonolithMultipleTimes(t *testing.T) {
 				close(cleanupRelease)
 			})
 		}
+		// Independent TSO takes over once startup and registration complete.
 		waitTSOServiceReady(re, tsoCluster)
+		re.False(pdServer.GetServer().GetTSOAllocator().GetMember().IsServing())
+		checkMicroserviceTSOAvailable(ctx, re, pdServer)
 		checkPDTSOAvailable(ctx, re, pdServer)
 		checkKeyspaceTSOAvailable(ctx, re, pdServer, modeSwitchUserKeyspaceName)
 		waitDefaultKeyspaceGroupMembers(re, pdServer, nil)

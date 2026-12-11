@@ -17,16 +17,12 @@ package server
 import (
 	"sync/atomic"
 
-	"github.com/pingcap/kvproto/pkg/pdpb"
-
 	"github.com/tikv/pd/pkg/election"
-	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/member"
 )
 
-// embeddedTSOMember keeps TSO's lease checks independent of full PD readiness.
-// RaftCluster enables it only after timestamp initialization succeeds. Campaigns
-// and their cleanup remain serialized by Server.leaderLoop.
+// embeddedTSOMember admits TSO primary campaigns only after the PD term has
+// loaded its configuration. Campaigns and cleanup are serialized by leaderLoop.
 type embeddedTSOMember struct {
 	*member.Member
 	term atomic.Pointer[election.Lease]
@@ -44,7 +40,7 @@ func (m *embeddedTSOMember) endTerm() {
 	m.term.Store(nil)
 }
 
-// IsServing checks that the initialized TSO still owns its live leadership lease.
+// IsServing checks that the configured PD term still owns its live lease.
 func (m *embeddedTSOMember) IsServing() bool {
 	lease := m.term.Load()
 	// Recheck withdrawal here as well: Resign can run between beginTerm's
@@ -56,19 +52,4 @@ func (m *embeddedTSOMember) IsServing() bool {
 func (m *embeddedTSOMember) Resign() {
 	m.endTerm()
 	m.Member.Resign()
-}
-
-// getTSOLeader also advertises a leader whose embedded TSO is ready while the
-// rest of PD is still initializing. Other PD request gates use GetLeader and
-// Member.IsServing so they cannot access partially initialized cluster state.
-func (s *Server) getTSOLeader() *pdpb.Member {
-	if leader := s.GetLeader(); leader != nil {
-		return leader
-	}
-	if !s.IsClosed() && s.tsoMember != nil &&
-		!s.IsServiceIndependent(mcs.TSOServiceName) &&
-		s.tsoMember.IsServing() {
-		return s.member.Member()
-	}
-	return nil
 }

@@ -18,6 +18,7 @@ import (
 	"context"
 	"io"
 	"math"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,6 +30,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
+	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mcs/utils/constant"
 	"github.com/tikv/pd/pkg/utils/grpcutil"
 	"github.com/tikv/pd/pkg/utils/testutil"
@@ -111,8 +113,7 @@ func (s *tsoTestSuite) checkRequestFollower(cluster *tests.TestCluster) {
 	re.Less(time.Since(start), time.Second)
 }
 
-// In some cases, when a TSO request arrives, the SyncTimestamp may not finish yet.
-// This test is used to simulate this situation and verify that the retry mechanism.
+// Timestamp synchronization gates TSO readiness independently of PD readiness.
 func (s *tsoTestSuite) TestDelaySyncTimestamp() {
 	s.env.RunTestInNonMicroserviceEnv(s.checkDelaySyncTimestamp)
 }
@@ -139,12 +140,16 @@ func (s *tsoTestSuite) checkDelaySyncTimestamp(cluster *tests.TestCluster) {
 		Count:  1,
 	}
 
-	re.NoError(failpoint.Enable("github.com/tikv/pd/pkg/tso/delaySyncTimestamp", `return(true)`))
+	const hook = "github.com/tikv/pd/pkg/tso/delaySyncTimestamp"
+	re.NoError(failpoint.Enable(hook, "pause"))
+	resume := sync.OnceFunc(func() { re.NoError(failpoint.Disable(hook)) })
+	defer resume()
 
-	// Make the old leader resign and wait for the new leader to get a lease
+	// PD can become ready while its independent TSO allocator is still syncing.
 	err := leaderServer.ResignLeaderWithRetry()
 	re.NoError(err)
 	re.True(nextLeaderServer.WaitLeader())
+	re.False(nextLeaderServer.GetServer().GetTSOAllocator().IsInitialize())
 
 	ctx = grpcutil.BuildForwardContext(ctx, nextLeaderServer.GetAddr())
 	tsoClient, err := grpcPDClient.Tso(ctx)
@@ -154,10 +159,21 @@ func (s *tsoTestSuite) checkDelaySyncTimestamp(cluster *tests.TestCluster) {
 		re.NoError(err)
 	}()
 	re.NoError(tsoClient.Send(req))
-	resp, err := tsoClient.Recv()
+	_, err = tsoClient.Recv()
+	re.ErrorContains(err, errs.NotLeaderErr)
+
+	resume()
+	testutil.Eventually(re, func() bool {
+		allocator := nextLeaderServer.GetServer().GetTSOAllocator()
+		return allocator.IsInitialize() && allocator.GetMember().IsServing()
+	})
+	readyClient, err := grpcPDClient.Tso(ctx)
+	re.NoError(err)
+	defer func() { re.NoError(readyClient.CloseSend()) }()
+	re.NoError(readyClient.Send(req))
+	resp, err := readyClient.Recv()
 	re.NoError(err)
 	re.NotNil(checkAndReturnTimestampResponse(re, req, resp))
-	re.NoError(failpoint.Disable("github.com/tikv/pd/pkg/tso/delaySyncTimestamp"))
 }
 
 func checkAndReturnTimestampResponse(re *require.Assertions, req *pdpb.TsoRequest, resp *pdpb.TsoResponse) *pdpb.Timestamp {

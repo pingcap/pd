@@ -127,12 +127,6 @@ const (
 	syncRegionTaskRunner = "sync-region-async"
 )
 
-const (
-	tsoDynamicSwitchingStateUnknown int32 = iota
-	tsoDynamicSwitchingStateEnabled
-	tsoDynamicSwitchingStateDisabled
-)
-
 // Server is the interface for cluster.
 type Server interface {
 	GetAllocator() id.Allocator
@@ -174,13 +168,12 @@ type RaftCluster struct {
 	etcdClient *clientv3.Client
 	httpClient *http.Client
 
-	running                  bool
-	isKeyspaceGroupEnabled   bool
-	tsoDynamicSwitchingState atomic.Int32
-	meta                     *metapb.Cluster
-	storage                  storage.Storage
-	minResolvedTS            atomic.Value // Store as uint64
-	externalTS               atomic.Value // Store as uint64
+	running                bool
+	isKeyspaceGroupEnabled bool
+	meta                   *metapb.Cluster
+	storage                storage.Storage
+	minResolvedTS          atomic.Value // Store as uint64
+	externalTS             atomic.Value // Store as uint64
 
 	// Boundary lookups must bypass both the cluster and scheduling controller locks during shutdown.
 	boundaryWatcher atomic.Pointer[embeddedBoundaryWatcher]
@@ -637,35 +630,9 @@ func (c *RaftCluster) checkSchedulingService() {
 
 // checkTSOService checks the TSO service.
 func (c *RaftCluster) checkTSOService() {
-	if c.isKeyspaceGroupEnabled {
-		if c.opt.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled() {
-			prev := c.tsoDynamicSwitchingState.Swap(tsoDynamicSwitchingStateEnabled)
-			if prev == tsoDynamicSwitchingStateDisabled {
-				log.Info("TSO dynamic switching is enabled, resuming TSO service checks")
-			}
-			servers, err := discovery.Discover(c.etcdClient, constant.TSOServiceName)
-			if err != nil || len(servers) == 0 {
-				if err := c.startTSOJobsIfNeeded(); err != nil {
-					log.Error("failed to start TSO jobs", errs.ZapError(err))
-					return
-				}
-				if c.IsServiceIndependent(constant.TSOServiceName) {
-					log.Info("TSO is provided by PD")
-					c.UnsetServiceIndependent(constant.TSOServiceName)
-				}
-			} else {
-				c.stopTSOJobsIfNeeded()
-				if !c.IsServiceIndependent(constant.TSOServiceName) {
-					log.Info("TSO is provided by TSO server")
-					c.SetServiceIndependent(constant.TSOServiceName)
-				}
-			}
-		} else {
-			prev := c.tsoDynamicSwitchingState.Swap(tsoDynamicSwitchingStateDisabled)
-			if prev != tsoDynamicSwitchingStateDisabled {
-				log.Info("TSO dynamic switching is disabled by config, skipping TSO service checks")
-			}
-		}
+	if _, electionManaged := c.tsoAllocator.GetMember().(*member.Participant); electionManaged {
+		// Participant-backed allocators own initialization and cleanup through
+		// their shared primary election, independently of RaftCluster bootstrap.
 		return
 	}
 
@@ -684,8 +651,13 @@ func (c *RaftCluster) runServiceCheckJob() {
 		schedulingTicker.Reset(time.Millisecond)
 	})
 	defer schedulingTicker.Stop()
-	tsoTicker := time.NewTicker(tsoServiceCheckInterval)
-	defer tsoTicker.Stop()
+	// Only legacy Member-backed allocators need RaftCluster to retry initialization.
+	var tsoTick <-chan time.Time
+	if _, electionManaged := c.tsoAllocator.GetMember().(*member.Participant); !electionManaged {
+		tsoTicker := time.NewTicker(tsoServiceCheckInterval)
+		defer tsoTicker.Stop()
+		tsoTick = tsoTicker.C
+	}
 
 	for {
 		select {
@@ -701,7 +673,7 @@ func (c *RaftCluster) runServiceCheckJob() {
 				c.checkSchedulingService()
 			}
 			c.RUnlock()
-		case <-tsoTicker.C:
+		case <-tsoTick:
 			// ensure raft cluster is running
 			// avoid unexpected startTSOJobsIfNeeded when raft cluster is stopping
 			// ref: https://github.com/tikv/pd/issues/8781
@@ -741,6 +713,11 @@ func (c *RaftCluster) startTSOJobsIfNeeded() error {
 }
 
 func (c *RaftCluster) stopTSOJobsIfNeeded() {
+	if c.tsoAllocator != nil {
+		if _, electionManaged := c.tsoAllocator.GetMember().(*member.Participant); electionManaged {
+			return
+		}
+	}
 	if c.onTSOReady != nil {
 		c.onTSOReady(nil)
 	}
@@ -3130,6 +3107,12 @@ func IsClientURL(addr string, etcdClient *clientv3.Client) bool {
 
 // IsServiceIndependent returns whether the service is independent.
 func (c *RaftCluster) IsServiceIndependent(name string) bool {
+	if name == constant.TSOServiceName && c.tsoAllocator != nil {
+		if _, electionManaged := c.tsoAllocator.GetMember().(*member.Participant); electionManaged {
+			// Preserve the cluster-level status without a periodically copied flag.
+			return !c.tsoAllocator.GetMember().IsServing()
+		}
+	}
 	_, exist := c.independentServices.Load(name)
 	return exist
 }

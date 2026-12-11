@@ -275,6 +275,20 @@ func StopGRPCServer(s server) {
 
 // Register registers the service.
 func Register(s server, serviceName string) (*discovery.ServiceRegistryEntry, *discovery.ServiceRegister, error) {
+	serviceID, serviceRegister, err := PrepareServiceRegistration(s, serviceName)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := serviceRegister.Register(); err != nil {
+		log.Error("failed to register the service", zap.String("service-name", serviceName), errs.ZapError(err))
+		return nil, nil, err
+	}
+	return serviceID, serviceRegister, nil
+}
+
+// PrepareServiceRegistration creates a service identity without publishing it.
+// The caller registers it once the service is ready to accept requests.
+func PrepareServiceRegistration(s server, serviceName string) (*discovery.ServiceRegistryEntry, *discovery.ServiceRegister, error) {
 	if err := endpoint.InitClusterIDForMs(s.Context(), s.GetEtcdClient()); err != nil {
 		return nil, nil, err
 	}
@@ -298,10 +312,6 @@ func Register(s server, serviceName string) (*discovery.ServiceRegistryEntry, *d
 	serviceRegister := discovery.NewServiceRegister(s.Context(), s.GetEtcdClient(),
 		serviceName, s.GetAdvertiseListenAddr(), serializedEntry,
 		discovery.DefaultLeaseInSeconds)
-	if err := serviceRegister.Register(); err != nil {
-		log.Error("failed to register the service", zap.String("service-name", serviceName), errs.ZapError(err))
-		return nil, nil, err
-	}
 	return serviceID, serviceRegister, nil
 }
 

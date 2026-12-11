@@ -260,9 +260,16 @@ func (s *GrpcServer) GetClusterInfo(context.Context, *pdpb.GetClusterInfoRequest
 
 	var tsoServiceAddrs []string
 	svcModes := make([]pdpb.ServiceMode, 0)
-	if s.IsServiceIndependent(constant.TSOServiceName) {
+	primary := s.getServicePrimary(constant.TSOServiceName)
+	if s.isTSOServiceIndependent(primary) {
 		svcModes = append(svcModes, pdpb.ServiceMode_API_SVC_MODE)
-		tsoServiceAddrs = s.keyspaceGroupManager.GetTSOServiceAddrs()
+		tsoServiceAddrs = s.getTSOServiceDiscovery().GetTSOServiceAddrs()
+		if len(tsoServiceAddrs) == 0 {
+			// Registration loss does not invalidate a live primary lease.
+			if primary != nil {
+				tsoServiceAddrs = []string{primary.addr}
+			}
+		}
 	} else {
 		svcModes = append(svcModes, pdpb.ServiceMode_PD_SVC_MODE)
 	}
@@ -327,7 +334,14 @@ func (s *GrpcServer) GetMinTSFromTSOService() (*pdpb.Timestamp, error) {
 	if s.IsClosed() {
 		return nil, errs.ErrNotStarted
 	}
-	addrs := s.keyspaceGroupManager.GetTSOServiceAddrs()
+	addrs := s.getTSOServiceDiscovery().GetTSOServiceAddrs()
+	if len(addrs) == 0 {
+		if primary := s.getServicePrimary(constant.TSOServiceName); primary != nil && !primary.embedded {
+			// Registration loss does not invalidate the elected primary. The
+			// response checks below still require coverage of every group.
+			addrs = []string{primary.addr}
+		}
+	}
 	if len(addrs) == 0 {
 		return &pdpb.Timestamp{}, errs.ErrGetMinTS.FastGenByArgs("no tso servers/pods discovered")
 	}

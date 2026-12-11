@@ -59,13 +59,13 @@ import (
 	bs "github.com/tikv/pd/pkg/basicserver"
 	"github.com/tikv/pd/pkg/cgroup"
 	"github.com/tikv/pd/pkg/core"
-	"github.com/tikv/pd/pkg/election"
 	"github.com/tikv/pd/pkg/encryption"
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/gc"
 	"github.com/tikv/pd/pkg/id"
 	"github.com/tikv/pd/pkg/keyspace"
 	"github.com/tikv/pd/pkg/keyspace/constant"
+	"github.com/tikv/pd/pkg/mcs/discovery"
 	ms_server "github.com/tikv/pd/pkg/mcs/metastorage/server"
 	"github.com/tikv/pd/pkg/mcs/registry"
 	rm_server "github.com/tikv/pd/pkg/mcs/resourcemanager/server"
@@ -184,6 +184,7 @@ type Server struct {
 	keyspaceManager *keyspace.Manager
 	// keyspace group manager
 	keyspaceGroupManager *keyspace.GroupManager
+	tsoServiceDiscovery  *discovery.TSOServiceDiscovery
 	// meta-service group manager
 	metaServiceGroupManager *keyspace.MetaServiceGroupManager
 	// metering writer
@@ -244,7 +245,7 @@ type Server struct {
 
 	registry                         *registry.ServiceRegistry
 	isKeyspaceGroupEnabled           bool
-	servicePrimaryMap                sync.Map /* Store as map[string]string */
+	servicePrimaryMap                sync.Map /* Store as map[string]*servicePrimary */
 	tsoPrimaryWatcher                *etcdutil.LoopWatcher
 	schedulingPrimaryWatcher         *etcdutil.LoopWatcher
 	resourceManagerPrimaryWatcher    *etcdutil.LoopWatcher
@@ -546,16 +547,9 @@ func (s *Server) startServer(ctx context.Context, migrationCutoff int64) error {
 	s.pdProtoFactory = &tsoutil.PDProtoFactory{}
 	tsoStorage := storage.NewStorageWithEtcdBackend(s.electionClient)
 	s.tsoMember = &embeddedTSOMember{Member: s.member}
-	s.tsoAllocator = tso.NewAllocator(s.ctx, constant.DefaultKeyspaceGroupID, s.tsoMember, tsoStorage, s)
+	s.tsoAllocator = s.newEmbeddedTSOAllocator(tsoStorage)
 	s.basicCluster = core.NewBasicCluster()
 	s.cluster = cluster.NewRaftCluster(ctx, s.GetMember(), s.GetBasicCluster(), s.GetStorage(), syncer.NewRegionSyncer(s), s.client, s.httpClient, s.tsoAllocator)
-	s.cluster.SetTSOReadyCallback(func(lease *election.Lease) {
-		if lease != nil {
-			s.tsoMember.beginTerm(lease)
-		} else {
-			s.tsoMember.endTerm()
-		}
-	})
 	// This package's own heartbeat/bucket-report metrics can't be cleaned up from
 	// within RaftCluster's bury path without an import cycle, so RaftCluster invokes
 	// this callback instead.
@@ -566,9 +560,7 @@ func (s *Server) startServer(ctx context.Context, migrationCutoff int64) error {
 		Member: s.member.MemberValue(),
 		Step:   keyspace.AllocStep,
 	})
-	if s.IsKeyspaceGroupEnabled() {
-		s.keyspaceGroupManager = keyspace.NewKeyspaceGroupManager(s.ctx, s.storage, s.client)
-	}
+	s.initTSOServiceDiscovery()
 	s.metaServiceGroupManager = keyspace.NewMetaServiceGroupManager(
 		s.storage,
 		s.cfg.Keyspace.GetMetaServiceGroups(),
@@ -661,9 +653,10 @@ func (s *Server) Close() {
 	if s.gcStateManager != nil {
 		s.gcStateManager.CloseBarrierMetrics()
 	}
-	if s.IsKeyspaceGroupEnabled() {
+	if s.keyspaceGroupManager != nil {
 		s.keyspaceGroupManager.Close()
 	}
+	s.tsoServiceDiscovery.Close()
 	if s.tsoAllocator != nil {
 		s.tsoAllocator.Close()
 	}
@@ -773,8 +766,9 @@ func (s *Server) startServerLoop(ctx context.Context) {
 	go s.etcdLeaderLoop()
 	go s.serverMetricsLoop()
 	go s.encryptionKeyManagerLoop()
+	s.initTSOPrimaryWatcher()
+	s.tsoAllocator.StartPrimaryElectionLoop()
 	if s.IsKeyspaceGroupEnabled() {
-		s.initTSOPrimaryWatcher()
 		s.initSchedulingPrimaryWatcher()
 		s.initResourceManagerPrimaryWatcher()
 	}
@@ -1781,11 +1775,13 @@ func (s *Server) GetRaftCluster() *cluster.RaftCluster {
 
 // IsServiceIndependent returns whether the service is independent.
 func (s *Server) IsServiceIndependent(name string) bool {
-	if s.isKeyspaceGroupEnabled && !s.IsClosed() {
-		if name == mcs.TSOServiceName && !s.GetMicroserviceConfig().IsTSODynamicSwitchingEnabled() {
-			return true
+	if !s.IsClosed() {
+		if name == mcs.TSOServiceName {
+			return s.isTSOServiceIndependent(s.getServicePrimary(name))
 		}
-		return s.cluster.IsServiceIndependent(name)
+		if s.isKeyspaceGroupEnabled {
+			return s.cluster.IsServiceIndependent(name)
+		}
 	}
 	return false
 }
@@ -2176,6 +2172,9 @@ func (s *Server) campaignLeader() {
 		}
 	}
 
+	// TSO election may run before bootstrap, but it must use the configuration
+	// loaded by this PD term rather than startup defaults.
+	s.tsoMember.beginTerm(s.member.GetLeadership().GetLease())
 	// Try to create raft cluster.
 	createRaftClusterStart := time.Now()
 	if err := s.createRaftCluster(); err != nil {
@@ -2486,14 +2485,27 @@ func (s *Server) UnmarkPitrRestoreMode(ctx context.Context) error {
 	return err
 }
 
+// servicePrimary is an immutable observation of one elected service provider.
+type servicePrimary struct {
+	addr     string
+	embedded bool
+}
+
+func (s *Server) getServicePrimary(serviceName string) *servicePrimary {
+	if v, ok := s.servicePrimaryMap.Load(serviceName); ok {
+		return v.(*servicePrimary)
+	}
+	return nil
+}
+
 // GetServicePrimaryAddr returns the primary address for a given service.
 // Note: This function will only return primary address without judging if it's alive.
 func (s *Server) GetServicePrimaryAddr(ctx context.Context, serviceName string) (string, bool) {
 	ticker := time.NewTicker(retryIntervalGetServicePrimary)
 	defer ticker.Stop()
 	for range maxRetryTimesGetServicePrimary {
-		if v, ok := s.servicePrimaryMap.Load(serviceName); ok {
-			return v.(string), true
+		if primary := s.getServicePrimary(serviceName); primary != nil {
+			return primary.addr, true
 		}
 		// The watcher may have missed the PUT of a new TSO primary (e.g. an etcd watch gap),
 		// so reload from etcd instead of waiting for a watch event that may never come.
@@ -2515,7 +2527,7 @@ func (s *Server) GetServicePrimaryAddr(ctx context.Context, serviceName string) 
 // SetServicePrimaryAddr sets the primary address directly.
 // Note: This function is only used for test.
 func (s *Server) SetServicePrimaryAddr(serviceName, addr string) {
-	s.servicePrimaryMap.Store(serviceName, addr)
+	s.servicePrimaryMap.Store(serviceName, &servicePrimary{addr: addr})
 }
 
 // DeleteServicePrimaryAddr deletes the primary address directly.
@@ -2561,16 +2573,18 @@ func (s *Server) initServicePrimaryWatcher(serviceName string, primaryKey string
 		listenUrls := primary.GetListenUrls()
 		if len(listenUrls) > 0 {
 			// listenUrls[0] is the primary service endpoint of the keyspace group
-			s.servicePrimaryMap.Store(serviceName, listenUrls[0])
+			s.servicePrimaryMap.Store(serviceName, &servicePrimary{
+				addr:     listenUrls[0],
+				embedded: serviceName == mcs.TSOServiceName && strings.HasPrefix(primary.GetName(), embeddedTSONamePrefix),
+			})
 			log.Info("update service primary", zap.String("service-name", serviceName), zap.String("primary", listenUrls[0]))
 		}
 		return nil
 	}
 	deleteFn := func(*mvccpb.KeyValue) error {
 		var oldPrimary string
-		v, ok := s.servicePrimaryMap.Load(serviceName)
-		if ok {
-			oldPrimary = v.(string)
+		if primary := s.getServicePrimary(serviceName); primary != nil {
+			oldPrimary = primary.addr
 		}
 		log.Info("delete service primary", zap.String("service-name", serviceName), zap.String("old-primary", oldPrimary))
 		s.servicePrimaryMap.Delete(serviceName)

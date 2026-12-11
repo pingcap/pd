@@ -166,7 +166,9 @@ func (c *Cli) Close() {
 	c.wg.Wait()
 
 	log.Info("[tso] close tso client")
-	c.getDispatcher().close()
+	if dispatcher := c.getDispatcher(); dispatcher != nil {
+		dispatcher.close()
+	}
 	log.Info("[tso] tso client is closed")
 }
 

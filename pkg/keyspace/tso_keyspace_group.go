@@ -102,12 +102,8 @@ type GroupManager struct {
 
 	// nodeBalancer is the balancer for tso nodes.
 	// TODO: add user kind with different balancer when we ensure where the correspondence between tso node and user kind will be found
-	nodesBalancer balancer.Balancer[string]
-	// serviceRegistryMap stores the mapping from the service registry key to the service address.
-	// Note: it is only used in tsoNodesWatcher.
-	serviceRegistryMap map[string]string
-	// tsoNodesWatcher is the watcher for the registered tso servers.
-	tsoNodesWatcher *etcdutil.LoopWatcher
+	nodesBalancer       balancer.Balancer[string]
+	tsoServiceDiscovery *discovery.TSOServiceDiscovery
 	// reconcileState belongs to the current API leader term. The watcher and
 	// allocator for an older term retain their own state until cancellation.
 	reconcileState *keyspaceGroupReconcileState
@@ -181,21 +177,15 @@ func NewKeyspaceGroupManager(
 ) *GroupManager {
 	ctx, cancel := context.WithCancel(ctx)
 	m := &GroupManager{
-		ctx:                ctx,
-		cancel:             cancel,
-		store:              store,
-		groups:             newKeyspaceGroupCache(),
-		client:             client,
-		nodesBalancer:      balancer.GenByPolicy[string](defaultBalancerPolicy),
-		serviceRegistryMap: make(map[string]string),
+		ctx:           ctx,
+		cancel:        cancel,
+		store:         store,
+		groups:        newKeyspaceGroupCache(),
+		client:        client,
+		nodesBalancer: balancer.GenByPolicy[string](defaultBalancerPolicy),
 	}
 
-	// If the etcd client is not nil, start the watch loop for the registered tso servers.
-	// The PD(TSO) Client relies on this info to discover tso servers.
-	if m.client != nil {
-		m.initTSONodesWatcher(m.client)
-		m.tsoNodesWatcher.StartWatchLoop()
-	}
+	m.tsoServiceDiscovery = discovery.NewTSOServiceDiscovery(m.ctx, m.client, m.nodesBalancer)
 	return m
 }
 
@@ -298,6 +288,7 @@ func (m *GroupManager) Close() {
 	if state != nil {
 		state.cancel()
 	}
+	m.tsoServiceDiscovery.Close()
 	m.wg.Wait()
 }
 
@@ -560,43 +551,6 @@ func findNextAvailableKeyspaceGroupID(groups []*endpoint.KeyspaceGroup, maxCount
 	return 0, false
 }
 
-func (m *GroupManager) initTSONodesWatcher(client *clientv3.Client) {
-	putFn := func(kv *mvccpb.KeyValue) error {
-		s := &discovery.ServiceRegistryEntry{}
-		if err := json.Unmarshal(kv.Value, s); err != nil {
-			log.Warn("failed to unmarshal service registry entry",
-				zap.String("event-kv-key", string(kv.Key)), zap.Error(err))
-			return err
-		}
-		m.nodesBalancer.Put(s.ServiceAddr)
-		m.serviceRegistryMap[string(kv.Key)] = s.ServiceAddr
-		return nil
-	}
-	deleteFn := func(kv *mvccpb.KeyValue) error {
-		key := string(kv.Key)
-		if serviceAddr, ok := m.serviceRegistryMap[key]; ok {
-			delete(m.serviceRegistryMap, key)
-			m.nodesBalancer.Delete(serviceAddr)
-			return nil
-		}
-		return errors.Errorf("failed to find the service address for key %s", key)
-	}
-
-	m.tsoNodesWatcher = etcdutil.NewLoopWatcher(
-		m.ctx,
-		&m.wg,
-		client,
-		"tso-nodes-watcher",
-		keypath.ServicePath(mcs.TSOServiceName),
-		func([]*clientv3.Event) error { return nil },
-		putFn,
-		deleteFn,
-		func([]*clientv3.Event) error { return nil },
-		true, /* withPrefix */
-	)
-	m.tsoNodesWatcher.SetReconcileDeletedKeys()
-}
-
 func (m *GroupManager) initKeyspaceGroupReconcileWatcher(
 	ctx context.Context,
 	state *keyspaceGroupReconcileState,
@@ -801,12 +755,26 @@ func (m *GroupManager) CreateKeyspaceGroups(keyspaceGroups []*endpoint.KeyspaceG
 	return nil
 }
 
+// GetTSOServiceDiscovery returns the discovery owned by this manager.
+// Callers may read it; GroupManager.Close controls its lifetime.
+func (m *GroupManager) GetTSOServiceDiscovery() *discovery.TSOServiceDiscovery {
+	if m == nil {
+		return nil
+	}
+	return m.tsoServiceDiscovery
+}
+
 // GetTSOServiceAddrs gets all TSO service addresses.
 func (m *GroupManager) GetTSOServiceAddrs() []string {
 	if m == nil || m.nodesBalancer == nil {
 		return nil
 	}
 	return m.nodesBalancer.GetAll()
+}
+
+// HasTSOService reports whether an independent TSO server is registered.
+func (m *GroupManager) HasTSOService() bool {
+	return m != nil && m.nodesBalancer != nil && m.nodesBalancer.Len() > 0
 }
 
 // GetKeyspaceGroups gets keyspace groups from the start ID with limit.

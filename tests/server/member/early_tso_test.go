@@ -57,9 +57,18 @@ func newEarlyTSOCluster(t *testing.T, count int) *tests.TestCluster {
 	return cluster
 }
 
-func pauseAfterTSOInitialization(t *testing.T, memberID uint64) (wait, resume func()) {
+func pauseAfterTSOInitialization(t *testing.T, server *tests.TestServer) (wait, resume func()) {
 	t.Helper()
-	return pauseAtTSOCheckpoint(t, memberID, "afterTSOInitialized")
+	// PD metadata loading is paused independently of the shared TSO election.
+	reached, resume := pauseAtTSOCheckpoint(t, server.GetServerID(), "beforeTSOInitialized")
+	return func() {
+		t.Helper()
+		reached()
+		testutil.Eventually(require.New(t), func() bool {
+			allocator := server.GetServer().GetTSOAllocator()
+			return allocator.IsInitialize() && allocator.GetMember().IsServing()
+		})
+	}, resume
 }
 
 func pauseAtTSOCheckpoint(t *testing.T, memberID uint64, checkpoint string) (wait, resume func()) {
@@ -142,7 +151,7 @@ func TestEarlyTSORejectsBeforeInitialization(t *testing.T) {
 	leader := cluster.GetLeaderServer()
 	client := earlyTSOClient(t, leader)
 	previous := requestEarlyTSO(t, earlyTSOStream(t, client, ""), leader.GetClusterID())
-	wait, resume := pauseAtTSOCheckpoint(t, leader.GetServerID(), "beforeTSOInitialized")
+	wait, resume := pauseMemberHook(t, leader.GetServerID(), "github.com/tikv/pd/server/beforeLeaderReloadConfig")
 	leader.ResetPDLeader()
 	wait()
 	re.False(leader.GetServer().IsServing())
@@ -167,9 +176,8 @@ func TestEarlyTSORejectsBeforeInitialization(t *testing.T) {
 	t.Cleanup(func() { re.NoError(failpoint.Disable(saveHook)) })
 	resume()
 	testutil.Eventually(re, leader.GetServer().IsServing)
-	// Full PD readiness proves the first initialization attempt returned.
-	// A live lease must still not authorize an uninitialized allocator.
-	re.False(leader.GetServer().GetTSOAllocator().IsInitialize())
+	// Full PD readiness must not authorize an uninitialized TSO allocator.
+	testutil.Eventually(re, func() bool { return !leader.GetServer().GetTSOAllocator().IsInitialize() })
 	requireEarlyTSORejected(t, earlyTSOStream(t, client, ""), leader.GetClusterID())
 	re.NoError(failpoint.Disable(saveHook))
 	testutil.Eventually(re, leader.GetServer().GetTSOAllocator().IsInitialize)
@@ -188,7 +196,7 @@ func TestTSOServesDuringPDInitialization(t *testing.T) {
 	oldClient := earlyTSOClient(t, oldLeader)
 	beforeHandoff := requestEarlyTSO(t, earlyTSOStream(t, oldClient, ""), clusterID)
 
-	wait, resume := pauseAfterTSOInitialization(t, target.GetServerID())
+	wait, resume := pauseAfterTSOInitialization(t, target)
 	re.NoError(oldLeader.MoveEtcdLeader(oldLeader.GetServerID(), target.GetServerID()))
 	wait()
 	re.False(target.GetServer().IsServing())
@@ -245,7 +253,7 @@ func TestEarlyTSOStopsWhenLeaseExpires(t *testing.T) {
 	re := require.New(t)
 	cluster := newEarlyTSOCluster(t, 1)
 	leader := cluster.GetLeaderServer()
-	wait, resume := pauseAfterTSOInitialization(t, leader.GetServerID())
+	wait, resume := pauseAfterTSOInitialization(t, leader)
 	leader.ResetPDLeader()
 	wait()
 	client := earlyTSOClient(t, leader)
@@ -292,7 +300,7 @@ func TestEarlyTSOStopsAfterPeerPartition(t *testing.T) {
 	oldLeader := cluster.GetLeaderServer()
 	target := cluster.GetServer(cluster.GetFollower())
 	re.NotNil(target)
-	wait, resume := pauseAfterTSOInitialization(t, target.GetServerID())
+	wait, resume := pauseAfterTSOInitialization(t, target)
 	re.NoError(oldLeader.MoveEtcdLeader(oldLeader.GetServerID(), target.GetServerID()))
 	wait()
 	re.False(target.GetServer().IsServing())
@@ -369,7 +377,7 @@ func checkInitializationFailureCleanup(t *testing.T, failureHook string, corrupt
 	re := require.New(t)
 	cluster := newEarlyTSOCluster(t, 1)
 	leader := cluster.GetLeaderServer()
-	wait, resume := pauseAfterTSOInitialization(t, leader.GetServerID())
+	wait, resume := pauseAfterTSOInitialization(t, leader)
 	leader.ResetPDLeader()
 	wait()
 	client := earlyTSOClient(t, leader)
@@ -423,7 +431,8 @@ func checkInitializationFailureCleanup(t *testing.T, failureHook string, corrupt
 	waitClose()
 	re.False(svr.IsServing())
 	re.Nil(svr.GetMember().GetLeadership().GetLease())
-	re.True(svr.GetTSOAllocator().IsInitialize())
+	// The independent TSO election may already have cleared its timestamp state.
+	re.False(svr.GetTSOAllocator().GetMember().IsServing())
 	requireEarlyTSORejected(t, earlyTSOStream(t, client, ""), leader.GetClusterID())
 	if failureLog != "" {
 		content, err := os.ReadFile(fname)
@@ -443,6 +452,7 @@ func checkInitializationFailureCleanup(t *testing.T, failureHook string, corrupt
 	clearFailure()
 	re.NoError(failpoint.Disable(campaignHook))
 	testutil.Eventually(re, svr.IsServing)
+	testutil.Eventually(re, svr.GetTSOAllocator().GetMember().IsServing)
 	next := requestEarlyTSO(t, earlyTSOStream(t, client, ""), leader.GetClusterID())
 	re.Negative(tsoutil.CompareTimestamp(previous, next))
 }
@@ -468,7 +478,7 @@ func TestEarlyTSOInitializationRetryAfterWithdrawal(t *testing.T) {
 
 	// Let the retry persist its window, then finish it only after the campaign
 	// has withdrawn readiness and PD identity, with the same lease still live.
-	waitRetry, resumeRetry := pauseAtTSOCheckpoint(t, leader.GetServerID(), "afterTSOInitializationBeforeReady")
+	waitRetry, resumeRetry := pauseMemberHook(t, svr.GetTSOAllocator().GetMember().ID(), "github.com/tikv/pd/pkg/tso/afterTSOInitializationBeforeReady")
 	re.NoError(failpoint.Disable(saveHook))
 	waitRetry()
 	waitWithdrawal, resumeWithdrawal := pauseMemberHook(t, leader.GetServerID(), "github.com/tikv/pd/pkg/member/afterMemberLeaderWithdrawn")
@@ -479,9 +489,10 @@ func TestEarlyTSOInitializationRetryAfterWithdrawal(t *testing.T) {
 	re.Nil(svr.GetMember().GetLeader())
 	re.Same(lease, svr.GetMember().GetLeadership().GetLease())
 	re.False(lease.IsExpired())
-	waitCheck, resumeCheck := pauseAtTSOCheckpoint(t, leader.GetServerID(), "afterTSOServiceCheck")
+	waitClose, resumeClose := pauseLeaseClose(t, svr.GetTSOAllocator().GetMember().GetLeadership().GetLease())
+	defer resumeClose()
 	resumeRetry()
-	waitCheck()
+	waitClose()
 	re.True(svr.GetTSOAllocator().IsInitialize())
 	members, err := client.GetMembers(t.Context(), &pdpb.GetMembersRequest{})
 	re.NoError(err)
@@ -489,7 +500,7 @@ func TestEarlyTSOInitializationRetryAfterWithdrawal(t *testing.T) {
 	requireEarlyTSORejected(t, earlyTSOStream(t, client, ""), leader.GetClusterID())
 
 	re.NoError(failpoint.Disable(exitHook))
-	resumeCheck()
+	resumeClose()
 	resumeWithdrawal()
 	testutil.Eventually(re, func() bool {
 		return svr.IsServing() && svr.GetMember().GetLeadership().GetLease() != lease
@@ -511,7 +522,7 @@ func TestEarlyTSOInitializationWritesAfterLeadershipLoss(t *testing.T) {
 			svr := leader.GetServer()
 			client := earlyTSOClient(t, leader)
 			previous := requestEarlyTSO(t, earlyTSOStream(t, client, ""), leader.GetClusterID())
-			wait, resume := pauseAfterTSOInitialization(t, leader.GetServerID())
+			wait, resume := pauseAfterTSOInitialization(t, leader)
 			leader.ResetPDLeader()
 			wait()
 			lease := svr.GetMember().GetLeadership().GetLease()
@@ -548,9 +559,7 @@ func TestEarlyTSOInitializationWritesAfterLeadershipLoss(t *testing.T) {
 				}
 			}
 
-			const updateHook = "github.com/tikv/pd/pkg/tso/failedToUpdateTimestamp"
-			re.NoError(failpoint.Enable(updateHook, "return(true)"))
-			t.Cleanup(func() { re.NoError(failpoint.Disable(updateHook)) })
+			svr.GetMember().Resign()
 			testutil.Eventually(re, func() bool {
 				resp, err := svr.GetClient().Get(t.Context(), svr.GetMember().GetElectionPath())
 				re.NoError(err)
@@ -565,9 +574,9 @@ func TestEarlyTSOInitializationWritesAfterLeadershipLoss(t *testing.T) {
 			rules, err := svr.GetClient().Get(t.Context(), keypath.RulesPathPrefix(), clientv3.WithPrefix())
 			re.NoError(err)
 			re.Empty(rules.Kvs)
-			re.NoError(failpoint.Disable(updateHook))
 			resumeNext()
 			testutil.Eventually(re, svr.IsServing)
+			testutil.Eventually(re, svr.GetTSOAllocator().GetMember().IsServing)
 			rules, err = svr.GetClient().Get(t.Context(), keypath.RulesPathPrefix(), clientv3.WithPrefix())
 			re.NoError(err)
 			re.NotEmpty(rules.Kvs)
@@ -592,7 +601,7 @@ func TestEarlyTSORegionCleanupAfterLeadershipLoss(t *testing.T) {
 	svr := leader.GetServer()
 	client := earlyTSOClient(t, leader)
 	previous := requestEarlyTSO(t, earlyTSOStream(t, client, ""), leader.GetClusterID())
-	waitInit, resumeInit := pauseAfterTSOInitialization(t, leader.GetServerID())
+	waitInit, resumeInit := pauseAfterTSOInitialization(t, leader)
 	leader.ResetPDLeader()
 	waitInit()
 	parent := &metapb.Region{Id: 100, StartKey: []byte("a"), EndKey: []byte("z"), RegionEpoch: &metapb.RegionEpoch{Version: 2}}
@@ -604,9 +613,7 @@ func TestEarlyTSORegionCleanupAfterLeadershipLoss(t *testing.T) {
 	resumeInit()
 	waitDelete()
 
-	const updateHook = "github.com/tikv/pd/pkg/tso/failedToUpdateTimestamp"
-	re.NoError(failpoint.Enable(updateHook, "return(true)"))
-	t.Cleanup(func() { re.NoError(failpoint.Disable(updateHook)) })
+	svr.GetMember().Resign()
 	testutil.Eventually(re, func() bool {
 		resp, err := svr.GetClient().Get(t.Context(), svr.GetMember().GetElectionPath())
 		re.NoError(err)
@@ -624,9 +631,9 @@ func TestEarlyTSORegionCleanupAfterLeadershipLoss(t *testing.T) {
 	re.NoError(err)
 	re.True(ok, "withdrawn loader deleted the replacement region")
 	re.Equal(parent, loaded)
-	re.NoError(failpoint.Disable(updateHook))
 	resumeNext()
 	testutil.Eventually(re, svr.IsServing)
+	testutil.Eventually(re, svr.GetTSOAllocator().GetMember().IsServing)
 	region := svr.DirectlyGetRaftCluster().GetRegion(parent.GetId())
 	re.NotNil(region, "recovered leader skipped the successor's replacement region")
 	re.Equal(parent, region.GetMeta())
@@ -709,6 +716,7 @@ func TestEarlyTSOCampaignFailureStopsBootstrapCluster(t *testing.T) {
 
 	resumes[1]()
 	testutil.Eventually(re, svr.IsServing)
+	testutil.Eventually(re, svr.GetTSOAllocator().GetMember().IsServing)
 	re.True(svr.DirectlyGetRaftCluster().IsRunning())
 	next := requestEarlyTSO(t, earlyTSOStream(t, client, ""), leader.GetClusterID())
 	re.Negative(tsoutil.CompareTimestamp(previous, next))

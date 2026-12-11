@@ -166,12 +166,20 @@ func (s *Server) Run() (err error) {
 		return err
 	}
 
-	if s.serviceID, s.serviceRegister, err = utils.Register(s, mcs.TSOServiceName); err != nil {
+	if s.serviceID, s.serviceRegister, err = utils.PrepareServiceRegistration(s, mcs.TSOServiceName); err != nil {
 		return err
 	}
 
 	s.cgMonitor.StartMonitor(s.Context())
-	return s.startServer()
+	if err = s.startServer(); err != nil {
+		return err
+	}
+	// Registration makes embedded PD yield the shared primary. Publish only
+	// after group initialization and listener startup have completed.
+	if err = s.serviceRegister.Register(); err != nil {
+		s.Close()
+	}
+	return err
 }
 
 // Close closes the server.

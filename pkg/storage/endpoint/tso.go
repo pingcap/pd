@@ -16,6 +16,7 @@ package endpoint
 
 import (
 	"context"
+	errorspkg "errors"
 	"math"
 	"strings"
 	"time"
@@ -73,6 +74,10 @@ func (se *StorageEndpoint) LoadTimestamp(groupID uint32) (time.Time, error) {
 // SaveTimestamp saves the timestamp to the storage. The leadership is used to check if the current server is leader
 // before saving the timestamp to ensure a strong consistency for persistence of the TSO timestamp window.
 func (se *StorageEndpoint) SaveTimestamp(ctx context.Context, groupID uint32, ts time.Time, leadership *election.Leadership) error {
+	term, ok := leadership.CaptureTerm()
+	if !ok {
+		return errors.Errorf("%s due to leadership has not been granted yet", errs.NotLeaderErr)
+	}
 	logFilds := []zap.Field{
 		zap.Uint32("group-id", groupID),
 		zap.Time("ts", ts),
@@ -80,22 +85,8 @@ func (se *StorageEndpoint) SaveTimestamp(ctx context.Context, groupID uint32, ts
 		zap.String("expected-leader-value", leadership.GetLeaderValue()),
 	}
 	log.Debug("saving timestamp to the storage", logFilds...)
-	// The PD leadership or TSO primary will always be granted first before the TSO timestamp window is saved.
-	// So we here check whether the leader value is filled to see if the requirement is met.
-	if len(leadership.GetLeaderValue()) == 0 {
-		return errors.Errorf("%s due to leadership has not been granted yet", errs.NotLeaderErr)
-	}
-	return se.RunInTxn(ctx, func(txn kv.Txn) error {
-		// Ensure the current server is leader by reading and comparing the leader value.
-		leaderValue, err := txn.Load(leadership.GetLeaderKey())
-		if err != nil {
-			return err
-		}
-		if expected := leadership.GetLeaderValue(); leaderValue != expected {
-			log.Error("leader value does not match", append(logFilds, zap.String("current-leader-value", leaderValue))...)
-			return errors.Errorf("%s due to leader value does not match, current: %s, expected: %s", errs.NotLeaderErr, leaderValue, expected)
-		}
-
+	// A stale write must not cross a re-election of the same participant value.
+	err := se.RunInTxnWithConditions(ctx, term.Comparisons(), func(txn kv.Txn) error {
 		value, err := txn.Load(keypath.TimestampPath(groupID))
 		if err != nil {
 			return err
@@ -115,6 +106,15 @@ func (se *StorageEndpoint) SaveTimestamp(ctx context.Context, groupID uint32, ts
 		data := typeutil.Uint64ToBytes(uint64(ts.UnixNano()))
 		return txn.Save(keypath.TimestampPath(groupID), string(data))
 	})
+	if errorspkg.Is(err, errs.ErrEtcdTxnConflict) {
+		// A conflict can come from either the timestamp window or the primary
+		// term. Classify leadership loss without adding a read to successful saves.
+		termErr := se.RunInTxnWithConditions(ctx, term.Comparisons(), func(kv.Txn) error { return nil })
+		if errorspkg.Is(termErr, errs.ErrEtcdTxnConflict) {
+			return errors.Annotate(err, errs.NotLeaderErr)
+		}
+	}
+	return err
 }
 
 // DeleteTimestamp deletes the timestamp from the storage.

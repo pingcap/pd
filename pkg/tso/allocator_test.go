@@ -26,16 +26,124 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/tsopb"
 
 	"github.com/tikv/pd/pkg/election"
+	"github.com/tikv/pd/pkg/errs"
+	"github.com/tikv/pd/pkg/mcs/utils/constant"
+	"github.com/tikv/pd/pkg/member"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 )
+
+func TestIneligibleAllocatorWatchesPrimary(t *testing.T) {
+	re := require.New(t)
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	t.Cleanup(clean)
+	msParam := keypath.MsParam{ServiceName: constant.TSOServiceName}
+	primary := member.NewParticipant(client, msParam)
+	primary.InitInfo(&tsopb.Participant{Id: 1, Name: "primary", ListenUrls: []string{"http://primary"}}, "test TSO")
+	re.NoError(primary.Campaign(t.Context(), 10))
+	primary.PromoteSelf()
+	t.Cleanup(primary.Resign)
+
+	follower := member.NewParticipant(client, msParam)
+	follower.InitInfo(&tsopb.Participant{Id: 2, Name: "follower"}, "test TSO")
+	follower.SetCampaignChecker(func(*election.Leadership) bool { return false })
+	a := NewAllocator(t.Context(), 0, follower, &staleUpdateStorage{}, &TestServiceConfig{
+		TSOSaveInterval: time.Minute, TSOUpdatePhysicalInterval: time.Hour,
+	})
+	t.Cleanup(a.Close)
+	a.StartPrimaryElectionLoop()
+	testutil.Eventually(re, func() bool { return follower.GetPrimaryID() == primary.ID() })
+	re.Equal(primary.GetServingUrls(), follower.GetServingUrls())
+	re.False(follower.IsServing())
+}
+
+type embeddedTestConfig struct {
+	TestServiceConfig
+	fallback bool
+}
+
+func (c *embeddedTestConfig) IsTSOFallbackEnabled() bool { return c.fallback }
+
+func TestEmbeddedTSOFallbackPolicy(t *testing.T) {
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, nil)
+	t.Cleanup(clean)
+	for i, step := range []struct {
+		name     string
+		embedded bool
+		fallback bool
+		allowed  bool
+	}{
+		{"ordinary PD bootstrap", true, false, true},
+		{"independent takeover", false, false, true},
+		{"new PD without fallback", true, false, false},
+		{"new PD with fallback", true, true, true},
+		{"PD leader replacement", true, false, true},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			re := require.New(t)
+			p := member.NewParticipant(client, keypath.MsParam{ServiceName: constant.TSOServiceName})
+			p.InitInfo(&tsopb.Participant{Id: uint64(i + 1), Name: step.name}, "test TSO")
+			cfg := TestServiceConfig{TSOSaveInterval: time.Minute, TSOUpdatePhysicalInterval: time.Hour}
+			var allocatorConfig Config = &cfg
+			if step.embedded {
+				allocatorConfig = &embeddedTestConfig{TestServiceConfig: cfg, fallback: step.fallback}
+			}
+			a := NewAllocator(t.Context(), 0, p, &staleUpdateStorage{}, allocatorConfig)
+			t.Cleanup(a.Close)
+			re.Equal(step.allowed, a.canCampaignProvider())
+			re.NoError(p.Campaign(t.Context(), 10))
+			t.Cleanup(p.Resign)
+			err := a.admitPrimaryProvider(t.Context())
+			if !step.allowed {
+				re.ErrorIs(err, errs.ErrCheckCampaign)
+				return
+			}
+			re.NoError(err)
+			p.Resign()
+			re.ErrorIs(a.admitPrimaryProvider(t.Context()), errs.ErrCheckCampaign,
+				"a withdrawn lease must not change the persisted provider")
+		})
+	}
+}
 
 type staleUpdateElection struct {
 	mockElection
 	serving  atomic.Bool
 	resigned chan struct{}
+}
+
+type termChangingElection struct {
+	staleUpdateElection
+	leadership *election.Leadership
+}
+
+func (m *termChangingElection) GetLeadership() *election.Leadership { return m.leadership }
+
+func TestGenerateTSORejectsChangedLease(t *testing.T) {
+	re := require.New(t)
+	m := &termChangingElection{leadership: election.NewLeadership(nil, "/test/primary", "test TSO", "primary")}
+	m.serving.Store(true)
+	m.leadership.SetLease(new(election.Lease))
+	a := NewAllocator(t.Context(), 0, m, &staleUpdateStorage{}, &TestServiceConfig{
+		TSOSaveInterval: time.Minute, TSOUpdatePhysicalInterval: time.Hour,
+	})
+	t.Cleanup(a.Close)
+	re.NoError(a.Initialize())
+	const hook = "github.com/tikv/pd/pkg/tso/afterGenerateTSOServingCheck"
+	re.NoError(failpoint.EnableCall(hook, func() {
+		m.leadership.SetLease(new(election.Lease))
+	}))
+	t.Cleanup(func() { _ = failpoint.Disable(hook) })
+	_, err := a.GenerateTSO(t.Context(), 1)
+	re.ErrorContains(err, "not leader")
+	re.NoError(failpoint.Disable(hook))
+	_, err = a.GenerateTSO(t.Context(), 1)
+	re.NoError(err)
 }
 
 func (m *staleUpdateElection) IsServing() bool { return m.serving.Load() }
