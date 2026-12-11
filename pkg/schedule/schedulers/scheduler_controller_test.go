@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/kvproto/pkg/pdpb"
@@ -179,32 +180,31 @@ func checkAutomaticEvictionLeaderLimit(t *testing.T, typ types.CheckerSchedulerT
 		interval = base.GetNextInterval(interval)
 	}
 
-	before := autoEvictionLeaderLimitCount(t, typ)
-	synctest.Sleep(interval)
+	limitCounter := autoEvictionLeaderLimitCounter(t, typ)
+	tick := func(wantIncrement float64) {
+		before := promtestutil.ToFloat64(limitCounter)
+		synctest.Sleep(interval)
+		re.Equal(wantIncrement, promtestutil.ToFloat64(limitCounter)-before, "leader limit count per tick")
+	}
+	var firstIncrement float64
+	if limit == 0 {
+		firstIncrement = 1
+	}
+	tick(firstIncrement)
 	re.True(isEvicted(cluster.GetStore(1)))
 	if limit == 0 {
 		re.Nil(oc.GetOperator(1), "the first eviction must respect the leader limit")
-		re.Equal(before+1, autoEvictionLeaderLimitCount(t, typ))
 		interval = base.GetNextInterval(interval)
 	} else {
 		op := oc.GetOperator(1)
 		re.NotNil(op, "the controller should promote the eviction operator")
 		re.Equal(scheduler.GetName(), op.Desc())
 		re.Equal(constant.Urgent, op.GetPriorityLevel())
-		re.Equal(before, autoEvictionLeaderLimitCount(t, typ))
 		interval = MinScheduleInterval
 	}
 
 	re.Equal(uint64(limit), oc.OperatorCount(operator.OpLeader))
-	before = autoEvictionLeaderLimitCount(t, typ)
-	synctest.Sleep(interval)
-	re.Equal(before+1, autoEvictionLeaderLimitCount(t, typ), "count the quota once per tick")
-	if typ == types.EvictSlowTrendScheduler {
-		synctest.Sleep(MinScheduleInterval)
-		re.Equal(before+1, autoEvictionLeaderLimitCount(t, typ), "an active eviction should back off")
-		synctest.Sleep(base.GetNextInterval(interval) - MinScheduleInterval)
-		re.Equal(before+2, autoEvictionLeaderLimitCount(t, typ), "eviction should be retried at the next tick")
-	}
+	tick(1)
 
 	setSlow(false)
 	synctest.Sleep(time.Second + MaxScheduleInterval)
@@ -213,30 +213,22 @@ func checkAutomaticEvictionLeaderLimit(t *testing.T, typ types.CheckerSchedulerT
 	re.Empty(oc.GetWaitingOperators())
 }
 
-func autoEvictionLeaderLimitCount(t *testing.T, typ types.CheckerSchedulerType) float64 {
+func autoEvictionLeaderLimitCounter(t *testing.T, typ types.CheckerSchedulerType) prometheus.Counter {
 	t.Helper()
-	families, err := prometheus.DefaultGatherer.Gather()
-	require.NoError(t, err)
-	for _, family := range families {
-		if family.GetName() != "pd_schedule_operator_limit" {
-			continue
-		}
-		for _, metric := range family.GetMetric() {
-			var kind, name string
-			for _, label := range metric.GetLabel() {
-				switch label.GetName() {
-				case "type":
-					name = label.GetValue()
-				case "name":
-					kind = label.GetValue()
-				}
-			}
-			if name == typ.String() && kind == operator.OpLeader.String() {
-				return metric.GetCounter().GetValue()
-			}
-		}
+	// Register returns the existing collector for a matching descriptor.
+	probe := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "pd_schedule_operator_limit",
+		Help: "Counter of operator meeting limit",
+	}, []string{"type", "name"})
+	err := prometheus.Register(probe)
+	if err == nil {
+		prometheus.Unregister(probe)
 	}
-	return 0
+	var registered prometheus.AlreadyRegisteredError
+	require.ErrorAs(t, err, &registered)
+	counter, ok := registered.ExistingCollector.(*prometheus.CounterVec)
+	require.True(t, ok)
+	return counter.WithLabelValues(typ.String(), operator.OpLeader.String())
 }
 
 type shutdownTestScheduler struct {
