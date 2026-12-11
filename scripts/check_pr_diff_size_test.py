@@ -12,42 +12,67 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-SCRIPT = Path(__file__).resolve().with_name("check-pr-diff-size.sh")
+import check_pr_diff_size
+
+
+SCRIPT = Path(__file__).resolve().with_name("check_pr_diff_size.py")
+
+
+class NumstatTest(unittest.TestCase):
+    def test_preserves_paths_and_uses_rename_destination(self):
+        data = b"3\t1\tdir/name\twith\n\xff.go\0" b"150\t0\t\0dir/sub/file_test.go\0dir/file_test.go\0"
+        self.assertEqual(
+            list(check_pr_diff_size.parse_numstat(data)),
+            [(3, 1, b"dir/name\twith\n\xff.go"), (150, 0, b"dir/file_test.go")],
+        )
+
+    def test_skips_binary_entries_and_consumes_binary_rename_paths(self):
+        data = b"-\t-\timage.png\0-\t-\t\0old.png\0new.png\0" b"2\t1\tdoc.md\0"
+        self.assertEqual(list(check_pr_diff_size.parse_numstat(data)), [(2, 1, b"doc.md")])
+
+    def test_empty_numstat(self):
+        self.assertEqual(list(check_pr_diff_size.parse_numstat(b"")), [])
+
+    def test_malformed_numstat(self):
+        for data in (
+            b"1\tfile.go\0",
+            b"1\t-\tfile.go\0",
+            b"-1\t0\tfile.go\0",
+            b"1\t0\tfile.go",
+            b"1\t0\t\0",
+            b"1\t0\t\0old.go\0",
+            b"1\t0\t\0old.go\0new.go",
+            b"1\t0\t\0old.go\0\0",
+            b"1\t0\t\0\0new.go\0",
+        ):
+            with self.subTest(data=data):
+                with self.assertRaisesRegex(ValueError, "^invalid numstat record$"):
+                    list(check_pr_diff_size.parse_numstat(data))
 
 
 class PRDiffSizePreflightTest(unittest.TestCase):
-    def check_diff_size(self, numstat, line_counts="", warnings=0, contains=()):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            numstat_path = root / "numstat.txt"
-            numstat_path.write_bytes(numstat.encode("utf-8"))
-            args = [str(SCRIPT), "--numstat-file", str(numstat_path)]
-            if line_counts:
-                line_counts_path = root / "line-counts.txt"
-                line_counts_path.write_bytes(line_counts.encode("utf-8"))
-                args.extend(["--line-counts-file", str(line_counts_path)])
-
-            result = subprocess.run(
-                args,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-            )
-
-        summary = result.stdout.decode("utf-8", errors="replace")
-        self.assertEqual(result.returncode, 0, summary)
+    def check_diff_size(self, numstat, line_counts=None, warnings=0, contains=()):
+        counts = line_counts or {}
+        summary = check_pr_diff_size.analyze(
+            check_pr_diff_size.parse_numstat(numstat), lambda path: counts.get(path, 0)
+        )
         self.assertEqual(summary.count("WARNING:"), warnings, summary)
         for expected in contains:
             self.assertIn(expected, summary)
 
     def test_small_balanced_pr(self):
         self.check_diff_size(
-            "120\t20\tclient.go\n180\t10\tclient_test.go\n3\t1\tREADME.md\n-\t-\timage.png\n",
+            b"120\t20\tclient.go\0" b"180\t10\tclient_test.go\0" b"3\t1\tREADME.md\0" b"-\t-\timage.png\0",
             contains=(
                 "| Production | 1 | 120 | 20 | 100 |",
                 "| Tests | 1 | 180 | 10 | 170 |",
@@ -58,7 +83,7 @@ class PRDiffSizePreflightTest(unittest.TestCase):
 
     def test_single_large_test_file(self):
         self.check_diff_size(
-            "450\t10\tclient_test.go\n",
+            b"450\t10\tclient_test.go\0",
             warnings=1,
             contains=(
                 "WARNING: Large test files. Check for duplicated mock/cluster setup or per-case boilerplate "
@@ -69,35 +94,35 @@ class PRDiffSizePreflightTest(unittest.TestCase):
 
     def test_growing_oversized_test_file(self):
         self.check_diff_size(
-            "250\t10\tcluster_test.go\n",
-            line_counts="1820\tcluster_test.go\n",
+            b"250\t10\tcluster_test.go\0",
+            line_counts={b"cluster_test.go": 1820},
             warnings=1,
             contains=("WARNING: Growing oversized test files", "cluster_test.go", "+250/-10, 1820 lines"),
         )
 
     def test_growing_oversized_test_file_moved_to_parent_directory(self):
         self.check_diff_size(
-            "150\t0\tdir/{sub => }/file_test.go\n",
-            line_counts="1750\tdir/file_test.go\n",
+            b"150\t0\t\0dir/sub/file_test.go\0dir/file_test.go\0",
+            line_counts={b"dir/file_test.go": 1750},
             warnings=1,
             contains=("WARNING: Growing oversized test files", "- 'dir/file_test.go' (+150/-0, 1750 lines)"),
         )
 
     def test_net_deletion_on_oversized_test_file_does_not_warn(self):
         self.check_diff_size(
-            "250\t400\tcluster_test.go\n",
-            line_counts="1820\tcluster_test.go\n",
+            b"250\t400\tcluster_test.go\0",
+            line_counts={b"cluster_test.go": 1820},
         )
 
     def test_small_touch_on_oversized_test_file_does_not_warn(self):
         self.check_diff_size(
-            "80\t10\tcluster_test.go\n",
-            line_counts="1820\tcluster_test.go\n",
+            b"80\t10\tcluster_test.go\0",
+            line_counts={b"cluster_test.go": 1820},
         )
 
     def test_high_test_ratio(self):
         self.check_diff_size(
-            "150\t10\tclient.go\n600\t20\tclient_test.go\n",
+            b"150\t10\tclient.go\0" b"600\t20\tclient_test.go\0",
             warnings=2,
             contains=(
                 "WARNING: Large test files.",
@@ -107,26 +132,26 @@ class PRDiffSizePreflightTest(unittest.TestCase):
         )
 
     def test_exact_70_percent_ratio_does_not_warn(self):
-        self.check_diff_size("300\t0\tclient.go\n350\t0\ta_test.go\n350\t0\tb_test.go\n")
+        self.check_diff_size(b"300\t0\tclient.go\0" b"350\t0\ta_test.go\0" b"350\t0\tb_test.go\0")
 
     def test_ratio_only_warning_above_70_percent(self):
         self.check_diff_size(
-            "299\t0\tclient.go\n350\t0\ta_test.go\n351\t0\tb_test.go\n",
+            b"299\t0\tclient.go\0" b"350\t0\ta_test.go\0" b"351\t0\tb_test.go\0",
             warnings=1,
             contains=("WARNING: High test-to-code ratio (70.1%",),
         )
 
     def test_large_production_pr_without_test_bloat(self):
         self.check_diff_size(
-            "600\t50\tclient.go\n350\t20\tclient_test.go\n",
+            b"600\t50\tclient.go\0" b"350\t20\tclient_test.go\0",
             contains=("| Total (non-generated) | 2 | 950 | 70 | 880 |",),
         )
 
     def test_generated_changes_excluded(self):
         self.check_diff_size(
-            "2000\t0\tpkg/foo/bar.pb.go\n50\t5\tclient.go\n"
-            "5\t1\tregion_easyjson.go\n5\t1\tdocs/swagger/spec.json\n5\t1\tgo.sum\n"
-            "5\t1\tclient/go.sum\n500\t1\tvendor/dep_test.go\n",
+            b"2000\t0\tpkg/foo/bar.pb.go\0" b"50\t5\tclient.go\0"
+            b"5\t1\tregion_easyjson.go\0" b"5\t1\tdocs/swagger/spec.json\0" b"5\t1\tgo.sum\0"
+            b"5\t1\tclient/go.sum\0" b"500\t1\tvendor/dep_test.go\0",
             contains=(
                 "| Generated | 6 | 2520 | 5 | 2515 |",
                 "| Total (non-generated) | 1 | 50 | 5 | 45 |",
@@ -135,6 +160,79 @@ class PRDiffSizePreflightTest(unittest.TestCase):
 
     def test_net_deletion_test_consolidation(self):
         self.check_diff_size(
-            "418\t2661\tclient.go\n3514\t8529\tclient_test.go\n",
+            b"418\t2661\tclient.go\0" b"3514\t8529\tclient_test.go\0",
             contains=("| Total (non-generated) | 2 | 3932 | 11190 | -7258 |",),
         )
+
+    def test_oversized_check_only_looks_up_candidates(self):
+        entries = [
+            (500, 0, b"client.go"),
+            (401, 200, b"large_test.go"),
+            (101, 1, b"small_change_test.go"),
+            (400, 0, b"added_limit_test.go"),
+            (401, 201, b"net_limit_test.go"),
+        ]
+        lookups = []
+
+        def line_counter(path):
+            lookups.append(path)
+            return 1500
+
+        summary = check_pr_diff_size.analyze(entries, line_counter)
+        self.assertEqual(lookups, [b"added_limit_test.go", b"net_limit_test.go"])
+        self.assertIn("WARNING: Large test files.", summary)
+        self.assertNotIn("WARNING: Growing oversized test files", summary)
+
+
+class PRDiffSizeGitTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name)
+        self.git("init", "--quiet", "--initial-branch=master")
+        self.git("config", "user.name", "Diff Size Test")
+        self.git("config", "user.email", "diff-size@example.com")
+        self.git("config", "commit.gpgSign", "false")
+        self.git("config", "core.quotePath", "true")
+        self.git("config", "diff.renames", "true")
+
+    def git(self, *args, check=True):
+        return subprocess.run(
+            ["git", *args], cwd=self.repo, capture_output=True, check=check
+        )
+
+    def test_growing_oversized_renamed_test_file(self):
+        old_path = self.repo / "dir/sub/file_test.go"
+        old_path.parent.mkdir(parents=True)
+        old_path.write_bytes(b"original test line\n" * 1600)
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "Add original test")
+
+        for destination in (b"dir/caf\xc3\xa9 suite_test.go", b"dir/raw\xff suite_test.go"):
+            with self.subTest(destination=destination):
+                self.git("switch", "--quiet", "--detach", "master")
+                new_path = old_path.rename(self.repo / os.fsdecode(destination))
+                with new_path.open("ab") as test_file:
+                    test_file.write(b"new test line\n" * 149 + b"last test line")
+                self.git("add", "-A")
+                self.git("commit", "--quiet", "-m", "Move and extend test")
+
+                result = subprocess.run([str(SCRIPT)], cwd=self.repo, capture_output=True)
+                report = result.stdout.decode("utf-8")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("WARNING: Growing oversized test files.", report)
+                display_path = destination.decode("utf-8", errors="backslashreplace")
+                self.assertIn(f"- {display_path!r} (+150/-0, 1750 lines)", report)
+
+    def test_invalid_base_propagates_git_exit_code(self):
+        self.git("commit", "--quiet", "--allow-empty", "-m", "Initial commit")
+        diff = self.git(
+            "diff", "--no-relative", "--numstat", "-z", "--end-of-options", "nonexistent-ref...HEAD", "--",
+            check=False,
+        )
+        result = subprocess.run(
+            [str(SCRIPT), "--base", "nonexistent-ref"], cwd=self.repo, capture_output=True
+        )
+        self.assertNotEqual(diff.returncode, 0)
+        self.assertEqual(result.returncode, diff.returncode)
+        self.assertEqual(result.stderr, diff.stderr)

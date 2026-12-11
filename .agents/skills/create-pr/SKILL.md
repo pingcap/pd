@@ -26,11 +26,11 @@ Collect all information needed to fill the PR template. Run these in parallel:
 3. `git log --oneline master..HEAD` — list all commits being submitted.
 4. `git diff master...HEAD --stat` — summary of changed files.
 5. `git diff master...HEAD` — full diff for analysis.
-6. `./scripts/check-pr-diff-size.sh` — non-blocking Production vs Tests diff breakdown and test-scaffold bloat check.
+6. `./scripts/check_pr_diff_size.py` — non-blocking Production vs Tests diff breakdown and test-scaffold bloat check.
 
 **Gate**: If working tree is dirty, ask the user whether to commit first or proceed with committed changes only. If on `master`, stop and ask the user to create a branch.
 
-**Test Scaffold Check** (non-blocking). If `./scripts/check-pr-diff-size.sh` emits a `WARNING:`, review whether large or growing oversized `*_test.go` additions can be tightened by extending existing suites, sharing mock or cluster setup helpers, or collapsing overlapping scenarios into table-driven tests without dropping edge-case assertions. Include the Production vs Tests breakdown in the PR description when non-trivial.
+**Test Scaffold Check** (non-blocking). If `./scripts/check_pr_diff_size.py` emits a `WARNING:`, review whether large or growing oversized `*_test.go` additions can be tightened by extending existing suites, sharing mock or cluster setup helpers, or collapsing overlapping scenarios into table-driven tests without dropping edge-case assertions. Include the Production vs Tests breakdown in the PR description when non-trivial.
 
 ## Phase 2: Compose PR Content
 
