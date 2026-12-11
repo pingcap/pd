@@ -108,3 +108,29 @@ func TestLoadKeyspaceMetaWithRevision(t *testing.T) {
 	_, _, err = NewStorageEndpoint(kv.NewMemoryKV(), nil).LoadKeyspaceMetaWithRevision(ctx, 1)
 	re.ErrorContains(err, "does not support raw transaction with context")
 }
+
+type cancelingRangeKV struct {
+	kv.Base
+	cancel context.CancelFunc
+}
+
+func (store *cancelingRangeKV) LoadRange(key, endKey string, limit int) (keys, values []string, err error) {
+	defer store.cancel()
+	return store.Base.LoadRange(key, endKey, limit)
+}
+
+func TestScanKeyspaceMetaCanceledDuringRead(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store := NewStorageEndpoint(&cancelingRangeKV{Base: kv.NewMemoryKV(), cancel: cancel}, nil)
+	meta := &keyspacepb.KeyspaceMeta{Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 1}, Name: "test-keyspace"}
+	re.NoError(store.RunInTxn(ctx, func(txn kv.Txn) error {
+		return store.SaveKeyspaceMeta(txn, meta)
+	}))
+
+	keyspaces, err := store.ScanKeyspaceMeta(ctx, 1, 1)
+	re.Nil(keyspaces)
+	re.ErrorIs(err, context.Canceled)
+}
