@@ -192,10 +192,6 @@ func (f *affinityBalanceTest) setRules(rules ...*placement.Rule) {
 	}
 }
 
-func (f *affinityBalanceTest) targetOperator(region *core.RegionInfo, group *affinity.GroupState) (*operator.Operator, affinityRelearnReason) {
-	return f.createAffinityOperator(region, group, f.ruleManager.FitRegionWithoutCache(f.Cluster, region))
-}
-
 func (f *affinityBalanceTest) applyBalanceMove(op *operator.Operator, leader uint64) {
 	f.tb.Helper()
 	operator.ApplyOperator(f.Cluster, op)

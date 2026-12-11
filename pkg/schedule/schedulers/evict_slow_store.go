@@ -757,19 +757,23 @@ func (s *evictSlowStoreScheduler) cleanupEvictLeader(cluster sche.SchedulerClust
 // round-robin, one operator per store per pass, and stops as soon as batch operators
 // exist, so the work per call is bounded by batch rather than by the number of evicted
 // stores (the shared scheduleEvictLeaderBatch builds an operator for every store on each
-// pass). Passes repeat while they still produce new operators, which keeps the
-// single-store behavior of up to batch operators per call. The next call resumes after
-// the last store that produced an operator, so every evicted store gets its turn.
+// pass). Before the first operator, up to maxScheduleRetries passes may be needed.
+// After that, passes repeat while they produce new operators. The next call resumes
+// after the last store that produced an operator, so every evicted store gets its turn.
 func (s *evictSlowStoreScheduler) schedulerEvictLeader(cluster sche.SchedulerCluster) []*operator.Operator {
 	stores := s.conf.getStores()
-	batch := s.conf.getBatch()
 	n := len(stores)
 	if n == 0 {
 		return nil
 	}
+	if s.OpController.OperatorCount(operator.OpLeader) >= cluster.GetSchedulerConfig().GetLeaderScheduleLimit() {
+		operator.IncOperatorLimitCounter(s.GetType(), operator.OpLeader)
+		return nil
+	}
+	batch := s.conf.getBatch()
 	start := s.evictLeaderNext % n
 	ops := make([]*operator.Operator, 0, batch)
-	for len(ops) < batch {
+	for attempt := 1; len(ops) < batch; attempt++ {
 		progressed := false
 		for i := range n {
 			if len(ops) >= batch {
@@ -784,7 +788,7 @@ func (s *evictSlowStoreScheduler) schedulerEvictLeader(cluster sche.SchedulerClu
 				s.evictLeaderNext = idx + 1
 			}
 		}
-		if !progressed {
+		if !progressed && (len(ops) > 0 || attempt == maxScheduleRetries) {
 			break
 		}
 	}
@@ -803,14 +807,7 @@ func (s singleEvictLeaderStore) getStores() []uint64 {
 }
 
 // IsScheduleAllowed implements the Scheduler interface.
-func (s *evictSlowStoreScheduler) IsScheduleAllowed(cluster sche.SchedulerCluster) bool {
-	if s.conf.isEvictingDiskSlowStore() {
-		allowed := s.OpController.OperatorCount(operator.OpLeader) < cluster.GetSchedulerConfig().GetLeaderScheduleLimit()
-		if !allowed {
-			operator.IncOperatorLimitCounter(s.GetType(), operator.OpLeader)
-		}
-		return allowed
-	}
+func (*evictSlowStoreScheduler) IsScheduleAllowed(sche.SchedulerCluster) bool {
 	return true
 }
 

@@ -18,21 +18,16 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/pingcap/failpoint"
-	"github.com/pingcap/kvproto/pkg/metapb"
 
 	"github.com/tikv/pd/pkg/codec"
-	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/errs"
-	"github.com/tikv/pd/pkg/mock/mockconfig"
-	"github.com/tikv/pd/pkg/schedule/labeler"
 	"github.com/tikv/pd/pkg/storage"
+	"github.com/tikv/pd/pkg/storage/kv"
 	"github.com/tikv/pd/pkg/utils/keyutil"
-	"github.com/tikv/pd/pkg/versioninfo/kerneltype"
 )
 
 func TestTiDBGroupIDValidation(t *testing.T) {
@@ -78,9 +73,11 @@ func TestTiDBGroupIDValidation(t *testing.T) {
 			}
 		})
 	}
+	t.Run("NextGen range boundaries", testNextGenRangeBoundaries)
 }
 
-func TestNextGenRangeBoundaries(t *testing.T) {
+func testNextGenRangeBoundaries(t *testing.T) {
+	t.Helper()
 	re := require.New(t)
 	const modeFlag = "github.com/tikv/pd/pkg/versioninfo/kerneltype/mockNextGenBuildFlag"
 	re.NoError(failpoint.Enable(modeFlag, "return(true)"))
@@ -121,72 +118,56 @@ func TestGroupState(t *testing.T) {
 }
 
 func TestAdjustGroup(t *testing.T) {
-	re := require.New(t)
-	ctx := t.Context()
-
-	store := storage.NewStorageWithMemoryBackend()
-	storeInfos := core.NewStoresInfo()
-	for i := uint64(1); i <= 3; i++ {
-		storeInfo := core.NewStoreInfo(&metapb.Store{Id: i, Address: "test"})
-		storeInfo = storeInfo.Clone(core.SetLastHeartbeatTS(time.Now()))
-		storeInfos.PutStore(storeInfo)
-	}
-
-	conf := mockconfig.NewTestOptions()
-	regionLabeler, err := labeler.NewRegionLabeler(ctx, store, time.Second*5)
-	re.NoError(err)
-	manager, err := NewManager(ctx, store, storeInfos, conf, regionLabeler)
-	re.NoError(err)
-
-	group := &Group{
-		ID:            "TEST-group_1",
-		LeaderStoreID: 1,
-		VoterStoreIDs: []uint64{1, 2, 3},
-	}
-	re.NoError(manager.AdjustGroup(group))
-	// test id error
-	group.ID = ""
-	re.Error(manager.AdjustGroup(group))
-	group.ID = strings.Repeat("a", 65)
-	re.Error(manager.AdjustGroup(group))
-	group.ID = "TEST-group@2"
-	re.Error(manager.AdjustGroup(group))
-	// test no leader
-	group.ID = "TEST-group_1"
-	group.LeaderStoreID = 0
-	re.Error(manager.AdjustGroup(group))
-	// test no voters
-	group.LeaderStoreID = 1
-	group.VoterStoreIDs = nil
-	re.Error(manager.AdjustGroup(group))
-	// test leader not in voters
-	group.LeaderStoreID = 1
-	group.VoterStoreIDs = []uint64{2, 3}
-	re.Error(manager.AdjustGroup(group))
-	// test duplicate voter id
-	group.LeaderStoreID = 1
-	group.VoterStoreIDs = []uint64{1, 1, 3}
-	re.Error(manager.AdjustGroup(group))
-	// test error store id
-	group.LeaderStoreID = 1
-	group.VoterStoreIDs = []uint64{1, 4}
-	re.Error(manager.AdjustGroup(group))
-}
-
-func TestCustomGroupPolicyInheritanceKeyspace(t *testing.T) {
-	re := require.New(t)
-	re.Error(validateGroupKeyRanges(GroupKeyRanges{GroupID: "custom", InheritPolicyFrom: "bad id"}))
-	lower := codec.EncodeKeyspaceBoundary(codec.TxnKeyspaceModePrefix, 42)
-	upper := codec.EncodeKeyspaceBoundary(codec.TxnKeyspaceModePrefix, 43)
-	for _, source := range []string{"_tidb_ks42_t_1", "_tidb_ks43_t_1", "_tidb_t_1"} {
-		err := validateGroupKeyRanges(GroupKeyRanges{
-			GroupID: "custom", InheritPolicyFrom: source,
-			KeyRanges: []keyutil.KeyRange{{StartKey: lower[:], EndKey: upper[:]}},
+	test := newTargetTest(t)
+	for _, tc := range []struct {
+		name, id string
+		leader   uint64
+		voters   []uint64
+		valid    bool
+	}{
+		{"valid", "TEST-group_1", 1, []uint64{1, 2, 3}, true},
+		{"empty ID", "", 1, []uint64{1}, false},
+		{"long ID", strings.Repeat("a", 65), 1, []uint64{1}, false},
+		{"invalid character", "TEST-group@2", 1, []uint64{1}, false},
+		{"missing leader", "g", 0, []uint64{1}, false},
+		{"missing voters", "g", 1, nil, false},
+		{"leader outside voters", "g", 1, []uint64{2, 3}, false},
+		{"duplicate voters", "g", 1, []uint64{1, 1, 3}, false},
+		{"missing store", "g", 1, []uint64{1, 5}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := test.AdjustGroup(&Group{ID: tc.id, LeaderStoreID: tc.leader, VoterStoreIDs: tc.voters})
+			require.Equal(t, tc.valid, err == nil, "%v", err)
 		})
-		if kerneltype.IsNextGen() {
-			re.ErrorIs(err, errs.ErrAffinityGroupContent, source)
+	}
+}
+func TestPolicyValidationMatrix(t *testing.T) {
+	re := require.New(t)
+	store := storage.NewStorageWithMemoryBackend()
+	for _, group := range []*Group{
+		{ID: "empty"},
+		{ID: "auto", BalancePolicy: BalancePolicyAuto},
+		{ID: "fixed", BalancePolicy: BalancePolicyFixed},
+		{ID: "invalid", BalancePolicy: BalancePolicy("manual")},
+	} {
+		re.NoError(store.RunInTxn(t.Context(), func(txn kv.Txn) error {
+			return store.SaveAffinityGroup(txn, group.ID, group)
+		}))
+	}
+	manager := newTargetTestWithStorage(t, t.Context(), store).Manager
+	// A group with an unknown policy written by a newer version is still loaded and keeps its target.
+	re.Equal(4, manager.GetAffinityGroupCount())
+	for id, fixed := range map[string]bool{"empty": false, "auto": false, "fixed": true, "invalid": true} {
+		re.Equal(fixed, manager.GetAffinityGroupState(id).BalancePolicy.IsFixed(), id)
+	}
+	for _, policy := range []BalancePolicy{"", BalancePolicyAuto, BalancePolicyFixed, BalancePolicy("manual")} {
+		group := &Group{ID: "watch", BalancePolicy: policy}
+		manager.SyncGroupFromEtcd(group)
+		re.Equal(policy, manager.GetAffinityGroupState("watch").BalancePolicy)
+		if policy == "manual" {
+			re.ErrorIs(manager.AdjustGroup(group), errs.ErrAffinityGroupContent)
 		} else {
-			re.NoError(err, source)
+			re.NoError(manager.AdjustGroup(group))
 		}
 	}
 }

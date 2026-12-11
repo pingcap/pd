@@ -15,7 +15,6 @@
 package checker
 
 import (
-	"container/list"
 	"context"
 	"math"
 	"slices"
@@ -64,35 +63,25 @@ type AffinityChecker struct {
 
 	balanceScanOffset atomic.Uint64
 
-	// splitMu protects split attempts, reservations, and the FIFO wait queue.
-	splitMu syncutil.Mutex
-	// Attempts and reservations share the same limit.
+	// splitMu protects split attempts.
+	splitMu          syncutil.Mutex
 	splitAttempts    map[uint64]affinitySplitAttempt
-	splitGranted     map[uint64]time.Time // Reservation deadlines by Region ID.
-	splitWaitQueue   *list.List           // Region IDs in admission order.
-	splitWaitIndex   map[uint64]*list.Element
 	maxSplitAttempts int
-	// maxSplitWaitQueue limits queued Regions independently of attempts and reservations.
-	maxSplitWaitQueue int
-	nextSplitPruneAt  time.Time
-	startTime         time.Time
+	nextSplitPruneAt time.Time
+	startTime        time.Time
 }
 
 // NewAffinityChecker create an affinity checker.
 func NewAffinityChecker(ctx context.Context, cluster sche.CheckerCluster, conf config.CheckerConfigProvider) *AffinityChecker {
 	return &AffinityChecker{
-		cluster:           cluster,
-		ruleManager:       cluster.GetRuleManager(),
-		affinityManager:   cluster.GetAffinityManager(),
-		conf:              conf,
-		recentMergeCache:  cache.NewIDTTL(ctx, gcInterval, recentMergeTTL),
-		splitAttempts:     make(map[uint64]affinitySplitAttempt),
-		splitGranted:      make(map[uint64]time.Time),
-		splitWaitQueue:    list.New(),
-		splitWaitIndex:    make(map[uint64]*list.Element),
-		maxSplitAttempts:  affinitySplitMaxAttempts,
-		maxSplitWaitQueue: affinitySplitMaxAttempts,
-		startTime:         time.Now(),
+		cluster:          cluster,
+		ruleManager:      cluster.GetRuleManager(),
+		affinityManager:  cluster.GetAffinityManager(),
+		conf:             conf,
+		recentMergeCache: cache.NewIDTTL(ctx, gcInterval, recentMergeTTL),
+		splitAttempts:    make(map[uint64]affinitySplitAttempt),
+		maxSplitAttempts: affinitySplitMaxAttempts,
+		startTime:        time.Now(),
 	}
 }
 
@@ -133,7 +122,7 @@ func (c *AffinityChecker) Check(region *core.RegionInfo) []*operator.Operator {
 		return nil
 	}
 
-	if !c.hasAffinityGroups() {
+	if c.affinityManager == nil {
 		return nil
 	}
 
@@ -155,66 +144,88 @@ func (c *AffinityChecker) Check(region *core.RegionInfo) []*operator.Operator {
 		return nil
 	}
 
-	// In some cases, the Group must be updated via ObserveAvailableRegion and then fetched again.
-	needRefetch := false
-	if group.AffinitySchedulingAllowed {
-		// If the Group is affinity scheduling allowed and the Region is not in the affinity state,
-		// we expect to schedule the Region to match the Group’s peers.
-		// Before doing so, check whether the Group’s peers are replicated.
-		// If not, the Group information should be expired (e.g. due to Placement Rules changes),
-		// so expire the group first, then provide the available Region information and fetch the Group state again.
-		if !isAffinity {
-			targetRegion := cloneRegionWithReplacePeerStores(region, group.LeaderStoreID, group.VoterStoreIDs...)
-			hasWitness := false
-			witnessDisplaced := false
-			for _, peer := range region.GetVoters() {
-				if peer.GetIsWitness() {
-					hasWitness = true
-					if !slices.Contains(group.VoterStoreIDs, peer.GetStoreId()) || peer.GetStoreId() == group.LeaderStoreID {
-						witnessDisplaced = true
-						break
-					}
+	needRefetch := !group.AffinitySchedulingAllowed
+	if group.AffinitySchedulingAllowed && !isAffinity {
+		target := cloneRegionWithReplacePeerStores(region, group.LeaderStoreID, group.VoterStoreIDs...)
+		hasWitness, witnessDisplaced := false, false
+		for _, peer := range region.GetVoters() {
+			if peer.GetIsWitness() {
+				hasWitness = true
+				if !slices.Contains(group.VoterStoreIDs, peer.GetStoreId()) || peer.GetStoreId() == group.LeaderStoreID {
+					witnessDisplaced = true
+					break
 				}
-			}
-			hasConflictingLearner := slices.ContainsFunc(region.GetLearners(), func(peer *metapb.Peer) bool {
-				return slices.Contains(group.VoterStoreIDs, peer.GetStoreId())
-			})
-			// Validate conflicting learners together with their final destinations.
-			rejected := targetRegion == nil || witnessDisplaced
-			if !rejected {
-				if hasConflictingLearner {
-					rejected = c.targetVotersRejected(targetRegion, fit)
-				} else {
-					targetFit := c.ruleManager.FitRegionWithoutCache(c.cluster, targetRegion)
-					switch c.checkRegionPlacement(targetRegion, targetFit) {
-					case affinityPlacementTemporary:
-						return nil
-					case affinityPlacementRejected:
-						rejected = true
-					}
-				}
-			}
-			if rejected {
-				if targetRegion != nil && hasWitness && c.witnessTargetMayBeValid(region, group, fit, targetRegion.Clone()) {
-					return nil
-				}
-				if !c.isCurrentAffinityRegion(region) {
-					return nil
-				}
-				expired, ok := c.affinityManager.ExpireAffinityGroupIf(group, false)
-				if !ok {
-					return nil
-				}
-				group = expired
-				needRefetch = true
 			}
 		}
-	} else {
-		// If the Group is not affinity scheduling allowed, provide the available Region information and fetch group state again.
+		roles := affinityRoles(region, group)
+		hasConflictingLearner := slices.ContainsFunc(region.GetLearners(), func(peer *metapb.Peer) bool {
+			return roles[peer.GetStoreId()] != placement.Learner
+		})
+		var movedLearners, learnerConflict bool
+		var placementStatus affinityPlacementStatus
+		switch {
+		case target == nil || witnessDisplaced:
+			placementStatus = affinityPlacementRejected
+		case hasConflictingLearner:
+			if c.targetVotersRejected(target, fit) {
+				placementStatus = affinityPlacementRejected
+			} else {
+				movedLearners, placementStatus = c.moveConflictingLearners(region, group, fit, roles, nil)
+				learnerConflict = placementStatus == affinityPlacementRejected
+			}
+		default:
+			placementStatus = c.checkRegionPlacement(target, c.ruleManager.FitRegionWithoutCache(c.cluster, target))
+		}
+
+		autoOnly := false
+		switch placementStatus {
+		case affinityPlacementTemporary:
+			return nil
+		case affinityPlacementRejected:
+			if target != nil && hasWitness && c.witnessTargetMayBeValid(region, group, fit, target.Clone()) {
+				return nil
+			}
+		case affinityPlacementReady:
+			status, rejectedOnlyBySpecialUse := c.affinityTargetStoreStatus(region, group)
+			if status == balanceAllowed {
+				if c.cluster.GetRegion(regionID) == nil {
+					return nil
+				}
+				op := c.createAffinityOperator(region, group, roles, movedLearners)
+				if op == nil {
+					return nil
+				}
+				affinityCheckerNewOpCounter.Inc()
+				return []*operator.Operator{op}
+			}
+			if status == balanceRejected {
+				affinityCheckerTargetStoreRejectedCounter.Inc()
+			} else {
+				affinityCheckerTargetStoreBlockedCounter.Inc()
+			}
+			log.Debug("affinity target stores cannot take the region now",
+				zap.Uint64("region-id", regionID), zap.String("group-id", group.ID),
+				zap.Bool("temporary", status == balanceTemporarilyBlocked))
+			autoOnly = rejectedOnlyBySpecialUse && !group.BalancePolicy.IsFixed()
+			if !autoOnly {
+				return nil
+			}
+		}
+
+		if !c.isCurrentAffinityRegion(region) {
+			return nil
+		}
+		expired, ok := c.affinityManager.ExpireAffinityGroupIf(group, autoOnly)
+		if !ok {
+			return nil
+		}
+		if learnerConflict {
+			affinityCheckerLearnerPeerConflictCounter.Inc()
+		}
+		group = expired
 		needRefetch = true
 	}
 
-	// Recheck after refetching.
 	if needRefetch {
 		if !c.canLearnAffinityTarget(region) || !c.isCurrentAffinityRegion(region) {
 			return nil
@@ -227,54 +238,16 @@ func (c *AffinityChecker) Check(region *core.RegionInfo) []*operator.Operator {
 	if current == nil {
 		return nil
 	}
-
 	if group == nil || !group.AffinitySchedulingAllowed {
 		affinityCheckerGroupSchedulingDisabledCounter.Inc()
 		return nil
 	}
-
-	if needRefetch && !isAffinity {
-		// Validate a concurrently updated target on the next check before scheduling.
+	if !isAffinity {
+		// Validate a concurrently updated target on the next check.
 		return nil
 	}
-
-	// For a Region already in affinity, try to merge it with neighboring affinity Regions.
-	if isAffinity {
-		c.clearCompletedSplitAttempt(region, current)
-		return c.mergeCheck(region, group)
-	}
-
-	// Create operator to adjust region according to affinity group
-	op, relearn := c.createAffinityOperator(region, group, fit)
-	if relearn != affinityKeepTarget {
-		if relearn == affinityRelearnLearnerConflict {
-			if targetRegion := cloneRegionWithReplacePeerStores(region, group.LeaderStoreID, group.VoterStoreIDs...); targetRegion != nil &&
-				slices.ContainsFunc(region.GetVoters(), (*metapb.Peer).GetIsWitness) &&
-				c.witnessTargetMayBeValid(region, group, fit, targetRegion.Clone()) {
-				return nil
-			}
-		}
-		if !c.isCurrentAffinityRegion(region) {
-			return nil
-		}
-		if fresh, ok := c.affinityManager.ExpireAffinityGroupIf(group, relearn == affinityRelearnSpecialUse); ok {
-			if relearn == affinityRelearnLearnerConflict {
-				affinityCheckerLearnerPeerConflictCounter.Inc()
-			}
-			if c.canLearnAffinityTarget(region) && c.isCurrentAffinityRegion(region) {
-				c.affinityManager.ObserveAvailableRegion(region, fresh)
-			}
-			log.Debug("expire unachievable affinity target",
-				zap.Uint64("region-id", region.GetID()), zap.String("group-id", group.ID))
-		}
-		return nil
-	}
-	if op != nil {
-		affinityCheckerNewOpCounter.Inc()
-		return []*operator.Operator{op}
-	}
-
-	return nil
+	c.clearCompletedSplitAttempt(region, current)
+	return c.mergeCheck(region, group)
 }
 
 func (c *AffinityChecker) isCurrentAffinityRegion(region *core.RegionInfo) bool {
@@ -298,60 +271,13 @@ func (c *AffinityChecker) canLearnAffinityTarget(region *core.RegionInfo) bool {
 	return true
 }
 
-type affinityRelearnReason uint8
-
-const (
-	affinityKeepTarget affinityRelearnReason = iota
-	affinityRelearnLearnerConflict
-	affinityRelearnSpecialUse
-)
-
-// createAffinityOperator creates an operator to adjust region replicas according to affinity group constraints.
-// It creates a "combo" operator that directly specifies the final leader and voter positions,
-// moving the region to match the expected configuration in one operation.
-// Pre-move split protection applies to affinity-move-region and may return a
-// standalone SCAN split operator first.
-//
-// This function preserves:
-// - Existing learner peers (e.g., TiFlash peers); moveConflictingLearners moves one off a target voter store
-//
-// Note: This function assumes that regions passed to it already comply with placement rules.
-// The affinity checker focuses solely on adjusting voter peers according to affinity group configuration.
-// A permanently unachievable target can request relearning.
-func (c *AffinityChecker) createAffinityOperator(region *core.RegionInfo, group *affinity.GroupState, fit *placement.RegionFit) (*operator.Operator, affinityRelearnReason) {
-	currentLeaderStoreID := region.GetLeader().GetStoreId()
-	if currentLeaderStoreID == group.LeaderStoreID && len(region.GetVoters()) == len(group.VoterStoreIDs) &&
-		!slices.ContainsFunc(region.GetVoters(), func(peer *metapb.Peer) bool { return !slices.Contains(group.VoterStoreIDs, peer.GetStoreId()) }) {
-		return nil, affinityKeepTarget
-	}
-	roles := affinityRoles(region, group)
-	movedLearners, status := c.moveConflictingLearners(region, group, fit, roles, nil)
-	if status != affinityPlacementReady {
-		if status == affinityPlacementRejected {
-			return nil, affinityRelearnLearnerConflict
-		}
-		return nil, affinityKeepTarget
-	}
-
-	if status, specialUseOnly := c.affinityTargetStoreStatus(region, group); status != balanceAllowed {
-		if status == balanceRejected {
-			affinityCheckerTargetStoreRejectedCounter.Inc()
-		} else {
-			affinityCheckerTargetStoreBlockedCounter.Inc()
-		}
-		log.Debug("affinity target stores cannot take the region now",
-			zap.Uint64("region-id", region.GetID()),
-			zap.String("group-id", group.ID),
-			zap.Bool("temporary", status == balanceTemporarilyBlocked))
-		if specialUseOnly && !group.BalancePolicy.IsFixed() {
-			return nil, affinityRelearnSpecialUse
-		}
-		return nil, affinityKeepTarget
-	}
-
+// createAffinityOperator moves a region to the validated leader, voter, and learner
+// stores, or returns a standalone SCAN split if the move requires one first.
+func (c *AffinityChecker) createAffinityOperator(region *core.RegionInfo, group *affinity.GroupState,
+	roles map[uint64]placement.PeerRoleType, movedLearners bool) *operator.Operator {
 	split, latest, ready := c.prepareAffinityPeerMove(region, group, roles)
 	if !ready {
-		return split, affinityKeepTarget
+		return split
 	}
 
 	// Determine operator kind based on whether leader needs to change
@@ -367,13 +293,13 @@ func (c *AffinityChecker) createAffinityOperator(region *core.RegionInfo, group 
 			zap.String("group-id", group.ID),
 			errs.ZapError(err))
 		affinityCheckerCreateOpFailedCounter.Inc()
-		return nil, affinityKeepTarget
+		return nil
 	}
 	if movedLearners {
 		affinityCheckerLearnerMoveCounter.Inc()
 	}
 
-	return op, affinityKeepTarget
+	return op
 }
 
 // affinityTargetStoreStatus checks the stores that moving region to the target
@@ -383,9 +309,12 @@ func (c *AffinityChecker) affinityTargetStoreStatus(region *core.RegionInfo, gro
 	status := balanceAllowed
 	rejectedSpecialUse := false
 	check := func(id uint64, leader, source bool) {
-		actionStatus, specialUse := c.affinityStoreActionStatus(id, leader, source)
-		status = max(status, actionStatus)
-		rejectedSpecialUse = rejectedSpecialUse || specialUse
+		actionStatus, rejectedOnlyBySpecialUse := c.affinityStoreActionStatus(id, leader, source)
+		if rejectedOnlyBySpecialUse {
+			rejectedSpecialUse = true
+		} else {
+			status = max(status, actionStatus)
+		}
 	}
 	if source := region.GetLeader().GetStoreId(); source != group.LeaderStoreID {
 		check(source, true, true)
@@ -407,8 +336,9 @@ func (c *AffinityChecker) affinityTargetStoreStatus(region *core.RegionInfo, gro
 			rejectedSpecialUse = rejectedSpecialUse || !filter.NewSpecialUseFilter(c.Name()).Target(c.conf, store).IsOK()
 		}
 	}
-	if rejectedSpecialUse {
-		return balanceRejected, status == balanceAllowed
+	// A temporary block must clear before a SpecialUse rejection can expire the target.
+	if status == balanceAllowed && rejectedSpecialUse {
+		return balanceRejected, true
 	}
 	return status, false
 }
@@ -619,16 +549,13 @@ func (c *AffinityChecker) isRegionPlacementRuleSatisfiedWithBestLocation(region 
 // search as RuleChecker. Hard isolation failures take precedence over temporary
 // store blocks.
 func (c *AffinityChecker) checkRegionPlacement(region *core.RegionInfo, fit *placement.RegionFit) affinityPlacementStatus {
-	if fit == nil || !fit.IsSatisfied() {
+	if fit == nil || !fit.IsSatisfied() || !rulesSatisfyIsolation(fit.RuleFits) {
 		return affinityPlacementRejected
 	}
 
 	status := affinityPlacementReady
 	for _, rf := range fit.RuleFits {
 		rule := rf.Rule
-		if !statistics.IsRegionLabelIsolationSatisfied(rf.Stores, rule.LocationLabels, rule.IsolationLevel) {
-			return affinityPlacementRejected
-		}
 		if len(rule.LocationLabels) == 0 {
 			continue
 		}
@@ -653,15 +580,16 @@ func (c *AffinityChecker) targetVotersRejected(target *core.RegionInfo, fit *pla
 		}
 	}
 	voterFit := c.ruleManager.FitRegionWithRules(c.cluster, target.Clone(core.SetPeers(target.GetVoters())), voterRules)
-	if !voterFit.IsSatisfied() {
-		return true
-	}
-	for _, rf := range voterFit.RuleFits {
+	return !voterFit.IsSatisfied() || !rulesSatisfyIsolation(voterFit.RuleFits)
+}
+
+func rulesSatisfyIsolation(ruleFits []*placement.RuleFit) bool {
+	for _, rf := range ruleFits {
 		if !statistics.IsRegionLabelIsolationSatisfied(rf.Stores, rf.Rule.LocationLabels, rf.Rule.IsolationLevel) {
-			return true
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // witnessTargetMayBeValid probes at most 16 witness layouts on a private target.
