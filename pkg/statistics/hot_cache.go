@@ -16,6 +16,7 @@ package statistics
 
 import (
 	"context"
+	"sync/atomic"
 
 	"github.com/smallnest/chanx"
 
@@ -28,11 +29,26 @@ import (
 
 const chanMaxLength = 6000000
 
+// ReadPeerSample captures the metadata and loads reported by one store without
+// retaining the RegionInfo and its heartbeat statistics in the task queue.
+type ReadPeerSample struct {
+	region hotRegionInfo
+	loads  []float64
+}
+
+// NewReadPeerSample captures a read sample. The caller must not modify loads
+// after submitting the sample to CheckReadPeersAsync.
+func NewReadPeerSample(region *core.RegionInfo, loads []float64) ReadPeerSample {
+	return ReadPeerSample{region: *newHotRegionInfo(region), loads: loads}
+}
+
 // HotCache is a cache hold hot regions.
 type HotCache struct {
 	ctx        context.Context
 	writeCache *HotPeerCache
 	readCache  *HotPeerCache
+	// Count peer samples rather than queue entries when admitting store batches.
+	pendingReadTasks atomic.Int64
 }
 
 // NewHotCache creates a new hot spot cache.
@@ -42,6 +58,7 @@ func NewHotCache(ctx context.Context, cluster *core.BasicCluster) *HotCache {
 		writeCache: NewHotPeerCache(ctx, cluster, utils.Write),
 		readCache:  NewHotPeerCache(ctx, cluster, utils.Read),
 	}
+	w.readCache.managedRead = true
 	go w.updateItems(w.readCache.taskQueue, w.runReadTask)
 	go w.updateItems(w.writeCache.taskQueue, w.runWriteTask)
 	return w
@@ -49,7 +66,11 @@ func NewHotCache(ctx context.Context, cluster *core.BasicCluster) *HotCache {
 
 // CheckWriteAsync puts the flowItem into queue, and check it asynchronously
 func (w *HotCache) CheckWriteAsync(task func(cache *HotPeerCache)) bool {
-	if w.writeCache.taskQueue.Len() > chanMaxLength {
+	return w.enqueueWriteTask(task, chanMaxLength)
+}
+
+func (w *HotCache) enqueueWriteTask(task func(cache *HotPeerCache), limit int) bool {
+	if w.writeCache.taskQueue.Len() > limit {
 		return false
 	}
 	select {
@@ -62,33 +83,46 @@ func (w *HotCache) CheckWriteAsync(task func(cache *HotPeerCache)) bool {
 
 // CheckReadAsync puts the flowItem into queue, and check it asynchronously
 func (w *HotCache) CheckReadAsync(task func(cache *HotPeerCache)) bool {
-	if w.readCache.taskQueue.Len() > chanMaxLength {
+	return w.enqueueReadTask(task, 1)
+}
+
+func (w *HotCache) enqueueReadTask(task func(cache *HotPeerCache), cost int64) bool {
+	if w.ctx.Err() != nil {
+		return false
+	}
+	if w.pendingReadTasks.Add(cost) > chanMaxLength {
+		w.pendingReadTasks.Add(-cost)
 		return false
 	}
 	select {
-	case w.readCache.taskQueue.In <- task:
+	case w.readCache.taskQueue.In <- func(cache *HotPeerCache) {
+		defer w.pendingReadTasks.Add(-cost)
+		if task != nil {
+			task(cache)
+		}
+	}:
 		return true
 	default:
+		w.pendingReadTasks.Add(-cost)
 		return false
 	}
 }
 
-// CheckRegionFlowAsync checks the expired read and write items and the write
-// flow for a region asynchronously while retaining only immutable metadata.
+// CheckRegionFlowAsync checks expired write items and write flow asynchronously.
+// Read-cache consumers refresh metadata from the accepted root cache.
 func (w *HotCache) CheckRegionFlowAsync(region *core.RegionInfo) {
-	w.CheckRegionFlowWithOriginAsync(region, w.writeCache.cluster.GetRegion(region.GetID()))
+	w.CheckRegionFlowWithOriginAsync(region, w.writeCache.cluster.LoadRegion(region.GetID()))
 }
 
 // CheckRegionFlowWithOriginAsync uses the previous region snapshot from heartbeat
 // validation. The snapshot must precede publication of the new region metadata.
 func (w *HotCache) CheckRegionFlowWithOriginAsync(region, origin *core.RegionInfo) {
-	checkExpiredTask, checkWritePeerTask := newRegionFlowTasks(region, origin)
-	w.CheckWriteAsync(checkExpiredTask)
-	w.CheckReadAsync(checkExpiredTask)
-	w.CheckWriteAsync(checkWritePeerTask)
+	// One task replaces the two previously queued per heartbeat. Preserve the
+	// pending-heartbeat bound while keeping cleanup and sampling in order.
+	w.enqueueWriteTask(newRegionFlowTask(region, origin), chanMaxLength/2)
 }
 
-func newRegionFlowTasks(region, origin *core.RegionInfo) (checkExpiredTask, checkWritePeerTask func(*HotPeerCache)) {
+func newRegionFlowTask(region, origin *core.RegionInfo) func(*HotPeerCache) {
 	regionInfo := hotRegionInfo{
 		meta:          region.GetMeta(),
 		leaderStoreID: region.GetLeader().GetStoreId(),
@@ -105,34 +139,17 @@ func newRegionFlowTasks(region, origin *core.RegionInfo) (checkExpiredTask, chec
 	writtenBytes := region.GetBytesWritten()
 	writtenKeys := region.GetKeysWritten()
 	writeQueryNum := region.GetWriteQueryNum()
-	return newExpiredRegionTask(regionInfo.meta), newWriteRegionTask(
-		regionInfo,
-		interval,
-		writtenBytes,
-		writtenKeys,
-		writeQueryNum,
-	)
-}
-
-func newExpiredRegionTask(meta *metapb.Region) func(*HotPeerCache) {
-	return func(cache *HotPeerCache) {
-		regionInfo := hotRegionInfo{meta: meta}
-		expiredStats := cache.collectExpiredItemsForRegion(&regionInfo)
-		for _, stat := range expiredStats {
-			cache.UpdateStat(stat)
-		}
-	}
-}
-
-func newWriteRegionTask(regionInfo hotRegionInfo, interval, writtenBytes, writtenKeys, writeQueryNum uint64) func(*HotPeerCache) {
 	return func(cache *HotPeerCache) {
 		// Keep the captured snapshot by value to avoid an allocation per heartbeat.
 		region := regionInfo
+		for _, stat := range cache.collectExpiredItemsForRegion(&region) {
+			cache.UpdateStat(stat)
+		}
 		var loads [utils.RegionStatCount]float64
 		loads[utils.RegionWriteBytes] = float64(writtenBytes)
 		loads[utils.RegionWriteKeys] = float64(writtenKeys)
 		loads[utils.RegionWriteQueryNum] = float64(writeQueryNum)
-		stats := cache.checkPeerFlowForRegion(&region, nil, loads[:], interval)
+		stats := cache.checkPeerFlowForRegion(&region, nil, loads[:], interval, nil)
 		for _, stat := range stats {
 			cache.UpdateStat(stat)
 		}
@@ -142,18 +159,36 @@ func newWriteRegionTask(regionInfo hotRegionInfo, interval, writtenBytes, writte
 // CheckReadPeerAsync checks the read flow for one peer asynchronously without
 // retaining the complete RegionInfo or Peer in the pending task.
 func (w *HotCache) CheckReadPeerAsync(region *core.RegionInfo, peer *metapb.Peer, loads []float64, interval uint64) bool {
-	return w.CheckReadAsync(newReadPeerTask(region, peer, loads, interval))
+	return w.enqueueReadTask(newReadPeerTask(region, peer, loads, interval), 1)
 }
 
 func newReadPeerTask(region *core.RegionInfo, peer *metapb.Peer, loads []float64, interval uint64) func(*HotPeerCache) {
-	meta := region.GetMeta()
-	leaderStoreID := region.GetLeader().GetStoreId()
-	storeID := peer.GetStoreId()
+	return newReadPeersTask(peer.GetStoreId(), []ReadPeerSample{NewReadPeerSample(region, loads)}, interval)
+}
+
+// CheckReadPeersAsync processes one store heartbeat with a shared metadata view.
+// Metadata reconciliation runs on the read-cache owner, after routing updates.
+func (w *HotCache) CheckReadPeersAsync(storeID uint64, samples []ReadPeerSample, interval uint64) bool {
+	if len(samples) == 0 {
+		return true
+	}
+	return w.enqueueReadTask(newReadPeersTask(storeID, samples, interval), int64(len(samples)))
+}
+
+func newReadPeersTask(storeID uint64, samples []ReadPeerSample, interval uint64) func(*HotPeerCache) {
 	return func(cache *HotPeerCache) {
-		regionInfo := hotRegionInfo{meta: meta, leaderStoreID: leaderStoreID}
-		stats := cache.checkPeerFlowForRegion(&regionInfo, []uint64{storeID}, loads, interval)
-		for _, stat := range stats {
-			cache.UpdateStat(stat)
+		regionIDs := make([]uint64, len(samples))
+		for i := range samples {
+			regionIDs[i] = samples[i].region.id()
+		}
+		stores := []uint64{storeID}
+		metadata := cache.refreshReadMetadataForStores(stores, regionIDs)
+		for i := range samples {
+			sample := &samples[i]
+			stats := cache.checkPeerFlowForRegion(&sample.region, stores, sample.loads, interval, metadata)
+			for _, stat := range stats {
+				cache.UpdateStat(stat)
+			}
 		}
 	}
 }
@@ -175,6 +210,10 @@ func (w *HotCache) CheckColdPeerAsync(storeID uint64, reportedRegions map[uint64
 func (w *HotCache) GetHotPeerStats(kind utils.RWType, minHotDegree int) map[uint64][]*HotPeerStat {
 	ret := make(chan map[uint64][]*HotPeerStat, 1)
 	collectRegionStatsTask := func(cache *HotPeerCache) {
+		if kind == utils.Read {
+			ret <- cache.getReadHotPeerStats(minHotDegree)
+			return
+		}
 		ret <- cache.GetHotPeerStats(minHotDegree)
 	}
 	var succ bool
@@ -190,8 +229,8 @@ func (w *HotCache) GetHotPeerStats(kind utils.RWType, minHotDegree int) map[uint
 	select {
 	case <-w.ctx.Done():
 		return nil
-	case r := <-ret:
-		return r
+	case stats := <-ret:
+		return stats
 	}
 }
 
@@ -203,6 +242,7 @@ func (w *HotCache) IsRegionHot(region *core.RegionInfo, minHotDegree int) bool {
 		retWrite <- cache.isRegionHotWithAnyPeers(region, minHotDegree)
 	}
 	checkRegionHotReadTask := func(cache *HotPeerCache) {
+		cache.refreshReadRegion(region.GetID(), cache.cluster.LoadRegion(region.GetID()))
 		retRead <- cache.isRegionHotWithAnyPeers(region, minHotDegree)
 	}
 	succ1 := w.CheckWriteAsync(checkRegionHotWriteTask)
@@ -226,6 +266,9 @@ func waitRet(ctx context.Context, ret chan bool) bool {
 func (w *HotCache) GetHotPeerStat(kind utils.RWType, regionID, storeID uint64) *HotPeerStat {
 	ret := make(chan *HotPeerStat, 1)
 	getHotPeerStatTask := func(cache *HotPeerCache) {
+		if kind == utils.Read {
+			cache.refreshReadRegion(regionID, cache.cluster.LoadRegion(regionID))
+		}
 		ret <- cache.getHotPeerStat(regionID, storeID)
 	}
 
@@ -242,8 +285,11 @@ func (w *HotCache) GetHotPeerStat(kind utils.RWType, regionID, storeID uint64) *
 	select {
 	case <-w.ctx.Done():
 		return nil
-	case r := <-ret:
-		return r
+	case stat := <-ret:
+		if kind == utils.Read && stat != nil && stat.readRole == readRoleInvalid {
+			return nil
+		}
+		return stat
 	}
 }
 
@@ -341,6 +387,7 @@ func (w *HotCache) GetThresholds(kind utils.RWType, storeID uint64) []float64 {
 	case utils.Write:
 		return w.writeCache.calcHotThresholds(storeID)
 	case utils.Read:
+		w.readCache.refreshReadMetadataForStores([]uint64{storeID}, nil)
 		return w.readCache.calcHotThresholds(storeID)
 	}
 	return nil

@@ -658,9 +658,15 @@ func (c *Cluster) HandleStoreHeartbeat(heartbeat *schedulingpb.StoreHeartbeatReq
 	interval := reportInterval.GetEndTimestamp() - reportInterval.GetStartTimestamp()
 
 	reportedRegions := make(map[uint64]struct{}, len(stats.GetPeerStats()))
-	for _, peerStat := range stats.GetPeerStats() {
+	regionIDs := make([]uint64, len(stats.GetPeerStats()))
+	for i, peerStat := range stats.GetPeerStats() {
+		regionIDs[i] = peerStat.GetRegionId()
+	}
+	regions := c.LoadRegionsByIDsInto(regionIDs, nil)
+	samples := make([]statistics.ReadPeerSample, 0, len(stats.GetPeerStats()))
+	for i, peerStat := range stats.GetPeerStats() {
 		regionID := peerStat.GetRegionId()
-		region := c.GetRegion(regionID)
+		region := regions[i]
 		reportedRegions[regionID] = struct{}{}
 		if region == nil {
 			log.Warn("discard hot peer stat for unknown region",
@@ -687,8 +693,9 @@ func (c *Cluster) HandleStoreHeartbeat(heartbeat *schedulingpb.StoreHeartbeatReq
 			utils.RegionReadCPU:       regionReadCPU * float64(interval),
 			utils.RegionWriteCPU:      0,
 		}
-		c.hotStat.CheckReadPeerAsync(region, peer, loads, interval)
+		samples = append(samples, statistics.NewReadPeerSample(region, loads))
 	}
+	c.hotStat.CheckReadPeersAsync(storeID, samples, interval)
 
 	// Here we will compare the reported regions with the previous hot peers to decide if it is still hot.
 	c.hotStat.CheckColdPeerAsync(storeID, reportedRegions, interval)
@@ -934,14 +941,15 @@ func (c *Cluster) processRegionHeartbeat(ctx *core.MetaProcessContext, region *c
 		return err
 	}
 	region.Inherit(origin, c.GetStoreConfig().IsEnableRegionBucket())
-	cluster.HandleStatsWithOriginAsync(c, region, origin)
-	tracer.OnAsyncHotStatsFinished()
 	hasRegionStats := c.regionStats != nil
 	// Save to storage if meta is updated, except for flashback.
 	// Save to cache if meta or leader is updated, or contains any down/pending peer.
 	_, saveCache, _, retained := core.GenerateRegionGuideFunc(true)(ctx, region, origin)
+	tracer.OnRegionGuideFinished()
 	regionID := region.GetID()
 	if !saveCache {
+		cluster.HandleStatsWithOriginAsync(c, region, origin)
+		tracer.OnAsyncHotStatsFinished()
 		// Due to some config changes need to update the region stats as well,
 		// so we do some extra checks here.
 		if hasRegionStats && c.regionStats.RegionStatsNeedUpdate(region) {
@@ -999,6 +1007,9 @@ func (c *Cluster) processRegionHeartbeat(ctx *core.MetaProcessContext, region *c
 		}
 	}
 	tracer.OnSaveCacheFinished()
+	// Publish routing metadata before handing work to the hot caches.
+	cluster.HandleStatsWithOriginAsync(c, region, origin)
+	tracer.OnAsyncHotStatsFinished()
 	if hasRegionStats {
 		// handle region stats
 		ctx.TaskRunner.RunTask(

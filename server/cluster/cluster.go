@@ -1371,9 +1371,15 @@ func (c *RaftCluster) HandleStoreHeartbeat(heartbeat *pdpb.StoreHeartbeatRequest
 		interval = reportInterval.GetEndTimestamp() - reportInterval.GetStartTimestamp()
 
 		reportedRegions = make(map[uint64]struct{}, len(stats.GetPeerStats()))
-		for _, peerStat := range stats.GetPeerStats() {
+		regionIDs := make([]uint64, len(stats.GetPeerStats()))
+		for i, peerStat := range stats.GetPeerStats() {
+			regionIDs[i] = peerStat.GetRegionId()
+		}
+		regions := c.LoadRegionsByIDsInto(regionIDs, nil)
+		samples := make([]statistics.ReadPeerSample, 0, len(stats.GetPeerStats()))
+		for i, peerStat := range stats.GetPeerStats() {
 			regionID := peerStat.GetRegionId()
-			region := c.GetRegion(regionID)
+			region := regions[i]
 			reportedRegions[regionID] = struct{}{}
 			if region == nil {
 				log.Warn("discard hot peer stat for unknown region",
@@ -1400,8 +1406,9 @@ func (c *RaftCluster) HandleStoreHeartbeat(heartbeat *pdpb.StoreHeartbeatRequest
 				utils.RegionReadCPU:       regionReadCPU * float64(interval),
 				utils.RegionWriteCPU:      0,
 			}
-			c.hotStat.CheckReadPeerAsync(region, peer, loads, interval)
+			samples = append(samples, statistics.NewReadPeerSample(region, loads))
 		}
+		c.hotStat.CheckReadPeersAsync(storeID, samples, interval)
 	}
 	for _, stat := range stats.GetSnapshotStats() {
 		// the duration of snapshot is the sum between to send and generate snapshot.
@@ -1519,10 +1526,6 @@ func (c *RaftCluster) processRegionHeartbeat(ctx *core.MetaProcessContext, regio
 
 	region.Inherit(origin, c.GetStoreConfig().IsEnableRegionBucket())
 
-	if !c.IsServiceIndependent(constant.SchedulingServiceName) {
-		cluster.HandleStatsWithOriginAsync(c, region, origin)
-	}
-	tracer.OnAsyncHotStatsFinished()
 	hasRegionStats := c.regionStats != nil
 	// Save to storage if meta is updated, except for flashback.
 	// Save to cache if meta or leader is updated, or contains any down/pending peer.
@@ -1530,6 +1533,10 @@ func (c *RaftCluster) processRegionHeartbeat(ctx *core.MetaProcessContext, regio
 	tracer.OnRegionGuideFinished()
 	regionID := region.GetID()
 	if !saveKV && !saveCache {
+		if !c.IsServiceIndependent(constant.SchedulingServiceName) {
+			cluster.HandleStatsWithOriginAsync(c, region, origin)
+		}
+		tracer.OnAsyncHotStatsFinished()
 		// Due to some config changes need to update the region stats as well,
 		// so we do some extra checks here.
 		// TODO: Due to the accuracy requirements of the API "/regions/check/xxx",
@@ -1597,6 +1604,11 @@ func (c *RaftCluster) processRegionHeartbeat(ctx *core.MetaProcessContext, regio
 	}
 
 	tracer.OnSaveCacheFinished()
+	// Publish routing metadata before handing work to the hot caches.
+	if !c.IsServiceIndependent(constant.SchedulingServiceName) {
+		cluster.HandleStatsWithOriginAsync(c, region, origin)
+	}
+	tracer.OnAsyncHotStatsFinished()
 	if hasRegionStats {
 		// handle region stats
 		ctx.MiscRunner.RunTask(

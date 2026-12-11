@@ -113,8 +113,8 @@ func TestFindOldHotPeerStatForInheritance(t *testing.T) {
 	const regionID uint64 = 100
 	newCache := func() *HotPeerCache {
 		return &HotPeerCache{
-			peersOfStore:   make(map[uint64]*utils.TopN),
-			storesOfRegion: make(map[uint64]map[uint64]struct{}),
+			peersOfStore:  make(map[uint64]*utils.TopN),
+			peersOfRegion: make(map[uint64][]*HotPeerStat),
 		}
 	}
 	putPeer := func(cache *HotPeerCache, storeID uint64, allowInherited bool) *HotPeerStat {
@@ -140,7 +140,7 @@ func TestFindOldHotPeerStatForInheritance(t *testing.T) {
 	t.Run("inherit-from-old-store", func(t *testing.T) {
 		cache := newCache()
 		want := putPeer(cache, 1, true)
-		cache.storesOfRegion[regionID] = map[uint64]struct{}{1: {}}
+		cache.peersOfRegion[regionID] = []*HotPeerStat{cache.getOldHotPeerStat(regionID, 1)}
 		got, source := cache.findOldHotPeerStatForInheritance(newRegion(2))
 		require.Same(t, want, got)
 		require.Equal(t, utils.Inherit, source)
@@ -150,7 +150,7 @@ func TestFindOldHotPeerStatForInheritance(t *testing.T) {
 		cache := newCache()
 		putPeer(cache, 1, false)
 		want := putPeer(cache, 2, true)
-		cache.storesOfRegion[regionID] = map[uint64]struct{}{1: {}}
+		cache.peersOfRegion[regionID] = []*HotPeerStat{cache.getOldHotPeerStat(regionID, 1)}
 		got, source := cache.findOldHotPeerStatForInheritance(newRegion(2))
 		require.Same(t, want, got)
 		require.Equal(t, utils.Inherit, source)
@@ -159,7 +159,7 @@ func TestFindOldHotPeerStatForInheritance(t *testing.T) {
 	t.Run("preserve-last-direct-item", func(t *testing.T) {
 		cache := newCache()
 		want := putPeer(cache, 1, false)
-		cache.storesOfRegion[regionID] = map[uint64]struct{}{1: {}}
+		cache.peersOfRegion[regionID] = []*HotPeerStat{cache.getOldHotPeerStat(regionID, 1)}
 		got, source := cache.findOldHotPeerStatForInheritance(newRegion(1))
 		require.Same(t, want, got)
 		require.Equal(t, utils.Direct, source)
@@ -168,7 +168,7 @@ func TestFindOldHotPeerStatForInheritance(t *testing.T) {
 	t.Run("preserve-final-miss", func(t *testing.T) {
 		cache := newCache()
 		putPeer(cache, 1, false)
-		cache.storesOfRegion[regionID] = map[uint64]struct{}{1: {}}
+		cache.peersOfRegion[regionID] = []*HotPeerStat{cache.getOldHotPeerStat(regionID, 1)}
 		got, source := cache.findOldHotPeerStatForInheritance(newRegion(2))
 		require.Nil(t, got)
 		require.Equal(t, utils.Direct, source)
@@ -589,7 +589,7 @@ func testMetrics(ctx context.Context, re *require.Assertions, interval, byteRate
 			if oldItem == nil {
 				item = cache.updateNewHotPeerStat(newItem, loads, time.Duration(interval)*time.Second)
 			} else {
-				item = cache.updateHotPeerStat(nil, newItem, oldItem, loads, time.Duration(interval)*time.Second, utils.Direct)
+				item = cache.updateHotPeerStat(nil, newItem, oldItem, loads, time.Duration(interval)*time.Second, utils.Direct, nil)
 			}
 			cache.UpdateStat(item)
 		}
@@ -701,7 +701,7 @@ func TestCheckColdPeerCPULifecycle(t *testing.T) {
 				}
 			}
 			re.Nil(cache.getHotPeerStat(regionID, storeID))
-			re.NotContains(cache.storesOfRegion[regionID], storeID)
+			re.Nil(cache.getRegionPeer(regionID, storeID))
 			re.NotContains(cache.regionsOfStore[storeID], regionID)
 			re.NotContains(cache.coldPeersOfStore[storeID], regionID)
 			re.Zero(cache.coldPeerSweepQueue.Len())
@@ -745,13 +745,13 @@ func TestRemoveFromCache(t *testing.T) {
 		for i := 1; i <= 200; i++ {
 			rets := checker(re, cache, region)
 			checkIntervalSumContinuous(re, intervalSums, rets, interval)
-			if len(cache.storesOfRegion[region.GetID()]) == 0 {
+			if len(cache.peersOfRegion[region.GetID()]) == 0 {
 				isClear = true
 				break
 			}
 		}
 		re.True(isClear)
-		re.NotContains(cache.storesOfRegion, region.GetID())
+		re.NotContains(cache.peersOfRegion, region.GetID())
 	}
 }
 
@@ -771,14 +771,18 @@ func TestRemoveLastHotPeerClearsRegionIndex(t *testing.T) {
 					Loads: make([]float64, utils.DimLen), actionType: utils.Add,
 				})
 			}
+			backing := cache.peersOfRegion[regionID]
 			cache.UpdateStat(&HotPeerStat{RegionID: regionID, StoreID: 1, actionType: utils.Remove})
-			re.Equal(map[uint64]struct{}{2: {}}, cache.storesOfRegion[regionID])
+			re.Nil(backing[1], "unused index slots must release cached peer headers")
+			re.Len(cache.peersOfRegion[regionID], 1)
+			re.Same(cache.getHotPeerStat(regionID, 2), cache.getRegionPeer(regionID, 2))
 			re.NotNil(cache.getHotPeerStat(regionID, 2))
 			cache.UpdateStat(&HotPeerStat{RegionID: regionID, StoreID: 2, actionType: utils.Remove})
-			re.NotContains(cache.storesOfRegion, regionID)
+			re.Nil(backing[0])
+			re.NotContains(cache.peersOfRegion, regionID)
 			cache.lastGCTime = time.Time{}
 			cache.gc()
-			re.Empty(cache.storesOfRegion)
+			re.Empty(cache.peersOfRegion)
 			for storeID := uint64(1); storeID <= 2; storeID++ {
 				re.Empty(cache.regionsOfStore[storeID])
 				re.Zero(cache.peersOfStore[storeID].Len())
@@ -824,7 +828,7 @@ func TestGcClearsColdItemsOfRemovedRegion(t *testing.T) {
 
 	// The cold items of the removed region must be reclaimed from every store,
 	// and the reverse indexes must be consistent.
-	re.NotContains(cache.storesOfRegion, region.GetID())
+	re.NotContains(cache.peersOfRegion, region.GetID())
 	re.Zero(cache.coldPeerSweepQueue.Len())
 	for _, peer := range region.GetPeers() {
 		storeID := peer.GetStoreId()
@@ -869,7 +873,7 @@ func TestGcClearsOrphanedColdItemsOfRemovedStore(t *testing.T) {
 	// A peer expiring from another store removes the region from both reverse
 	// indexes, but does not remove this store's still-present cold peer.
 	delete(cache.regionsOfStore[storeID], regionID)
-	delete(cache.storesOfRegion, regionID)
+	delete(cache.peersOfRegion, regionID)
 	cluster.DeleteStore(cluster.GetStore(storeID))
 
 	cache.lastGCTime = time.Time{}
@@ -915,7 +919,7 @@ func TestGcKeepsColdItemsOfLiveRegion(t *testing.T) {
 		peers := cache.peersOfStore[storeID]
 		re.NotNil(peers)
 		re.NotNil(peers.Get(region.GetID()), "live region's cold item was wrongly evicted")
-		re.Contains(cache.storesOfRegion[region.GetID()], storeID)
+		re.NotNil(cache.getRegionPeer(region.GetID(), storeID))
 		re.Contains(cache.regionsOfStore[storeID], region.GetID())
 	}
 }
@@ -1143,7 +1147,7 @@ func TestRemoveFromCacheRandom(t *testing.T) {
 				if interval < utils.RegionHeartBeatReportInterval {
 					re.True(checkIntervalSum(cache, region))
 				}
-				re.Len(cache.storesOfRegion[region.GetID()], peerCount)
+				re.Len(cache.peersOfRegion[region.GetID()], peerCount)
 
 				// check whether cold cache is cleared
 				var isClear bool
@@ -1151,7 +1155,7 @@ func TestRemoveFromCacheRandom(t *testing.T) {
 				region = region.Clone(core.SetWrittenBytes(0), core.SetWrittenKeys(0), core.SetWrittenQuery(0))
 				for i := 1; i < 200; i++ {
 					step(i)
-					if len(cache.storesOfRegion[region.GetID()]) == 0 {
+					if len(cache.peersOfRegion[region.GetID()]) == 0 {
 						isClear = true
 						break
 					}
@@ -1372,13 +1376,13 @@ func TestRemoveExpireItems(t *testing.T) {
 		region1, err := buildRegion(cluster, utils.Write, 3, 10)
 		re.NoError(err)
 		checkAndUpdate(re, cache, region1)
-		re.NotEmpty(cache.storesOfRegion[region1.GetID()])
+		re.NotEmpty(cache.peersOfRegion[region1.GetID()])
 		synctest.Sleep(cache.topNTTL)
 		region2, err := buildRegion(cluster, utils.Write, 3, 10)
 		re.NoError(err)
 		checkAndUpdate(re, cache, region2)
-		re.Empty(cache.storesOfRegion[region1.GetID()])
-		re.NotEmpty(cache.storesOfRegion[region2.GetID()])
+		re.Empty(cache.peersOfRegion[region1.GetID()])
+		re.NotEmpty(cache.peersOfRegion[region2.GetID()])
 		synctest.Sleep(cache.topNTTL)
 		// case2: remove items when the store is not exist
 		store1ID := region1.GetLeader().GetStoreId()
@@ -1424,19 +1428,19 @@ func TestRemoveExpiredPeerPreservesOtherStores(t *testing.T) {
 	for _, stat := range stats {
 		cache.putItem(stat)
 		re.Same(stat, cache.getHotPeerStat(regionID, stat.StoreID))
-		re.Contains(cache.storesOfRegion[regionID], stat.StoreID)
+		re.NotNil(cache.getRegionPeer(regionID, stat.StoreID))
 		re.Contains(cache.regionsOfStore[stat.StoreID], regionID)
 	}
 
 	cache.gc()
 	re.Contains(cache.peersOfStore, expiredStoreID)
 	re.Nil(cache.getHotPeerStat(regionID, expiredStoreID))
-	re.NotContains(cache.storesOfRegion[regionID], expiredStoreID)
+	re.Nil(cache.getRegionPeer(regionID, expiredStoreID))
 	re.NotContains(cache.regionsOfStore[expiredStoreID], regionID)
-	re.Len(cache.storesOfRegion[regionID], 2)
+	re.Len(cache.peersOfRegion[regionID], 2)
 	for _, stat := range stats[1:] {
 		re.Same(stat, cache.getHotPeerStat(regionID, stat.StoreID))
-		re.Contains(cache.storesOfRegion[regionID], stat.StoreID)
+		re.NotNil(cache.getRegionPeer(regionID, stat.StoreID))
 		re.Contains(cache.regionsOfStore[stat.StoreID], regionID)
 	}
 
@@ -1458,7 +1462,7 @@ func TestRemoveExpiredPeerPreservesOtherStores(t *testing.T) {
 	re.Equal(utils.Remove, removed[0].actionType)
 	cache.UpdateStat(removed[0])
 	re.Nil(cache.getHotPeerStat(regionID, storeID))
-	re.NotContains(cache.storesOfRegion[regionID], storeID)
+	re.Nil(cache.getRegionPeer(regionID, storeID))
 	re.NotContains(cache.regionsOfStore[storeID], regionID)
 }
 

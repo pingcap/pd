@@ -317,10 +317,10 @@ func TestSummaryStoresLoadByEngineZeroCPUStddev(t *testing.T) {
 		loads[utils.StoreReadQuery] = 5 * float64(storeID)
 		storeLoads[storeID] = loads
 		storeHotPeers[storeID] = []*HotPeerStat{{
-			StoreID:  storeID,
-			RegionID: storeID,
-			Loads:    []float64{1, 1, 1, 0},
-			isLeader: true,
+			StoreID:       storeID,
+			RegionID:      storeID,
+			Loads:         []float64{1, 1, 1, 0},
+			sampledLeader: true,
 		}}
 	}
 

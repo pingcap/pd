@@ -1567,6 +1567,217 @@ func TestScanRegionLimit(t *testing.T) {
 	}
 }
 
+func TestGetRegionsByIDs(t *testing.T) {
+	re := require.New(t)
+	regions := NewRegionsInfo()
+	byID := map[uint64]*RegionInfo{
+		1: NewTestRegionInfo(1, 1, []byte("a"), []byte("b")),
+		2: NewTestRegionInfo(2, 1, []byte("b"), []byte("c")),
+		3: NewTestRegionInfo(3, 1, []byte("c"), []byte("d")),
+	}
+	for _, region := range byID {
+		regions.CheckAndPutRegion(region)
+	}
+	re.Empty(regions.GetRegionsByIDs(nil))
+
+	// Preserve input positions, including duplicate and missing IDs, across batches.
+	pattern := []uint64{3, 99, 1, 3, 2}
+	ids := make([]uint64, RegionQueryBatchSize+len(pattern))
+	for i := range ids {
+		ids[i] = pattern[i%len(pattern)]
+	}
+	got := regions.GetRegionsByIDs(ids)
+	re.Len(got, len(ids))
+	for i, id := range ids {
+		if expected := byID[id]; expected != nil {
+			re.Same(expected, got[i], "input position %d", i)
+		} else {
+			re.Nil(got[i], "input position %d", i)
+		}
+	}
+
+	// Reuse a populated destination across batches, including missing IDs.
+	buffer := make([]*RegionInfo, len(ids)+1)
+	for i := range buffer {
+		buffer[i] = byID[1]
+	}
+	for _, size := range []int{len(ids), 3, 0, len(ids)} {
+		reused := regions.GetRegionsByIDsInto(ids[:size], buffer)
+		re.Equal(got[:size], reused)
+		if size > 0 {
+			re.Same(&buffer[0], &reused[0], "reuse the destination backing array")
+		}
+	}
+	re.Equal(got, regions.GetRegionsByIDsInto(ids, buffer[:1:1]), "grow an undersized destination")
+	for _, size := range []int{len(ids), 3, 0, len(ids)} {
+		loaded := regions.LoadRegionsByIDsInto(ids[:size], buffer)
+		re.Equal(got[:size], loaded)
+		if size > 0 {
+			re.Same(&buffer[0], &loaded[0])
+		}
+	}
+	re.Equal(got, regions.LoadRegionsByIDsInto(ids, nil))
+	re.Equal([]*RegionInfo{nil, nil}, new(RegionsInfo).LoadRegionsByIDsInto(ids[:2], buffer),
+		"an uninitialized cache must clear reused results")
+}
+
+func TestLoadRegionLifecycle(t *testing.T) {
+	re := require.New(t)
+	regions, other := NewRegionsInfo(), NewRegionsInfo()
+	first := NewTestRegionInfo(1, 1, []byte("a"), []byte("b"), WithIncVersion())
+	regions.CheckAndPutRegion(first)
+	other.CheckAndPutRegion(first)
+	re.Same(first, regions.LoadRegion(1))
+	re.Nil(regions.LoadRegion(99))
+	re.Nil(new(RegionsInfo).LoadRegion(1))
+	updated := first.Clone(SetApproximateSize(20), WithIncVersion())
+	regions.CheckAndPutRegion(updated)
+	re.Same(updated, regions.LoadRegion(1))
+	re.Same(first, other.LoadRegion(1))
+	re.NotEqual(first.GetApproximateSize(), updated.GetApproximateSize())
+	re.Equal([]*RegionInfo{first}, regions.CheckAndPutRegion(first))
+	re.Same(updated, regions.LoadRegion(1), "rejected stale updates must not be published")
+
+	// Readers must finish even while the publication root lock is held.
+	regions.t.Lock()
+	got := regions.LoadRegion(1)
+	batch := regions.LoadRegionsByIDsInto([]uint64{1, 99, 1}, nil)
+	regions.t.Unlock()
+	re.Same(updated, got)
+	re.Equal([]*RegionInfo{updated, nil, updated}, batch)
+
+	regions.RemoveRegion(updated)
+	regions.RemoveRegion(updated)
+	re.Zero(regions.GetTotalRegionCount(), "repeated removal must not change the ID count")
+	re.Nil(regions.LoadRegion(1))
+	regions.CheckAndPutRegion(first)
+	re.Same(first, regions.LoadRegion(1))
+	regions.ResetRegionCache()
+	re.Zero(regions.GetTotalRegionCount())
+	re.Nil(regions.LoadRegion(1))
+	re.Empty(regions.GetRegions())
+	regions.CheckAndPutRegion(updated)
+	re.Same(updated, regions.LoadRegion(1))
+	re.Same(first, other.LoadRegion(1))
+}
+
+func TestLoadRegionOverlapAndConcurrentPublication(t *testing.T) {
+	re := require.New(t)
+	regions := NewRegionsInfo()
+	first := NewTestRegionInfo(1, 1, []byte("a"), []byte("b"))
+	second := NewTestRegionInfo(2, 1, []byte("b"), []byte("c"))
+	regions.CheckAndPutRegion(first)
+	regions.CheckAndPutRegion(second)
+	merged := NewTestRegionInfo(3, 1, []byte("a"), []byte("c"), WithIncVersion())
+	regions.CheckAndPutRegion(merged)
+	re.Nil(regions.LoadRegion(1))
+	re.Nil(regions.LoadRegion(2))
+	re.Same(merged, regions.LoadRegion(3))
+	re.Equal(1, regions.GetTotalRegionCount())
+	re.Len(regions.GetRegions(), 1)
+	re.Len(regions.GetMetaRegions(), 1)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range 1000 {
+			regions.SetRegion(merged.Clone(SetApproximateSize(int64(i))))
+		}
+	})
+	wg.Go(func() {
+		for range 1000 {
+			region := regions.LoadRegion(3)
+			if region == nil || region.GetID() != 3 || region.GetApproximateSize() < 0 || region.GetApproximateSize() > 999 {
+				t.Errorf("invalid published region: %v", region)
+				return
+			}
+		}
+	})
+	wg.Wait()
+	re.Equal(int64(999), regions.LoadRegion(3).GetApproximateSize())
+}
+
+func TestRegionIndex(t *testing.T) {
+	index := newRegionIndex()
+	expected := make(map[uint64]*regionEntry)
+	rng := mrand.New(mrand.NewPCG(11431, 1))
+	ids := make([]uint64, 1024)
+	for i := range ids {
+		ids[i] = rng.Uint64()
+	}
+	ids[0], ids[1] = 0, math.MaxUint64
+	for step := range 8192 {
+		id := ids[rng.IntN(len(ids))]
+		if step%3 == 0 {
+			index.delete(id)
+			delete(expected, id)
+		} else {
+			entry := new(regionEntry)
+			index.store(id, entry)
+			expected[id] = entry
+		}
+		for _, key := range []uint64{id, ids[rng.IntN(len(ids))]} {
+			want, exists := expected[key]
+			got, found := index.load(key)
+			require.Equal(t, exists, found)
+			require.Same(t, want, got)
+		}
+	}
+	for _, id := range ids {
+		want, exists := expected[id]
+		got, found := index.load(id)
+		require.Equal(t, exists, found)
+		require.Same(t, want, got)
+		index.delete(id)
+		got, found = index.load(id)
+		require.False(t, found)
+		require.Nil(t, got)
+	}
+	require.Nil(t, index.root.Load(), "empty membership must release its index nodes")
+}
+
+func TestLoadRegionConcurrentMembership(t *testing.T) {
+	regions := NewRegionsInfo()
+	const count = 1024
+	items := make([]*RegionInfo, count)
+	for i := range items {
+		// Spread IDs across the uint64 range while keeping ranges adjacent.
+		id := uint64(i+1) * 0x9e3779b97f4a7c15
+		items[i] = NewTestRegionInfo(id, 1, fmt.Appendf(nil, "%020d", i), fmt.Appendf(nil, "%020d", i+1))
+		regions.PutRegion(items[i])
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		<-start
+		for _, item := range items {
+			regions.RemoveRegion(item)
+		}
+		for _, item := range items {
+			regions.PutRegion(item.Clone(SetApproximateSize(20)))
+		}
+	})
+	wg.Go(func() {
+		<-start
+		for range 8 {
+			for _, item := range items {
+				if got := regions.LoadRegion(item.GetID()); got != nil && got.GetID() != item.GetID() {
+					t.Errorf("loaded Region %d for ID %d", got.GetID(), item.GetID())
+					return
+				}
+			}
+		}
+	})
+	close(start)
+	wg.Wait()
+	for _, item := range items {
+		got := regions.LoadRegion(item.GetID())
+		require.NotNil(t, got)
+		require.Equal(t, int64(20), got.GetApproximateSize())
+		regions.RemoveRegion(got)
+		require.Nil(t, regions.LoadRegion(item.GetID()))
+	}
+	require.Nil(t, regions.regionReadIndex.Load().root.Load(), "empty membership must release its index nodes")
+}
+
 func TestQueryRegions(t *testing.T) {
 	re := require.New(t)
 	regions := NewRegionsInfo()
@@ -1846,7 +2057,11 @@ func TestResetRegionCacheConcurrentAccess(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-start
-		for range count {
+		for i := range count {
+			id := uint64(i + 1)
+			if region := regions.LoadRegion(id); region != nil && region.GetID() != id {
+				t.Errorf("loaded Region %d for ID %d", region.GetID(), id)
+			}
 			regions.IsRegionLeaderPrepared()
 			regions.GetStoreStats(1)
 		}
@@ -1865,6 +2080,7 @@ func TestResetRegionCacheConcurrentAccess(t *testing.T) {
 	regions.CheckAndPutSubTree(region)
 	require.Equal(t, 1, regions.GetStoreLeaderCount(1))
 	require.True(t, regions.IsRegionLeaderPrepared())
+	require.Same(t, region, regions.LoadRegion(1))
 }
 
 func TestGetBucketMeta(t *testing.T) {
