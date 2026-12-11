@@ -355,6 +355,14 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 		}
 		watchRetryTimer := time.NewTimer(watchRetryInterval)
 		defer watchRetryTimer.Stop()
+		type watchReloadResult struct {
+			meta     bool
+			groups   []*rmpb.ResourceGroup
+			config   *Config
+			revision int64
+			err      error
+		}
+		var watchReloadCh chan watchReloadResult
 
 		for {
 			select {
@@ -368,32 +376,65 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 					c.collectTokenBucketRequests(c.loopCtx, FromPeriodReport, periodicReport /* select resource groups which should be reported periodically */, notifyMsg{})
 				}
 			case <-watchRetryTimer.C:
-				if !c.ruConfig.isSingleGroupByKeyspace && watchMetaChannel == nil {
-					var revision int64
-					revision, err = c.reloadResourceGroupMeta(c.loopCtx)
-					if err == nil {
-						prefix := pd.GroupSettingsPathPrefixBytes(c.keyspaceID)
-						watchMetaChannel, err = c.provider.Watch(c.loopCtx, prefix, opt.WithPrefix(), opt.WithPrevKV(), opt.WithRev(revision+1))
+				if watchReloadCh != nil {
+					continue
+				}
+				reloadMeta := !c.ruConfig.isSingleGroupByKeyspace && watchMetaChannel == nil
+				reloadConfig := watchConfigChannel == nil
+				if !reloadMeta && !reloadConfig {
+					continue
+				}
+				results := make(chan watchReloadResult)
+				watchReloadCh = results
+				c.wg.Go(func() {
+					defer close(results)
+					if reloadMeta {
+						groups, revision, err := c.loadResourceGroupSnapshot(c.loopCtx)
+						select {
+						case results <- watchReloadResult{meta: true, groups: groups, revision: revision, err: err}:
+						case <-c.loopCtx.Done():
+							if err == nil {
+								c.groupMetaMu.Release(math.MaxInt64)
+							}
+							return
+						}
 					}
-					if err != nil {
-						log.Warn("watch resource group meta failed", zap.Error(err))
+					if reloadConfig {
+						config, revision, err := loadServerConfig(c.loopCtx, c.provider)
+						select {
+						case results <- watchReloadResult{config: config, revision: revision, err: err}:
+						case <-c.loopCtx.Done():
+						}
+					}
+				})
+			case result, ok := <-watchReloadCh:
+				if !ok {
+					watchReloadCh = nil
+					if (!c.ruConfig.isSingleGroupByKeyspace && watchMetaChannel == nil) || watchConfigChannel == nil {
 						watchRetryTimer.Reset(watchRetryInterval)
 						failpoint.Inject("watchStreamError", func() {
 							watchRetryTimer.Reset(20 * time.Millisecond)
 						})
 					}
+					continue
 				}
-				if watchConfigChannel == nil {
-					var config *Config
-					var revision int64
-					config, revision, err = loadServerConfig(c.loopCtx, c.provider)
+				err = result.err
+				if result.meta {
 					if err == nil {
-						c.applyConfig(config)
-						watchConfigChannel, err = c.provider.Watch(c.loopCtx, pd.ControllerConfigPathPrefixBytes, opt.WithRev(revision+1))
+						c.applyResourceGroupSnapshot(result.groups, result.revision)
+						prefix := pd.GroupSettingsPathPrefixBytes(c.keyspaceID)
+						watchMetaChannel, err = c.provider.Watch(c.loopCtx, prefix, opt.WithPrefix(), opt.WithPrevKV(), opt.WithRev(result.revision+1))
+					}
+					if err != nil {
+						log.Warn("watch resource group meta failed", zap.Error(err))
+					}
+				} else {
+					if err == nil {
+						c.applyConfig(result.config)
+						watchConfigChannel, err = c.provider.Watch(c.loopCtx, pd.ControllerConfigPathPrefixBytes, opt.WithRev(result.revision+1))
 					}
 					if err != nil {
 						log.Warn("watch resource group config failed", zap.Error(err))
-						watchRetryTimer.Reset(watchRetryInterval)
 					}
 				}
 			case <-emergencyTokenAcquisitionTicker.C:
@@ -498,16 +539,20 @@ func (c *ResourceGroupsController) updateResourceGroupMeta(group *rmpb.ResourceG
 	}
 }
 
-func (c *ResourceGroupsController) reloadResourceGroupMeta(ctx context.Context) (int64, error) {
+func (c *ResourceGroupsController) loadResourceGroupSnapshot(ctx context.Context) ([]*rmpb.ResourceGroup, int64, error) {
 	// Exclude cache publication until the snapshot's deletion candidates are fixed.
 	if err := c.groupMetaMu.Acquire(ctx, math.MaxInt64); err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 	groups, revision, err := c.provider.LoadResourceGroups(ctx)
 	if err != nil {
 		c.groupMetaMu.Release(math.MaxInt64)
-		return 0, err
 	}
+	return groups, revision, err
+}
+
+// applyResourceGroupSnapshot releases the publication lock held by a successful load.
+func (c *ResourceGroupsController) applyResourceGroupSnapshot(groups []*rmpb.ResourceGroup, revision int64) {
 	c.groupMetaRevision = revision
 	present := make(map[string]struct{}, len(groups))
 	for _, group := range groups {
@@ -527,7 +572,6 @@ func (c *ResourceGroupsController) reloadResourceGroupMeta(ctx context.Context) 
 	for _, name := range deleted {
 		c.tombstoneGroupCostController(name)
 	}
-	return revision, nil
 }
 
 func (c *ResourceGroupsController) applyConfig(config *Config) {
