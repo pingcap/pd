@@ -115,8 +115,9 @@ func isSplitOpExpired(op *operator.Operator, now time.Time) bool {
 	return op.Status() == operator.CREATED && !now.Before(op.GetCreateTime().Add(operator.OperatorExpireTime))
 }
 
-// admitSplitAttempt prunes at most once per interval under capacity pressure.
-func (c *AffinityChecker) admitSplitAttempt(now time.Time) bool {
+// admitSplitAttemptLocked prunes at most once per interval under capacity pressure.
+// The caller must hold splitMu.
+func (c *AffinityChecker) admitSplitAttemptLocked(now time.Time) bool {
 	if len(c.splitAttempts) >= c.maxSplitAttempts && !now.Before(c.nextSplitPruneAt) {
 		c.nextSplitPruneAt = now.Add(affinitySplitPruneInterval)
 		for id, attempt := range c.splitAttempts {
@@ -249,7 +250,7 @@ func (c *AffinityChecker) prepareAffinityPeerMove(region *core.RegionInfo, group
 				}
 			}
 		}
-		if !tracked && !c.admitSplitAttempt(now) {
+		if !tracked && !c.admitSplitAttemptLocked(now) {
 			return wait("split-attempt-limit")
 		}
 		switch attempt.waitKind {
