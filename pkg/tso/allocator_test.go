@@ -20,17 +20,216 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/kvproto/pkg/tsopb"
 
 	"github.com/tikv/pd/pkg/election"
+	"github.com/tikv/pd/pkg/keyspace/constant"
+	mcs "github.com/tikv/pd/pkg/mcs/utils/constant"
+	"github.com/tikv/pd/pkg/member"
+	"github.com/tikv/pd/pkg/storage/endpoint"
+	"github.com/tikv/pd/pkg/storage/kv"
+	"github.com/tikv/pd/pkg/utils/etcdutil"
+	"github.com/tikv/pd/pkg/utils/keypath"
 	"github.com/tikv/pd/pkg/utils/testutil"
 	"github.com/tikv/pd/pkg/utils/typeutil"
 )
+
+func TestAllocatorCampaignRequiresGroupMembership(t *testing.T) {
+	var txnConflicts atomic.Int32
+	_, client, clean := etcdutil.NewTestEtcdCluster(t, 1, &etcdutil.TestEtcdClusterOptions{
+		ClientCfgModifier: func(cfg *clientv3.Config) {
+			cfg.DialOptions = append(cfg.DialOptions, grpc.WithChainUnaryInterceptor(
+				func(
+					ctx context.Context, method string, req, reply any,
+					cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption,
+				) error {
+					err := invoker(ctx, method, req, reply, cc, opts...)
+					if response, ok := reply.(*etcdserverpb.TxnResponse); err == nil && ok && !response.Succeeded {
+						txnConflicts.Add(1)
+					}
+					return err
+				},
+			))
+		},
+	})
+	t.Cleanup(clean)
+	store := endpoint.NewStorageEndpoint(kv.NewEtcdKVBase(client), nil)
+
+	tests := []struct {
+		name                 string
+		groupID              uint32
+		deleteBeforeCampaign bool
+		deleteWhileServing   bool
+		deleteWindow         bool
+		recreateGroup        bool
+		transfer             bool
+	}{
+		{name: "existing group", groupID: 1},
+		{name: "existing group with transfer", groupID: 2, transfer: true},
+		{name: "deleted group", groupID: 3, deleteBeforeCampaign: true},
+		{name: "deleted group with transfer", groupID: 4, deleteBeforeCampaign: true, transfer: true},
+		{name: "group deleted while serving", groupID: 5, deleteWhileServing: true},
+		{name: "group and window deleted while serving", groupID: 6, deleteWhileServing: true, deleteWindow: true},
+		{name: "group recreated before campaign", groupID: 7, deleteBeforeCampaign: true, recreateGroup: true},
+		{name: "group recreated before transfer", groupID: 8, deleteBeforeCampaign: true, recreateGroup: true, transfer: true},
+		{name: "group recreated while serving", groupID: 9, deleteWhileServing: true, recreateGroup: true, deleteWindow: true},
+		{name: "default group before bootstrap", groupID: constant.DefaultKeyspaceGroupID},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			re := require.New(t)
+			ctx := t.Context()
+			saveGroup := func() uint64 {
+				re.NoError(store.RunInTxn(ctx, func(txn kv.Txn) error {
+					return store.SaveKeyspaceGroup(txn, &endpoint.KeyspaceGroup{ID: tt.groupID})
+				}))
+				resp, err := client.Get(ctx, keypath.KeyspaceGroupIDPath(tt.groupID))
+				re.NoError(err)
+				re.Len(resp.Kvs, 1)
+				return uint64(resp.Kvs[0].CreateRevision)
+			}
+			var createRevision uint64
+			if tt.groupID != constant.DefaultKeyspaceGroupID {
+				createRevision = saveGroup()
+				re.Positive(createRevision)
+			}
+
+			const addr = "http://127.0.0.1:1234"
+			msParam := keypath.MsParam{ServiceName: mcs.TSOServiceName, GroupID: tt.groupID}
+			participant := member.NewParticipant(client, msParam)
+			participant.InitInfo(&tsopb.Participant{
+				Name:       "tso",
+				Id:         1,
+				ListenUrls: []string{addr},
+			}, keyspaceGroupPrimaryElectionPurpose(tt.groupID))
+			allocator := newAllocatorWithCreateRevision(ctx, tt.groupID, createRevision, participant, store, &TestServiceConfig{
+				LeaderLease:               mcs.DefaultLease,
+				TSOSaveInterval:           time.Minute,
+				TSOUpdatePhysicalInterval: 50 * time.Millisecond,
+			})
+			t.Cleanup(allocator.Close)
+			previousWindow := time.Now().Add(-time.Hour).UnixNano()
+			re.NoError(store.Save(keypath.TimestampPath(tt.groupID), string(typeutil.Uint64ToBytes(uint64(previousWindow)))))
+
+			var expectedPrimary string
+			if tt.transfer {
+				expectedPrimary = addr
+				_, err := client.Put(ctx, keypath.ExpectedPrimaryPath(&msParam), expectedPrimary)
+				re.NoError(err)
+			}
+			if tt.deleteBeforeCampaign {
+				// The watcher has not removed this allocator when the membership is deleted.
+				re.NoError(store.RunInTxn(ctx, func(txn kv.Txn) error {
+					return store.DeleteKeyspaceGroup(txn, tt.groupID)
+				}))
+				if tt.recreateGroup {
+					re.Greater(saveGroup(), createRevision)
+				}
+				primary, checkAgain := participant.CheckPrimary()
+				re.Nil(primary)
+				re.False(checkAgain)
+			}
+
+			conflictsBeforeCampaign := txnConflicts.Load()
+			campaignDone := make(chan struct{})
+			allocator.wg.Go(func() {
+				defer close(campaignDone)
+				allocator.campaignPrimary(expectedPrimary)
+			})
+			testutil.Eventually(re, func() bool {
+				return isSignaled(campaignDone) || participant.IsServing()
+			})
+
+			primary, err := client.Get(ctx, participant.GetElectionPath())
+			re.NoError(err)
+			window, err := store.LoadTimestamp(tt.groupID)
+			re.NoError(err)
+			if tt.deleteBeforeCampaign {
+				re.Empty(primary.Kvs)
+				re.Equal(previousWindow, window.UnixNano())
+				re.True(isSignaled(campaignDone))
+				re.Equal(conflictsBeforeCampaign+1, txnConflicts.Load(), "etcd must reject the campaign transaction")
+			} else {
+				re.Len(primary.Kvs, 1)
+				re.Positive(primary.Kvs[0].Lease)
+				re.True(participant.IsServing())
+				re.Greater(window.UnixNano(), previousWindow)
+			}
+
+			if tt.deleteWhileServing {
+				re.NoError(store.RunInTxn(ctx, func(txn kv.Txn) error {
+					if err := store.DeleteKeyspaceGroup(txn, tt.groupID); err != nil {
+						return err
+					}
+					if tt.deleteWindow {
+						return txn.Remove(keypath.TimestampPath(tt.groupID))
+					}
+					return nil
+				}))
+				if tt.recreateGroup {
+					re.Greater(saveGroup(), createRevision)
+				}
+				re.True(participant.IsServing(), "deleting the group leaves the primary lease intact")
+				conflictsBeforeUpdate := txnConflicts.Load()
+				// Move the updater's clock past the current window to force a save.
+				const fp = "github.com/tikv/pd/pkg/tso/fallBackUpdate"
+				re.NoError(failpoint.Enable(fp, "return(true)"))
+				t.Cleanup(func() { re.NoError(failpoint.Disable(fp)) })
+				testutil.Eventually(re, func() bool { return isSignaled(campaignDone) })
+				re.Greater(txnConflicts.Load(), conflictsBeforeUpdate, "etcd must reject the timestamp update")
+				re.False(participant.IsServing())
+				re.False(allocator.IsInitialize())
+				wantWindow := window
+				if tt.deleteWindow {
+					wantWindow = typeutil.ZeroTime
+				}
+				window, err = store.LoadTimestamp(tt.groupID)
+				re.NoError(err)
+				re.Equal(wantWindow, window)
+			}
+
+			if tt.deleteBeforeCampaign && !tt.transfer {
+				allocator.startPrimaryElectionLoop()
+				conflictsBeforeLoop := conflictsBeforeCampaign + 1
+				testutil.Eventually(re, func() bool {
+					return txnConflicts.Load() > conflictsBeforeLoop
+				}, testutil.WithTickInterval(time.Millisecond))
+				time.Sleep(250 * time.Millisecond)
+				re.LessOrEqual(txnConflicts.Load()-conflictsBeforeLoop, int32(3), "campaign retries must be bounded")
+			}
+		})
+	}
+}
+
+func TestWaitPrimaryCampaignRetryCanceled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		allocator := &Allocator{ctx: ctx}
+		retryDone := make(chan struct{})
+		go func() {
+			allocator.waitPrimaryCampaignRetry()
+			close(retryDone)
+		}()
+		synctest.Wait()
+		require.False(t, isSignaled(retryDone))
+
+		start := time.Now()
+		cancel()
+		<-retryDone
+		require.Zero(t, time.Since(start), "cancellation must end the retry wait without waiting for the timer")
+	})
+}
 
 type staleUpdateElection struct {
 	mockElection
@@ -59,7 +258,7 @@ func (*staleUpdateStorage) LoadTimestamp(uint32) (time.Time, error) {
 	return typeutil.ZeroTime, nil
 }
 
-func (s *staleUpdateStorage) SaveTimestamp(context.Context, uint32, time.Time, *election.Leadership) error {
+func (s *staleUpdateStorage) SaveTimestamp(context.Context, uint32, uint64, time.Time, *election.Leadership) error {
 	if !s.failing.Load() {
 		s.mu.Lock()
 		nextSuccessfulSave := s.nextSuccessfulSave

@@ -111,6 +111,8 @@ type MergeState struct {
 type KeyspaceGroup struct {
 	ID       uint32 `json:"id"`
 	UserKind string `json:"user-kind"`
+	// CreateRevision is the etcd creation revision of the membership key, or zero if unknown.
+	CreateRevision uint64 `json:"-"`
 	// SplitState is the current split state of the keyspace group.
 	SplitState *SplitState `json:"split-state,omitempty"`
 	// MergeState is the current merging state of the keyspace group.
@@ -122,6 +124,21 @@ type KeyspaceGroup struct {
 	// KeyspaceLookupTable is for fast lookup if a given keyspace belongs to this keyspace group.
 	// It's not persisted and will be built when loading from storage.
 	KeyspaceLookupTable map[uint32]struct{} `json:"-"`
+}
+
+// KeyspaceGroupMembershipCmp matches the expected generation, or checks existence
+// when the generation is unknown. The default group is exempt because it is never deleted.
+func KeyspaceGroupMembershipCmp(groupID uint32, expectedCreateRevision uint64) *clientv3.Cmp {
+	if groupID == constant.DefaultKeyspaceGroupID {
+		return nil
+	}
+	revision := clientv3.CreateRevision(keypath.KeyspaceGroupIDPath(groupID))
+	if expectedCreateRevision != 0 {
+		cmp := clientv3.Compare(revision, "=", int64(expectedCreateRevision))
+		return &cmp
+	}
+	cmp := clientv3.Compare(revision, ">", 0)
+	return &cmp
 }
 
 // IsSplitting checks if the keyspace group is in split state.
