@@ -752,6 +752,15 @@ func (MergeRegion) ConfVerChanged(*core.RegionInfo) uint64 {
 	return 0
 }
 
+// connects reports whether the step on the region merges it with the related
+// region in the direction implied by IsPassive.
+func (mr MergeRegion) connects(regionID, relatedID uint64) bool {
+	if mr.IsPassive {
+		regionID, relatedID = relatedID, regionID
+	}
+	return mr.FromRegion.GetId() == regionID && mr.ToRegion.GetId() == relatedID
+}
+
 func (mr MergeRegion) String() string {
 	return fmt.Sprintf("merge region %v into region %v", mr.FromRegion.GetId(), mr.ToRegion.GetId())
 }
