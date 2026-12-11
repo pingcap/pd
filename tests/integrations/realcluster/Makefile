@@ -15,6 +15,7 @@
 ROOT_PATH := $(shell pwd)/../../..
 GO_TOOLS_BIN_PATH := $(ROOT_PATH)/.tools/bin
 PATH := $(GO_TOOLS_BIN_PATH):$(PATH)
+TIUP_BIN := $(HOME)/.tiup/bin/tiup
 SHELL := env PATH='$(PATH)' GOBIN='$(GO_TOOLS_BIN_PATH)' $(shell which bash)
 
 static: install-tools
@@ -34,13 +35,15 @@ check: tiup test
 
 tiup:
 	@echo "==> Checking tiup installation"
-	@if ! which tiup > /dev/null 2>&1; then \
+	@if [ ! -x "$(TIUP_BIN)" ]; then \
 		echo "Installing tiup..."; \
-		curl --proto '=https' --tlsv1.2 -sSf https://tiup-mirrors.pingcap.com/install.sh | sh; \
+		curl --proto '=https' --tlsv1.2 -sSf --max-time 180 https://tiup-mirrors.pingcap.com/install.sh | sh; \
 	else \
 		echo "tiup already installed"; \
 	fi
-	@echo "tiup version: $$(tiup --version)"
+	@echo "tiup version: $$($(TIUP_BIN) --version)"
+	@# Install playground in advance so that concurrent clusters don't race to install it.
+	@$$(command -v timeout > /dev/null && echo "timeout 180") $(TIUP_BIN) install playground
 
 deploy: kill_cluster deploy_only
 
@@ -63,7 +66,7 @@ kill_cluster:
 		sleep 30; \
 	fi
 
-test:
+test: tiup
 	CGO_ENABLED=1 go test ./... -v -tags deadlock -race -cover -timeout 20m || (\
 	echo "The following is pd-0 log" ; \
 	cat ~/.tiup/data/pd_real_cluster_test/pd-0/pd.log ; \

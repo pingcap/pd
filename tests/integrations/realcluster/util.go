@@ -18,8 +18,6 @@ import (
 	"context"
 	"os"
 	"os/exec"
-	"strings"
-	"syscall"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -48,9 +46,10 @@ func runCommandWithOutput(cmdStr string) (string, error) {
 	return runCommandWithOutputInDir(cmdStr, "")
 }
 
-func runCommandWithOutputInDir(cmdStr, dir string) (string, error) {
+func runCommandWithOutputInDir(cmdStr, dir string, env ...string) (string, error) {
 	cmd := exec.Command("sh", "-c", cmdStr)
 	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), env...)
 	log.Info(cmd.String())
 	bytes, err := cmd.Output()
 	if err != nil {
@@ -64,37 +63,13 @@ func fileExists(path string) bool {
 	return !os.IsNotExist(err)
 }
 
-func isProcessRunning(pid int) bool {
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	err = process.Signal(syscall.Signal(0))
-	return err == nil
-}
-
-func newPDClient(re *require.Assertions) pd.Client {
-	pdEndpoints := getPDEndpoints(re)
+func newPDClient(re *require.Assertions, pdEndpoints []string) pd.Client {
 	cli, err := pd.NewClientWithContext(
 		context.Background(), caller.TestComponent, pdEndpoints,
 		pd.SecurityOption{}, opt.WithMaxErrorRetry(1),
 	)
 	re.NoError(err)
 	return cli
-}
-
-func getPDEndpoints(re *require.Assertions) []string {
-	output, err := runCommandWithOutput("ps -ef | grep tikv-server | awk -F '--pd-endpoints=' '{print $2}' | awk '{print $1}'")
-	re.NoError(err)
-	var pdAddrs []string
-	for addr := range strings.SplitSeq(strings.TrimSpace(output), "\n") {
-		// length of addr is less than 5 means it must not be a valid address
-		if len(addr) < 5 {
-			continue
-		}
-		pdAddrs = append(pdAddrs, strings.Split(addr, ",")...)
-	}
-	return removeDuplicates(pdAddrs)
 }
 
 func removeDuplicates(arr []string) []string {

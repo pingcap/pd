@@ -15,12 +15,16 @@
 package realcluster
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -45,18 +49,11 @@ type clusterSuite struct {
 func (s *clusterSuite) SetupSuite() {
 	re := s.Require()
 
-	dataDir := s.dataDir()
-	matches, err := filepath.Glob(dataDir)
-	re.NoError(err)
-
-	for _, match := range matches {
-		_, err := runCommandWithOutput(fmt.Sprintf("rm -rf %s", match))
-		re.NoError(err)
-	}
-
-	s.cluster = newCluster(re, s.tag(), dataDir, s.mode)
+	s.cluster = newCluster(re, s.tag(), s.mode)
+	// TearDownSuite is skipped when SetupSuite fails, so stop the cluster in a cleanup.
+	s.T().Cleanup(s.cluster.stop)
 	s.cluster.start()
-	s.cli = newPDClient(re)
+	s.cli = newPDClient(re, s.cluster.pdEndpoints())
 }
 
 // TearDownSuite will run after all the tests in the suite have been run.
@@ -64,24 +61,15 @@ func (s *clusterSuite) TearDownSuite() {
 	if s.cli != nil {
 		s.cli.Close()
 	}
-	// Even if the cluster deployment fails, we still need to destroy the cluster.
-	// If the cluster does not fail to deploy, the cluster will be destroyed in
-	// the cleanup function. And these code will not work.
-	s.cluster.stop()
 }
 
+// tag returns a unique tag, so that clusters never share a data directory.
 func (s *clusterSuite) tag() string {
+	suffix := fmt.Sprintf("%s_%d_%d", s.suiteName, os.Getpid(), time.Now().UnixNano())
 	if s.mode == "ms" {
-		return fmt.Sprintf("pd_real_cluster_test_ms_%s_%d", s.suiteName, time.Now().Unix())
+		return "pd_real_cluster_test_ms_" + suffix
 	}
-	return fmt.Sprintf("pd_real_cluster_test_%s_%d", s.suiteName, time.Now().Unix())
-}
-
-func (s *clusterSuite) dataDir() string {
-	if s.mode == "ms" {
-		return filepath.Join(os.Getenv("HOME"), ".tiup", "data", fmt.Sprintf("pd_real_cluster_test_ms_%s_%d", s.suiteName, time.Now().Unix()))
-	}
-	return filepath.Join(os.Getenv("HOME"), ".tiup", "data", fmt.Sprintf("pd_real_cluster_test_%s_%d", s.suiteName, time.Now().Unix()))
+	return "pd_real_cluster_test_" + suffix
 }
 
 var (
@@ -94,18 +82,23 @@ const (
 	defaultTiDBCount    = 1
 	defaultPDCount      = 3
 	defaultTiFlashCount = 1
+
+	modeTiKVSlim = "tikv-slim"
+	// TiUP serves `display` only after all the instances, including TiFlash, are up.
+	readyTimeout   = 5 * time.Minute
+	displayTimeout = 30 * time.Second
+	stopTimeout    = 3 * time.Second
 )
 
 type cluster struct {
-	re        *require.Assertions
-	tag       string
-	datadir   string
-	mode      string
-	instances map[string]int
-	pids      []int
+	re         *require.Assertions
+	tag        string
+	mode       string
+	instances  map[string]int
+	portOffset int
 }
 
-func newCluster(re *require.Assertions, tag, datadir, mode string, ins ...map[string]int) *cluster {
+func newCluster(re *require.Assertions, tag, mode string, ins ...map[string]int) *cluster {
 	var instances map[string]int
 	if len(ins) == 0 {
 		instances = map[string]int{
@@ -118,7 +111,7 @@ func newCluster(re *require.Assertions, tag, datadir, mode string, ins ...map[st
 		instances = ins[0]
 	}
 
-	return &cluster{re: re, datadir: datadir, tag: tag, mode: mode, instances: instances}
+	return &cluster{re: re, tag: tag, mode: mode, instances: instances}
 }
 
 func (c *cluster) start() {
@@ -134,25 +127,55 @@ func (c *cluster) restart() {
 	log.Info("restart success")
 }
 
+// stop stops the processes of this cluster and fails if they don't exit.
 func (c *cluster) stop() {
-	if err := c.collectPids(); err != nil {
-		log.Warn("failed to collect pids", zap.Error(err))
-		return
-	}
-
-	for _, pid := range c.pids {
-		// First try SIGTERM
-		_ = syscall.Kill(pid, syscall.SIGTERM)
-	}
-
-	// Wait and force kill if necessary
-	time.Sleep(3 * time.Second)
-	for _, pid := range c.pids {
-		if isProcessRunning(pid) {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
+	for _, signal := range []string{"-TERM", "-KILL"} {
+		_, err := c.matchProcesses("pkill", signal)
+		c.re.NoError(err)
+		for deadline := time.Now().Add(stopTimeout); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+			running, err := c.matchProcesses("pgrep")
+			c.re.NoError(err)
+			if !running {
+				log.Info("cluster stopped", zap.String("tag", c.tag))
+				return
+			}
 		}
 	}
-	log.Info("cluster stopped", zap.String("tag", c.tag))
+	c.re.FailNowf("cluster is not stopped after timeout", "tag: %s", c.tag)
+}
+
+// matchProcesses runs pgrep or pkill on the playground started by deploy and the
+// servers using the data directory of this cluster. It returns whether any
+// process matches.
+func (c *cluster) matchProcesses(name string, args ...string) (bool, error) {
+	pattern := fmt.Sprintf(`^[^ ]*/((tiup playground|tiup-playground) nightly .*--tag %s |(pd-server|tikv-server|tidb-server|tiflash) .*=%s/)`,
+		c.tag, regexp.QuoteMeta(c.dataDir()))
+	err := exec.Command(name, append(args, "-f", pattern)...).Run() //nolint:gosec // only called with pgrep and pkill
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// tiupHome returns an absolute path, because TiUP runs in another working directory.
+func (c *cluster) tiupHome() string {
+	home := os.Getenv("TIUP_HOME")
+	if home == "" {
+		home = filepath.Join(os.Getenv("HOME"), ".tiup")
+	}
+	home, err := filepath.Abs(home)
+	c.re.NoError(err)
+	return home
+}
+
+func (c *cluster) dataDir() string {
+	return filepath.Join(c.tiupHome(), "data", c.tag)
+}
+
+// portFile is written by the playground of this cluster when it starts.
+func (c *cluster) portFile() string {
+	return filepath.Join(c.dataDir(), "port")
 }
 
 func (c *cluster) deploy() {
@@ -160,7 +183,11 @@ func (c *cluster) deploy() {
 	repoRoot, err := filepath.Abs("../../..")
 	re.NoError(err)
 
-	if !fileExists(filepath.Join(repoRoot, "third_bin/tikv-server")) || !fileExists(filepath.Join(repoRoot, "third_bin/tidb-server")) || !fileExists(filepath.Join(repoRoot, "third_bin/tiflash")) {
+	needsDownload := !fileExists(filepath.Join(repoRoot, "third_bin/tikv-server"))
+	if c.mode != modeTiKVSlim {
+		needsDownload = needsDownload || !fileExists(filepath.Join(repoRoot, "third_bin/tidb-server")) || !fileExists(filepath.Join(repoRoot, "third_bin/tiflash"))
+	}
+	if needsDownload {
 		log.Info("downloading binaries...")
 		log.Info("this may take a few minutes, you can also download them manually and put them in the bin directory.")
 		_, err := runCommandWithOutputInDir("./tests/integrations/realcluster/download_integration_test_binaries.sh", repoRoot)
@@ -209,54 +236,97 @@ func (c *cluster) deploy() {
 			"--scheduling 1",
 		)
 	}
+	if c.mode == modeTiKVSlim {
+		playgroundOpts = append(playgroundOpts, "--mode "+modeTiKVSlim)
+	}
+	if c.portOffset > 0 {
+		playgroundOpts = append(playgroundOpts, fmt.Sprintf("--port-offset %d", c.portOffset))
+	}
+	// A restart reuses the tag, so remove the port of the previous run.
+	if err := os.Remove(c.portFile()); !os.IsNotExist(err) {
+		re.NoError(err)
+	}
 
+	c.runPlayground(repoRoot, playgroundOpts)
+}
+
+func (c *cluster) runPlayground(repoRoot string, playgroundOpts []string) {
 	cmd := fmt.Sprintf(`%s playground nightly %s %s > %s 2>&1 & `,
 		tiupBin,
 		strings.Join(playgroundOpts, " "),
 		buildBinPathsOpts(c.mode == "ms"),
 		filepath.Join(playgroundLogDir, c.tag+".log"),
 	)
-	_, err = runCommandWithOutputInDir(cmd, repoRoot)
-	re.NoError(err)
-}
-
-// collectPids will collect the pids of the processes.
-func (c *cluster) collectPids() error {
-	output, err := runCommandWithOutput(fmt.Sprintf("pgrep -f %s", c.tag))
-	if err != nil {
-		return fmt.Errorf("failed to collect pids: %v", err)
-	}
-
-	for pidStr := range strings.SplitSeq(strings.TrimSpace(output), "\n") {
-		if pid, err := strconv.Atoi(pidStr); err == nil {
-			c.pids = append(c.pids, pid)
-		}
-	}
-	return nil
+	_, err := runCommandWithOutputInDir(cmd, repoRoot, "TIUP_HOME="+c.tiupHome())
+	c.re.NoError(err)
 }
 
 func (c *cluster) waitReady() {
-	re := c.re
 	log.Info("start to wait TiUP ready", zap.String("tag", c.tag))
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	ctx, cancel := context.WithTimeout(context.Background(), readyTimeout)
+	defer cancel()
 
 	for {
 		select {
-		case <-time.After(100 * time.Second):
-			re.FailNowf("TiUP is not ready after timeout, tag: %s", c.tag)
+		case <-ctx.Done():
+			c.re.FailNowf("TiUP is not ready after timeout", "tag: %s", c.tag)
 		case <-ticker.C:
 			log.Info("check TiUP ready", zap.String("tag", c.tag))
-			cmd := fmt.Sprintf(`%s playground display --tag %s`, tiupBin, c.tag)
-			output, err := runCommandWithOutput(cmd)
+			err := c.checkReady(ctx)
 			if err == nil {
 				log.Info("TiUP is ready", zap.String("tag", c.tag))
 				return
 			}
-			log.Info(output)
 			log.Info("TiUP is not ready, will retry", zap.String("tag", c.tag), zap.Error(err))
 		}
 	}
+}
+
+// checkReady asks the playground of this cluster to display its instances.
+// `tiup playground display --tag` isn't used because it falls back to the
+// playground of another tag when the port file is missing or incomplete.
+func (c *cluster) checkReady(ctx context.Context) error {
+	data, err := os.ReadFile(c.portFile())
+	if err != nil {
+		return err
+	}
+	port, err := strconv.Atoi(string(data))
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, displayTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/command", port),
+		strings.NewReader(`{"CommandType":"display"}`))
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status %s", resp.Status)
+	}
+	return nil
+}
+
+// pdEndpoints returns the PD endpoints used by the TiKV servers of this cluster.
+func (c *cluster) pdEndpoints() []string {
+	output, err := runCommandWithOutput(fmt.Sprintf("ps -ef | grep tikv-server | grep %s | awk -F '--pd-endpoints=' '{print $2}' | awk '{print $1}'", c.tag))
+	c.re.NoError(err)
+	var pdAddrs []string
+	for addr := range strings.SplitSeq(strings.TrimSpace(output), "\n") {
+		// length of addr is less than 5 means it must not be a valid address
+		if len(addr) < 5 {
+			continue
+		}
+		pdAddrs = append(pdAddrs, strings.Split(addr, ",")...)
+	}
+	return removeDuplicates(pdAddrs)
 }
 
 func buildBinPathsOpts(ms bool) string {
