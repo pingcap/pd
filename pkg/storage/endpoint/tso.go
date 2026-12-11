@@ -16,6 +16,7 @@ package endpoint
 
 import (
 	"context"
+	errorspkg "errors"
 	"math"
 	"strings"
 	"time"
@@ -85,7 +86,7 @@ func (se *StorageEndpoint) SaveTimestamp(ctx context.Context, groupID uint32, ts
 	}
 	log.Debug("saving timestamp to the storage", logFilds...)
 	// A stale write must not cross a re-election of the same participant value.
-	return se.RunInTxnWithConditions(ctx, term.Comparisons(), func(txn kv.Txn) error {
+	err := se.RunInTxnWithConditions(ctx, term.Comparisons(), func(txn kv.Txn) error {
 		value, err := txn.Load(keypath.TimestampPath(groupID))
 		if err != nil {
 			return err
@@ -105,6 +106,15 @@ func (se *StorageEndpoint) SaveTimestamp(ctx context.Context, groupID uint32, ts
 		data := typeutil.Uint64ToBytes(uint64(ts.UnixNano()))
 		return txn.Save(keypath.TimestampPath(groupID), string(data))
 	})
+	if errorspkg.Is(err, errs.ErrEtcdTxnConflict) {
+		// A conflict can come from either the timestamp window or the primary
+		// term. Classify leadership loss without adding a read to successful saves.
+		termErr := se.RunInTxnWithConditions(ctx, term.Comparisons(), func(kv.Txn) error { return nil })
+		if errorspkg.Is(termErr, errs.ErrEtcdTxnConflict) {
+			return errors.Annotate(err, errs.NotLeaderErr)
+		}
+	}
+	return err
 }
 
 // DeleteTimestamp deletes the timestamp from the storage.
