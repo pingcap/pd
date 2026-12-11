@@ -1264,14 +1264,32 @@ func (kgm *KeyspaceGroupManager) GetMinTS() (_ pdpb.Timestamp, kgAskedCount, kgT
 			continue
 		}
 		kgAskedCount++
-		// Skip the keyspace groups that are split targets, because they always have newer
-		// time lines than the existing split sources thus won't contribute to the min ts.
-		if kgm.kgs[i] != nil && kgm.kgs[i].IsSplitTarget() {
-			continue
-		}
 		ts, err := allocator.GenerateTSO(context.Background(), 1)
 		if err != nil {
 			return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
+		}
+		if group := kgm.kgs[i]; group != nil && group.IsSplitTarget() {
+			// The source can advance after checkTSOSplit synchronizes the target.
+			// Include the target after catching it up so finishing the split cannot
+			// introduce a timeline behind a previously returned minimum.
+			sourceID := group.SplitSource()
+			source := kgm.allocators[sourceID]
+			if source == nil {
+				return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, errs.ErrKeyspaceGroupNotInitialized.FastGenByArgs(sourceID)
+			}
+			sourceTS, err := source.GenerateTSO(context.Background(), 1)
+			if err != nil {
+				return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
+			}
+			if tsoutil.CompareTimestamp(&sourceTS, &ts) > 0 {
+				if err := allocator.SetTSO(tsoutil.GenerateTS(&sourceTS), true, true); err != nil {
+					return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
+				}
+				ts, err = allocator.GenerateTSO(context.Background(), 1)
+				if err != nil {
+					return pdpb.Timestamp{}, kgAskedCount, kgTotalCount, err
+				}
+			}
 		}
 		if minTS == nil || tsoutil.CompareTimestamp(&ts, minTS) < 0 {
 			minTS = &ts

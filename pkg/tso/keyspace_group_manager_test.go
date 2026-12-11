@@ -45,6 +45,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/keyspace/constant"
@@ -1274,6 +1275,108 @@ func (suite *keyspaceGroupManagerTestSuite) TestGroupSplitUpdateRetry() {
 		assignedGroupIDs := collectAssignedKeyspaceGroupIDs(re, mgr)
 		return reflect.DeepEqual(expectedGroupIDs, assignedGroupIDs)
 	})
+}
+
+func (suite *keyspaceGroupManagerTestSuite) TestGetMinTSDuringSplitFinish() {
+	for _, tc := range []struct {
+		name       string
+		sourceID   uint32
+		finishCode int
+	}{
+		{name: "source before target", sourceID: 0, finishCode: http.StatusOK},
+		{name: "target before source", sourceID: 2, finishCode: http.StatusOK},
+		{name: "finish request fails", sourceID: 0, finishCode: http.StatusInternalServerError},
+	} {
+		suite.Run(tc.name, func() {
+			re := suite.Require()
+			const targetID = uint32(1)
+			mgr := suite.newUniqueKeyspaceGroupManager(0)
+			defer mgr.Close()
+
+			finishEntered := make(chan struct{})
+			releaseFinish := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseFinish) }) }
+			mgr.httpClient = &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					close(finishEntered)
+					select {
+					case <-releaseFinish:
+						return &http.Response{StatusCode: tc.finishCode, Body: http.NoBody}, nil
+					case <-req.Context().Done():
+						return nil, req.Context().Err()
+					}
+				}),
+			}
+			members := []endpoint.KeyspaceGroupMember{
+				{Address: mgr.tsoServiceID.ServiceAddr},
+				{Address: mgr.tsoServiceID.ServiceAddr},
+			}
+			mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{
+				ID: tc.sourceID, Members: members, Keyspaces: []uint32{10},
+				SplitState: &endpoint.SplitState{SplitSource: tc.sourceID},
+			})
+			source, err := mgr.GetAllocator(tc.sourceID)
+			re.NoError(err)
+			testutil.Eventually(re, func() bool { return source.isServing() && source.IsInitialize() })
+			// Keep both physical clocks ahead of wall time so background updates cannot
+			// hide the gap created while the finish request is blocked.
+			sourceTS := pdpb.Timestamp{Physical: time.Now().Add(time.Hour).UnixMilli()}
+			re.NoError(source.SetTSO(tsoutil.GenerateTS(&sourceTS), false, true))
+			mgr.updateKeyspaceGroup(&endpoint.KeyspaceGroup{
+				ID: targetID, Members: members, Keyspaces: []uint32{100},
+				SplitState: &endpoint.SplitState{SplitSource: tc.sourceID},
+			})
+			target, err := mgr.GetAllocator(targetID)
+			re.NoError(err)
+			testutil.Eventually(re, func() bool { return target.isServing() && target.IsInitialize() })
+
+			finished := make(chan struct{})
+			var splitErr error
+			go func() {
+				defer close(finished)
+				splitErr = mgr.checkTSOSplit(targetID)
+			}()
+			defer func() {
+				release()
+				<-finished
+			}()
+			select {
+			case <-finishEntered:
+			case <-time.After(5 * time.Second):
+				re.FailNow("split did not reach its finish request")
+			}
+
+			// Advance the source after the split's one-time synchronization, then
+			// read the minimum before the target leaves the split state.
+			sourceTS.Physical += time.Second.Milliseconds()
+			re.NoError(source.SetTSO(tsoutil.GenerateTS(&sourceTS), false, true))
+			before, asked, total, err := mgr.GetMinTS()
+			re.NoError(err)
+			re.Equal(uint32(2), asked)
+			re.Equal(uint32(2), total)
+			re.GreaterOrEqual(before.Physical, sourceTS.Physical)
+
+			release()
+			<-finished
+			_, group := mgr.getKeyspaceGroupMeta(targetID)
+			if tc.finishCode == http.StatusOK {
+				re.NoError(splitErr)
+				re.False(group.IsSplitting())
+			} else {
+				re.Error(splitErr)
+				re.True(group.IsSplitTarget())
+			}
+			after, _, _, err := mgr.GetMinTS()
+			re.NoError(err)
+			re.Positive(tsoutil.CompareTimestamp(&after, &before), "minimum timestamp must advance across split completion")
+			for _, allocator := range []*Allocator{source, target} {
+				ts, err := allocator.GenerateTSO(suite.ctx, 1)
+				re.NoError(err)
+				re.Positive(tsoutil.CompareTimestamp(&ts, &after), "minimum timestamp must remain below both timelines")
+			}
+		})
+	}
 }
 
 // TestPrimaryPriorityChange tests the case that the primary priority of a keyspace group changes
