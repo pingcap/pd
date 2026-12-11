@@ -237,8 +237,7 @@ func (c *innerClient) resetResourceManagerDiscoveryLocked(mode pdpb.ServiceMode)
 }
 
 func (c *innerClient) getResourceManagerDiscovery() *sd.ResourceManagerDiscovery {
-	c.RLock()
-	defer c.RUnlock()
+	// TSO discovery can retry under the service-mode lock while RM remains available.
 	return c.resourceManagerDiscovery.Load()
 }
 
