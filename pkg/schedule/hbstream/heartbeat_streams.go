@@ -238,8 +238,45 @@ func (s *HeartbeatStreams) BindStream(storeID uint64, stream HeartbeatStream) {
 // SendMsg sends a message to related store. ChangeSplit is best effort and may
 // be dropped when the queue is full.
 func (s *HeartbeatStreams) SendMsg(region *core.RegionInfo, op *Operation) {
-	if region.GetLeader() == nil {
+	resp := s.prepareMessage(region, op)
+	if resp == nil {
 		return
+	}
+	if op.ChangeSplit != nil {
+		select {
+		case s.msgCh <- resp:
+		default:
+			if store := s.storeInformer.GetStore(region.GetLeader().GetStoreId()); store != nil && !store.IsRemoved() {
+				heartbeatStreamCounter.WithLabelValues(store.GetAddress(), strconv.FormatUint(store.GetID(), 10), "push", "queue-full").Inc()
+			}
+		}
+		return
+	}
+	select {
+	case s.msgCh <- resp:
+	case <-s.hbStreamCtx.Done():
+	}
+}
+
+// SendScheduleCommand tries to enqueue an operator schedule command without blocking.
+func (s *HeartbeatStreams) SendScheduleCommand(region *core.RegionInfo, op *Operation) bool {
+	resp := s.prepareMessage(region, op)
+	if resp == nil {
+		return false
+	}
+	select {
+	case s.msgCh <- resp:
+		return true
+	case <-s.hbStreamCtx.Done():
+		return false
+	default:
+		return false
+	}
+}
+
+func (s *HeartbeatStreams) prepareMessage(region *core.RegionInfo, op *Operation) core.RegionHeartbeatResponse {
+	if region.GetLeader() == nil {
+		return nil
 	}
 
 	// TODO: use generic
@@ -275,20 +312,7 @@ func (s *HeartbeatStreams) SendMsg(region *core.RegionInfo, op *Operation) {
 		}
 	}
 
-	if op.ChangeSplit != nil {
-		select {
-		case s.msgCh <- resp:
-		default:
-			if store := s.storeInformer.GetStore(region.GetLeader().GetStoreId()); store != nil && !store.IsRemoved() {
-				heartbeatStreamCounter.WithLabelValues(store.GetAddress(), strconv.FormatUint(store.GetID(), 10), "push", "queue-full").Inc()
-			}
-		}
-		return
-	}
-	select {
-	case s.msgCh <- resp:
-	case <-s.hbStreamCtx.Done():
-	}
+	return resp
 }
 
 // SendErr sends a error message to related store.

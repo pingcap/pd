@@ -6583,6 +6583,65 @@ func TestStopDoesNotHoldClusterLockWhileWaitingSchedulingJobs(t *testing.T) {
 	}
 }
 
+func TestUnsafeRecoveryDuringSchedulingStop(t *testing.T) {
+	re := require.New(t)
+	ctx := t.Context()
+	_, opt, err := newTestScheduleConfig()
+	re.NoError(err)
+	cluster := newTestRaftCluster(ctx, mockid.NewIDAllocator(), opt, storage.NewStorageWithMemoryBackend())
+	re.NoError(cluster.PutMetaStore(&metapb.Store{Id: 1, Address: "127.0.0.1:20160", State: metapb.StoreState_Up, Version: "8.0.0"}))
+	re.NoError(cluster.PutMetaStore(&metapb.Store{Id: 2, Address: "127.0.0.1:20161", State: metapb.StoreState_Up, Version: "8.0.0"}))
+	hbStreams := hbstream.NewTestHeartbeatStreams(ctx, cluster.BasicCluster, false)
+	t.Cleanup(hbStreams.Close)
+
+	cluster.startSchedulingJobs(cluster, hbStreams)
+	oc := cluster.GetOperatorController()
+	peers := []*metapb.Peer{{Id: 11, StoreId: 1}, {Id: 12, StoreId: 2}}
+	region := core.NewRegionInfo(&metapb.Region{
+		Id:          101,
+		StartKey:    []byte("a"),
+		EndKey:      []byte("b"),
+		RegionEpoch: &metapb.RegionEpoch{ConfVer: 1, Version: 1},
+		Peers:       peers,
+	}, peers[0])
+	cluster.PutRegion(region)
+	op := operator.NewTestOperator(101, region.GetRegionEpoch(), operator.OpLeader, operator.TransferLeader{FromStore: 1, ToStore: 2})
+	re.True(oc.AddOperator(op))
+
+	inStopUnderLock := make(chan struct{})
+	releaseStop := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(releaseStop) })
+	defer releaseOnce()
+	cluster.schedulingController.wg.Go(func() {
+		<-cluster.schedulingController.ctx.Done()
+		close(inStopUnderLock)
+		<-releaseStop
+		_ = cluster.IsSchedulingHalted()
+	})
+
+	stopDone := make(chan bool, 1)
+	go func() {
+		stopDone <- cluster.stopSchedulingJobs()
+	}()
+	<-inStopUnderLock
+
+	recoveryErr := make(chan error, 1)
+	go func() {
+		recoveryErr <- cluster.GetUnsafeRecoveryController().RemoveFailedStores(nil, 60, true)
+	}()
+
+	select {
+	case err := <-recoveryErr:
+		re.NoError(err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("unsafe recovery blocked while scheduling jobs were stopping")
+	}
+	re.Nil(oc.GetOperator(101))
+
+	releaseOnce()
+	re.True(<-stopDone)
+}
+
 func TestBoundaryLookupDuringSchedulingControllerReinit(t *testing.T) {
 	re := require.New(t)
 	_, opt, err := newTestScheduleConfig()
