@@ -29,6 +29,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/kvproto/pkg/metapb"
+	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/codec"
 	"github.com/tikv/pd/pkg/core"
@@ -62,6 +63,7 @@ type mergeCheckerTestSuite struct {
 	cancel  context.CancelFunc
 	cluster *mockcluster.Cluster
 	mc      *MergeChecker
+	oc      *operator.Controller
 	regions []*core.RegionInfo
 }
 
@@ -101,7 +103,8 @@ func (suite *mergeCheckerTestSuite) SetupTest() {
 	for _, region := range suite.regions {
 		suite.cluster.PutRegion(region)
 	}
-	suite.mc = NewMergeChecker(suite.ctx, suite.cluster, suite.cluster.GetCheckerConfig())
+	suite.oc = operator.NewController(suite.ctx, suite.cluster.GetBasicCluster(), suite.cluster.GetSharedConfig(), nil)
+	suite.mc = NewMergeChecker(suite.ctx, suite.cluster, suite.cluster.GetCheckerConfig(), suite.oc)
 }
 
 func (suite *mergeCheckerTestSuite) TearDownTest() {
@@ -534,7 +537,7 @@ func (suite *mergeCheckerTestSuite) checkStoreLimitWithMerge(size, keys int64, a
 		tc.PutRegion(region)
 	}
 
-	mc := NewMergeChecker(suite.ctx, tc, tc.GetCheckerConfig())
+	mc := NewMergeChecker(suite.ctx, tc, tc.GetCheckerConfig(), operator.NewController(suite.ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), nil))
 	stream := hbstream.NewTestHeartbeatStreams(suite.ctx, tc, false /* no need to run */)
 	oc := operator.NewController(suite.ctx, tc.GetBasicCluster(), tc.GetSharedConfig(), stream)
 
@@ -602,7 +605,8 @@ func (suite *mergeCheckerTestSuite) TestCache() {
 			suite.cluster.PutRegion(region)
 		}
 
-		suite.mc = NewMergeChecker(suite.ctx, suite.cluster, suite.cluster.GetCheckerConfig())
+		suite.oc = operator.NewController(suite.ctx, suite.cluster.GetBasicCluster(), suite.cluster.GetSharedConfig(), nil)
+		suite.mc = NewMergeChecker(suite.ctx, suite.cluster, suite.cluster.GetCheckerConfig(), suite.oc)
 
 		ops := suite.mc.Check(suite.regions[1])
 		re.Nil(ops)
@@ -682,7 +686,7 @@ func TestMergeCheckerSkipsActiveAffinityGroup(t *testing.T) {
 				re.Nil(ops)
 			}
 
-			mergeChecker := NewMergeChecker(ctx, cluster, opt)
+			mergeChecker := NewMergeChecker(ctx, cluster, opt, operator.NewController(ctx, cluster.GetBasicCluster(), cluster.GetSharedConfig(), nil))
 			affinityFilter := filter.NewAffinityFilter(cluster)
 			for _, region := range []*core.RegionInfo{source, target} {
 				// Active groups stay protected even when affinity-schedule-limit is zero.
@@ -939,4 +943,63 @@ func newRegionInfoWithBytes(id uint64, startKey, endKey []byte) *core.RegionInfo
 		},
 		peer,
 	)
+}
+
+func (suite *mergeCheckerTestSuite) TestStorageClass() {
+	re := suite.Require()
+	suite.cluster.SetSplitMergeInterval(0)
+	for _, sourceIA := range []uint64{0, 1, 1024 * 1024} {
+		for _, targetIA := range []uint64{0, 1, 1024 * 1024} {
+			source := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+				Region: suite.regions[2].GetMeta(), Leader: suite.regions[2].GetLeader(),
+				ApproximateSize: 1, ApproximateKeys: 1, ApproximateIaKvSize: sourceIA,
+			}, 1)
+			target := core.RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{
+				Region: suite.regions[1].GetMeta(), Leader: suite.regions[1].GetLeader(),
+				ApproximateSize: 10 * 1024 * 1024, ApproximateKeys: 10, ApproximateIaKvSize: targetIA,
+			}, 1)
+			suite.cluster.PutRegion(source)
+			suite.cluster.PutRegion(target)
+			allowed := (sourceIA > 0) == (targetIA > 0)
+			re.Equal(allowed, AllowMerge(suite.cluster, source, target))
+			re.Equal(allowed, AllowMerge(suite.cluster, target, source))
+			ops := suite.mc.Check(source)
+			if allowed {
+				re.Len(ops, 2)
+			} else {
+				re.Empty(ops)
+			}
+		}
+	}
+}
+
+func (suite *mergeCheckerTestSuite) TestMergeTimeoutCooldown() {
+	re := suite.Require()
+	suite.cluster.SetSplitMergeInterval(0)
+	streams := hbstream.NewTestHeartbeatStreams(suite.ctx, suite.cluster, false)
+	defer streams.Close()
+	oc := operator.NewController(suite.ctx, suite.cluster.GetBasicCluster(), suite.cluster.GetSharedConfig(), streams)
+	mc := NewMergeChecker(suite.ctx, suite.cluster, suite.cluster.GetCheckerConfig(), oc)
+	source := suite.regions[2].Clone(core.SetPeers(suite.regions[1].GetPeers()), core.WithLeader(suite.regions[1].GetLeader()))
+	suite.cluster.PutRegion(source)
+	ops := mc.Check(source)
+	re.Len(ops, 2)
+	re.Equal(2, oc.AddWaitingOperator(ops...))
+	ops[0].SetStatusReachTime(operator.STARTED, time.Now().Add(-time.Minute-time.Second))
+	oc.Dispatch(source, operator.DispatchFromNotifierQueue, func(uint64) {})
+	re.Zero(oc.OperatorCount(operator.OpMerge))
+	re.True(oc.IsMergeInCooldown(source.GetID()))
+	re.True(oc.IsMergeInCooldown(ops[1].RegionID()))
+	re.Empty(mc.Check(source))
+
+	// The failed target is skipped, while another adjacent target remains eligible.
+	other := source.Clone(core.WithNewRegionID(100), core.WithStartKey([]byte("t")), core.WithEndKey([]byte("u")))
+	suite.cluster.PutRegion(other)
+	re.True(AllowMerge(suite.cluster, other, suite.regions[1]))
+	re.False(mc.checkTarget(other, suite.regions[1]))
+	available := source.Clone(core.WithNewRegionID(101), core.WithStartKey([]byte("u")), core.WithEndKey([]byte("v")))
+	suite.cluster.PutRegion(available)
+	ops = mc.Check(other)
+	re.Len(ops, 2)
+	re.Equal(available.GetID(), ops[1].RegionID())
 }

@@ -37,6 +37,7 @@ const (
 	// after it, the operator will be considered expired.
 	OperatorExpireTime = 3 * time.Second
 	cancelReason       = "cancel-reason"
+	mergeStepTimeout   = time.Minute
 )
 
 // CancelReasonType is the type of cancel reason.
@@ -69,6 +70,8 @@ var (
 	RelatedMergeRegion CancelReasonType = "related merge region"
 	// StartFailed is the cancel reason when the operator fails to start.
 	StartFailed CancelReasonType = "start failed"
+	// MergeInCooldown is the cancel reason after a recent merge timeout.
+	MergeInCooldown CancelReasonType = "merge in cooldown"
 	// Unknown is the cancel reason when the operator is cancelled by an unknown reason.
 	Unknown CancelReasonType = "unknown"
 )
@@ -367,6 +370,13 @@ func (o *Operator) CheckExpired() bool {
 func (o *Operator) CheckTimeout() bool {
 	if o.CheckSuccess() {
 		return false
+	}
+	// The passive operator waits while the source aligns its peers. Only the
+	// active merge step has a short deadline; preceding steps keep their budget.
+	if start, step := o.getCurrentTimeAndStep(); !start.IsZero() {
+		if merge, ok := step.(MergeRegion); ok && !merge.IsPassive && time.Since(start) > mergeStepTimeout {
+			return o.status.To(TIMEOUT) || o.Status() == TIMEOUT
+		}
 	}
 	return o.status.CheckTimeout(o.timeout)
 }

@@ -98,23 +98,34 @@ func TestIsEmptyRegion(t *testing.T) {
 }
 
 func TestRegionFromHeartbeatIAKVSize(t *testing.T) {
-	re := require.New(t)
-	heartbeat := &pdpb.RegionHeartbeatRequest{
-		Region:              &metapb.Region{},
-		ApproximateKvSize:   100 * units.MiB,
-		ApproximateIaKvSize: 40 * units.MiB,
+	for _, size := range []uint64{0, 1, units.MiB - 1, units.MiB, 40 * units.MiB} {
+		for _, heartbeat := range []RegionHeartbeatRequest{
+			&pdpb.RegionHeartbeatRequest{Region: &metapb.Region{}, ApproximateKvSize: 100 * units.MiB, ApproximateIaKvSize: size},
+			&schedulingpb.RegionHeartbeatRequest{Region: &metapb.Region{}, ApproximateIaKvSize: size},
+		} {
+			t.Run(fmt.Sprintf("%T/%d", heartbeat, size), func(t *testing.T) {
+				re := require.New(t)
+				region := RegionFromHeartbeat(heartbeat, 1)
+				re.Equal(int64(size/units.MiB), region.GetApproximateIAKvSize())
+				re.Equal(size > 0, region.IsInfrequentAccess())
+				re.Equal(size > 0, region.Clone().IsInfrequentAccess())
+				re.Equal(region.GetApproximateIAKvSize(), region.Clone().GetApproximateIAKvSize())
+				if _, ok := heartbeat.(*pdpb.RegionHeartbeatRequest); ok {
+					re.Equal(int64(100), region.GetApproximateKvSize())
+				}
+			})
+		}
 	}
 
-	region := RegionFromHeartbeat(heartbeat, 1)
-	re.Equal(int64(100), region.GetApproximateKvSize())
-	re.Equal(int64(40), region.GetApproximateIAKvSize())
-	re.Equal(int64(40), region.Clone().GetApproximateIAKvSize())
-
-	oldHeartbeat := &pdpb.RegionHeartbeatRequest{
-		Region:            &metapb.Region{},
-		ApproximateKvSize: 100 * units.MiB,
+	// A sub-MiB class change must replace the cached region even when both
+	// rounded sizes remain zero.
+	guide := GenerateRegionGuideFunc(false)
+	standard := RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{Region: &metapb.Region{Id: 1}}, 1)
+	ia := RegionFromHeartbeat(&pdpb.RegionHeartbeatRequest{Region: &metapb.Region{Id: 1}, ApproximateIaKvSize: 1}, 1)
+	for _, pair := range [][2]*RegionInfo{{standard, ia}, {ia, standard}} {
+		_, saveCache, _, _ := guide(&MetaProcessContext{}, pair[0], pair[1])
+		require.True(t, saveCache)
 	}
-	re.Zero(RegionFromHeartbeat(oldHeartbeat, 1).GetApproximateIAKvSize())
 }
 
 func TestSortedEqual(t *testing.T) {

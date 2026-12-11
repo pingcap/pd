@@ -1442,3 +1442,16 @@ func (suite *createOperatorTestSuite) TestCreateNonWitnessPeerOperator() {
 		}
 	}
 }
+
+func (suite *createOperatorTestSuite) TestCreateMergeRegionStorageClass() {
+	re := suite.Require()
+	peer := &metapb.Peer{Id: 1, StoreId: 1}
+	for _, sourceIA := range []int64{0, 1} {
+		source := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: []*metapb.Peer{peer}}, peer,
+			core.SetApproximateIAKvSize(sourceIA))
+		target := source.Clone(core.WithNewRegionID(2), core.SetApproximateIAKvSize(1-sourceIA))
+		ops, err := CreateMergeRegionOperator("merge-region", suite.cluster, source, target, OpMerge)
+		re.ErrorContains(err, "different storage classes")
+		re.Empty(ops)
+	}
+}

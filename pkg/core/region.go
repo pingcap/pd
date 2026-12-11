@@ -134,9 +134,9 @@ type RegionInfo struct {
 	readBytes                 uint64
 	readKeys                  uint64
 	approximateSize           int64
-	approximateKvSize         int64 // Unit: MiB
-	approximateIAKvSize       int64 // Unit: MiB
-	approximateColumnarKvSize int64 // Unit: MiB
+	approximateKvSize         int64  // Unit: MiB
+	approximateIAKvSize       uint64 // Unit: bytes
+	approximateColumnarKvSize int64  // Unit: MiB
 	approximateKeys           int64
 	interval                  *pdpb.TimeInterval
 	replicationStatus         *replication_modepb.RegionReplicationStatus
@@ -305,6 +305,7 @@ type RegionHeartbeatRequest interface {
 	GetQueryStats() *pdpb.QueryStats
 	GetApproximateSize() uint64
 	GetApproximateKeys() uint64
+	GetApproximateIaKvSize() uint64
 	GetBucketMeta() *metapb.BucketMeta
 }
 
@@ -319,28 +320,28 @@ func RegionFromHeartbeat(heartbeat RegionHeartbeatRequest, flowRoundDivisor uint
 	}
 
 	region := &RegionInfo{
-		term:             heartbeat.GetTerm(),
-		meta:             heartbeat.GetRegion(),
-		leader:           heartbeat.GetLeader(),
-		downPeers:        heartbeat.GetDownPeers(),
-		pendingPeers:     heartbeat.GetPendingPeers(),
-		writtenBytes:     heartbeat.GetBytesWritten(),
-		writtenKeys:      heartbeat.GetKeysWritten(),
-		readBytes:        heartbeat.GetBytesRead(),
-		readKeys:         heartbeat.GetKeysRead(),
-		approximateSize:  int64(regionSize),
-		approximateKeys:  int64(heartbeat.GetApproximateKeys()),
-		interval:         heartbeat.GetInterval(),
-		queryStats:       heartbeat.GetQueryStats(),
-		source:           Heartbeat,
-		flowRoundDivisor: flowRoundDivisor,
-		bucketMeta:       heartbeat.GetBucketMeta(),
+		term:                heartbeat.GetTerm(),
+		meta:                heartbeat.GetRegion(),
+		leader:              heartbeat.GetLeader(),
+		downPeers:           heartbeat.GetDownPeers(),
+		pendingPeers:        heartbeat.GetPendingPeers(),
+		writtenBytes:        heartbeat.GetBytesWritten(),
+		writtenKeys:         heartbeat.GetKeysWritten(),
+		readBytes:           heartbeat.GetBytesRead(),
+		readKeys:            heartbeat.GetKeysRead(),
+		approximateSize:     int64(regionSize),
+		approximateIAKvSize: heartbeat.GetApproximateIaKvSize(),
+		approximateKeys:     int64(heartbeat.GetApproximateKeys()),
+		interval:            heartbeat.GetInterval(),
+		queryStats:          heartbeat.GetQueryStats(),
+		source:              Heartbeat,
+		flowRoundDivisor:    flowRoundDivisor,
+		bucketMeta:          heartbeat.GetBucketMeta(),
 	}
 
 	// scheduling service doesn't need the following fields.
 	if h, ok := heartbeat.(*pdpb.RegionHeartbeatRequest); ok {
 		region.approximateKvSize = int64(h.GetApproximateKvSize() / units.MiB)
-		region.approximateIAKvSize = int64(h.GetApproximateIaKvSize() / units.MiB)
 		region.approximateColumnarKvSize = int64(h.GetApproximateColumnarKvSize() / units.MiB)
 		region.replicationStatus = h.GetReplicationStatus()
 		region.cpuStats = h.GetCpuStats()
@@ -801,7 +802,13 @@ func (r *RegionInfo) GetApproximateKvSize() int64 {
 
 // GetApproximateIAKvSize returns the approximate IA row-based logical KV size in MiB.
 func (r *RegionInfo) GetApproximateIAKvSize() int64 {
-	return r.approximateIAKvSize
+	return int64(r.approximateIAKvSize / units.MiB)
+}
+
+// IsInfrequentAccess reports whether the heartbeat contains IA data, including
+// sizes below one MiB that GetApproximateIAKvSize rounds down to zero.
+func (r *RegionInfo) IsInfrequentAccess() bool {
+	return r.approximateIAKvSize > 0
 }
 
 // GetApproximateColumnarKvSize returns the approximate columnar kv size of the region.
@@ -1080,6 +1087,7 @@ func GenerateRegionGuideFunc(enableLog bool) RegionGuideFunc {
 				region.GetApproximateKeys() != origin.GetApproximateKeys() ||
 				region.GetApproximateKvSize() != origin.GetApproximateKvSize() ||
 				region.GetApproximateIAKvSize() != origin.GetApproximateIAKvSize() ||
+				region.IsInfrequentAccess() != origin.IsInfrequentAccess() ||
 				region.GetApproximateColumnarKvSize() != origin.GetApproximateColumnarKvSize() {
 				saveCache = true
 				return

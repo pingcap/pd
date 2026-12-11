@@ -95,7 +95,8 @@ func (s *randomMergeScheduler) Schedule(cluster sche.SchedulerCluster, _ bool) (
 		return nil, nil
 	}
 
-	if !allowMerge(cluster, region, target) {
+	if s.OpController.IsMergeInCooldown(region.GetID()) || s.OpController.IsMergeInCooldown(target.GetID()) ||
+		!allowMerge(cluster, region, target) {
 		randomMergeNotAllowedCounter.Inc()
 		return nil, nil
 	}

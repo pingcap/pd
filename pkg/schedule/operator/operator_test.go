@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -802,4 +803,37 @@ func TestOperatorStoreHealthCheck(t *testing.T) {
 	re.True(op.NeedStoreHealthCheck())
 	op.SetStoreHealthCheck(false)
 	re.False(op.NeedStoreHealthCheck())
+}
+
+func (suite *operatorTestSuite) TestMergeStepTimeout() {
+	re := suite.Require()
+	merge := MergeRegion{ToRegion: &metapb.Region{StartKey: []byte("a"), EndKey: []byte("b")}}
+	active := NewTestOperator(1, &metapb.RegionEpoch{}, OpMerge, merge)
+	re.True(active.Start())
+	active.SetStatusReachTime(STARTED, time.Now().Add(-time.Minute+time.Second))
+	re.False(active.CheckTimeout())
+	active.SetStatusReachTime(STARTED, time.Now().Add(-time.Minute-time.Second))
+	re.True(active.CheckTimeout())
+
+	merge.IsPassive = true
+	passive := NewTestOperator(2, &metapb.RegionEpoch{}, OpMerge, merge)
+	re.True(passive.Start())
+	passive.SetStatusReachTime(STARTED, time.Now().Add(-2*time.Minute))
+	re.False(passive.CheckTimeout())
+	merged := core.NewRegionInfo(&metapb.Region{Id: 2, StartKey: []byte("a"), EndKey: []byte("c")}, nil)
+	re.Nil(passive.Check(merged))
+	re.Equal(SUCCESS, passive.Status())
+
+	merge.IsPassive = false
+	preparing := NewTestOperator(1, &metapb.RegionEpoch{}, OpMerge, AddLearner{ToStore: 3, PeerID: 3}, merge)
+	re.True(preparing.Start())
+	preparing.SetStatusReachTime(STARTED, time.Now().Add(-2*time.Minute))
+	re.False(preparing.CheckTimeout())
+	region := core.NewRegionInfo(&metapb.Region{Id: 1, Peers: []*metapb.Peer{
+		{Id: 1, StoreId: 1}, {Id: 3, StoreId: 3, Role: metapb.PeerRole_Learner},
+	}}, &metapb.Peer{Id: 1, StoreId: 1})
+	re.Equal(merge, preparing.Check(region))
+	re.False(preparing.CheckTimeout())
+	atomic.StoreInt64(&preparing.stepsTime[0], time.Now().Add(-time.Minute-time.Second).UnixNano())
+	re.True(preparing.CheckTimeout())
 }
