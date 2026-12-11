@@ -60,15 +60,15 @@ type MetaServiceGroupStatus struct {
 
 // PatchMetaServiceGroups applies a JSON Merge Patch to the meta-service groups.
 //
-// @Tags     meta-service-groups
-// @Summary  Patch meta-service groups using JSON Merge Patch.
-// @Param    body  body  object  true  "JSON Merge Patch for meta-service groups (string values for add/update, null for delete)"
-// @Produce  json
-// @Success  200  {array}   MetaServiceGroupStatus    "List of all meta-service groups after patch"
-// @Failure  400  {string}  string                    "Bad request (invalid JSON or invalid operation)"
-// @Failure  409  {string}  string                    "Conflicting concurrent update, retryable"
-// @Failure  500  {string}  string                    "Internal server error"
-// @Router   /meta-service-groups [patch]
+//	@Tags		meta-service-groups
+//	@Summary	Patch meta-service groups using JSON Merge Patch.
+//	@Param		body	body	object	true	"JSON Merge Patch for meta-service groups (string values for add/update, null for delete)"
+//	@Produce	json
+//	@Success	200	{array}		MetaServiceGroupStatus	"List of all meta-service groups after patch"
+//	@Failure	400	{string}	string					"Bad request (invalid JSON or invalid operation)"
+//	@Failure	409	{string}	string					"Conflicting concurrent update, retryable"
+//	@Failure	500	{string}	string					"Internal server error"
+//	@Router		/meta-service-groups [patch]
 func PatchMetaServiceGroups(c *gin.Context) {
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
 	manager := svr.GetMetaServiceGroupManager()
@@ -164,12 +164,12 @@ func PatchMetaServiceGroups(c *gin.Context) {
 
 // GetMetaServiceGroups returns a list of all meta-service groups and their assignment counts.
 //
-// @Tags     meta-service-groups
-// @Summary  Get meta-service groups.
-// @Produce  json
-// @Success  200  {array}   MetaServiceGroupStatus    "List of all meta-service groups"
-// @Failure  500  {string}  string                    "Internal server error"
-// @Router   /meta-service-groups [get]
+//	@Tags		meta-service-groups
+//	@Summary	Get meta-service groups.
+//	@Produce	json
+//	@Success	200	{array}		MetaServiceGroupStatus	"List of all meta-service groups"
+//	@Failure	500	{string}	string					"Internal server error"
+//	@Router		/meta-service-groups [get]
 func GetMetaServiceGroups(c *gin.Context) {
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
 	manager := svr.GetMetaServiceGroupManager()
@@ -188,17 +188,17 @@ func GetMetaServiceGroups(c *gin.Context) {
 
 // PatchMetaServiceGroupStatus patches the status of a specific meta-service group.
 //
-// @Tags     meta-service-groups
-// @Summary  Patch meta-service groups status.
-// @Param    id    path  string  true  "Meta-service group ID"
-// @Param    body  body  object  true  "Patch for meta-service status"
-// @Produce  json
-// @Success  200  {array}   MetaServiceGroupStatus    "List of all meta-service groups after patch"
-// @Failure  400  {string}  string                    "Bad request (invalid JSON or invalid operation)"
-// @Failure  404  {string}  string                    "The meta-service group does not exist"
-// @Failure  409  {string}  string                    "Conflicting concurrent update, retryable"
-// @Failure  500  {string}  string                    "Internal server error"
-// @Router   /meta-service-groups/{id}/status [patch]
+//	@Tags		meta-service-groups
+//	@Summary	Patch meta-service groups status.
+//	@Param		id		path	string	true	"Meta-service group ID"
+//	@Param		body	body	object	true	"Patch for meta-service status"
+//	@Produce	json
+//	@Success	200	{array}		MetaServiceGroupStatus	"List of all meta-service groups after patch"
+//	@Failure	400	{string}	string					"Bad request (invalid JSON or invalid operation)"
+//	@Failure	404	{string}	string					"The meta-service group does not exist"
+//	@Failure	409	{string}	string					"Conflicting concurrent update, retryable"
+//	@Failure	500	{string}	string					"Internal server error"
+//	@Router		/meta-service-groups/{id}/status [patch]
 func PatchMetaServiceGroupStatus(c *gin.Context) {
 	svr := c.MustGet(middlewares.ServerContextKey).(*server.Server)
 	manager := svr.GetMetaServiceGroupManager()

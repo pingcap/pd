@@ -203,9 +203,12 @@ type RaftCluster struct {
 	changedRegions           chan *core.RegionInfo
 	keyspaceGroupManager     *keyspace.GroupManager
 	independentServices      sync.Map
-	hbstreams                *hbstream.HeartbeatStreams
-	tsoAllocator             *tso.Allocator
-	onTSOReady               func(*election.Lease)
+	// meteringWriter publishes columnar-sync deltas when this process stops
+	// leading. Nil when metering is not configured.
+	meteringWriter *metering.Writer
+	hbstreams      *hbstream.HeartbeatStreams
+	tsoAllocator   *tso.Allocator
+	onTSOReady     func(*election.Lease)
 
 	// heartbeatRunner is used to process the subtree update task asynchronously.
 	heartbeatRunner ratelimit.Runner
@@ -575,6 +578,12 @@ func (c *RaftCluster) Start(s Server, bootstrap bool) (err error) {
 		c.wg.Add(1)
 		go c.runKeyspaceAssignmentPatrol(keyspaceManager)
 	}
+	// Register at most once per process. A later campaign reuses the collector
+	// object but starts from an empty watermark: RegisterCollector overwrites
+	// by category, and a new collector would drop pending deltas. Leadership
+	// loss does not unregister it. It flushes and clears in Stop.
+	c.meteringWriter = s.GetMeteringWriter()
+	ensureColumnarSyncCollector(c.meteringWriter, keyspaceNamerFrom(keyspaceManager))
 
 	c.stopGCStateManager = s.GetGCStateManager().OnNodeBecomesLeader()
 
@@ -1120,6 +1129,7 @@ func (c *RaftCluster) Stop() {
 		miscRunner         ratelimit.Runner
 		logRunner          ratelimit.Runner
 		syncRegionRunner   ratelimit.Runner
+		meteringWriter     *metering.Writer
 	)
 
 	c.Lock()
@@ -1144,6 +1154,7 @@ func (c *RaftCluster) Stop() {
 	if c.stopGCStateManager != nil {
 		c.stopGCStateManager()
 	}
+	meteringWriter = c.meteringWriter
 	c.Unlock()
 
 	if cancel != nil {
@@ -1166,6 +1177,10 @@ func (c *RaftCluster) Stop() {
 	}
 
 	c.wg.Wait()
+	// Heartbeats already fail once this member resigns. Drop this term's
+	// pending deltas and watermark. The unflushed tail is not published;
+	// that small loss is accepted. The next term starts from an empty baseline.
+	finishColumnarSyncTerm(meteringWriter)
 	log.Info("raft cluster is stopped")
 }
 
@@ -2496,6 +2511,9 @@ func (c *RaftCluster) deleteStore(store *core.StoreInfo) error {
 	schedulers.DeleteStoreMetrics(storeIDStr)
 	scatter.DeleteStoreMetrics(storeIDStr)
 	storeTriggerNetworkSlowEvict.DeleteLabelValues(storeIDStr)
+	// The store record is gone. Drop its columnar watermark and generation.
+	// Pending deltas already taken from earlier heartbeats stay.
+	forgetColumnarSyncStore(c.meteringWriter, store.GetID())
 	if fn := c.onStoreBuried.Load(); fn != nil {
 		(*fn)(storeIDStr)
 	}
