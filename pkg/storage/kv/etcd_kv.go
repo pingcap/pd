@@ -218,6 +218,7 @@ type etcdTxn struct {
 	ctx        context.Context
 	conditions []clientv3.Cmp
 	operations []clientv3.Op
+	revision   int64
 	loaded     map[string]txnRead
 }
 
@@ -376,6 +377,9 @@ func (txn *etcdTxn) LoadRange(key, endKey string, limit int) (keys []string, val
 	return keys, values, err
 }
 
+// CommitRevision returns the revision after a successful commit.
+func (txn *etcdTxn) CommitRevision() int64 { return txn.revision }
+
 // commit perform the operations on etcd, with pre-condition that values observed by user have not been changed.
 func (txn *etcdTxn) commit() error {
 	failpoint.InjectCall("beforeTxnCommit", txn.operations)
@@ -393,6 +397,7 @@ func (txn *etcdTxn) commit() error {
 	if !resp.Succeeded {
 		return errs.ErrEtcdTxnConflict.FastGenByArgs()
 	}
+	txn.revision = resp.Header.Revision
 	return nil
 }
 
