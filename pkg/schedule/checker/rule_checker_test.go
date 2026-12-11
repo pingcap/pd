@@ -37,6 +37,7 @@ import (
 	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
+	"github.com/tikv/pd/pkg/schedule/hbstream"
 	"github.com/tikv/pd/pkg/schedule/operator"
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/utils/operatorutil"
@@ -3502,6 +3503,128 @@ func TestKeepsFaultTolerance(t *testing.T) {
 	for _, tc := range testCases {
 		re.Equal(tc.expected, keepsFaultTolerance(tc.from, tc.to, tc.labels), tc.name)
 	}
+}
+
+// A replace-orphan-rule-peer operator can be lost after its learner caught
+// up but before the joint change, for example when the scheduling leader
+// restarts. The rule checker must then promote the learner and remove the
+// orphan voter in one joint change: promoting the learner on its own gives
+// zone B two of four voters, and losing zone B loses the quorum.
+func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerResumesInterruptedMove() {
+	re := suite.Require()
+	suite.cluster.SetEnableUseJointConsensus(true)
+	// Only the voter in zone B is on hot.
+	rule := suite.setupTierZoneCluster("", []string{"hot", "warm"}, 4, 2, 6)
+	suite.switchTierToWarm(rule)
+	region := suite.cluster.GetRegion(1)
+	op := suite.rc.Check(region)
+	re.Equal(uint64(2), suite.assertSameZoneSwap(op))
+	re.IsType(operator.AddLearner{}, op.Step(0))
+
+	// The learner on store 5 has caught up and the operator is gone.
+	region = operator.ApplyOperatorStep(region, op)
+	re.Equal([]uint64{5}, storeIDsOf(region.GetLearners()))
+	re.Empty(region.GetPendingPeers())
+	suite.cluster.PutRegion(region)
+
+	op = suite.rc.Check(region)
+	re.NotNil(op)
+	re.Equal("replace-orphan-with-learner", op.Desc())
+	re.Equal(constant.High, op.GetPriorityLevel())
+	hasJointStep := false
+	var removed uint64
+	for i := range op.Len() {
+		switch s := op.Step(i).(type) {
+		case operator.ChangePeerV2Enter:
+			hasJointStep = true
+			re.Len(s.PromoteLearners, 1)
+			re.Equal(uint64(5), s.PromoteLearners[0].ToStore)
+		case operator.RemovePeer:
+			removed = s.FromStore
+		case operator.PromoteLearner:
+			re.Failf("learner promoted on its own", "%v", op)
+		}
+	}
+	re.True(hasJointStep, "%v", op)
+	re.Equal(uint64(2), removed)
+
+	region, descs := suite.runRuleCheckerUntilStable(region)
+	re.Equal([]string{"replace-orphan-with-learner"}, descs)
+	re.ElementsMatch([]uint64{4, 5, 6}, storeIDsOf(region.GetVoters()))
+	re.Len(region.GetPeers(), 3)
+}
+
+// exhaustRemovePeerLimit uses up the remove-peer budget of the store.
+func (suite *ruleCheckerTestSuite) exhaustRemovePeerLimit(storeID uint64) {
+	re := suite.Require()
+	suite.cluster.SetStoreLimit(storeID, storelimit.RemovePeer, 0.00006)
+	suite.cluster.ResetStoreLimit(storeID, storelimit.RemovePeer, 0.000001)
+	re.True(suite.cluster.GetStore(storeID).GetStoreLimit().Take(storelimit.RegionInfluence[storelimit.RemovePeer], storelimit.RemovePeer, constant.High))
+}
+
+func removedStoreOf(op *operator.Operator) uint64 {
+	for i := range op.Len() {
+		if s, ok := op.Step(i).(operator.RemovePeer); ok {
+			return s.FromStore
+		}
+	}
+	return 0
+}
+
+// The operator controller rejects a swap while the orphan's store is out of
+// remove-peer budget. The rule checker then swaps another orphan that keeps
+// fault tolerance, or adds the rule peer when that keeps fault tolerance,
+// instead of proposing the rejected swap again.
+func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerAvoidsOrphanOutOfRemovePeerLimit() {
+	re := suite.Require()
+	suite.cluster.SetEnableUseJointConsensus(true)
+	// Voters in A (warm), B and C (hot); the only warm store left is in zone D.
+	rule := suite.setupTierZoneCluster("", []string{"hot", "warm"}, 4, 2, 3)
+	suite.cluster.AddLabelsStore(7, 1, map[string]string{"zone": "D", "tier": "warm"})
+	suite.cluster.SetStoreDown(5)
+	suite.cluster.SetStoreDown(6)
+	suite.switchTierToWarm(rule)
+	region := suite.cluster.GetRegion(1).Clone(core.SetApproximateSize(96), core.SetApproximateKeys(1000))
+	suite.cluster.PutRegion(region)
+	streams := hbstream.NewTestHeartbeatStreams(suite.ctx, suite.cluster, false)
+	oc := operator.NewController(suite.ctx, suite.cluster.GetBasicCluster(), suite.cluster.GetSharedConfig(), streams)
+
+	op := suite.rc.Check(region)
+	re.NotNil(op)
+	re.Equal("replace-orphan-rule-peer", op.Desc())
+	re.Equal(uint64(2), removedStoreOf(op))
+
+	// Store 2 is out of budget: swap the orphan on store 3 instead.
+	suite.exhaustRemovePeerLimit(2)
+	op = suite.rc.Check(region)
+	re.NotNil(op)
+	re.Equal("replace-orphan-rule-peer", op.Desc())
+	re.Equal(uint64(3), removedStoreOf(op))
+	re.False(oc.ExceedStoreLimit(op))
+
+	// Both are out of budget: A, B, C and D can each lose a zone, so add the
+	// rule peer first and remove an orphan later.
+	suite.exhaustRemovePeerLimit(3)
+	op = suite.rc.Check(region)
+	re.NotNil(op)
+	re.Equal("add-rule-peer", op.Desc())
+	re.False(oc.ExceedStoreLimit(op))
+}
+
+// When the only orphan that can be swapped is out of remove-peer budget and
+// adding the rule peer alone would weaken fault tolerance, the rule checker
+// keeps proposing the swap and waits for the budget.
+func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerWaitsForRemovePeerLimit() {
+	re := suite.Require()
+	suite.cluster.SetEnableUseJointConsensus(true)
+	rule := suite.setupTierZoneCluster("", []string{"hot", "warm"}, 4, 2, 6)
+	suite.switchTierToWarm(rule)
+	region := suite.cluster.GetRegion(1).Clone(core.SetApproximateSize(96), core.SetApproximateKeys(1000))
+	suite.cluster.PutRegion(region)
+
+	suite.exhaustRemovePeerLimit(2)
+	op := suite.rc.Check(region)
+	re.Equal(uint64(2), suite.assertSameZoneSwap(op))
 }
 
 func TestSharedLocationLabels(t *testing.T) {
