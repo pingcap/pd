@@ -409,6 +409,7 @@ func (c *haltCheckCluster) IsSchedulingHalted() bool {
 }
 
 func TestSchedulerHaltCheckDoesNotBlockPreparationReset(t *testing.T) {
+	schedulers.Register()
 	synctest.Test(t, func(t *testing.T) {
 		re := require.New(t)
 		tc := mockcluster.NewCluster(t.Context(), mockconfig.NewTestOptions())
