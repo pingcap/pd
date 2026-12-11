@@ -314,6 +314,7 @@ func AdjustScheduleCfg(scheduleCfg *sc.ScheduleConfig) {
 			scheduleCfg.Schedulers = append(scheduleCfg.Schedulers, ps)
 		}
 	}
+	configutil.AdjustString(&scheduleCfg.StoreLimitVersion, storelimit.VersionV1)
 	scheduleCfg.MigrateDeprecatedFlags()
 }
 
@@ -511,6 +512,11 @@ func (o *PersistConfig) IsSchedulingHalted() bool {
 // GetStoresLimit gets the stores' limit.
 func (o *PersistConfig) GetStoresLimit() map[uint64]sc.StoreLimitConfig {
 	return o.GetScheduleConfig().StoreLimit
+}
+
+// GetStoreLimitVersion returns the limit version of store.
+func (o *PersistConfig) GetStoreLimitVersion() string {
+	return o.GetScheduleConfig().StoreLimitVersion
 }
 
 // TTL related methods.

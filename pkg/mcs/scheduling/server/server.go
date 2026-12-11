@@ -622,7 +622,15 @@ func (s *Server) startMetaConfWatcher(
 	basicCluster *core.BasicCluster,
 	storage *endpoint.StorageEndpoint,
 ) (metaWatcher *meta.Watcher, configWatcher *config.Watcher, err error) {
-	metaWatcher, err = meta.NewWatcher(ctx, s.GetClient(), basicCluster)
+	metaWatcher, err = meta.NewWatcher(
+		ctx, s.GetClient(), basicCluster,
+		meta.WithNewStoreLimit(
+			s.persistConfig.NewStoreLimitOption(),
+			func(storeID uint64) {
+				s.persistConfig.SyncStoreLimit(basicCluster, storeID)
+			},
+		),
+	)
 	if err != nil {
 		return nil, nil, err
 	}

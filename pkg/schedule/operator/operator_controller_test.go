@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/pdpb"
 
 	"github.com/tikv/pd/pkg/core"
+	"github.com/tikv/pd/pkg/core/constant"
 	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/mock/mockcluster"
 	"github.com/tikv/pd/pkg/mock/mockconfig"
@@ -1430,4 +1431,297 @@ func (suite *operatorControllerTestSuite) TestMergeOperatorsSynchronousCancellat
 			}
 		})
 	}
+}
+
+type blockingSlidingWindow struct {
+	*storelimit.SlidingWindows
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (w *blockingSlidingWindow) Take(n int64, typ storelimit.Type, level constant.PriorityLevel) bool {
+	if typ == storelimit.SendSnapshot {
+		w.entered <- struct{}{}
+		<-w.release
+	}
+	return w.SlidingWindows.Take(n, typ, level)
+}
+
+func newV2SnapshotTestEnv(t *testing.T, regionCount uint64) (*core.BasicCluster, *storelimit.SlidingWindows, *Controller, []*core.RegionInfo, func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	opt := mockconfig.NewTestOptions()
+	bc := core.NewBasicCluster()
+	window := storelimit.NewSlidingWindows()
+	bc.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1}, core.SetStoreLimit(window)))
+	bc.PutStore(core.NewStoreInfo(&metapb.Store{Id: 2}, core.SetStoreLimit(storelimit.NewSlidingWindows())))
+	stream := hbstream.NewTestHeartbeatStreams(ctx, bc, false)
+	oc := NewController(ctx, bc, opt, stream)
+	regions := make([]*core.RegionInfo, 0, regionCount)
+	for id := uint64(1); id <= regionCount; id++ {
+		peer := &metapb.Peer{Id: id, StoreId: 1}
+		region := core.NewRegionInfo(
+			&metapb.Region{
+				Id:          id,
+				StartKey:    []byte{byte(id)},
+				EndKey:      []byte{byte(id + 1)},
+				RegionEpoch: &metapb.RegionEpoch{},
+				Peers:       []*metapb.Peer{peer},
+			},
+			peer,
+			core.SetApproximateSize(100),
+		)
+		bc.PutRegion(region)
+		regions = append(regions, region)
+	}
+	return bc, window, oc, regions, func() {
+		stream.Close()
+		cancel()
+	}
+}
+
+func newSendSnapshotOperator(region *core.RegionInfo, priority constant.PriorityLevel) *Operator {
+	op := NewOperator(
+		"move", "", region.GetID(), region.GetRegionEpoch(), OpRegion, region.GetApproximateSize(),
+		AddLearner{ToStore: 2, PeerID: 100 + region.GetID(), SendStore: 1},
+	)
+	op.SetPriorityLevel(priority)
+	return op
+}
+
+func TestV2StoreLimitCancelBeforeTake(t *testing.T) {
+	re := require.New(t)
+	bc, window, oc, regions, cleanup := newV2SnapshotTestEnv(t, 3)
+	defer cleanup()
+
+	blocked := &blockingSlidingWindow{
+		SlidingWindows: window,
+		entered:        make(chan struct{}),
+		release:        make(chan struct{}),
+	}
+	defer close(blocked.release)
+	bc.PutStore(bc.GetStore(1), core.SetStoreLimit(blocked))
+
+	ops := make([]*Operator, 0, 2)
+	completions := make([]chan bool, 0, 2)
+	for _, region := range regions[:2] {
+		op := newSendSnapshotOperator(region, constant.Medium)
+		done := make(chan bool, 1)
+		go func() { done <- oc.AddOperator(op) }()
+		select {
+		case <-blocked.entered:
+		case result := <-done:
+			re.Failf("unexpected early completion", "operator returned %v before reaching Take", result)
+		}
+		ops = append(ops, op)
+		completions = append(completions, done)
+	}
+	for _, op := range ops {
+		re.Equal(STARTED, op.Status())
+		re.True(oc.RemoveOperator(op))
+	}
+	for range ops {
+		blocked.release <- struct{}{}
+	}
+	for _, done := range completions {
+		re.True(<-done)
+	}
+
+	re.Equal([]int64{0, 0, 0, 0}, window.GetUsed())
+	next := newSendSnapshotOperator(regions[2], constant.Medium)
+	re.False(oc.ExceedStoreLimit(next))
+}
+
+func TestV2StoreLimitReplaceBeforeTake(t *testing.T) {
+	re := require.New(t)
+	bc, window, oc, regions, cleanup := newV2SnapshotTestEnv(t, 1)
+	defer cleanup()
+
+	blocked := &blockingSlidingWindow{
+		SlidingWindows: window,
+		entered:        make(chan struct{}),
+		release:        make(chan struct{}),
+	}
+	bc.PutStore(bc.GetStore(1), core.SetStoreLimit(blocked))
+
+	medOp := newSendSnapshotOperator(regions[0], constant.Medium)
+	medDone := make(chan bool, 1)
+	go func() { medDone <- oc.AddOperator(medOp) }()
+	select {
+	case <-blocked.entered:
+	case result := <-medDone:
+		re.Failf("unexpected early completion", "medium-priority operator returned %v before reaching Take", result)
+	}
+
+	// Restore the unblocked window so the replacing operator completes Take immediately.
+	bc.PutStore(bc.GetStore(1), core.SetStoreLimit(window))
+	highOp := newSendSnapshotOperator(regions[0], constant.High)
+	re.True(oc.AddOperator(highOp))
+	re.Equal(REPLACED, medOp.Status())
+
+	blocked.release <- struct{}{}
+	re.True(<-medDone)
+	close(blocked.release)
+
+	// Only highOp should remain charged in the window.
+	re.Equal([]int64{100, 0, 0, 0}, window.GetUsed())
+	re.True(oc.RemoveOperator(highOp))
+	re.Equal([]int64{0, 0, 0, 0}, window.GetUsed())
+}
+
+func TestStoreLimitAckMatchesAdmittingLimiterOnV1ToV2Switch(t *testing.T) {
+	re := require.New(t)
+	bc, _, oc, regions, cleanup := newV2SnapshotTestEnv(t, 2)
+	defer cleanup()
+
+	// Admit op1 while store 1 uses a v1 limiter.
+	bc.PutStore(bc.GetStore(1), core.SetStoreLimit(storelimit.NewStoreRateLimit(1)))
+	op1 := newSendSnapshotOperator(regions[0], constant.Low)
+	re.True(oc.AddOperator(op1))
+
+	// Switch store 1 to v2 and admit op2, saturating the Low window.
+	window := storelimit.NewSlidingWindows()
+	bc.PutStore(bc.GetStore(1), core.SetStoreLimit(window))
+	op2 := newSendSnapshotOperator(regions[1], constant.Low)
+	re.True(oc.AddOperator(op2))
+	re.Equal([]int64{100, 0, 0, 0}, window.GetUsed())
+
+	// Completing the v1-admitted op1 must not release op2's v2 reservation.
+	re.True(oc.RemoveOperator(op1))
+	re.Equal([]int64{100, 0, 0, 0}, window.GetUsed())
+
+	// Completing op2 releases its own v2 reservation.
+	re.True(oc.RemoveOperator(op2))
+	re.Equal([]int64{0, 0, 0, 0}, window.GetUsed())
+}
+
+func TestV2StoreLimitStaleBulkDeleteRemovesReplacement(t *testing.T) {
+	re := require.New(t)
+	bc, window, oc, regions, cleanup := newV2SnapshotTestEnv(t, 3)
+	defer cleanup()
+
+	for i, level := range []constant.PriorityLevel{constant.Low, constant.Medium} {
+		old := newSendSnapshotOperator(regions[i], level)
+		re.True(oc.AddOperator(old))
+		gate := &blockingSlidingWindow{
+			SlidingWindows: window,
+			entered:        make(chan struct{}),
+			release:        make(chan struct{}),
+		}
+		bc.PutStore(bc.GetStore(1), core.SetStoreLimit(gate))
+
+		// Simulate RemoveOperators.Range observing old before replacement is published.
+		observed := old
+		replacement := newSendSnapshotOperator(regions[i], constant.High)
+		done := make(chan bool, 1)
+		go func() { done <- oc.AddOperator(replacement) }()
+		<-gate.entered
+
+		// Resume the stale bulk-removal callback: deletes the region entry (replacement)
+		// and only acks the old operator.
+		oc.operators.Delete(old.RegionID())
+		oc.ack(observed)
+		gate.release <- struct{}{}
+		re.True(<-done)
+		close(gate.release)
+		bc.PutStore(bc.GetStore(1), core.SetStoreLimit(window))
+	}
+
+	re.Equal([]int64{0, 0, 0, 0}, window.GetUsed())
+	next := newSendSnapshotOperator(regions[2], constant.Medium)
+	re.False(oc.ExceedStoreLimit(next))
+}
+
+func TestV2StoreLimitStaleRemoveOperatorPreservesReplacement(t *testing.T) {
+	re := require.New(t)
+	bc, window, oc, regions, cleanup := newV2SnapshotTestEnv(t, 2)
+	defer cleanup()
+
+	old := newSendSnapshotOperator(regions[0], constant.Low)
+	re.True(oc.AddOperator(old))
+	gate := &blockingSlidingWindow{
+		SlidingWindows: window,
+		entered:        make(chan struct{}),
+		release:        make(chan struct{}),
+	}
+	bc.PutStore(bc.GetStore(1), core.SetStoreLimit(gate))
+
+	replacement := newSendSnapshotOperator(regions[0], constant.High)
+	done := make(chan bool, 1)
+	go func() { done <- oc.AddOperator(replacement) }()
+	<-gate.entered
+
+	// Stale removal of old (as observed by removeOperatorsWithoutBury before
+	// replacement) must not delete or decrement the active replacement.
+	re.False(oc.removeOperatorWithoutBury(old))
+	re.Same(replacement, oc.GetOperator(regions[0].GetID()))
+	re.Equal(uint64(1), oc.OperatorCount(OpRegion))
+
+	gate.release <- struct{}{}
+	re.True(<-done)
+	close(gate.release)
+	bc.PutStore(bc.GetStore(1), core.SetStoreLimit(window))
+
+	re.Same(replacement, oc.GetOperator(regions[0].GetID()))
+	re.Equal([]int64{100, 0, 0, 0}, window.GetUsed())
+
+	removed := oc.removeOperatorsWithoutBury()
+	re.Equal([]*Operator{replacement}, removed)
+	re.Nil(oc.GetOperator(regions[0].GetID()))
+	re.Zero(oc.OperatorCount(OpRegion))
+	re.Equal([]int64{0, 0, 0, 0}, window.GetUsed())
+}
+
+func TestV1StoreLimitRefreshedOnAckAfterRateRaised(t *testing.T) {
+	re := require.New(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	opt := mockconfig.NewTestOptions()
+	opt.SetStoreLimit(2, storelimit.TransferLeaderIn, 0.00006)
+	bc := core.NewBasicCluster()
+	bc.PutStore(core.NewStoreInfo(&metapb.Store{Id: 1}, core.SetStoreLimit(storelimit.NewStoreRateLimit(1))))
+	bc.PutStore(core.NewStoreInfo(&metapb.Store{Id: 2}, core.SetStoreLimit(storelimit.NewStoreRateLimit(1))))
+	stream := hbstream.NewTestHeartbeatStreams(ctx, bc, false)
+	defer stream.Close()
+	oc := NewController(ctx, bc, opt, stream)
+
+	leader := &metapb.Peer{Id: 1, StoreId: 1}
+	follower := &metapb.Peer{Id: 2, StoreId: 2}
+	region := core.NewRegionInfo(
+		&metapb.Region{
+			Id:          1,
+			StartKey:    []byte{1},
+			EndKey:      []byte{2},
+			RegionEpoch: &metapb.RegionEpoch{},
+			Peers:       []*metapb.Peer{leader, follower},
+		},
+		leader,
+		core.SetApproximateSize(100),
+	)
+	bc.PutRegion(region)
+
+	op := NewOperator(
+		"transfer-leader", "", region.GetID(), region.GetRegionEpoch(), OpLeader, region.GetApproximateSize(),
+		TransferLeader{FromStore: 1, ToStore: 2},
+	)
+	re.True(oc.AddOperator(op))
+
+	cost := storelimit.RegionInfluence[storelimit.TransferLeaderIn]
+	rateLimit, ok := bc.GetStore(2).GetStoreLimit().(*storelimit.StoreRateLimit)
+	re.True(ok)
+	re.False(rateLimit.Available(cost, storelimit.TransferLeaderIn, constant.Medium))
+
+	// Raising transfer-leader-in through config while the operator is still
+	// running leaves the in-memory bucket stale until refresh.
+	const raisedLimit = 600.0
+	opt.SetStoreLimit(2, storelimit.TransferLeaderIn, raisedLimit)
+	re.False(rateLimit.Available(cost, storelimit.TransferLeaderIn, constant.Medium))
+
+	// Completing the operator must refresh the v1 bucket so callers reading
+	// StoreLimit directly (such as balance-leader target filters) observe the
+	// raised rate without waiting for another ExceedStoreLimit call.
+	re.True(oc.RemoveOperator(op))
+	re.InDelta(raisedLimit/StoreBalanceBaseTime, rateLimit.Rate(storelimit.TransferLeaderIn), 1e-9)
+	re.True(rateLimit.Available(cost, storelimit.TransferLeaderIn, constant.Medium))
 }

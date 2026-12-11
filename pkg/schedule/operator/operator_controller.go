@@ -604,25 +604,7 @@ func (oc *Controller) addOperatorInner(op *Operator) bool {
 		zap.String("additional-info", op.LogAdditionalInfo()))
 	operatorCounter.WithLabelValues(op.Desc(), "start").Inc()
 	operatorSizeHist.WithLabelValues(op.Desc()).Observe(float64(op.ApproximateSize))
-	opInfluence := NewTotalOpInfluence([]*Operator{op}, oc.cluster)
-	for storeID := range opInfluence.StoresInfluence {
-		store := oc.cluster.GetStore(storeID)
-		if store == nil {
-			log.Info("missing store", zap.Uint64("store-id", storeID))
-			continue
-		}
-		limit := store.GetStoreLimit()
-		for _, v := range storelimit.TypeNameValue {
-			stepCost := opInfluence.GetStoreInfluence(storeID).GetStepCost(v)
-			if stepCost == 0 {
-				continue
-			}
-			op.takeStoreLimit(limit, storeID, stepCost, v, func() bool {
-				current, ok := oc.operators.Load(op.RegionID())
-				return ok && current == op
-			})
-		}
-	}
+	oc.takeStoreLimit(op)
 
 	var step OpStep
 	if region := oc.cluster.GetRegion(op.RegionID()); region != nil {
@@ -639,20 +621,66 @@ func (oc *Controller) addOperatorInner(op *Operator) bool {
 	return true
 }
 
+func (oc *Controller) takeStoreLimit(op *Operator) {
+	isActive := func() bool {
+		current, ok := oc.operators.Load(op.RegionID())
+		return ok && current == op
+	}
+	if op.isLimitAcked() || !isActive() {
+		oc.ack(op)
+		return
+	}
+	opInfluence := NewTotalOpInfluence([]*Operator{op}, oc.cluster)
+	for storeID := range opInfluence.StoresInfluence {
+		if op.isLimitAcked() || !isActive() {
+			oc.ack(op)
+			return
+		}
+		store := oc.cluster.GetStore(storeID)
+		if store == nil {
+			log.Info("missing store", zap.Uint64("store-id", storeID))
+			continue
+		}
+		limit := store.GetStoreLimit()
+		for _, v := range storelimit.TypeNameValue {
+			stepCost := opInfluence.GetStoreInfluence(storeID).GetStepCost(v)
+			if stepCost == 0 {
+				continue
+			}
+			if op.isLimitAcked() || !isActive() {
+				oc.ack(op)
+				return
+			}
+			if !limit.Take(stepCost, v, op.GetPriorityLevel()) {
+				continue
+			}
+			if !op.recordTakenLimit(limit, v, stepCost, isActive) {
+				// The operator was canceled, replaced, or deleted by a stale
+				// bulk removal while Take was in flight; return this token and
+				// any previously recorded tokens immediately.
+				limit.Ack(stepCost, v)
+				oc.ack(op)
+				return
+			}
+		}
+	}
+}
+
 func (oc *Controller) ack(op *Operator) {
+	for _, taken := range op.releaseTakenLimits() {
+		taken.limiter.Ack(taken.cost, taken.typ)
+	}
+	if oc.cluster == nil || oc.config == nil {
+		return
+	}
+	// Keep v1 StoreRateLimit buckets synced with config updates on completion
+	// without acking a replaced v2 limiter.
 	opInfluence := NewTotalOpInfluence([]*Operator{op}, oc.cluster)
 	for storeID := range opInfluence.StoresInfluence {
 		for _, v := range storelimit.TypeNameValue {
-			if !op.consumeStoreLimitCharge(storeID, v) {
-				continue
+			if oc.getOrCreateStoreLimit(storeID, v) == nil {
+				break
 			}
-			limiter := oc.getOrCreateStoreLimit(storeID, v)
-			if limiter == nil {
-				op.restoreStoreLimitCharge(storeID, v)
-				return
-			}
-			cost := opInfluence.GetStoreInfluence(storeID).GetStepCost(v)
-			limiter.Ack(cost, v)
 		}
 	}
 }
@@ -677,16 +705,11 @@ func (oc *Controller) RemoveOperators(reasons ...CancelReasonType) {
 
 func (oc *Controller) removeOperatorsWithoutBury() []*Operator {
 	var removed []*Operator
-	oc.operators.Range(func(regionID, value any) bool {
+	oc.operators.Range(func(_, value any) bool {
 		op := value.(*Operator)
-		oc.operators.Delete(regionID)
-		oc.counts.dec(op.SchedulerKind())
-		operatorCounter.WithLabelValues(op.Desc(), "remove").Inc()
-		oc.ack(op)
-		if op.HasRelatedMergeRegion() {
-			oc.removeRelatedMergeOperator(op)
+		if oc.removeOperatorWithoutBury(op) {
+			removed = append(removed, op)
 		}
-		removed = append(removed, op)
 		return true
 	})
 	return removed

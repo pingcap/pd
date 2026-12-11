@@ -224,6 +224,67 @@ func TestStoreLimitMetricsIncludeTransferLeaderIn(t *testing.T) {
 	re.False(StoreLimitGauge.DeleteLabelValues(storeID, storelimit.TransferLeaderIn.String()))
 }
 
+func TestObserveClearsStaleV2WindowMetrics(t *testing.T) {
+	re := require.New(t)
+	t.Cleanup(func() {
+		ResetStoreStatistics("1")
+		ResetStoreStatistics("2")
+	})
+
+	window1 := storelimit.NewSlidingWindows()
+	re.True(window1.Take(100, storelimit.SendSnapshot, constant.Low))
+	window2 := storelimit.NewSlidingWindows()
+	re.True(window2.Take(100, storelimit.SendSnapshot, constant.Low))
+
+	store1 := core.NewStoreInfo(
+		&metapb.Store{Id: 1, Address: "mock://tikv-1"},
+		core.SetStoreLimit(window1),
+	)
+	store2 := core.NewStoreInfo(
+		&metapb.Store{Id: 2, Address: "mock://tikv-2"},
+		core.SetStoreLimit(window2),
+	)
+
+	v2Metrics := make([]string, 0, 1+constant.PriorityLevelLen)
+	v2Metrics = append(v2Metrics, "windows_size")
+	for i := range constant.PriorityLevelLen {
+		v2Metrics = append(v2Metrics, "windows_used_level_"+i.String())
+	}
+
+	stats := NewStoreStatisticsMap(mockconfig.NewTestOptions())
+	stats.Observe(store1)
+	stats.Observe(store2)
+
+	re.Equal(float64(window1.GetCap()), promtestutil.ToFloat64(
+		storeStatusGauge.WithLabelValues(store1.GetAddress(), "1", "windows_size")))
+	re.Equal(float64(100), promtestutil.ToFloat64(
+		storeStatusGauge.WithLabelValues(store1.GetAddress(), "1", "windows_used_level_low")))
+
+	// Switching store1 back to v1 must delete its stale v2 window series without affecting store2.
+	store1V1 := store1.Clone(core.SetStoreLimit(storelimit.NewStoreRateLimit(0)))
+	stats.Observe(store1V1)
+	stats.Observe(store2)
+
+	for _, metric := range v2Metrics {
+		re.False(storeStatusGauge.DeleteLabelValues(store1V1.GetAddress(), "1", metric), metric)
+	}
+	re.Equal(float64(window2.GetCap()), promtestutil.ToFloat64(
+		storeStatusGauge.WithLabelValues(store2.GetAddress(), "2", "windows_size")))
+	re.Equal(float64(100), promtestutil.ToFloat64(
+		storeStatusGauge.WithLabelValues(store2.GetAddress(), "2", "windows_used_level_low")))
+
+	// Switching store1 back to v2 must re-export its window series.
+	window1Again := storelimit.NewSlidingWindows()
+	re.True(window1Again.Take(50, storelimit.SendSnapshot, constant.Low))
+	store1V2 := store1V1.Clone(core.SetStoreLimit(window1Again))
+	stats.Observe(store1V2)
+
+	re.Equal(float64(window1Again.GetCap()), promtestutil.ToFloat64(
+		storeStatusGauge.WithLabelValues(store1V2.GetAddress(), "1", "windows_size")))
+	re.Equal(float64(50), promtestutil.ToFloat64(
+		storeStatusGauge.WithLabelValues(store1V2.GetAddress(), "1", "windows_used_level_low")))
+}
+
 func TestSummaryStoreInfos(t *testing.T) {
 	re := require.New(t)
 	rw := utils.Read

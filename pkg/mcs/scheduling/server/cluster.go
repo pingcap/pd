@@ -119,6 +119,9 @@ const (
 	requestTimeout        = 3 * time.Second
 	requestInterval       = 10 * time.Second
 
+	// minSnapshotDurationSec is the minimum duration that a store can tolerate.
+	minSnapshotDurationSec = 5
+
 	// heartbeat relative const
 	heartbeatTaskRunner = "heartbeat-task-runner"
 	miscTaskRunner      = "misc-task-runner"
@@ -651,7 +654,29 @@ func (c *Cluster) HandleStoreHeartbeat(heartbeat *schedulingpb.StoreHeartbeatReq
 		return errors.Errorf("store %v not found", storeID)
 	}
 
-	c.PutStore(store, core.SetStoreStats(stats), core.SetLastHeartbeatTS(time.Now()))
+	opts := []core.StoreCreateOption{
+		core.SetStoreStats(stats),
+		core.SetLastHeartbeatTS(time.Now()),
+	}
+	if c.persistConfig != nil {
+		opts = append(opts, c.persistConfig.SyncStoreLimitOption())
+	}
+	c.PutStore(store, opts...)
+	if snapshotStats := stats.GetSnapshotStats(); len(snapshotStats) > 0 {
+		if updatedStore := c.GetStore(storeID); updatedStore != nil {
+			for _, stat := range snapshotStats {
+				// The duration of a snapshot is the sum of generating and sending it.
+				// Floor executing duration at minSnapshotDurationSec so the v2 window
+				// can enlarge in time when snapshots complete quickly.
+				dur := max(stat.GetSendDurationSec()+stat.GetGenerateDurationSec(), minSnapshotDurationSec)
+				// e = executing_duration - waiting_duration = 2*executing_duration - total_duration.
+				// Positive e means most time was spent executing (send more snapshots);
+				// negative e means most time was spent waiting (send fewer snapshots).
+				e := int64(dur)*2 - int64(stat.GetTotalDurationSec())
+				updatedStore.Feedback(float64(e))
+			}
+		}
+	}
 	c.hotStat.Observe(storeID, stats)
 	c.hotStat.FilterUnhealthyStore(c)
 	reportInterval := stats.GetInterval()
