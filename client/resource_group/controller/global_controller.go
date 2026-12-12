@@ -357,7 +357,7 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 		defer watchRetryTimer.Stop()
 		type watchReloadResult struct {
 			meta     bool
-			groups   []*rmpb.ResourceGroup
+			snapshot *resourceGroupSnapshot
 			config   *Config
 			revision int64
 			err      error
@@ -389,13 +389,10 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 				c.wg.Go(func() {
 					defer close(results)
 					if reloadMeta {
-						groups, revision, err := c.loadResourceGroupSnapshot(c.loopCtx)
+						snapshot, err := c.loadResourceGroupSnapshot(c.loopCtx)
 						select {
-						case results <- watchReloadResult{meta: true, groups: groups, revision: revision, err: err}:
+						case results <- watchReloadResult{meta: true, snapshot: snapshot, err: err}:
 						case <-c.loopCtx.Done():
-							if err == nil {
-								c.groupMetaMu.Release(math.MaxInt64)
-							}
 							return
 						}
 					}
@@ -421,9 +418,9 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 				err = result.err
 				if result.meta {
 					if err == nil {
-						c.applyResourceGroupSnapshot(result.groups, result.revision)
+						c.applyResourceGroupSnapshot(result.snapshot)
 						prefix := pd.GroupSettingsPathPrefixBytes(c.keyspaceID)
-						watchMetaChannel, err = c.provider.Watch(c.loopCtx, prefix, opt.WithPrefix(), opt.WithPrevKV(), opt.WithRev(result.revision+1))
+						watchMetaChannel, err = c.provider.Watch(c.loopCtx, prefix, opt.WithPrefix(), opt.WithPrevKV(), opt.WithRev(result.snapshot.revision+1))
 					}
 					if err != nil {
 						log.Warn("watch resource group meta failed", zap.Error(err))
@@ -481,7 +478,7 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 						if err = proto.Unmarshal(item.Kv.Value, group); err != nil {
 							continue
 						}
-						c.updateResourceGroupMeta(group)
+						c.updateResourceGroupMeta(group, item.Kv.ModRevision)
 					case meta_storagepb.Event_DELETE:
 						// Prev-kv is compacted means there must have been a delete event before this event,
 						// which means that this is just a duplicated event, so we can just ignore it.
@@ -493,7 +490,7 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 						if err = proto.Unmarshal(item.PrevKv.Value, group); err != nil {
 							continue
 						}
-						c.tombstoneGroupCostController(group.GetName())
+						c.tombstoneGroupCostController(group.GetName(), item.Kv.ModRevision)
 					}
 				}
 			case resp, ok := <-watchConfigChannel:
@@ -519,14 +516,15 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 	})
 }
 
-func (c *ResourceGroupsController) updateResourceGroupMeta(group *rmpb.ResourceGroup) {
+func (c *ResourceGroupsController) updateResourceGroupMeta(group *rmpb.ResourceGroup, revision int64) {
 	name := group.GetName()
 	gc, ok := c.loadGroupController(name)
-	if !ok {
+	if !ok || (revision > 0 && revision <= gc.metaRevision) {
 		return
 	}
 	if !gc.tombstone.Load() {
 		gc.modifyMeta(group)
+		gc.metaRevision = max(gc.metaRevision, revision)
 		return
 	}
 	newGC, err := newGroupCostController(group, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
@@ -534,43 +532,79 @@ func (c *ResourceGroupsController) updateResourceGroupMeta(group *rmpb.ResourceG
 		log.Warn("[resource group controller] re-create resource group cost controller for tombstone failed", zap.String("name", name), zap.Error(err))
 		return
 	}
+	newGC.metaRevision = revision
 	if c.groupsController.CompareAndSwap(name, gc, newGC) {
 		log.Info("[resource group controller] re-create resource group cost controller for tombstone", zap.String("name", name))
 	}
 }
 
-func (c *ResourceGroupsController) loadResourceGroupSnapshot(ctx context.Context) ([]*rmpb.ResourceGroup, int64, error) {
+type resourceGroupSnapshot struct {
+	groups       []*rmpb.ResourceGroup
+	revision     int64
+	deleted      []string
+	defaultGroup *rmpb.ResourceGroup
+}
+
+func (c *ResourceGroupsController) loadResourceGroupSnapshot(ctx context.Context) (*resourceGroupSnapshot, error) {
 	// Exclude cache publication until the snapshot's deletion candidates are fixed.
 	if err := c.groupMetaMu.Acquire(ctx, math.MaxInt64); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	groups, revision, err := c.provider.LoadResourceGroups(ctx)
 	if err != nil {
 		c.groupMetaMu.Release(math.MaxInt64)
+		return nil, err
 	}
-	return groups, revision, err
-}
-
-// applyResourceGroupSnapshot releases the publication lock held by a successful load.
-func (c *ResourceGroupsController) applyResourceGroupSnapshot(groups []*rmpb.ResourceGroup, revision int64) {
-	c.groupMetaRevision = revision
+	snapshot := &resourceGroupSnapshot{groups: groups, revision: revision}
 	present := make(map[string]struct{}, len(groups))
 	for _, group := range groups {
 		present[group.GetName()] = struct{}{}
-		c.updateResourceGroupMeta(group)
+		if group.GetName() == defaultResourceGroupName {
+			snapshot.defaultGroup = group
+		}
 	}
-	var deleted []string
 	c.groupsController.Range(func(key, value any) bool {
 		name := key.(string)
+		if name == defaultResourceGroupName {
+			if snapshot.defaultGroup == nil {
+				snapshot.defaultGroup = value.(*groupCostController).getMeta()
+			}
+			return true
+		}
 		if _, ok := present[name]; !ok && !value.(*groupCostController).tombstone.Load() {
-			deleted = append(deleted, name)
+			snapshot.deleted = append(snapshot.deleted, name)
 		}
 		return true
 	})
+	// Publish the read floor before allowing cache fills again. Entry revisions
+	// keep snapshot application from overwriting any newer fills after this point.
+	c.groupMetaRevision = revision
 	c.groupMetaMu.Release(math.MaxInt64)
-	// Tombstoning may load the default group, which also takes groupMetaMu.
-	for _, name := range deleted {
-		c.tombstoneGroupCostController(name)
+	if len(snapshot.deleted) > 0 && snapshot.defaultGroup == nil {
+		// Resolve the lazy default at most once, off the token loop and without
+		// blocking cache publication behind another RPC.
+		snapshot.defaultGroup, _, err = c.loadResourceGroupMeta(ctx, defaultResourceGroupName)
+		if err != nil {
+			if c.shouldUseDegradedResourceGroup(err) {
+				snapshot.defaultGroup = c.getDegradedResourceGroup(defaultResourceGroupName)
+			} else {
+				log.Warn("[resource group controller] get default resource group meta for snapshot failed", zap.Error(err))
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return snapshot, nil
+}
+
+// applyResourceGroupSnapshot applies only local state on the controller event loop.
+func (c *ResourceGroupsController) applyResourceGroupSnapshot(snapshot *resourceGroupSnapshot) {
+	for _, group := range snapshot.groups {
+		c.updateResourceGroupMeta(group, snapshot.revision)
+	}
+	for _, name := range snapshot.deleted {
+		c.applyResourceGroupTombstone(name, snapshot.defaultGroup, snapshot.revision)
 	}
 }
 
@@ -771,6 +805,7 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 		}
 		var loaded bool
 		if !isUseDegradedResourceGroup {
+			gc.metaRevision = revision
 			// Check again to prevent initializing the same resource group concurrently.
 			gc, loaded = c.loadOrStoreGroupController(name, gc)
 		}
@@ -788,9 +823,9 @@ func (c *ResourceGroupsController) tryGetResourceGroupController(
 
 // Do not delete the resource group immediately to prevent from interrupting the ongoing request,
 // mark it as tombstone and create a default resource group controller for it.
-func (c *ResourceGroupsController) tombstoneGroupCostController(name string) {
-	_, ok := c.loadGroupController(name)
-	if !ok {
+func (c *ResourceGroupsController) tombstoneGroupCostController(name string, revision int64) {
+	gc, ok := c.loadGroupController(name)
+	if !ok || (revision > 0 && revision <= gc.metaRevision) {
 		return
 	}
 	// The default resource group controller should never be deleted.
@@ -799,15 +834,30 @@ func (c *ResourceGroupsController) tombstoneGroupCostController(name string) {
 	}
 	// Try to get the default group meta first.
 	defaultGC, err := c.tryGetResourceGroupController(c.loopCtx, defaultResourceGroupName, false)
+	var defaultGroup *rmpb.ResourceGroup
 	if err != nil || defaultGC == nil {
 		log.Warn("[resource group controller] get default resource group meta for tombstone failed",
 			zap.String("name", name), zap.Error(err))
+	} else {
+		defaultGroup = defaultGC.getMeta()
+	}
+	c.applyResourceGroupTombstone(name, defaultGroup, revision)
+}
+
+// applyResourceGroupTombstone only changes local state; callers resolve the default first.
+func (c *ResourceGroupsController) applyResourceGroupTombstone(name string, defaultGroup *rmpb.ResourceGroup, revision int64) {
+	gc, ok := c.loadGroupController(name)
+	if !ok || (revision > 0 && revision <= gc.metaRevision) {
+		return
+	}
+	revision = max(gc.metaRevision, revision)
+	if defaultGroup == nil {
 		// Directly delete the resource group controller if the default group is not available.
 		c.groupsController.Delete(name)
 		return
 	}
 	// Create a default resource group controller for the tombstone resource group independently.
-	gc, err := newGroupCostController(defaultGC.getMeta(), c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
+	gc, err := newGroupCostController(defaultGroup, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
 	if err != nil {
 		log.Warn("[resource group controller] create default resource group cost controller for tombstone failed",
 			zap.String("name", name), zap.Error(err))
@@ -816,6 +866,7 @@ func (c *ResourceGroupsController) tombstoneGroupCostController(name string) {
 		return
 	}
 	gc.tombstone.Store(true)
+	gc.metaRevision = revision
 	// Tombstones do not report an RU timeline.
 	gc.ruTimeline = nil
 	c.groupsController.Store(name, gc)

@@ -351,7 +351,7 @@ func TestTombstoneDoesNotReportRUTimeline(t *testing.T) {
 	re.NoError(err)
 	_, err = c.tryGetResourceGroupController(ctx, "test-group", false)
 	re.NoError(err)
-	c.tombstoneGroupCostController("test-group")
+	c.tombstoneGroupCostController("test-group", 0)
 	tombstone, _ := c.loadGroupController("test-group")
 
 	// A tombstone requests tokens as the default group, but its RU is not
