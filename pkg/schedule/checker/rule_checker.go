@@ -19,10 +19,8 @@ import (
 	"errors"
 	"math"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"go.uber.org/zap"
 
@@ -401,7 +399,7 @@ func (c *RuleChecker) pickOrphanToSwap(region *core.RegionInfo, fit *placement.R
 	for _, p := range region.GetVoters() {
 		voters = append(voters, stores[p.GetStoreId()])
 	}
-	extraVoterKeepsFaultTolerance := keepsFaultTolerance(voters, append(slices.Clone(voters), target), rf.Rule.LocationLabels)
+	extraVoterKeepsFaultTolerance := keepsFaultTolerance(voters, nil, target, rf.Rule.LocationLabels)
 	// An under-replicated region grows back to its replica count first,
 	// unless the extra voter would itself weaken fault tolerance, which is the
 	// window this swap exists to avoid.
@@ -423,7 +421,7 @@ func (c *RuleChecker) pickOrphanToSwap(region *core.RegionInfo, fit *placement.R
 			continue
 		}
 		s := stores[p.GetStoreId()]
-		if s == nil || !keepsFaultTolerance(voters, replaceStore(voters, s, target), rf.Rule.LocationLabels) {
+		if s == nil || !keepsFaultTolerance(voters, s, target, rf.Rule.LocationLabels) {
 			continue
 		}
 		candidates = append(candidates, candidate{p, sharedLocationLabels(s, target, rf.Rule.LocationLabels)})
@@ -474,75 +472,45 @@ func sharedLocationLabels(s, target *core.StoreInfo, labels []string) int {
 	return len(labels)
 }
 
-// replaceStore returns a copy of stores with removed replaced by added.
-func replaceStore(stores []*core.StoreInfo, removed, added *core.StoreInfo) []*core.StoreInfo {
-	replaced := make([]*core.StoreInfo, 0, len(stores))
-	for _, s := range stores {
-		if s.GetID() == removed.GetID() {
-			s = added
-		}
-		replaced = append(replaced, s)
+// keepsFaultTolerance reports whether a region whose voters are voters still
+// keeps a quorum, after removed is replaced by target (or, when removed is nil,
+// target is added as an extra voter), on losing any single failure domain
+// whose loss it survives now. The failure domains are the stores themselves
+// and, for each prefix of labels, the groups of stores with the same values of
+// those labels, so with labels zone and rack a zone, a rack within a zone and
+// a store are each a failure domain. A store that does not set one of the
+// labels is its own failure domain at that level.
+//
+// Only target's failure domains need checking: the change never lowers the
+// number of voters the region can lose, and every other domain ends up with
+// at most as many voters as it has now.
+func keepsFaultTolerance(voters []*core.StoreInfo, removed, target *core.StoreInfo, labels []string) bool {
+	afterTotal := len(voters)
+	if removed == nil {
+		afterTotal++
 	}
-	return replaced
-}
-
-// keepsFaultTolerance reports whether a region whose voters move from the
-// stores in from to the stores in to still keeps a quorum after losing any
-// single failure domain whose loss it survives now. The failure domains are
-// the stores themselves and, for each prefix of labels, the groups of stores
-// with the same values of those labels, so with labels zone and rack a zone, a
-// rack within a zone and a store are each a failure domain. A store that does
-// not set one of the labels is its own failure domain at that level.
-func keepsFaultTolerance(from, to []*core.StoreInfo, labels []string) bool {
-	for level := 0; level <= len(labels); level++ {
-		fromCounts := domainVoterCounts(from, labels, level)
-		for domain, n := range domainVoterCounts(to, labels, level) {
-			if !survivesLoss(len(to), n) && survivesLoss(len(from), fromCounts[domain]) {
-				return false
+	keepsDomain := func(match func(*core.StoreInfo) bool) bool {
+		before := 0
+		for _, s := range voters {
+			if match(s) {
+				before++
 			}
+		}
+		after := before + 1
+		if removed != nil && match(removed) {
+			after--
+		}
+		return survivesLoss(afterTotal, after) || !survivesLoss(len(voters), before)
+	}
+	if !keepsDomain(func(s *core.StoreInfo) bool { return s.GetID() == target.GetID() }) {
+		return false
+	}
+	for depth := 1; depth <= sharedLocationLabels(target, target, labels); depth++ {
+		if !keepsDomain(func(s *core.StoreInfo) bool { return sharedLocationLabels(s, target, labels) >= depth }) {
+			return false
 		}
 	}
 	return true
-}
-
-// domainVoterCounts counts the voters in each failure domain defined by the
-// first level labels. Level len(labels) counts the voters on each store.
-func domainVoterCounts(voters []*core.StoreInfo, labels []string, level int) map[string]int {
-	counts := make(map[string]int, len(voters))
-	for _, s := range voters {
-		counts[failureDomain(s, labels, level)]++
-	}
-	return counts
-}
-
-func failureDomain(s *core.StoreInfo, labels []string, level int) string {
-	storeDomain := "store/" + strconv.FormatUint(s.GetID(), 10)
-	if level >= len(labels) {
-		return storeDomain
-	}
-	values := make([]string, 0, level+1)
-	for _, key := range labels[:level+1] {
-		v := s.GetLabelValue(key)
-		if v == "" {
-			return storeDomain
-		}
-		values = append(values, foldLabelValue(v))
-	}
-	return "labels/" + strings.Join(values, "\x00")
-}
-
-// foldLabelValue returns a key that is the same for two label values exactly
-// when strings.EqualFold reports them equal, which is how CompareLocation
-// compares them. strings.ToLower is not enough: "Σ" and "ς" are equal
-// under EqualFold but lower-case to different strings.
-func foldLabelValue(v string) string {
-	return strings.Map(func(r rune) rune {
-		lowest := r
-		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
-			lowest = min(lowest, f)
-		}
-		return lowest
-	}, v)
 }
 
 // survivesLoss reports whether a configuration of n voters keeps a quorum

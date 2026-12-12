@@ -3044,8 +3044,11 @@ func (suite *ruleCheckerTestSuite) applyOperatorWithZoneLoss(region *core.Region
 
 // runRuleCheckerUntilStable applies operators from the rule checker step by
 // step until it produces no more operators, checking zone fault tolerance
-// after every step. It returns the descriptions of the generated operators.
-func (suite *ruleCheckerTestSuite) runRuleCheckerUntilStable(region *core.RegionInfo) (*core.RegionInfo, []string) {
+// after every step when checkZoneLoss is set. A removed peer no longer reports
+// as down after the next heartbeat. It returns the descriptions of the
+// generated operators.
+func (suite *ruleCheckerTestSuite) runRuleCheckerUntilStable(region *core.RegionInfo, checkZoneLoss bool) (*core.RegionInfo, []string) {
+	re := suite.Require()
 	var descs []string
 	for range 10 {
 		op := suite.rc.Check(region)
@@ -3053,7 +3056,15 @@ func (suite *ruleCheckerTestSuite) runRuleCheckerUntilStable(region *core.Region
 			return region, descs
 		}
 		descs = append(descs, op.Desc())
-		region = suite.applyOperatorWithZoneLoss(region, op)
+		if checkZoneLoss {
+			region = suite.applyOperatorWithZoneLoss(region, op)
+		} else {
+			for i := 0; op.Check(region) != nil; i++ {
+				re.Less(i, 10)
+				region = applyStepWithJointState(re, region, op)
+			}
+		}
+		region = region.Clone(core.WithDownPeers(nil))
 		suite.cluster.PutRegion(region)
 	}
 	suite.Require().FailNow("rule checker did not converge", "%v", descs)
@@ -3097,7 +3108,7 @@ func (suite *ruleCheckerTestSuite) TestTierRuleChangeKeepsZoneFaultTolerance() {
 
 			suite.switchTierToWarm(rule)
 			suite.assertSameZoneSwap(suite.rc.Check(region))
-			region, descs := suite.runRuleCheckerUntilStable(region)
+			region, descs := suite.runRuleCheckerUntilStable(region, true)
 			re.Len(descs, tc.swaps)
 			for _, desc := range descs {
 				re.Equal("replace-orphan-rule-peer", desc)
@@ -3155,6 +3166,7 @@ func (suite *ruleCheckerTestSuite) TestTierRuleChangeFirstOperator() {
 			fit := suite.ruleManager.FitRegion(suite.cluster, region)
 			suite.Require().False(fit.RuleFits[1].IsSatisfied())
 			suite.Require().Zero(fit.ExtraCount())
+			suite.Require().NotEmpty(fit.OrphanPeers)
 			return region
 		}, desc: addRulePeer},
 		// With three voters, swapping the unlabeled orphan on store 7 for the
@@ -3204,6 +3216,7 @@ func (suite *ruleCheckerTestSuite) TestTierRuleChangeFirstOperator() {
 			switch tc.desc {
 			case addRulePeer:
 				re.Equal(2, op.Len(), "%v", op)
+				re.IsType(operator.AddLearner{}, op.Step(0))
 				re.IsType(operator.PromoteLearner{}, op.Step(1))
 				if tc.target != 0 {
 					re.Equal(tc.target, op.Step(0).(operator.AddLearner).ToStore)
@@ -3216,20 +3229,8 @@ func (suite *ruleCheckerTestSuite) TestTierRuleChangeFirstOperator() {
 			if tc.stuck {
 				return
 			}
-			// The rule checker still converges to the target placement. A
-			// removed peer no longer reports as down after the next heartbeat.
-			for range 10 {
-				if op = suite.rc.Check(region); op == nil {
-					break
-				}
-				for i := 0; op.Check(region) != nil; i++ {
-					re.Less(i, 10)
-					region = applyStepWithJointState(re, region, op)
-				}
-				region = region.Clone(core.WithDownPeers(nil))
-				suite.cluster.PutRegion(region)
-			}
-			re.Nil(op)
+			// The rule checker still converges to the target placement.
+			region, _ = suite.runRuleCheckerUntilStable(region, false)
 			re.True(suite.ruleManager.FitRegion(suite.cluster, region).IsSatisfied(), "%v", region.GetPeers())
 		})
 	}
@@ -3357,9 +3358,11 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerFallsBackWhenSwapWea
 				suite.applyOperatorWithZoneLoss(region, op)
 				return
 			}
-			region, descs := suite.runRuleCheckerUntilStable(region)
+			region, descs := suite.runRuleCheckerUntilStable(region, true)
 			re.Equal(tc.descs, descs)
 			re.ElementsMatch(tc.voters, storeIDsOf(region.GetVoters()))
+			re.ElementsMatch(tc.voters, storeIDsOf(region.GetPeers()))
+			re.True(suite.ruleManager.FitRegion(suite.cluster, region).IsSatisfied(), "%v", region.GetPeers())
 		})
 	}
 }
@@ -3404,7 +3407,9 @@ func (suite *ruleCheckerTestSuite) TestUnderReplicatedTierRuleChangeInJointConse
 			warm.LabelConstraints[0].Values = []string{"warm"}
 			re.NoError(suite.ruleManager.SetRule(warm))
 			region := suite.cluster.GetRegion(1)
-			re.Equal(-1, suite.ruleManager.FitRegion(suite.cluster, region).ExtraCount())
+			fit := suite.ruleManager.FitRegion(suite.cluster, region)
+			re.Equal(-1, fit.ExtraCount())
+			re.NotEmpty(fit.OrphanPeers)
 
 			op := suite.rc.Check(region)
 			re.NotNil(op)
@@ -3442,27 +3447,33 @@ func TestKeepsFaultTolerance(t *testing.T) {
 	b1, b2 := store(3, "B", "r1"), store(4, "B", "r1")
 	c1, d1, e1 := store(5, "C", "r1"), store(6, "D", "r1"), store(7, "E", "r1")
 	unlabeled := store(8, "", "")
+	voters := func(stores ...*core.StoreInfo) []*core.StoreInfo { return stores }
 	testCases := []struct {
-		name     string
-		from, to []*core.StoreInfo
-		labels   []string
-		expected bool
+		name            string
+		voters          []*core.StoreInfo
+		removed, target *core.StoreInfo
+		labels          []string
+		expected        bool
 	}{
-		{"same zone", []*core.StoreInfo{a1, b1, c1}, []*core.StoreInfo{a1, b2, c1}, labels, true},
-		{"new zone", []*core.StoreInfo{a1, b1, c1}, []*core.StoreInfo{a1, b1, d1}, labels, true},
-		{"second voter in a zone of three voters", []*core.StoreInfo{a1, b1, c1}, []*core.StoreInfo{a1, b1, b2}, labels, false},
-		{"second voter in a zone of four voters", []*core.StoreInfo{a1, b1, c1, d1}, []*core.StoreInfo{b2, b1, c1, d1}, labels, false},
-		{"second voter in a zone of five voters", []*core.StoreInfo{a1, b1, c1, d1, e1}, []*core.StoreInfo{b2, b1, c1, d1, e1}, labels, true},
-		{"zone is already lost", []*core.StoreInfo{a1, a2, b1}, []*core.StoreInfo{a1, a2, c1}, labels, true},
-		{"second voter in a rack", []*core.StoreInfo{a1, a2, b1}, []*core.StoreInfo{a2, store(9, "A", "r2"), b1}, labels, false},
-		{"unlabeled store is its own domain", []*core.StoreInfo{a1, b1, c1}, []*core.StoreInfo{a1, b1, unlabeled}, labels, true},
-		{"two voters lose any store", []*core.StoreInfo{a1, b1}, []*core.StoreInfo{a1, c1}, labels, false},
-		{"no location labels", []*core.StoreInfo{a1, b1, c1}, []*core.StoreInfo{a1, b2, c1}, nil, true},
-		{"labels are case insensitive", []*core.StoreInfo{a1, b1, c1}, []*core.StoreInfo{a1, store(10, "b", "R1"), c1}, labels, true},
-		{"labels fold like CompareLocation", []*core.StoreInfo{a1, store(11, "Σ", "r1"), b1}, []*core.StoreInfo{store(12, "ς", "r1"), store(11, "Σ", "r1"), b1}, labels, false},
+		{"same zone", voters(a1, b1, c1), b1, b2, labels, true},
+		{"new zone", voters(a1, b1, c1), c1, d1, labels, true},
+		{"second voter in a zone of three voters", voters(a1, b1, c1), c1, b2, labels, false},
+		{"second voter in a zone of four voters", voters(a1, b1, c1, d1), a1, b2, labels, false},
+		{"second voter in a zone of five voters", voters(a1, b1, c1, d1, e1), a1, b2, labels, true},
+		{"zone is already lost", voters(a1, a2, b1), b1, c1, labels, true},
+		{"target zone is already lost", voters(a1, a2, b1), b1, store(13, "A", "r3"), labels, true},
+		{"second voter in a rack", voters(a1, a2, b1), a1, store(9, "A", "r2"), labels, false},
+		{"unlabeled store is its own domain", voters(a1, b1, c1), c1, unlabeled, labels, true},
+		{"two voters lose any store", voters(a1, b1), b1, c1, labels, false},
+		{"two voters lose an unlabeled store", voters(a1, b1), b1, unlabeled, labels, false},
+		{"no location labels", voters(a1, b1, c1), b1, b2, nil, true},
+		{"labels are case insensitive", voters(a1, b1, c1), c1, store(10, "b", "R1"), labels, false},
+		{"extra voter in a new zone", voters(a1, b1, c1), nil, d1, labels, true},
+		{"extra voter in a zone of three voters", voters(a1, b1, c1), nil, b2, labels, false},
+		{"extra voter makes five voters", voters(a1, b1, c1, d1), nil, b2, labels, true},
 	}
 	for _, tc := range testCases {
-		re.Equal(tc.expected, keepsFaultTolerance(tc.from, tc.to, tc.labels), tc.name)
+		re.Equal(tc.expected, keepsFaultTolerance(tc.voters, tc.removed, tc.target, tc.labels), tc.name)
 	}
 }
 
@@ -3509,7 +3520,7 @@ func (suite *ruleCheckerTestSuite) TestReplaceOrphanRulePeerResumesInterruptedMo
 	re.True(hasJointStep, "%v", op)
 	re.Equal(uint64(2), removed)
 
-	region, descs := suite.runRuleCheckerUntilStable(region)
+	region, descs := suite.runRuleCheckerUntilStable(region, true)
 	re.Equal([]string{"replace-orphan-with-learner"}, descs)
 	re.ElementsMatch([]uint64{4, 5, 6}, storeIDsOf(region.GetVoters()))
 	re.Len(region.GetPeers(), 3)
