@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/server/v3/embed"
 
 	"github.com/pingcap/kvproto/pkg/metapb"
 
@@ -36,6 +37,14 @@ import (
 )
 
 var errTestFollowerRegionStorage = stderrors.New("test follower region storage error")
+
+func TestRunFailureCancelsLoopContext(t *testing.T) {
+	cfg := embed.NewConfig()
+	cfg.TickMs = 0
+	s := &Server{ctx: t.Context(), etcdCfg: cfg}
+	require.ErrorContains(t, s.Run(), "heartbeat-interval")
+	require.ErrorIs(t, s.LoopContext().Err(), context.Canceled)
+}
 
 func TestResetFollowerRegionCacheRequiresRegionStorage(t *testing.T) {
 	re := require.New(t)

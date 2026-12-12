@@ -361,6 +361,7 @@ func (s *Server) startEtcd(ctx context.Context) (retErr error) {
 		return errs.ErrStartEtcd.Wrap(err).GenWithStackByCause()
 	}
 	cleanup := func() {
+		s.serverLoopCancel()
 		// NOTE: `embed.Etcd.Close()` can block for a long time in some failure paths
 		// (e.g. when starting a removed member that can never become ready). Avoid
 		// blocking the caller (tests may wait for the start error) by stopping the
@@ -715,13 +716,21 @@ func (s *Server) IsClosed() bool {
 }
 
 // Run runs the pd server.
-func (s *Server) Run() error {
+func (s *Server) Run() (retErr error) {
+	// Renew the loop context on restart, before etcd starts serving watches.
+	s.serverLoopCtx, s.serverLoopCancel = context.WithCancel(s.ctx)
+	defer func() {
+		if retErr != nil {
+			s.serverLoopCancel()
+		}
+	}()
 	if err := s.startEtcd(s.ctx); err != nil {
 		return err
 	}
 
 	migrationCutoff, err := s.initClusterMetadata(s.ctx)
 	if err != nil {
+		s.serverLoopCancel()
 		s.closeEtcdClients()
 		s.member.Close()
 		s.grpcServiceRateLimiter.Close()
@@ -741,7 +750,7 @@ func (s *Server) Run() error {
 	failpoint.Inject("delayStartServerLoop", func() {
 		time.Sleep(2 * time.Second)
 	})
-	s.startServerLoop(s.ctx)
+	s.startServerLoop()
 
 	return nil
 }
@@ -766,8 +775,7 @@ func (s *Server) LoopContext() context.Context {
 	return s.serverLoopCtx
 }
 
-func (s *Server) startServerLoop(ctx context.Context) {
-	s.serverLoopCtx, s.serverLoopCancel = context.WithCancel(ctx)
+func (s *Server) startServerLoop() {
 	s.serverLoopWg.Add(4)
 	go s.leaderLoop()
 	go s.etcdLeaderLoop()

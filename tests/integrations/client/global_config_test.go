@@ -610,12 +610,88 @@ func (suite *globalConfigTestSuite) TestClientWatchWithRevision() {
 		case <-timer.C:
 			re.True(runTest)
 			return
-		case res := <-configChan:
+		case res, ok := <-configChan:
+			re.True(ok, "watch closed before caller cancellation")
+			re.NotEmpty(res)
 			for _, r := range res {
 				re.Equal(getEtcdPath(r.Value), r.Name)
 			}
 			runTest = true
 		}
+	}
+}
+
+func (suite *globalConfigTestSuite) TestClientWatchSlowConsumer() {
+	re := suite.Require()
+	etcd := suite.server.GetClient()
+	cli, rpcContexts := newWatchTestSDK(suite.T(), etcd.Endpoints())
+	ctx, cancel := context.WithTimeout(suite.T().Context(), 20*time.Second)
+	defer cancel()
+	path := globalConfigPath + "client-slow/"
+	key := path + "value"
+	defer func() {
+		_, err := etcd.Delete(suite.server.Context(), key)
+		re.NoError(err)
+	}()
+	seed, err := etcd.Put(ctx, key, "0")
+	re.NoError(err)
+	events, err := cli.WatchGlobalConfig(ctx, path, seed.Header.Revision)
+	re.NoError(err)
+	var rpcCtx context.Context
+	select {
+	case rpcCtx = <-rpcContexts:
+	case <-ctx.Done():
+		suite.T().Fatal("watch RPC did not start")
+	}
+	re.NoError(rpcCtx.Err(), "watch must remain live after WatchGlobalConfig returns")
+	for i := range cap(events) {
+		if i > 0 {
+			_, err = etcd.Put(ctx, key, strconv.Itoa(i))
+			re.NoError(err)
+		}
+		re.Eventually(func() bool { return len(events) == i+1 }, 5*time.Second, time.Millisecond)
+	}
+	_, err = etcd.Put(ctx, key, "overflow")
+	re.NoError(err)
+	select {
+	case <-rpcCtx.Done():
+	case <-ctx.Done():
+		suite.T().Fatal("full receive buffer did not cancel the watch RPC")
+	}
+	count := 0
+	for changes := range events {
+		re.Len(changes, 1)
+		re.Equal(strconv.Itoa(count), changes[0].Value)
+		count++
+	}
+	re.Equal(cap(events), count)
+
+	snapshot, revision, err := cli.LoadGlobalConfig(ctx, nil, path)
+	re.NoError(err)
+	re.Len(snapshot, 1)
+	re.Equal("overflow", snapshot[0].Value)
+	events, err = cli.WatchGlobalConfig(ctx, path, revision+1)
+	re.NoError(err)
+	_, err = etcd.Put(ctx, key, "resumed")
+	re.NoError(err)
+	select {
+	case changes, ok := <-events:
+		re.True(ok)
+		re.Len(changes, 1)
+		re.Equal("resumed", changes[0].Value)
+	case <-ctx.Done():
+		suite.T().Fatal("watch did not resume after reloading the snapshot")
+	}
+	select {
+	case rpcCtx = <-rpcContexts:
+	case <-ctx.Done():
+		suite.T().Fatal("resumed watch RPC did not start")
+	}
+	cancel()
+	select {
+	case <-rpcCtx.Done():
+	case <-time.After(5 * time.Second):
+		suite.T().Fatal("caller cancellation did not cancel the watch RPC")
 	}
 }
 

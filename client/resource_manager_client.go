@@ -21,6 +21,8 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/pingcap/errors"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
@@ -40,6 +42,7 @@ const (
 	groupSettingsPathPrefix                           = "resource_group/settings"
 	keyspaceResourceGroupSettingPathPrefix            = "resource_group/keyspace/settings/%d"
 	controllerConfigPathPrefix                        = "resource_group/controller"
+	resourceGroupPageSize                             = 128
 )
 
 // GroupSettingsPathPrefixBytes is used to watch or get resource groups.
@@ -47,7 +50,7 @@ func GroupSettingsPathPrefixBytes(keyspaceID uint32) []byte {
 	if keyspaceID == constants.NullKeyspaceID {
 		return []byte(groupSettingsPathPrefix)
 	}
-	return fmt.Appendf(nil, keyspaceResourceGroupSettingPathPrefix, keyspaceID)
+	return append(fmt.Appendf(nil, keyspaceResourceGroupSettingPathPrefix, keyspaceID), '/')
 }
 
 // ControllerConfigPathPrefixBytes is used to watch or get controller config.
@@ -239,22 +242,39 @@ func (c *client) DeleteResourceGroup(ctx context.Context, resourceGroupName stri
 // LoadResourceGroups implements the ResourceManagerClient interface.
 func (c *client) LoadResourceGroups(ctx context.Context) ([]*rmpb.ResourceGroup, int64, error) {
 	prefix := GroupSettingsPathPrefixBytes(c.inner.keyspaceID)
-	resp, err := c.Get(ctx, prefix, opt.WithPrefix())
-	if err != nil {
-		return nil, 0, err
-	}
-	if resp.Header.Error != nil {
-		return nil, resp.Header.Revision, errors.New(resp.Header.Error.Message)
-	}
-	groups := make([]*rmpb.ResourceGroup, 0, len(resp.Kvs))
-	for _, item := range resp.Kvs {
-		group := &rmpb.ResourceGroup{}
-		if err := proto.Unmarshal(item.Value, group); err != nil {
+	end := getPrefix(prefix)
+	key := prefix
+	var revision int64
+	limit := int64(resourceGroupPageSize)
+	groups := make([]*rmpb.ResourceGroup, 0)
+	for {
+		resp, err := c.Get(ctx, key, opt.WithRangeEnd(end), opt.WithLimit(limit), opt.WithRev(revision))
+		if status.Code(err) == codes.ResourceExhausted && limit > 1 {
+			// A count limit alone cannot bound the serialized size of a page.
+			limit /= 2
 			continue
 		}
-		groups = append(groups, group)
+		if err != nil {
+			return nil, 0, err
+		}
+		if resp.Header.Error != nil {
+			return nil, resp.Header.Revision, errors.New(resp.Header.Error.Message)
+		}
+		if revision == 0 {
+			revision = resp.Header.Revision
+		}
+		for _, item := range resp.Kvs {
+			group := &rmpb.ResourceGroup{}
+			if err := proto.Unmarshal(item.Value, group); err != nil {
+				continue
+			}
+			groups = append(groups, group)
+		}
+		if !resp.More {
+			return groups, revision, nil
+		}
+		key = append(resp.Kvs[len(resp.Kvs)-1].Key, 0)
 	}
-	return groups, resp.Header.Revision, nil
 }
 
 // AcquireTokenBuckets implements the ResourceManagerClient interface.

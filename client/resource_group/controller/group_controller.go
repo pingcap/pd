@@ -40,6 +40,8 @@ type groupCostController struct {
 	// meta info
 	meta     *rmpb.ResourceGroup
 	metaLock sync.RWMutex
+	// Initialized before cache publication, then owned by the controller event loop.
+	metaRevision int64
 
 	// following fields are used for token limiter.
 	calculators []ResourceCalculator

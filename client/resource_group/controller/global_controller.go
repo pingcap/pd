@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	goerrors "errors"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	"go.uber.org/zap"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -139,7 +141,7 @@ func WithDegradedModeWaitDuration(d time.Duration) ResourceControlCreateOption {
 // WithDegradedRUSettings is the option to set the degraded RU settings for the resource group.
 func WithDegradedRUSettings(degradedRUSettings *rmpb.GroupRequestUnitSettings) ResourceControlCreateOption {
 	return func(controller *ResourceGroupsController) {
-		controller.degradedRUSettings = degradedRUSettings
+		controller.degradedRUSettings.Store(degradedRUSettings)
 	}
 }
 
@@ -147,11 +149,13 @@ var _ ResourceGroupKVInterceptor = (*ResourceGroupsController)(nil)
 
 // ResourceGroupsController implements ResourceGroupKVInterceptor.
 type ResourceGroupsController struct {
-	clientUniqueID   uint64
-	provider         ResourceGroupProvider
-	groupsController sync.Map
-	ruConfig         *RUConfig
-	keyspaceID       uint32
+	clientUniqueID    uint64
+	provider          ResourceGroupProvider
+	groupsController  sync.Map
+	groupMetaMu       *semaphore.Weighted // Lookups acquire one token; snapshot reloads acquire all tokens.
+	groupMetaRevision int64
+	ruConfig          *RUConfig
+	keyspaceID        uint32
 
 	loopCtx    context.Context
 	loopCancel func()
@@ -174,12 +178,13 @@ type ResourceGroupsController struct {
 		currentRequests []*rmpb.TokenBucketRequest
 	}
 
-	opts []ResourceControlCreateOption
+	opts              []ResourceControlCreateOption
+	requestUnitConfig *RequestUnitConfig
 
 	// a cache for ru config and make concurrency safe.
 	safeRuConfig atomic.Pointer[RUConfig]
 
-	degradedRUSettings *rmpb.GroupRequestUnitSettings
+	degradedRUSettings atomic.Pointer[rmpb.GroupRequestUnitSettings]
 
 	// ruVersion stores the current RU calculation version for this keyspace.
 	// 0 means not loaded or not configured (treated as v1).
@@ -197,7 +202,7 @@ func NewResourceGroupController(
 	keyspaceID uint32,
 	opts ...ResourceControlCreateOption,
 ) (*ResourceGroupsController, error) {
-	config, err := loadServerConfig(ctx, provider)
+	config, _, err := loadServerConfig(ctx, provider)
 	if err != nil {
 		return nil, err
 	}
@@ -209,12 +214,17 @@ func NewResourceGroupController(
 	controller := &ResourceGroupsController{
 		clientUniqueID:        clientUniqueID,
 		provider:              provider,
+		groupMetaMu:           semaphore.NewWeighted(math.MaxInt64),
 		keyspaceID:            keyspaceID,
 		ruConfig:              ruConfig,
 		lowTokenNotifyChan:    make(chan notifyMsg, 1),
 		tokenResponseChan:     make(chan []*rmpb.TokenBucketResponse, 1),
 		tokenBucketUpdateChan: make(chan *groupCostController, maxNotificationChanLen),
 		opts:                  opts,
+	}
+	if requestUnitConfig != nil {
+		override := *requestUnitConfig
+		controller.requestUnitConfig = &override
 	}
 	for _, opt := range opts {
 		opt(controller)
@@ -228,23 +238,23 @@ func NewResourceGroupController(
 	return controller, nil
 }
 
-func loadServerConfig(ctx context.Context, provider ResourceGroupProvider) (*Config, error) {
+func loadServerConfig(ctx context.Context, provider ResourceGroupProvider) (*Config, int64, error) {
 	resp, err := provider.Get(ctx, []byte(controllerConfigPath))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	config := DefaultConfig()
 	defer config.Adjust()
 	kvs := resp.GetKvs()
 	if len(kvs) == 0 {
 		log.Warn("[resource group controller] server does not save config, load config failed")
-		return config, nil
+		return config, resp.GetHeader().GetRevision(), nil
 	}
 	err = json.Unmarshal(kvs[0].GetValue(), config)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return config, nil
+	return config, resp.GetHeader().GetRevision(), nil
 }
 
 // GetConfig returns the config of controller.
@@ -301,11 +311,9 @@ const (
 func (c *ResourceGroupsController) Start(ctx context.Context) {
 	c.loopCtx, c.loopCancel = context.WithCancel(ctx)
 	c.wg.Go(func() {
-		if c.ruConfig.DegradedModeWaitDuration > 0 {
-			c.run.responseDeadline = time.NewTimer(c.ruConfig.DegradedModeWaitDuration)
-			c.run.responseDeadline.Stop()
-			defer c.run.responseDeadline.Stop()
-		}
+		c.run.responseDeadline = time.NewTimer(c.ruConfig.DegradedModeWaitDuration)
+		c.run.responseDeadline.Stop()
+		defer c.run.responseDeadline.Stop()
 		cleanupTicker := time.NewTicker(defaultGroupCleanupInterval)
 		defer cleanupTicker.Stop()
 		stateUpdateTicker := time.NewTicker(defaultGroupStateUpdateInterval)
@@ -335,18 +343,26 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 		if !c.ruConfig.isSingleGroupByKeyspace {
 			// Use WithPrevKV() to get the previous key-value pair when get Delete Event.
 			prefix := pd.GroupSettingsPathPrefixBytes(c.keyspaceID)
-			watchMetaChannel, err = c.provider.Watch(ctx, prefix, opt.WithPrefix(), opt.WithPrevKV())
+			watchMetaChannel, err = c.provider.Watch(c.loopCtx, prefix, opt.WithPrefix(), opt.WithPrevKV())
 			if err != nil {
 				log.Warn("watch resource group meta failed", zap.Error(err))
 			}
 		}
 
-		watchConfigChannel, err = c.provider.Watch(ctx, pd.ControllerConfigPathPrefixBytes, opt.WithRev(cfgRevision))
+		watchConfigChannel, err = c.provider.Watch(c.loopCtx, pd.ControllerConfigPathPrefixBytes, opt.WithRev(cfgRevision))
 		if err != nil {
 			log.Warn("watch resource group config failed", zap.Error(err))
 		}
 		watchRetryTimer := time.NewTimer(watchRetryInterval)
 		defer watchRetryTimer.Stop()
+		type watchReloadResult struct {
+			meta     bool
+			snapshot *resourceGroupSnapshot
+			config   *Config
+			revision int64
+			err      error
+		}
+		var watchReloadCh chan watchReloadResult
 
 		for {
 			select {
@@ -360,23 +376,62 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 					c.collectTokenBucketRequests(c.loopCtx, FromPeriodReport, periodicReport /* select resource groups which should be reported periodically */, notifyMsg{})
 				}
 			case <-watchRetryTimer.C:
-				if !c.ruConfig.isSingleGroupByKeyspace && watchMetaChannel == nil {
-					// Use WithPrevKV() to get the previous key-value pair when get Delete Event.
-					prefix := pd.GroupSettingsPathPrefixBytes(c.keyspaceID)
-					watchMetaChannel, err = c.provider.Watch(ctx, prefix, opt.WithPrefix(), opt.WithPrevKV())
-					if err != nil {
-						log.Warn("watch resource group meta failed", zap.Error(err))
+				if watchReloadCh != nil {
+					continue
+				}
+				reloadMeta := !c.ruConfig.isSingleGroupByKeyspace && watchMetaChannel == nil
+				reloadConfig := watchConfigChannel == nil
+				if !reloadMeta && !reloadConfig {
+					continue
+				}
+				results := make(chan watchReloadResult)
+				watchReloadCh = results
+				c.wg.Go(func() {
+					defer close(results)
+					if reloadMeta {
+						snapshot, err := c.loadResourceGroupSnapshot(c.loopCtx)
+						select {
+						case results <- watchReloadResult{meta: true, snapshot: snapshot, err: err}:
+						case <-c.loopCtx.Done():
+							return
+						}
+					}
+					if reloadConfig {
+						config, revision, err := loadServerConfig(c.loopCtx, c.provider)
+						select {
+						case results <- watchReloadResult{config: config, revision: revision, err: err}:
+						case <-c.loopCtx.Done():
+						}
+					}
+				})
+			case result, ok := <-watchReloadCh:
+				if !ok {
+					watchReloadCh = nil
+					if (!c.ruConfig.isSingleGroupByKeyspace && watchMetaChannel == nil) || watchConfigChannel == nil {
 						watchRetryTimer.Reset(watchRetryInterval)
 						failpoint.Inject("watchStreamError", func() {
 							watchRetryTimer.Reset(20 * time.Millisecond)
 						})
 					}
+					continue
 				}
-				if watchConfigChannel == nil {
-					watchConfigChannel, err = c.provider.Watch(ctx, pd.ControllerConfigPathPrefixBytes, opt.WithRev(cfgRevision))
+				err = result.err
+				if result.meta {
+					if err == nil {
+						c.applyResourceGroupSnapshot(result.snapshot)
+						prefix := pd.GroupSettingsPathPrefixBytes(c.keyspaceID)
+						watchMetaChannel, err = c.provider.Watch(c.loopCtx, prefix, opt.WithPrefix(), opt.WithPrevKV(), opt.WithRev(result.snapshot.revision+1))
+					}
+					if err != nil {
+						log.Warn("watch resource group meta failed", zap.Error(err))
+					}
+				} else {
+					if err == nil {
+						c.applyConfig(result.config)
+						watchConfigChannel, err = c.provider.Watch(c.loopCtx, pd.ControllerConfigPathPrefixBytes, opt.WithRev(result.revision+1))
+					}
 					if err != nil {
 						log.Warn("watch resource group config failed", zap.Error(err))
-						watchRetryTimer.Reset(watchRetryInterval)
 					}
 				}
 			case <-emergencyTokenAcquisitionTicker.C:
@@ -423,26 +478,7 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 						if err = proto.Unmarshal(item.Kv.Value, group); err != nil {
 							continue
 						}
-						name := group.GetName()
-						gc, ok := c.loadGroupController(name)
-						if !ok {
-							continue
-						}
-						if !gc.tombstone.Load() {
-							gc.modifyMeta(group)
-							continue
-						}
-						// If the resource group is marked as tombstone before, re-create the resource group controller.
-						newGC, err := newGroupCostController(group, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
-						if err != nil {
-							log.Warn("[resource group controller] re-create resource group cost controller for tombstone failed",
-								zap.String("name", name), zap.Error(err))
-							continue
-						}
-						if c.groupsController.CompareAndSwap(name, gc, newGC) {
-							log.Info("[resource group controller] re-create resource group cost controller for tombstone",
-								zap.String("name", name))
-						}
+						c.updateResourceGroupMeta(group, item.Kv.ModRevision)
 					case meta_storagepb.Event_DELETE:
 						// Prev-kv is compacted means there must have been a delete event before this event,
 						// which means that this is just a duplicated event, so we can just ignore it.
@@ -454,7 +490,7 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 						if err = proto.Unmarshal(item.PrevKv.Value, group); err != nil {
 							continue
 						}
-						c.tombstoneGroupCostController(group.GetName())
+						c.tombstoneGroupCostController(group.GetName(), item.Kv.ModRevision)
 					}
 				}
 			case resp, ok := <-watchConfigChannel:
@@ -466,36 +502,127 @@ func (c *ResourceGroupsController) Start(ctx context.Context) {
 					})
 					continue
 				}
-				if resp.CompactRevision > cfgRevision {
-					cfgRevision = resp.CompactRevision
-				}
 				for _, item := range resp.Events {
-					cfgRevision = item.Kv.ModRevision
 					config := DefaultConfig()
 					if err := json.Unmarshal(item.Kv.Value, config); err != nil {
 						continue
 					}
-					config.Adjust()
-					c.ruConfig = GenerateRUConfig(config)
-
-					// Stay compatible with serverless
-					for _, opt := range c.opts {
-						opt(c)
-					}
-					copyCfg := *c.ruConfig
-					c.safeRuConfig.Store(&copyCfg)
-					if enableControllerTraceLog.Load() != config.EnableControllerTraceLog {
-						enableControllerTraceLog.Store(config.EnableControllerTraceLog)
-					}
-					// Update ru version from the controller config RUVersionPolicy.
-					c.updateRUVersionFromConfig(config)
-					log.Info("load resource controller config after config changed", zap.Reflect("config", config), zap.Reflect("ruConfig", c.ruConfig))
+					c.applyConfig(config)
 				}
 			case gc := <-c.tokenBucketUpdateChan:
 				go gc.handleTokenBucketUpdateEvent(c.loopCtx)
 			}
 		}
 	})
+}
+
+func (c *ResourceGroupsController) updateResourceGroupMeta(group *rmpb.ResourceGroup, revision int64) {
+	name := group.GetName()
+	gc, ok := c.loadGroupController(name)
+	if !ok || (revision > 0 && revision <= gc.metaRevision) {
+		return
+	}
+	if !gc.tombstone.Load() {
+		gc.modifyMeta(group)
+		gc.metaRevision = max(gc.metaRevision, revision)
+		return
+	}
+	newGC, err := newGroupCostController(group, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
+	if err != nil {
+		log.Warn("[resource group controller] re-create resource group cost controller for tombstone failed", zap.String("name", name), zap.Error(err))
+		return
+	}
+	newGC.metaRevision = revision
+	if c.groupsController.CompareAndSwap(name, gc, newGC) {
+		log.Info("[resource group controller] re-create resource group cost controller for tombstone", zap.String("name", name))
+	}
+}
+
+type resourceGroupSnapshot struct {
+	groups       []*rmpb.ResourceGroup
+	revision     int64
+	deleted      []string
+	defaultGroup *rmpb.ResourceGroup
+}
+
+func (c *ResourceGroupsController) loadResourceGroupSnapshot(ctx context.Context) (*resourceGroupSnapshot, error) {
+	// Exclude cache publication until the snapshot's deletion candidates are fixed.
+	if err := c.groupMetaMu.Acquire(ctx, math.MaxInt64); err != nil {
+		return nil, err
+	}
+	groups, revision, err := c.provider.LoadResourceGroups(ctx)
+	if err != nil {
+		c.groupMetaMu.Release(math.MaxInt64)
+		return nil, err
+	}
+	snapshot := &resourceGroupSnapshot{groups: groups, revision: revision}
+	present := make(map[string]struct{}, len(groups))
+	for _, group := range groups {
+		present[group.GetName()] = struct{}{}
+		if group.GetName() == defaultResourceGroupName {
+			snapshot.defaultGroup = group
+		}
+	}
+	c.groupsController.Range(func(key, value any) bool {
+		name := key.(string)
+		if name == defaultResourceGroupName {
+			if snapshot.defaultGroup == nil {
+				snapshot.defaultGroup = value.(*groupCostController).getMeta()
+			}
+			return true
+		}
+		if _, ok := present[name]; !ok && !value.(*groupCostController).tombstone.Load() {
+			snapshot.deleted = append(snapshot.deleted, name)
+		}
+		return true
+	})
+	// Publish the read floor before allowing cache fills again. Entry revisions
+	// keep snapshot application from overwriting any newer fills after this point.
+	c.groupMetaRevision = revision
+	c.groupMetaMu.Release(math.MaxInt64)
+	if len(snapshot.deleted) > 0 && snapshot.defaultGroup == nil {
+		// Resolve the lazy default at most once, off the token loop and without
+		// blocking cache publication behind another RPC.
+		snapshot.defaultGroup, _, err = c.loadResourceGroupMeta(ctx, defaultResourceGroupName)
+		if err != nil {
+			if c.shouldUseDegradedResourceGroup(err) {
+				snapshot.defaultGroup = c.getDegradedResourceGroup(defaultResourceGroupName)
+			} else {
+				log.Warn("[resource group controller] get default resource group meta for snapshot failed", zap.Error(err))
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return snapshot, nil
+}
+
+// applyResourceGroupSnapshot applies only local state on the controller event loop.
+func (c *ResourceGroupsController) applyResourceGroupSnapshot(snapshot *resourceGroupSnapshot) {
+	for _, group := range snapshot.groups {
+		c.updateResourceGroupMeta(group, snapshot.revision)
+	}
+	for _, name := range snapshot.deleted {
+		c.applyResourceGroupTombstone(name, snapshot.defaultGroup, snapshot.revision)
+	}
+}
+
+func (c *ResourceGroupsController) applyConfig(config *Config) {
+	if c.requestUnitConfig != nil {
+		config.RequestUnit = *c.requestUnitConfig
+	}
+	config.Adjust()
+	c.ruConfig = GenerateRUConfig(config)
+	// Preserve deployment-specific options when the server config is reloaded.
+	for _, opt := range c.opts {
+		opt(c)
+	}
+	copyCfg := *c.ruConfig
+	c.safeRuConfig.Store(&copyCfg)
+	enableControllerTraceLog.Store(config.EnableControllerTraceLog)
+	c.updateRUVersionFromConfig(config)
+	log.Info("load resource controller config after config changed", zap.Reflect("config", config), zap.Reflect("ruConfig", c.ruConfig))
 }
 
 // Stop stops ResourceGroupController service.
@@ -561,7 +688,7 @@ func isResourceGroupNotFoundError(err error) bool {
 }
 
 func (c *ResourceGroupsController) shouldUseDegradedResourceGroup(err error) bool {
-	if c.degradedRUSettings == nil || err == nil {
+	if c.degradedRUSettings.Load() == nil || err == nil {
 		return false
 	}
 	if isResourceGroupNotFoundError(err) {
@@ -588,9 +715,41 @@ func (c *ResourceGroupsController) getDegradedResourceGroup(resourceGroupName st
 	group := &rmpb.ResourceGroup{
 		Name:       resourceGroupName,
 		Mode:       rmpb.GroupMode_RUMode,
-		RUSettings: c.degradedRUSettings,
+		RUSettings: c.degradedRUSettings.Load(),
 	}
 	return group
+}
+
+func (c *ResourceGroupsController) loadResourceGroupMeta(ctx context.Context, name string) (*rmpb.ResourceGroup, int64, error) {
+	if c.GetConfig().isSingleGroupByKeyspace {
+		group, err := c.provider.GetResourceGroup(ctx, name)
+		return group, 0, err
+	}
+	// Use the same authoritative metadata source as snapshot recovery, rather than
+	// the independent resource manager's asynchronously updated cache.
+	key := strings.TrimSuffix(string(pd.GroupSettingsPathPrefixBytes(c.keyspaceID)), "/") + "/" + name
+	resp, err := c.provider.Get(ctx, []byte(key))
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+		return nil, 0, err
+	}
+	revision := resp.GetHeader().GetRevision()
+	if len(resp.GetKvs()) == 0 {
+		if name == defaultResourceGroupName {
+			// The reserved default group can be initialized lazily by the RM.
+			group, err := c.provider.GetResourceGroup(ctx, name)
+			return group, revision, err
+		}
+		return nil, revision, nil
+	}
+	group := &rmpb.ResourceGroup{}
+	if err := proto.Unmarshal(resp.Kvs[0].Value, group); err != nil {
+		return nil, 0, err
+	}
+	group.RUStats = nil // Match the metadata-only RM read, which does not request RU statistics.
+	return group, revision, nil
 }
 
 // tryGetResourceGroupController will try to get the resource group controller from local cache first.
@@ -599,55 +758,74 @@ func (c *ResourceGroupsController) getDegradedResourceGroup(resourceGroupName st
 func (c *ResourceGroupsController) tryGetResourceGroupController(
 	ctx context.Context, name string, useTombstone bool,
 ) (*groupCostController, error) {
-	// Get from the local cache first.
-	gc, ok := c.loadGroupController(name)
-	if ok {
-		if !useTombstone && gc.tombstone.Load() {
+	for {
+		// Get from the local cache first.
+		gc, ok := c.loadGroupController(name)
+		if ok {
+			if !useTombstone && gc.tombstone.Load() {
+				return nil, NewResourceGroupNotExistErr(name)
+			}
+			return gc, nil
+		}
+
+		isUseDegradedResourceGroup := false
+		group, revision, err := c.loadResourceGroupMeta(ctx, name)
+		if err != nil {
+			if c.shouldUseDegradedResourceGroup(err) {
+				isUseDegradedResourceGroup = true
+				group = c.getDegradedResourceGroup(name)
+			} else {
+				return nil, normalizeGetResourceGroupError(err)
+			}
+		}
+		if group == nil {
 			return nil, NewResourceGroupNotExistErr(name)
 		}
-		return gc, nil
-	}
-
-	isUseDegradedResourceGroup := false
-	// Call gRPC to fetch the resource group info.
-	group, err := c.provider.GetResourceGroup(ctx, name)
-	if err != nil {
-		if c.shouldUseDegradedResourceGroup(err) {
-			isUseDegradedResourceGroup = true
-			group = c.getDegradedResourceGroup(name)
-		} else {
-			return nil, normalizeGetResourceGroupError(err)
-		}
-	}
-	if group == nil {
-		return nil, NewResourceGroupNotExistErr(name)
-	}
-	// Check again to prevent initializing the same resource group concurrently.
-	if gc, ok = c.loadGroupController(name); ok {
-		return gc, nil
-	}
-	// Initialize the resource group controller.
-	gc, err = newGroupCostController(group, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
-	if err != nil {
-		return nil, err
-	}
-	if !isUseDegradedResourceGroup {
 		// Check again to prevent initializing the same resource group concurrently.
+		if _, ok := c.loadGroupController(name); ok {
+			continue
+		}
+		if err := c.groupMetaMu.Acquire(ctx, 1); err != nil {
+			return nil, err
+		}
+		if !isUseDegradedResourceGroup && revision < c.groupMetaRevision {
+			c.groupMetaMu.Release(1)
+			continue
+		}
+		// Initialize the resource group controller.
+		gc, err = newGroupCostController(
+			group,
+			c.GetConfig(),
+			c.lowTokenNotifyChan,
+			c.tokenBucketUpdateChan,
+		)
+		if err != nil {
+			c.groupMetaMu.Release(1)
+			return nil, err
+		}
 		var loaded bool
-		gc, loaded = c.loadOrStoreGroupController(name, gc)
-		if !loaded {
+		if !isUseDegradedResourceGroup {
+			gc.metaRevision = revision
+			// Check again to prevent initializing the same resource group concurrently.
+			gc, loaded = c.loadOrStoreGroupController(name, gc)
+		}
+		c.groupMetaMu.Release(1)
+		if loaded {
+			continue
+		}
+		if !isUseDegradedResourceGroup {
 			metrics.ResourceGroupStatusGauge.WithLabelValues(name, group.Name).Set(1)
 			log.Info("[resource group controller] create resource group cost controller", zap.String("name", name))
 		}
+		return gc, nil
 	}
-	return gc, nil
 }
 
 // Do not delete the resource group immediately to prevent from interrupting the ongoing request,
 // mark it as tombstone and create a default resource group controller for it.
-func (c *ResourceGroupsController) tombstoneGroupCostController(name string) {
-	_, ok := c.loadGroupController(name)
-	if !ok {
+func (c *ResourceGroupsController) tombstoneGroupCostController(name string, revision int64) {
+	gc, ok := c.loadGroupController(name)
+	if !ok || (revision > 0 && revision <= gc.metaRevision) {
 		return
 	}
 	// The default resource group controller should never be deleted.
@@ -656,15 +834,30 @@ func (c *ResourceGroupsController) tombstoneGroupCostController(name string) {
 	}
 	// Try to get the default group meta first.
 	defaultGC, err := c.tryGetResourceGroupController(c.loopCtx, defaultResourceGroupName, false)
+	var defaultGroup *rmpb.ResourceGroup
 	if err != nil || defaultGC == nil {
 		log.Warn("[resource group controller] get default resource group meta for tombstone failed",
 			zap.String("name", name), zap.Error(err))
+	} else {
+		defaultGroup = defaultGC.getMeta()
+	}
+	c.applyResourceGroupTombstone(name, defaultGroup, revision)
+}
+
+// applyResourceGroupTombstone only changes local state; callers resolve the default first.
+func (c *ResourceGroupsController) applyResourceGroupTombstone(name string, defaultGroup *rmpb.ResourceGroup, revision int64) {
+	gc, ok := c.loadGroupController(name)
+	if !ok || (revision > 0 && revision <= gc.metaRevision) {
+		return
+	}
+	revision = max(gc.metaRevision, revision)
+	if defaultGroup == nil {
 		// Directly delete the resource group controller if the default group is not available.
 		c.groupsController.Delete(name)
 		return
 	}
 	// Create a default resource group controller for the tombstone resource group independently.
-	gc, err := newGroupCostController(defaultGC.getMeta(), c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
+	gc, err := newGroupCostController(defaultGroup, c.ruConfig, c.lowTokenNotifyChan, c.tokenBucketUpdateChan)
 	if err != nil {
 		log.Warn("[resource group controller] create default resource group cost controller for tombstone failed",
 			zap.String("name", name), zap.Error(err))
@@ -673,6 +866,7 @@ func (c *ResourceGroupsController) tombstoneGroupCostController(name string) {
 		return
 	}
 	gc.tombstone.Store(true)
+	gc.metaRevision = revision
 	// Tombstones do not report an RU timeline.
 	gc.ruTimeline = nil
 	c.groupsController.Store(name, gc)
