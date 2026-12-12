@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -29,6 +31,7 @@ import (
 	"github.com/tikv/pd/pkg/cache"
 	"github.com/tikv/pd/pkg/core"
 	"github.com/tikv/pd/pkg/core/constant"
+	"github.com/tikv/pd/pkg/core/storelimit"
 	"github.com/tikv/pd/pkg/errs"
 	sche "github.com/tikv/pd/pkg/schedule/core"
 	"github.com/tikv/pd/pkg/schedule/filter"
@@ -36,6 +39,7 @@ import (
 	"github.com/tikv/pd/pkg/schedule/placement"
 	"github.com/tikv/pd/pkg/schedule/types"
 	"github.com/tikv/pd/pkg/utils/syncutil"
+	"github.com/tikv/pd/pkg/versioninfo"
 )
 
 const maxPendingListLen = 100000
@@ -263,12 +267,256 @@ func (c *RuleChecker) addRulePeerWithOptions(region *core.RegionInfo, fit *place
 		return nil, errs.ErrNoStoreToAdd
 	}
 	peer := &metapb.Peer{StoreId: store, Role: rf.Rule.Role.MetaPeerRole(), IsWitness: isWitness}
+	if op := c.replaceOrphanWithRulePeer(region, fit, rf, peer); op != nil {
+		ruleCheckerReplaceOrphanWithRulePeerCounter.Inc()
+		return op, nil
+	}
 	op, err := operator.CreateAddPeerOperator("add-rule-peer", c.cluster, region, peer, operator.OpReplica)
 	if err != nil {
 		return nil, err
 	}
 	op.SetPriorityLevel(constant.High)
 	return op, nil
+}
+
+// replaceOrphanWithRulePeer tries to add newPeer for rf and remove an orphan
+// voter in one joint consensus change. Adding the voter first and removing the
+// orphan in a later remove-orphan-peer operator passes through a configuration
+// with an extra voter, which can leave a majority of the voters in one failure
+// domain. For example, when a rule's label constraint changes, the new voter
+// usually lands in the same zone as the orphan voter it replaces, and losing
+// that zone would lose the quorum. During the joint change the region needs a
+// quorum in both the current and the new configuration, so the swap is only
+// done when the new configuration survives the loss of every failure domain
+// that the current one survives (see keepsFaultTolerance). Then the region is
+// never less available during the swap than it is now.
+// See https://github.com/tikv/pd/issues/11790.
+//
+// It returns nil, and the caller falls back to adding the peer, when
+// pickOrphanToSwap finds no orphan voter to swap.
+func (c *RuleChecker) replaceOrphanWithRulePeer(region *core.RegionInfo, fit *placement.RegionFit, rf *placement.RuleFit, newPeer *metapb.Peer) *operator.Operator {
+	if !core.IsVoter(newPeer) || core.IsWitness(newPeer) {
+		return nil
+	}
+	orphan := c.pickOrphanToSwap(region, fit, rf, newPeer.GetStoreId())
+	if orphan == nil {
+		return nil
+	}
+	op, err := operator.CreateMovePeerOperator("replace-orphan-rule-peer", c.cluster, region, operator.OpReplica, orphan.GetStoreId(), newPeer)
+	if err != nil {
+		log.Debug("fail to replace orphan peer with rule peer, fall back to add rule peer",
+			zap.Uint64("region-id", region.GetID()), zap.Uint64("orphan-store-id", orphan.GetStoreId()),
+			zap.Uint64("target-store-id", newPeer.GetStoreId()), errs.ZapError(err))
+		return nil
+	}
+	op.SetPriorityLevel(constant.High)
+	return op
+}
+
+// promoteLearnerReplacingOrphan promotes learner, which rf wants as a voter,
+// and removes an orphan voter in one joint consensus change. It resumes a
+// replace-orphan-rule-peer operator that was lost after its learner caught up,
+// for example when the scheduling leader restarts: promoting the learner on
+// its own would add the extra voter that the swap avoids. It returns nil, and
+// the caller falls back to promoting the learner, when pickOrphanToSwap finds
+// no orphan voter to swap.
+func (c *RuleChecker) promoteLearnerReplacingOrphan(region *core.RegionInfo, fit *placement.RegionFit, rf *placement.RuleFit, learner *metapb.Peer) *operator.Operator {
+	if core.IsWitness(learner) {
+		return nil
+	}
+	orphan := c.pickOrphanToSwap(region, fit, rf, learner.GetStoreId())
+	if orphan == nil {
+		return nil
+	}
+	op, err := operator.NewBuilder("replace-orphan-with-learner", c.cluster, region).
+		PromoteLearner(learner.GetStoreId()).
+		RemovePeer(orphan.GetStoreId()).
+		Build(operator.OpReplica)
+	if err != nil {
+		log.Debug("fail to replace orphan peer with learner, fall back to promote learner",
+			zap.Uint64("region-id", region.GetID()), zap.Uint64("orphan-store-id", orphan.GetStoreId()),
+			zap.Uint64("learner-store-id", learner.GetStoreId()), errs.ZapError(err))
+		return nil
+	}
+	op.SetPriorityLevel(constant.High)
+	return op
+}
+
+// pickOrphanToSwap returns the orphan voter to remove in the same joint change
+// that makes targetStoreID a voter for rf, or nil to make it a voter on its
+// own. targetStoreID is either a store without a peer of the region or the
+// store of a learner of rf.
+//
+// It only picks an orphan that fixOrphanPeers would remove anyway once rf is
+// satisfied: every other rule must already be satisfied, and no peer of the
+// region may be down, pending or on a disconnected store. Otherwise orphan
+// peers are kept as extra replicas (see fixOrphanPeers). It also returns nil
+// when the region is short of peers and the extra voter keeps fault
+// tolerance, so the region grows first, when joint consensus is unavailable,
+// because without it no order of single changes avoids both the extra voter
+// and a two-voter configuration, or when no orphan voter can be swapped
+// without weakening fault tolerance.
+func (c *RuleChecker) pickOrphanToSwap(region *core.RegionInfo, fit *placement.RegionFit, rf *placement.RuleFit, targetStoreID uint64) *metapb.Peer {
+	if len(fit.OrphanPeers) == 0 {
+		return nil
+	}
+	cfg := c.cluster.GetSharedConfig()
+	if !cfg.IsUseJointConsensus() || !versioninfo.IsFeatureSupported(cfg.GetClusterVersion(), versioninfo.ConfChangeV2) {
+		return nil
+	}
+	if len(region.GetDownPeers()) > 0 || len(region.GetPendingPeers()) > 0 {
+		return nil
+	}
+	// Look up every store once and use these snapshots below: a store can be
+	// removed from the cluster at any time, for example by tombstone cleanup,
+	// so a second lookup could return nil.
+	stores := make(map[uint64]*core.StoreInfo, len(region.GetPeers()))
+	for _, p := range region.GetPeers() {
+		s := c.cluster.GetStore(p.GetStoreId())
+		if s == nil || s.IsDisconnected() {
+			return nil
+		}
+		stores[p.GetStoreId()] = s
+	}
+	for _, other := range fit.RuleFits {
+		if other != rf && !other.IsSatisfied() {
+			return nil
+		}
+	}
+	// When the target store already holds a learner of rf, fit.ExtraCount
+	// counts it, but it is the peer being added.
+	target, targetIsPeer := stores[targetStoreID]
+	if !targetIsPeer {
+		if target = c.cluster.GetStore(targetStoreID); target == nil {
+			return nil
+		}
+	}
+	extraCount := fit.ExtraCount()
+	if targetIsPeer {
+		extraCount--
+	}
+	voters := make([]*core.StoreInfo, 0, len(region.GetVoters()))
+	for _, p := range region.GetVoters() {
+		voters = append(voters, stores[p.GetStoreId()])
+	}
+	extraVoterKeepsFaultTolerance := keepsFaultTolerance(voters, nil, target, rf.Rule.LocationLabels)
+	// An under-replicated region grows back to its replica count first,
+	// unless the extra voter would itself weaken fault tolerance, which is the
+	// window this swap exists to avoid.
+	if extraCount < 0 && extraVoterKeepsFaultTolerance {
+		return nil
+	}
+	// Prefer the orphan voter that shares the most location labels with the
+	// target, which is the one whose failure domain would otherwise get an
+	// extra voter. Skip an orphan if swapping it would weaken fault tolerance,
+	// for example by moving a voter into a zone that already holds as many
+	// voters as the region can lose.
+	type candidate struct {
+		peer   *metapb.Peer
+		shared int
+	}
+	var candidates []candidate
+	for _, p := range fit.OrphanPeers {
+		if !core.IsVoter(p) || core.IsWitness(p) {
+			continue
+		}
+		s := stores[p.GetStoreId()]
+		if s == nil || !keepsFaultTolerance(voters, s, target, rf.Rule.LocationLabels) {
+			continue
+		}
+		candidates = append(candidates, candidate{p, sharedLocationLabels(s, target, rf.Rule.LocationLabels)})
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	slices.SortStableFunc(candidates, func(a, b candidate) int { return b.shared - a.shared })
+	// The operator controller rejects the whole swap, before it sends the
+	// snapshot, while the orphan's store is out of remove-peer budget. Use
+	// another safe orphan instead, or make the target a voter on its own if
+	// that keeps fault tolerance, so the region does not wait for that store.
+	for _, cand := range candidates {
+		if removePeerWithinStoreLimit(region, stores[cand.peer.GetStoreId()]) {
+			return cand.peer
+		}
+	}
+	if extraVoterKeepsFaultTolerance {
+		return nil
+	}
+	return candidates[0].peer
+}
+
+// removePeerWithinStoreLimit reports whether s has the remove-peer budget to
+// remove its peer of region, with the step cost the operator controller uses.
+func removePeerWithinStoreLimit(region *core.RegionInfo, s *core.StoreInfo) bool {
+	influence := operator.NewOpInfluence()
+	operator.RemovePeer{FromStore: s.GetID()}.Influence(influence, region)
+	cost := influence.GetStoreInfluence(s.GetID()).GetStepCost(storelimit.RemovePeer)
+	limit := s.GetStoreLimit()
+	return cost == 0 || limit == nil || limit.Available(cost, storelimit.RemovePeer, constant.High)
+}
+
+// sharedLocationLabels returns how many of the leading location labels both
+// stores set to the same value. Unlike StoreInfo.CompareLocation, a label that
+// is unset on either store ends the match, so a store without location labels
+// never ranks as close to target as a store in target's failure domain.
+func sharedLocationLabels(s, target *core.StoreInfo, labels []string) int {
+	if s == nil || target == nil {
+		return 0
+	}
+	for i, key := range labels {
+		v1, v2 := s.GetLabelValue(key), target.GetLabelValue(key)
+		if v1 == "" || v2 == "" || !strings.EqualFold(v1, v2) {
+			return i
+		}
+	}
+	return len(labels)
+}
+
+// keepsFaultTolerance reports whether a region whose voters are voters still
+// keeps a quorum, after removed is replaced by target (or, when removed is nil,
+// target is added as an extra voter), on losing any single failure domain
+// whose loss it survives now. The failure domains are the stores themselves
+// and, for each prefix of labels, the groups of stores with the same values of
+// those labels, so with labels zone and rack a zone, a rack within a zone and
+// a store are each a failure domain. A store that does not set one of the
+// labels is its own failure domain at that level.
+//
+// Only target's failure domains need checking: the change never lowers the
+// number of voters the region can lose, and every other domain ends up with
+// at most as many voters as it has now.
+func keepsFaultTolerance(voters []*core.StoreInfo, removed, target *core.StoreInfo, labels []string) bool {
+	afterTotal := len(voters)
+	if removed == nil {
+		afterTotal++
+	}
+	keepsDomain := func(match func(*core.StoreInfo) bool) bool {
+		before := 0
+		for _, s := range voters {
+			if match(s) {
+				before++
+			}
+		}
+		after := before + 1
+		if removed != nil && match(removed) {
+			after--
+		}
+		return survivesLoss(afterTotal, after) || !survivesLoss(len(voters), before)
+	}
+	if !keepsDomain(func(s *core.StoreInfo) bool { return s.GetID() == target.GetID() }) {
+		return false
+	}
+	for depth := 1; depth <= sharedLocationLabels(target, target, labels); depth++ {
+		if !keepsDomain(func(s *core.StoreInfo) bool { return sharedLocationLabels(s, target, labels) >= depth }) {
+			return false
+		}
+	}
+	return true
+}
+
+// survivesLoss reports whether a configuration of n voters keeps a quorum
+// after losing lost of them.
+func survivesLoss(n, lost int) bool {
+	return n-lost >= n/2+1
 }
 
 // The peer's store may in Offline or Down, need to be replace.
@@ -351,6 +599,10 @@ func (c *RuleChecker) replaceUnexpectedRulePeer(region *core.RegionInfo, rf *pla
 
 func (c *RuleChecker) fixLooseMatchPeer(region *core.RegionInfo, fit *placement.RegionFit, rf *placement.RuleFit, peer *metapb.Peer) (*operator.Operator, error) {
 	if core.IsLearner(peer) && rf.Rule.Role != placement.Learner {
+		if op := c.promoteLearnerReplacingOrphan(region, fit, rf, peer); op != nil {
+			ruleCheckerReplaceOrphanWithRulePeerCounter.Inc()
+			return op, nil
+		}
 		ruleCheckerFixPeerRoleCounter.Inc()
 		return operator.CreatePromoteLearnerOperator("fix-peer-role", c.cluster, region, peer)
 	}
