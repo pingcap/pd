@@ -620,7 +620,7 @@ const (
 //	@Failure	400	{string}	string	"The input is invalid."
 //	@Router		/regions/writeflow [get]
 func (h *regionsHandler) GetTopWriteFlowRegions(w http.ResponseWriter, r *http.Request) {
-	h.getTopNRegions(w, r, func(a, b *core.RegionInfo) bool { return a.GetBytesWritten() < b.GetBytesWritten() })
+	h.getTopFlowRegions(w, r, core.RegionWriteBytes)
 }
 
 // GetTopWriteQueryRegions returns the regions with the highest write query flow.
@@ -633,9 +633,7 @@ func (h *regionsHandler) GetTopWriteFlowRegions(w http.ResponseWriter, r *http.R
 //	@Failure	400	{string}	string	"The input is invalid."
 //	@Router		/regions/writequery [get]
 func (h *regionsHandler) GetTopWriteQueryRegions(w http.ResponseWriter, r *http.Request) {
-	h.getTopNRegions(w, r, func(a, b *core.RegionInfo) bool {
-		return a.GetWriteQueryNum() < b.GetWriteQueryNum()
-	})
+	h.getTopFlowRegions(w, r, core.RegionWriteQuery)
 }
 
 // GetTopReadFlowRegions returns the regions with the highest read flow.
@@ -648,7 +646,7 @@ func (h *regionsHandler) GetTopWriteQueryRegions(w http.ResponseWriter, r *http.
 //	@Failure	400	{string}	string	"The input is invalid."
 //	@Router		/regions/readflow [get]
 func (h *regionsHandler) GetTopReadFlowRegions(w http.ResponseWriter, r *http.Request) {
-	h.getTopNRegions(w, r, func(a, b *core.RegionInfo) bool { return a.GetBytesRead() < b.GetBytesRead() })
+	h.getTopFlowRegions(w, r, core.RegionReadBytes)
 }
 
 // GetTopReadQueryRegions returns the regions with the highest read query flow.
@@ -661,9 +659,7 @@ func (h *regionsHandler) GetTopReadFlowRegions(w http.ResponseWriter, r *http.Re
 //	@Failure	400	{string}	string	"The input is invalid."
 //	@Router		/regions/readquery [get]
 func (h *regionsHandler) GetTopReadQueryRegions(w http.ResponseWriter, r *http.Request) {
-	h.getTopNRegions(w, r, func(a, b *core.RegionInfo) bool {
-		return a.GetReadQueryNum() < b.GetReadQueryNum()
-	})
+	h.getTopFlowRegions(w, r, core.RegionReadQuery)
 }
 
 // GetTopConfVerRegions returns the regions with the largest conf version.
@@ -827,14 +823,25 @@ func (h *regionsHandler) AccelerateRegionsScheduleInRanges(w http.ResponseWriter
 	h.rd.Text(w, http.StatusOK, msgBuilder.String())
 }
 
+func (h *regionsHandler) getTopFlowRegions(w http.ResponseWriter, r *http.Request, kind core.RegionFlowKind) {
+	h.getTopRegions(w, r, func(limit int) []*core.RegionInfo {
+		return getCluster(r).GetTopRegionsByFlow(kind, limit)
+	})
+}
+
 func (h *regionsHandler) getTopNRegions(w http.ResponseWriter, r *http.Request, less func(a, b *core.RegionInfo) bool) {
-	rc := getCluster(r)
+	h.getTopRegions(w, r, func(limit int) []*core.RegionInfo {
+		return TopNRegions(getCluster(r).GetRegions(), less, limit)
+	})
+}
+
+func (h *regionsHandler) getTopRegions(w http.ResponseWriter, r *http.Request, selectRegions func(int) []*core.RegionInfo) {
 	limit, err := h.AdjustLimit(r.URL.Query().Get("limit"))
 	if err != nil {
 		h.rd.JSON(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	regions := TopNRegions(rc.GetRegions(), less, limit)
+	regions := selectRegions(limit)
 	b, err := response.MarshalRegionsInfoJSON(r.Context(), regions)
 	if err != nil {
 		h.rd.JSON(w, http.StatusInternalServerError, err.Error())

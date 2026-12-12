@@ -543,14 +543,22 @@ func (suite *regionTestSuite) checkTop(cluster *tests.TestCluster) {
 	leader := cluster.GetLeaderServer()
 	urlPrefix := leader.GetAddr() + "/pd/api/v1"
 	r1 := core.NewTestRegionInfo(1, 1, []byte("a"), []byte("b"), core.SetWrittenBytes(1000), core.SetReadBytes(1000), core.SetRegionConfVer(1), core.SetRegionVersion(1))
+	r1 = r1.Clone(core.SetQueryStats(&pdpb.QueryStats{Get: 20, Prewrite: 30}))
 	tests.MustPutRegionInfo(re, cluster, r1)
 	r2 := core.NewTestRegionInfo(2, 1, []byte("b"), []byte("c"), core.SetWrittenBytes(2000), core.SetReadBytes(0), core.SetRegionConfVer(2), core.SetRegionVersion(3))
+	r2 = r2.Clone(core.SetQueryStats(&pdpb.QueryStats{Get: 30, Prewrite: 10}))
 	tests.MustPutRegionInfo(re, cluster, r2)
 	r3 := core.NewTestRegionInfo(3, 1, []byte("c"), []byte("d"), core.SetWrittenBytes(500), core.SetReadBytes(800), core.SetRegionConfVer(3), core.SetRegionVersion(2))
+	r3 = r3.Clone(core.SetQueryStats(&pdpb.QueryStats{Get: 10, Prewrite: 20}))
 	tests.MustPutRegionInfo(re, cluster, r3)
 	checkTopRegions(re, fmt.Sprintf("%s/regions/writeflow", urlPrefix), []uint64{2, 1, 3})
 	checkTopRegions(re, fmt.Sprintf("%s/regions/readflow", urlPrefix), []uint64{1, 3, 2})
 	checkTopRegions(re, fmt.Sprintf("%s/regions/writeflow?limit=2", urlPrefix), []uint64{2, 1})
+	checkTopRegions(re, fmt.Sprintf("%s/regions/readquery", urlPrefix), []uint64{2, 1, 3})
+	checkTopRegions(re, fmt.Sprintf("%s/regions/writequery?limit=2", urlPrefix), []uint64{1, 3})
+	for _, path := range []string{"readflow", "writeflow", "readquery", "writequery"} {
+		checkTopRegions(re, fmt.Sprintf("%s/regions/%s?limit=0", urlPrefix, path), nil)
+	}
 	checkTopRegions(re, fmt.Sprintf("%s/regions/confver", urlPrefix), []uint64{3, 2, 1})
 	checkTopRegions(re, fmt.Sprintf("%s/regions/confver?limit=2", urlPrefix), []uint64{3, 2})
 	checkTopRegions(re, fmt.Sprintf("%s/regions/version", urlPrefix), []uint64{2, 3, 1})
@@ -842,5 +850,50 @@ func BenchmarkGetRegions(b *testing.B) {
 		resp, err := apiutil.GetJSON(tests.TestDialClient, url, nil)
 		re.NoError(err)
 		resp.Body.Close()
+	}
+}
+
+// BenchmarkTopRegionsByFlow compares the existing scan selector with indexed
+// selection on the same immutable Region population. Setup is outside timing.
+func BenchmarkTopRegionsByFlow(b *testing.B) {
+	for _, count := range []int{10000, 100000, 1000000} {
+		for _, active := range []bool{false, true} {
+			b.Run(fmt.Sprintf("regions=%d/active=%t", count, active), func(b *testing.B) {
+				regions := core.NewRegionsInfo()
+				for i := range count {
+					value := uint64(0)
+					if active {
+						value = uint64(i + 1)
+					}
+					regions.SetRegion(core.NewTestRegionInfo(uint64(i+1), 1,
+						fmt.Appendf(nil, "%09d", i), fmt.Appendf(nil, "%09d", i+1),
+						core.SetReadBytes(value), core.SetWrittenBytes(value),
+						core.SetQueryStats(&pdpb.QueryStats{Get: value, Prewrite: value}),
+					))
+				}
+				selectors := []struct {
+					name          string
+					selectRegions func() []*core.RegionInfo
+				}{
+					{"scan", func() []*core.RegionInfo {
+						return api.TopNRegions(regions.GetRegions(), func(a, b *core.RegionInfo) bool {
+							return a.GetBytesWritten() < b.GetBytesWritten()
+						}, 16)
+					}},
+					{"indexed", func() []*core.RegionInfo {
+						return regions.GetTopRegionsByFlow(core.RegionWriteBytes, 16)
+					}},
+				}
+				for _, selector := range selectors {
+					b.Run(selector.name, func(b *testing.B) {
+						require.Len(b, selector.selectRegions(), 16)
+						b.ReportAllocs()
+						for b.Loop() {
+							_ = selector.selectRegions()
+						}
+					})
+				}
+			})
+		}
 	}
 }
